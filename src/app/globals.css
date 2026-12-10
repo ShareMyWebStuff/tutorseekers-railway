@@ -1,26 +1,109 @@
 @import "tailwindcss";
+@import "tw-animate-css";
+@import "shadcn/tailwind.css";
 
-:root {
-  --background: #ffffff;
-  --foreground: #171717;
-}
+@custom-variant dark (&:is(.dark *));
 
 @theme inline {
+  --color-ink-navy: var(--ink-navy);
+  --color-beacon-gold: var(--beacon-gold);
+  --color-soft-honey: var(--soft-honey);
+  --color-warm-ivory: var(--warm-ivory);
+  --background-image-beacon-beam: linear-gradient(90deg, var(--beacon-gold), var(--warm-ivory));
   --color-background: var(--background);
   --color-foreground: var(--foreground);
   --font-sans: var(--font-geist-sans);
   --font-mono: var(--font-geist-mono);
+  --font-heading: var(--font-geist-sans);
+  --color-sidebar-ring: var(--sidebar-ring);
+  --color-sidebar-border: var(--sidebar-border);
+  --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
+  --color-sidebar-accent: var(--sidebar-accent);
+  --color-sidebar-primary-foreground: var(--sidebar-primary-foreground);
+  --color-sidebar-primary: var(--sidebar-primary);
+  --color-sidebar-foreground: var(--sidebar-foreground);
+  --color-sidebar: var(--sidebar);
+  --color-chart-5: var(--chart-5);
+  --color-chart-4: var(--chart-4);
+  --color-chart-3: var(--chart-3);
+  --color-chart-2: var(--chart-2);
+  --color-chart-1: var(--chart-1);
+  --color-ring: var(--ring);
+  --color-input: var(--input);
+  --color-border: var(--border);
+  --color-destructive: var(--destructive);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-accent: var(--accent);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-muted: var(--muted);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-secondary: var(--secondary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-primary: var(--primary);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-popover: var(--popover);
+  --color-card-foreground: var(--card-foreground);
+  --color-card: var(--card);
+  --radius-sm: calc(var(--radius) * 0.6);
+  --radius-md: calc(var(--radius) * 0.8);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) * 1.4);
+  --radius-2xl: calc(var(--radius) * 1.8);
+  --radius-3xl: calc(var(--radius) * 2.2);
+  --radius-4xl: calc(var(--radius) * 2.6);
 }
 
-@media (prefers-color-scheme: dark) {
-  :root {
-    --background: #0a0a0a;
-    --foreground: #ededed;
+:root {
+  color-scheme: light;
+  --ink-navy: #0B2B42;
+  --beacon-gold: #FFB81C;
+  --soft-honey: #FFD28A;
+  --warm-ivory: #FCF9F4;
+
+  --background: var(--warm-ivory);
+  --foreground: var(--ink-navy);
+  --card: var(--background);
+  --card-foreground: var(--foreground);
+  --popover: var(--background);
+  --popover-foreground: var(--foreground);
+  --primary: var(--beacon-gold);
+  --primary-foreground: var(--ink-navy);
+  --secondary: color-mix(in srgb, var(--soft-honey) 28%, var(--warm-ivory));
+  --secondary-foreground: var(--ink-navy);
+  --muted: color-mix(in srgb, var(--ink-navy) 5%, var(--warm-ivory));
+  --muted-foreground: color-mix(in srgb, var(--ink-navy) 80%, var(--warm-ivory));
+  --accent: var(--soft-honey);
+  --accent-foreground: var(--ink-navy);
+  --destructive: #A12622;
+  --border: color-mix(in srgb, var(--ink-navy) 20%, var(--warm-ivory));
+  --input: color-mix(in srgb, var(--ink-navy) 55%, var(--warm-ivory));
+  --ring: var(--ink-navy);
+  --radius: 0.625rem;
+
+  --sidebar: var(--background);
+  --sidebar-foreground: var(--foreground);
+  --sidebar-primary: var(--primary);
+  --sidebar-primary-foreground: var(--primary-foreground);
+  --sidebar-accent: var(--secondary);
+  --sidebar-accent-foreground: var(--secondary-foreground);
+  --sidebar-border: var(--border);
+  --sidebar-ring: var(--ring);
+
+  --chart-1: var(--ink-navy);
+  --chart-2: color-mix(in srgb, var(--ink-navy) 65%, var(--warm-ivory));
+  --chart-3: color-mix(in srgb, var(--ink-navy) 45%, var(--soft-honey));
+  --chart-4: color-mix(in srgb, var(--ink-navy) 20%, var(--soft-honey));
+  --chart-5: var(--soft-honey);
+}
+
+@layer base {
+  * {
+    @apply border-border outline-ring/50;
   }
-}
-
-body {
-  background: var(--background);
-  color: var(--foreground);
-  font-family: Arial, Helvetica, sans-serif;
+  body {
+    @apply bg-background text-foreground;
+  }
+  html {
+    @apply font-sans;
+  }
 }
