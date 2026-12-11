@@ -4,11 +4,7 @@ import { Button } from "@/components/ui/button";
 export default function Home() {
   return (
     <div className="flex flex-col flex-1 items-center justify-center bg-background font-sans">
-      <main className="flex flex-1 w-full max-w-3xl flex-col items-center justify-between px-6 py-16 sm:px-16 sm:py-32 sm:items-start">
-        <div className="space-y-2">
-          <span className="text-2xl font-semibold tracking-tight">TutorSeekers</span>
-          <div aria-hidden="true" className="h-1 rounded-full bg-beacon-beam" />
-        </div>
+      <div className="flex flex-1 w-full max-w-3xl flex-col items-center gap-10 px-6 py-16 sm:px-16 sm:py-32 sm:items-start">
         <div className="flex flex-col items-center gap-6 text-center sm:items-start sm:text-left">
           <h1 className="max-w-xs text-3xl font-semibold leading-10 tracking-tight text-foreground">
             To get started, edit the{" "}
@@ -49,7 +45,7 @@ export default function Home() {
             </a>
           </Button>
         </div>
-      </main>
+      </div>
     </div>
   );
 }

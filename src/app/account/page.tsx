@@ -1,6 +1,5 @@
 import { Suspense } from "react";
 import { headers } from "next/headers";
-import Link from "next/link";
 import { getAuth } from "@/lib/auth";
 import { roleLabels } from "@/lib/roles";
 import { AccountForm, SignOutButton } from "./account-controls";
@@ -28,9 +27,8 @@ async function Account() {
 
 export default function AccountPage() {
   return (
-    <main className="mx-auto flex w-full max-w-md flex-col gap-6 px-6 py-16">
-      <Link href="/" className="self-start font-semibold">TutorSeekers</Link>
+    <div className="mx-auto flex w-full max-w-md flex-col gap-6 px-6 py-16">
       <Suspense fallback={<p role="status">Loading your account…</p>}><Account /></Suspense>
-    </main>
+    </div>
   );
 }
