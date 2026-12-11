@@ -1,15 +1,27 @@
 import { Suspense } from "react";
 import { headers } from "next/headers";
-import { getAuth } from "@/lib/auth";
+import { getAuth, isGoogleConfigured } from "@/lib/auth";
 import { roleLabels } from "@/lib/roles";
-import { AccountForm, SignOutButton } from "./account-controls";
+import { AccountActions, AccountForm } from "./account-controls";
 
 export const metadata = { title: "Your account | TutorSeekers" };
 
-async function Account() {
+type AccountSearchParams = Promise<{ [key: string]: string | string[] | undefined }>;
+
+async function Account({ searchParams }: { searchParams: AccountSearchParams }) {
   const requestHeaders = await headers();
-  const session = await getAuth().api.getSession({ headers: requestHeaders });
-  if (!session) return <AccountForm />;
+  const auth = getAuth();
+  const [session, query] = await Promise.all([
+    auth.api.getSession({ headers: requestHeaders }),
+    searchParams,
+  ]);
+  const errorCode = typeof query.error === "string" ? query.error : undefined;
+  const googleEnabled = isGoogleConfigured();
+  const register = query.mode === "register";
+  if (!session) return <AccountForm googleEnabled={googleEnabled}
+    initialRegister={register} errorCode={errorCode} />;
+
+  const accounts = googleEnabled ? await auth.api.listUserAccounts({ headers: requestHeaders }) : [];
 
   return (
     <>
@@ -20,15 +32,18 @@ async function Account() {
         <div><dt className="text-sm">Account type</dt><dd>{roleLabels[session.user.role as keyof typeof roleLabels]}</dd></div>
         <div><dt className="text-sm">Account ID</dt><dd className="break-all font-mono text-sm">{session.user.id}</dd></div>
       </dl>
-      <SignOutButton />
+      <AccountActions key={`${session.user.id}:${errorCode ?? ""}`} googleEnabled={googleEnabled}
+        googleConnected={accounts.some((account) => account.providerId === "google")} errorCode={errorCode} />
     </>
   );
 }
 
-export default function AccountPage() {
+export default function AccountPage({ searchParams }: { searchParams: AccountSearchParams }) {
   return (
-    <div className="mx-auto flex w-full max-w-md flex-col gap-6 px-6 py-16">
-      <Suspense fallback={<p role="status">Loading your account…</p>}><Account /></Suspense>
+    <div className="mx-auto w-full max-w-lg px-6 py-12 sm:py-16">
+      <div className="flex flex-col gap-6 rounded-xl border border-border border-t-4 border-t-beacon-gold bg-card p-5 shadow-sm sm:p-8">
+        <Suspense fallback={<p role="status">Loading your account…</p>}><Account searchParams={searchParams} /></Suspense>
+      </div>
     </div>
   );
 }

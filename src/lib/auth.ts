@@ -1,10 +1,11 @@
 import "server-only";
 import { betterAuth } from "better-auth";
-import { APIError } from "better-auth/api";
-import { admin } from "better-auth/plugins/admin";
-import { adminAc, userAc } from "better-auth/plugins/admin/access";
 import { Pool } from "pg";
-import { isPublicRole } from "./roles";
+import { createAuthOptions } from "./auth-options";
+
+export function isGoogleConfigured() {
+  return Boolean(process.env.GOOGLE_CLIENT_ID?.trim() && process.env.GOOGLE_CLIENT_SECRET?.trim());
+}
 
 function createAuth() {
   const { DATABASE_URL, BETTER_AUTH_URL, BETTER_AUTH_SECRET } = process.env;
@@ -15,35 +16,15 @@ function createAuth() {
   const pool = new Pool({ connectionString: DATABASE_URL });
   pool.on("error", (error) => console.error("Idle PostgreSQL connection failed", error.message));
 
-  return betterAuth({
-    appName: "TutorSeekers",
+  return betterAuth(createAuthOptions({
     baseURL: BETTER_AUTH_URL,
     secret: BETTER_AUTH_SECRET,
     database: pool,
-    emailAndPassword: { enabled: true },
-    rateLimit: { storage: "database" },
-    plugins: [
-      admin({
-        defaultRole: "student",
-        adminRoles: ["admin"],
-        roles: { admin: adminAc, student: userAc, tutor: userAc, parent_guardian: userAc },
-      }),
-    ],
-    databaseHooks: {
-      user: {
-        create: {
-          async before(user, context) {
-            if (context?.path !== "/sign-up/email") return;
-            const accountType = context.body?.accountType ?? "student";
-            if (!isPublicRole(accountType)) {
-              throw new APIError("BAD_REQUEST", { message: "Choose Student, Tutor or Parent / Guardian." });
-            }
-            return { data: { ...user, role: accountType } };
-          },
-        },
-      },
-    },
-  });
+    google: isGoogleConfigured() ? {
+      clientId: process.env.GOOGLE_CLIENT_ID!.trim(),
+      clientSecret: process.env.GOOGLE_CLIENT_SECRET!.trim(),
+    } : undefined,
+  }));
 }
 
 // Initialize on the first request. Builds need neither credentials nor a running database.

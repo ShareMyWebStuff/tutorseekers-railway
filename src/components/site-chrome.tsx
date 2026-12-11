@@ -1,6 +1,6 @@
 import Image from "next/image";
 import Link from "next/link";
-import { Button } from "@/components/ui/button";
+import { NavbarAuthButton } from "@/components/navbar-auth-button";
 
 const footerLinks = [
   { href: "/about", label: "About us" },
@@ -14,22 +14,20 @@ const footerLinks = [
 export function SiteHeader() {
   return (
     <header className="border-b border-border bg-background">
-      <div className="mx-auto flex max-w-6xl items-center justify-between gap-4 px-5 py-4 sm:px-8">
+      <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-x-4 gap-y-3 px-5 py-4 sm:px-8">
         <Link href="/" aria-label="TutorSeekers home" className="shrink-0 rounded-md focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-ring">
           <Image
             src="/tutorseekers-logo.png"
             alt="TutorSeekers"
             width={1920}
             height={616}
-            sizes="(min-width: 640px) 240px, 176px"
-            className="h-auto w-44 sm:w-60"
+            sizes="(min-width: 640px) 240px, 144px"
+            className="h-auto w-36 sm:w-60"
             preload
           />
         </Link>
-        <nav aria-label="Account">
-          <Button asChild variant="outline" size="lg">
-            <Link href="/account">Sign In</Link>
-          </Button>
+        <nav aria-label="Account" className="ml-auto min-w-0 max-w-full">
+          <NavbarAuthButton />
         </nav>
       </div>
     </header>

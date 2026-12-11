@@ -1,6 +1,6 @@
 # TutorSeekers
 
-TutorSeekers runs on Next.js with Better Auth and PostgreSQL with PostGIS. Open **My account** to register, sign in or sign out.
+TutorSeekers runs on Next.js with Better Auth and PostgreSQL with PostGIS. The navbar shows **Sign In** for visitors and **Dashboard**, **Messages**, **Lessons** and **Sign Out** for signed-in members. Messages displays an outstanding-message badge starting at **0**; `/messages` and `/lessons` are protected pages containing only their headings. Google or email/password authentication opens `/dashboard`, a protected summary of the member's name, email and account type. Signed-in visits to `/` also open the dashboard. **Manage account** opens `/account` for account details and connecting Google.
 
 ## Run locally
 
@@ -16,18 +16,44 @@ Open http://localhost:3000/account. Setup creates a private `.env` with a random
 
 | Command | Purpose |
 | --- | --- |
-| `npm run db:up` | Start the local database on `127.0.0.1:5432` |
+| `npm run db:up` | Start local PostGIS on `127.0.0.1` at `POSTGRES_PORT` (default `5432`) |
 | `npm run db:down` | Stop and remove the container while retaining its data |
 | `npm run db:migrate` | Apply pending SQL migrations to `DATABASE_URL` |
+| `npm run db:reset` | Delete the local database's public schema and all its data, then rerun every migration |
 | `npm run lint` and `npm run build` | Check the application |
+| `npx tsc --noEmit` | Check TypeScript |
+| `npm test` | Run authentication handler regressions with isolated in-memory data and simulated Google responses |
 
 The named Docker volume `tutorseekers_postgis_data` is mounted at `/var/lib/postgresql/data`. Deleting that volume erases the local accounts and sessions.
 
+To start again with an empty local database, run `npm run db:reset` while the database is running (`npm run db:up`). It uses `DATABASE_URL` from your environment or `.env` and only accepts `localhost`, `127.0.0.1` or `::1`; production and Railway environments are refused. The command clears the public schema, including accounts, sessions and migration history, then reruns all migrations, recreating PostGIS. Reset and migration replay run in one transaction, so a migration failure restores the previous schema and data. The database container, volume and `.env` are retained.
+
+If PostgreSQL reports that the `postgis` extension is unavailable, `DATABASE_URL` may point to a plain PostgreSQL server. Use this project's `postgis/postgis` service, database name `tutorseekers` and user `tutorseekers`, with the password from `POSTGRES_PASSWORD`. If another project already uses port `5432`, choose a free `POSTGRES_PORT` (for example `55433`) and use the same port in `DATABASE_URL`, then run `npm run db:up` and `npm run db:migrate`. An existing shell-level `DATABASE_URL` overrides `.env`. Restart `npm run dev` after changing the connection.
+
+## Google authentication
+
+Google is optional. Without both `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET`, Google controls are hidden and email/password registration and sign-in remain available. These credentials are server-side variables; do not prefix them with `NEXT_PUBLIC_` or commit real credentials. The example environment file intentionally leaves them empty. Google documents its [Web application client setup](https://developers.google.com/identity/oauth2/web/guides/get-google-api-clientid) and [server-side callback requirements](https://developers.google.com/identity/protocols/oauth2/web-server).
+
+1. In Google Cloud Console, select or create a project and configure its Google Auth Platform consent screen, including the app name, audience and contact details. For an external app in testing, add the Google accounts that will try the app as test users. Follow Google's publishing requirements before opening access to other accounts.
+2. Create an OAuth client with application type **Web application**. Set the authorized JavaScript origins to `http://localhost:3000` and the exact public production origin used by `BETTER_AUTH_URL`. Under **Authorized redirect URIs**, add `http://localhost:3000/api/auth/callback/google`. Also add the actual production origin followed by `/api/auth/callback/google`; for example, if `BETTER_AUTH_URL=https://your-domain.example`, use `https://your-domain.example/api/auth/callback/google`. Replace the example domain with the deployed domain. Each URI must match the protocol, hostname, port and path exactly.
+3. Put the client ID and secret in the local `.env` as `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET`. Keep `BETTER_AUTH_URL=http://localhost:3000` locally. Add the credentials to the Railway **web service** variables as well, with `BETTER_AUTH_URL` set to that service's exact public HTTPS origin. Separate OAuth clients may be used for development and production.
+4. Restart the local server after editing `.env`, and redeploy the Railway web service after changing its variables. Authentication initializes lazily and retains its configuration for the running process. Builds do not require Google credentials or a live database.
+
+**Continue with Google** authenticates once. New members receive a **Tutor** account and go straight to their dashboard. Google supplies their name and email. Returning members retain their saved account ID and role.
+
+For email/password registration, choose **Create an account** and enter your name, email and password once. Registration creates a **Tutor** account, signs you in automatically and opens your dashboard. Email/password sign-in remains for existing accounts: invalid credentials never create an account or silently switch to registration. Switching between the sign-in and registration screens carries the email in memory and clears the password.
+
+Existing email/password members should sign in with their password first, then choose **Connect Google** on their account page. Use a Google account with the same email address. Better Auth verifies the provider response and performs an explicit authenticated connection; it does not automatically merge accounts based on matching email. Connecting retains the existing user ID, role and associated data. A Google identity already connected to another member, or one with a different email address, cannot be connected to the current account. Once connected, either the password or Google can be used to sign in.
+
+If Google reports `redirect_uri_mismatch`, check the exact callback URI and `BETTER_AUTH_URL`. If access is restricted while the consent screen is in testing, add the account as a test user. After cancellation or an expired callback, return to the account page and start a fresh attempt. If sign-in says the account needs connecting, sign in with the existing password and use **Connect Google**.
+
 ## Account roles
 
-Each account has one role. Public registration offers **Student** (default), **Tutor**, and **Parent / Guardian**. These roles identify the account type. **Admin** can manage accounts, sessions and roles through Better Auth's authenticated admin API. Tutor registration records the chosen role; tutor vetting, email delivery and guardian–student linking are separate features.
+Each account has one role. All new Google and email/password accounts default to **Tutor**, enforced by the server and the database default. Registration does not offer an account-type choice, and the former account setup endpoint has been removed. Run `npm run db:migrate` when updating an existing installation: migration 003 converts unfinished `pending` accounts to **Tutor**, while preserving established account types and Admin roles.
 
-To provision the first Admin, register and sign in to your own account. Copy the **Account ID** shown under **My account**. From a trusted terminal connected to the intended database, run:
+Ordinary sign-in and account linking retain the saved role. **Admin** can manage accounts, sessions and roles through Better Auth's authenticated admin API. Public registration cannot create an Admin or select a different role. Tutor vetting, email delivery and guardian–student linking are separate features.
+
+To provision the first Admin, register and sign in to your own account. Open **Manage account** from the dashboard and copy the **Account ID**. From a trusted terminal connected to the intended database, run:
 
 ```sh
 npm run admin:grant -- YOUR_ACCOUNT_ID
@@ -46,6 +72,8 @@ Refresh the account page to see the role. For a live site, run this command in t
 | `DATABASE_URL` | Reference the database service's private PostgreSQL URL. For example, use `${{PostGIS.DATABASE_URL}}` if the service is named `PostGIS` and exports that variable. For a raw image, construct a PostgreSQL URL using its user, URL-encoded password, Railway private hostname, port 5432 and database name. |
 | `BETTER_AUTH_URL` | The exact public origin, such as `https://your-domain.example` |
 | `BETTER_AUTH_SECRET` | A separate random secret for this environment. Keep it stable across releases. |
+| `GOOGLE_CLIENT_ID` | Optional Google Web application OAuth client ID. Set together with the secret to enable Google authentication. |
+| `GOOGLE_CLIENT_SECRET` | The matching OAuth client secret, stored only on the server. |
 
 Generate the production auth secret locally, then paste the output into the Railway variable:
 
@@ -54,6 +82,6 @@ node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))"
 ```
 
 4. Set the web service's **Pre-deploy Command** to `npm run db:migrate`. The database user needs permission to create the auth tables and enable PostGIS (or have the database administrator enable PostGIS first).
-5. Deploy with `npm run build` and `npm start`. Register a test account through `/account` to verify the live connection.
+5. Deploy with `npm run build` and `npm start`. Register a test account through `/account` to verify the live connection. If Google is configured, register its production callback in Google Cloud as described above, then perform a real Google registration, sign-in and same-email connection check. Simulated provider tests do not verify Google Cloud configuration. Redeploy after changing the web service's environment variables.
 
 Auth cookies and callback origins use the public website URL. Database traffic uses the private connection. Migrations under `db/migrations/` are applied transactionally, recorded once, and serialized across concurrent deploys. Add a new numbered SQL file for each future schema change.

@@ -7,10 +7,12 @@
     "build": "next build",
     "start": "next start --hostname 0.0.0.0",
     "lint": "eslint",
+    "test": "node --import tsx --test tests/*.test.ts",
     "env:local": "node scripts/env-local.mjs",
     "db:up": "docker compose up -d --wait db",
     "db:down": "docker compose down",
     "db:migrate": "node --env-file-if-exists=.env scripts/migrate.mjs",
+    "db:reset": "node --env-file-if-exists=.env scripts/migrate.mjs --reset",
     "setup:local": "npm run env:local && npm run db:up && npm run db:migrate",
     "admin:grant": "node --env-file-if-exists=.env scripts/grant-admin.mjs"
   },
@@ -37,6 +39,7 @@
     "eslint": "^10",
     "eslint-config-next": "16.5.1",
     "tailwindcss": "4.3.3",
+    "tsx": "^4.23.15",
     "typescript": "^5"
   },
   "engines": {
