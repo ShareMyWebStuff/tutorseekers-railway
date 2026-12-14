@@ -1,0 +1,18 @@
+{
+  "compilerOptions": {
+    "target": "ES2023",
+    "lib": ["ES2023"],
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "types": ["node"],
+    "strict": true,
+    "skipLibCheck": true,
+    "esModuleInterop": true,
+    "forceConsistentCasingInFileNames": true,
+    "noEmitOnError": true,
+    "rootDir": "..",
+    "outDir": "../dist/realtime"
+  },
+  "include": ["src/**/*.ts", "../shared/realtime/**/*.ts"],
+  "exclude": ["../node_modules", "../dist"]
+}

@@ -2,6 +2,8 @@
 
 TutorSeekers runs on Next.js with Better Auth and PostgreSQL with PostGIS. The navbar shows **Sign In** for visitors and **Dashboard**, **Messages**, **Lessons** and **Sign Out** for signed-in members. Messages displays an outstanding-message badge starting at **0**; `/messages` and `/lessons` are protected pages containing only their headings. Google or email/password authentication opens `/dashboard`, a protected summary of the member's name, email and account type. Signed-in visits to `/` also open the dashboard. **Manage account** opens `/account` for account details and connecting Google.
 
+A separate Node.js Socket.IO process supplies realtime infrastructure and a public health endpoint. It currently exposes only a harmless connectivity acknowledgement; authentication, messaging events and browser connections are future work. The web and realtime processes can run independently. See [the realtime guide](docs/realtime.md) for architecture, event contracts, environment settings, tests and Railway deployment.
+
 ## Run locally
 
 Use Node.js 24 and start Docker Desktop or Docker Engine with Compose v2. From the repository root, run:
@@ -9,10 +11,12 @@ Use Node.js 24 and start Docker Desktop or Docker Engine with Compose v2. From t
 ```sh
 npm ci
 npm run setup:local
-npm run dev
+npm run dev:all
 ```
 
 Open http://localhost:3000/account. Setup creates a private `.env` with a random database password and auth secret, starts PostgreSQL 17 with PostGIS, waits for it to accept connections and applies the migrations. Re-running setup preserves the existing environment and database. If you already have a custom `.env`, use `.env.example` for the variable names. Keep the same database password when reusing a volume.
+
+Realtime runs at http://localhost:3001 with health at http://localhost:3001/health. `npm run dev` still starts only Next.js; `npm run realtime:dev` starts only realtime and requires neither the database nor auth credentials. Ctrl+C in `dev:all` stops both processes. Existing `.env` values are preserved and the default realtime configuration works without replacing the file.
 
 | Command | Purpose |
 | --- | --- |
@@ -22,7 +26,11 @@ Open http://localhost:3000/account. Setup creates a private `.env` with a random
 | `npm run db:reset` | Delete the local database's public schema and all its data, then rerun every migration |
 | `npm run lint` and `npm run build` | Check the application |
 | `npx tsc --noEmit` | Check TypeScript |
-| `npm test` | Run authentication handler regressions with isolated in-memory data and simulated Google responses |
+| `npm test` | Run authentication, database reset and realtime regressions with Node's test runner |
+| `npm run realtime:typecheck` | Check strict realtime server and shared event types |
+| `npm run realtime:test` | Run realtime configuration, HTTP, Socket.IO and lifecycle tests |
+| `npm run realtime:build` | Compile the independent realtime service and shared modules |
+| `npm run realtime:start` | Start compiled realtime JavaScript |
 
 The named Docker volume `tutorseekers_postgis_data` is mounted at `/var/lib/postgresql/data`. Deleting that volume erases the local accounts and sessions.
 
@@ -85,3 +93,7 @@ node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))"
 5. Deploy with `npm run build` and `npm start`. Register a test account through `/account` to verify the live connection. If Google is configured, register its production callback in Google Cloud as described above, then perform a real Google registration, sign-in and same-email connection check. Simulated provider tests do not verify Google Cloud configuration. Redeploy after changing the web service's environment variables.
 
 Auth cookies and callback origins use the public website URL. Database traffic uses the private connection. Migrations under `db/migrations/` are applied transactionally, recorded once, and serialized across concurrent deploys. Add a new numbered SQL file for each future schema change.
+
+Deploy the second service as `tutorseekers-realtime` from the same repository root, using build command `npm run realtime:build`, start command `npm run realtime:start`, health path `/health` and one replica. It has no database migration command and does not require web secrets. Set `NODE_ENV=production` and `REALTIME_ALLOWED_ORIGINS` to the exact web HTTPS origin; Railway supplies `PORT`. Retain the existing web deployment commands and variables above.
+
+Follow the [complete Railway realtime instructions](docs/realtime.md#railway-deployment) for service settings, public HTTPS networking, watch paths and the supplied `railway.realtime.json`. Railway has [deprecated Config as Code for new services](https://docs.railway.com/infrastructure-as-code), so use the documented dashboard settings for a new service; the JSON manifest is a legacy/reference configuration.
