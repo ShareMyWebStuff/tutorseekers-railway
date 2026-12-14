@@ -2,6 +2,12 @@ import type { DatabaseEventParseResult, DatabaseRealtimeEvent } from "./database
 
 export const realtimeNotificationChannel = "tutorseekers_realtime";
 export const maximumDatabaseEventBytes = 2_048;
+export const databaseEventFields = Object.freeze({
+  "session.revoked": ["sessionId"],
+  "user.access_changed": ["userId"],
+  "message.created": ["conversationId", "messageId"],
+  "message.read": ["conversationId", "userId", "sequence"],
+} as const);
 
 const envelopeKeys = ["version", "eventId", "occurredAt", "type"];
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -31,17 +37,24 @@ export function databaseEventPayloadBytes(payload: string): number {
 
 export function validateDatabaseRealtimeEvent(value: unknown): DatabaseRealtimeEvent | null {
   if (!isRecord(value) || value.version !== 1 || typeof value.eventId !== "string" || !uuid.test(value.eventId) || !isTimestamp(value.occurredAt)) return null;
-  const identifierKey = value.type === "session.revoked" ? "sessionId" : value.type === "user.access_changed" ? "userId" : null;
-  if (!identifierKey || !isIdentifier(value[identifierKey])) return null;
+  if (typeof value.type !== "string" || !Object.hasOwn(databaseEventFields, value.type)) return null;
+  const fields = databaseEventFields[value.type as keyof typeof databaseEventFields];
   const keys = Reflect.ownKeys(value);
-  const allowed = [...envelopeKeys, identifierKey];
+  const allowed: readonly string[] = [...envelopeKeys, ...fields];
   if (keys.length !== allowed.length || keys.some((key) => typeof key !== "string" || !allowed.includes(key))) return null;
   const envelope = { version: 1 as const, eventId: value.eventId, occurredAt: value.occurredAt };
   // Copy only allowlisted primitive fields. Inherited fields, custom toJSON
   // behavior and later caller mutations cannot change a validated event.
-  return value.type === "session.revoked"
-    ? Object.freeze({ ...envelope, type: "session.revoked", sessionId: value.sessionId as string })
-    : Object.freeze({ ...envelope, type: "user.access_changed", userId: value.userId as string });
+  switch (value.type) {
+    case "session.revoked": return isIdentifier(value.sessionId) ? Object.freeze({ ...envelope, type: "session.revoked", sessionId: value.sessionId }) : null;
+    case "user.access_changed": return isIdentifier(value.userId) ? Object.freeze({ ...envelope, type: "user.access_changed", userId: value.userId }) : null;
+    case "message.created": return typeof value.conversationId === "string" && uuid.test(value.conversationId) && typeof value.messageId === "string" && uuid.test(value.messageId)
+      ? Object.freeze({ ...envelope, type: "message.created", conversationId: value.conversationId, messageId: value.messageId }) : null;
+    case "message.read": return typeof value.conversationId === "string" && uuid.test(value.conversationId) && isIdentifier(value.userId) &&
+      typeof value.sequence === "string" && /^(0|[1-9][0-9]{0,18})$/.test(value.sequence) && BigInt(value.sequence) <= BigInt("9223372036854775807")
+      ? Object.freeze({ ...envelope, type: "message.read", conversationId: value.conversationId, userId: value.userId, sequence: value.sequence }) : null;
+    default: return null;
+  }
 }
 
 export function parseDatabaseRealtimeNotification(channel: unknown, payload: unknown): DatabaseEventParseResult {
@@ -53,7 +66,7 @@ export function parseDatabaseRealtimeNotification(channel: unknown, payload: unk
   catch { return { ok: false, reason: "invalid_json" }; }
   if (isRecord(parsed)) {
     if (parsed.version !== undefined && parsed.version !== 1) return { ok: false, reason: "unsupported_version" };
-    if (parsed.type !== undefined && parsed.type !== "session.revoked" && parsed.type !== "user.access_changed") return { ok: false, reason: "unsupported_type" };
+    if (parsed.type !== undefined && (typeof parsed.type !== "string" || !Object.hasOwn(databaseEventFields, parsed.type))) return { ok: false, reason: "unsupported_type" };
   }
   const event = validateDatabaseRealtimeEvent(parsed);
   return event ? { ok: true, event } : { ok: false, reason: "invalid_event" };

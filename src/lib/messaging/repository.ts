@@ -9,6 +9,7 @@ import { findIdempotentMessage, insertMessage, selectMessages, type StoredMessag
 import { selectConversationUnreadCount, selectUnreadCounts } from "./unread";
 import { advanceParticipantRead, setParticipantArchive } from "./participants";
 import { insertBlock, lockBlockingIdentities, removeBlock } from "./blocking";
+import { publishRealtimeEvent } from "../../../shared/server/realtime-event-publisher";
 
 function exactFields(value: unknown, allowed: readonly string[]): void {
   if (!value || typeof value !== "object" || Array.isArray(value) ||
@@ -66,6 +67,7 @@ export function createMessagingRepository(pool: Pick<Pool, "connect">) {
         }
         const conversationId = await insertConversation(client, normalized.subject, context.conversationType, own.identityId, context.participants);
         const message = await insertMessage(client, conversationId, own.identityId, normalized.initialMessage, normalized.clientMessageId);
+        await publishRealtimeEvent(client, { type: "message.created", conversationId, messageId: message.id });
         return Object.freeze({ conversation: await persistedConversation(client, conversationId, own.identityId), message, idempotent: false });
       });
     },
@@ -85,7 +87,9 @@ export function createMessagingRepository(pool: Pick<Pool, "connect">) {
             return Object.freeze({ message: previous, idempotent: true });
           }
         }
-        return Object.freeze({ message: await insertMessage(client, conversationId, own.identityId, body, clientMessageId), idempotent: false });
+        const message = await insertMessage(client, conversationId, own.identityId, body, clientMessageId);
+        await publishRealtimeEvent(client, { type: "message.created", conversationId, messageId: message.id });
+        return Object.freeze({ message, idempotent: false });
       });
     },
 
@@ -139,8 +143,10 @@ export function createMessagingRepository(pool: Pick<Pool, "connect">) {
       const sequence = validateSequence(input.sequence);
       return withMessagingTransaction(pool, actor, async (client, identity) => {
         const context = await authorizeConversation(client, identity, conversationId, "updateRead");
-        const position = await advanceParticipantRead(client, conversationId, currentParticipant(context).identityId, sequence);
+        const own = currentParticipant(context);
+        const position = await advanceParticipantRead(client, conversationId, own.identityId, sequence);
         if (position === null) throw new MessagingError("INVALID_INPUT");
+        if (BigInt(position) > BigInt(own.lastReadSequence)) await publishRealtimeEvent(client, { type: "message.read", conversationId, userId: identity.userId, sequence: position });
         return position;
       });
     },

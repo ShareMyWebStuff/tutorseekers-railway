@@ -4,7 +4,7 @@ import { act, createElement, StrictMode, useEffect, type ReactNode } from "react
 import { renderToString } from "react-dom/server";
 import { JSDOM } from "jsdom";
 import { createRealtimeBindings, RealtimeControllerProvider, type RealtimeReactController } from "../src/components/realtime/realtime-bindings";
-import { createAuthInvalidationChannel } from "../src/components/realtime/auth-invalidation";
+import { createAuthInvalidationChannel, publishLocalAuthInvalidation, subscribeLocalAuthInvalidation } from "../src/components/realtime/auth-invalidation";
 import { connectionState, type RealtimeConnectionState } from "../src/lib/realtime/connection-state";
 import type { RealtimeAuthentication } from "../src/lib/realtime/connection-controller";
 import type { RealtimeEventMap } from "../src/lib/realtime/client";
@@ -248,6 +248,24 @@ test("cross-tab invalidation shares only control categories and cleans its chann
   await Promise.race([settled, new Promise<never>((_resolve, reject) => { const timer = setTimeout(() => reject(new Error("Control channel timed out")), 2_000); timer.unref(); })]);
   assert.deepEqual(received, ["suspend", "revalidate"]);
   first.close(); first.close(); second.close();
+});
+
+test("same-document private-state suspension is synchronous, content-free and unsubscribable", async (t) => {
+  await fixture(t);
+  let privateState = "A draft belongs only to this document";
+  const received: string[] = [];
+  const stop = subscribeLocalAuthInvalidation((action) => { received.push(action); if (action === "suspend") privateState = ""; });
+  const publisher = createAuthInvalidationChannel(() => assert.fail("A sender must not receive its own broadcast."));
+  t.after(() => { stop(); publisher.close(); });
+  publisher.publish("suspend");
+  assert.equal(privateState, "", "Private state must clear before the auth mutation can settle.");
+  assert.deepEqual(received, ["suspend"]);
+  publishLocalAuthInvalidation("revalidate");
+  assert.deepEqual(received, ["suspend", "revalidate"]);
+  stop();
+  publisher.publish("revalidate");
+  assert.deepEqual(received, ["suspend", "revalidate"]);
+  publisher.close();
 });
 
 test("navbar and account sign-out paths suspend before the API settles and preserve failure messages", async (t) => {

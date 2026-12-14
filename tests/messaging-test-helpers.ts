@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { readFile } from "node:fs/promises";
+import { readFile, readdir } from "node:fs/promises";
 import { resolve } from "node:path";
 import type { TestContext } from "node:test";
 import { Pool } from "pg";
@@ -42,7 +42,7 @@ export async function messagingFixture(t: Pick<TestContext, "after"> | undefined
   };
   t?.after(close);
   const applyMigration = async (name: string) => {
-    assert.match(name, /^00[1-6]_[a-z_]+\.sql$/);
+    assert.match(name, /^\d{3}_[a-z_]+\.sql$/);
     const client = await pool.connect();
     try {
       await client.query("BEGIN");
@@ -56,7 +56,10 @@ export async function messagingFixture(t: Pick<TestContext, "after"> | undefined
     await admin.query(`CREATE SCHEMA "${schema}"`);
     await admin.query("CREATE EXTENSION IF NOT EXISTS postgis WITH SCHEMA public");
     for (const name of ["001_auth.sql", "002_account_onboarding.sql", "003_default_tutor_accounts.sql", "004_realtime_auth_tickets.sql", "005_realtime_notifications.sql"]) await applyMigration(name);
-    if (options.applyMessaging !== false) await applyMessagingMigration();
+    if (options.applyMessaging !== false) {
+      await applyMessagingMigration();
+      for (const name of (await readdir(resolve(__dirname, "../db/migrations"))).filter((name) => /^\d{3}_[a-z_]+\.sql$/.test(name) && name > "006_messaging_foundations.sql").sort()) await applyMigration(name);
+    }
     return { pool, schema, connectionString: scoped.toString(), close, applyMessagingMigration };
   } catch (error) { await close(); throw error; }
 }

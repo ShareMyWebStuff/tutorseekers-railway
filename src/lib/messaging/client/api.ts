@@ -1,0 +1,79 @@
+import type { MessagingCapabilities, MessagingConversation, MessagingConversationsResponse, MessagingCreateInput, MessagingCreateResponse, MessagingMessage, MessagingPage, MessagingParticipant, MessagingReadResponse, MessagingRecipientsResponse, MessagingSendResponse, MessagingFolder } from "../../../../shared/messaging";
+import { messagingExpectedSessionHeader, messagingExpectedUserHeader } from "../../../../shared/messaging";
+import { MessagingClientError } from "./errors";
+import { parseRetryAfterMs } from "../../realtime/retry";
+
+export type MessagingClientIdentity = Readonly<{ userId: string; sessionId: string }>;
+const object = (value: unknown): value is Record<string, unknown> => !!value && typeof value === "object" && !Array.isArray(value);
+const text = (value: unknown): value is string => typeof value === "string";
+const nullableText = (value: unknown) => value === null || text(value);
+const decimal = (value: unknown) => text(value) && /^(0|[1-9][0-9]*)$/.test(value) && value.length <= 19;
+const timestamp = (value: unknown) => text(value) && Number.isFinite(Date.parse(value));
+const participant = (value: unknown): value is MessagingParticipant => object(value) && nullableText(value.userId) && text(value.name) && (value.role === null || ["student", "tutor", "parent_guardian", "admin"].includes(String(value.role))) && typeof value.isCurrentUser === "boolean";
+const capabilities = (value: unknown): value is MessagingCapabilities => object(value) && typeof value.canStart === "boolean" && ["adult", "guardian", "minor", "reply-only", "unavailable"].includes(String(value.mode)) && Array.isArray(value.linkedStudents) && value.linkedStudents.every((item) => object(item) && text(item.userId) && text(item.name)) && Array.isArray(value.guardians) && value.guardians.every((item) => object(item) && text(item.userId) && text(item.name)) && nullableText(value.message);
+const summary = (value: unknown): boolean => object(value) && text(value.id) && text(value.subject) && ["direct", "supervised"].includes(String(value.conversationType)) && ["active", "closed", "restricted"].includes(String(value.status)) && Array.isArray(value.participants) && value.participants.every(participant) && (value.preview === null || object(value.preview) && text(value.preview.body) && typeof value.preview.isOwn === "boolean" && timestamp(value.preview.createdAt)) && (value.lastMessageAt === null || timestamp(value.lastMessageAt)) && decimal(value.unreadCount) && typeof value.archived === "boolean";
+const conversation = (value: unknown): value is MessagingConversation => summary(value) && object(value) && typeof value.canReply === "boolean" && decimal(value.lastReadSequence);
+const message = (value: unknown): value is MessagingMessage => object(value) && text(value.id) && text(value.conversationId) && decimal(value.sequence) && text(value.body) && timestamp(value.createdAt) && participant(value.sender);
+const page = (value: unknown, validator: (item: unknown) => boolean): boolean => object(value) && Array.isArray(value.items) && value.items.length <= 101 && value.items.every(validator) && nullableText(value.nextCursor);
+
+function retryAfter(value: string | null): number {
+  return parseRetryAfterMs(value);
+}
+export function createMessagingClient(identity: MessagingClientIdentity) {
+  type Action = "browse" | "recipients" | "create" | "send" | "read" | "archive";
+  const retryDeadlines = new Map<Action, number>();
+  async function request<Result>(path: string, validate: (value: unknown) => boolean, options: { signal?: AbortSignal; method?: "GET" | "POST" | "PATCH"; body?: unknown; search?: string } = {}): Promise<Result> {
+    if (options.signal?.aborted) throw new DOMException("Request cancelled", "AbortError");
+    const action: Action = path.startsWith("recipients?") ? "recipients" : options.method === "POST" ? path === "conversations" ? "create" : "send" : options.method === "PATCH" ? path.endsWith("/read") ? "read" : "archive" : "browse";
+    const remaining = (retryDeadlines.get(action) ?? 0) - Date.now();
+    if (remaining > 0) throw new MessagingClientError(429, remaining);
+    retryDeadlines.delete(action);
+    const controller = new AbortController();
+    const signal = controller.signal;
+    let rejectCancellation: (reason: Error) => void = () => undefined;
+    const cancellation = new Promise<never>((_, reject) => { rejectCancellation = reject; });
+    const abort = () => { controller.abort(); rejectCancellation(options.signal?.aborted ? new DOMException("Request cancelled", "AbortError") : new MessagingClientError(503)); };
+    options.signal?.addEventListener("abort", abort, { once: true });
+    const timer = setTimeout(abort, 12_000);
+    if (options.signal?.aborted) abort();
+    const receive = async (): Promise<Result> => {
+      if (signal.aborted) throw new DOMException("Request cancelled", "AbortError");
+      const response = await fetch(`/api/messaging/${path}`, { method: options.method ?? "GET", credentials: "same-origin", cache: "no-store", signal,
+        headers: { [messagingExpectedUserHeader]: identity.userId, [messagingExpectedSessionHeader]: identity.sessionId, ...(options.body === undefined ? {} : { "Content-Type": "application/json" }), ...(options.search ? { "X-Messaging-Search": encodeURIComponent(options.search) } : {}) },
+        ...(options.body === undefined ? {} : { body: JSON.stringify(options.body) }) });
+      if (signal.aborted) throw new DOMException("Request cancelled", "AbortError");
+      if (!response.ok) {
+        const delay = response.status === 429 ? retryAfter(response.headers.get("retry-after")) : 0;
+        if (response.status === 429) retryDeadlines.set(action, Math.max(retryDeadlines.get(action) ?? 0, Date.now() + delay));
+        throw new MessagingClientError(response.status, delay);
+      }
+      const data: unknown = await response.json();
+      if (signal.aborted) throw new DOMException("Request cancelled", "AbortError");
+      if (!validate(data)) throw new MessagingClientError(503);
+      return data as Result;
+    };
+    try { return await Promise.race([receive(), cancellation]); }
+    catch (error) { if (options.signal?.aborted) throw new DOMException("Request cancelled", "AbortError"); if (error instanceof MessagingClientError) throw error; throw new MessagingClientError(503); }
+    finally { clearTimeout(timer); options.signal?.removeEventListener("abort", abort); }
+  }
+  return {
+    conversations: (options: { folder: MessagingFolder; search: string; cursor?: string; signal?: AbortSignal }) => {
+      const query = new URLSearchParams({ folder: options.folder, limit: "30", ...(options.cursor ? { cursor: options.cursor } : {}) });
+      return request<MessagingConversationsResponse>(`conversations?${query}`, (value) => page(value, summary) && object(value) && capabilities(value.capabilities), { signal: options.signal, search: options.search });
+    },
+    conversation: (id: string, signal?: AbortSignal) => request<{ conversation: MessagingConversation }>(`conversations/${encodeURIComponent(id)}`, (value) => object(value) && conversation(value.conversation), { signal }),
+    messages: (id: string, options: { beforeSequence?: string; afterSequence?: string; signal?: AbortSignal } = {}) => {
+      const query = new URLSearchParams({ limit: "50", ...(options.beforeSequence ? { beforeSequence: options.beforeSequence } : {}), ...(options.afterSequence === undefined ? {} : { afterSequence: options.afterSequence }) });
+      return request<MessagingPage<MessagingMessage>>(`conversations/${encodeURIComponent(id)}/messages?${query}`, (value) => page(value, message), { signal: options.signal });
+    },
+    recipients: (options: { search: string; studentUserId?: string; guardianUserId?: string; cursor?: string; signal?: AbortSignal }) => {
+      const query = new URLSearchParams({ limit: "10", ...(options.studentUserId ? { studentUserId: options.studentUserId } : {}), ...(options.guardianUserId ? { guardianUserId: options.guardianUserId } : {}), ...(options.cursor ? { cursor: options.cursor } : {}) });
+      return request<MessagingRecipientsResponse>(`recipients?${query}`, (value) => page(value, (item) => object(item) && text(item.userId) && text(item.name) && item.role === "tutor") && object(value) && capabilities(value.capabilities), { signal: options.signal, search: options.search });
+    },
+    create: (body: MessagingCreateInput, signal?: AbortSignal) => request<MessagingCreateResponse>("conversations", (value) => object(value) && conversation(value.conversation) && message(value.message) && typeof value.idempotent === "boolean", { method: "POST", body, signal }),
+    send: (id: string, body: { body: string; clientMessageId: string }, signal?: AbortSignal) => request<MessagingSendResponse>(`conversations/${encodeURIComponent(id)}/messages`, (value) => object(value) && message(value.message) && typeof value.idempotent === "boolean", { method: "POST", body, signal }),
+    read: (id: string, sequence: string, signal?: AbortSignal) => request<MessagingReadResponse>(`conversations/${encodeURIComponent(id)}/read`, (value) => object(value) && decimal(value.lastReadSequence) && decimal(value.unreadCount), { method: "PATCH", body: { sequence }, signal }),
+    archive: (id: string, archived: boolean, signal?: AbortSignal) => request<{ archived: boolean }>(`conversations/${encodeURIComponent(id)}/archive`, (value) => object(value) && typeof value.archived === "boolean", { method: "PATCH", body: { archived }, signal }),
+  };
+}
+export type MessagingClient = ReturnType<typeof createMessagingClient>;

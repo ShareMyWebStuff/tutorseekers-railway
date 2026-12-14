@@ -11,7 +11,7 @@ TS-RT-001 introduced the independent Socket.IO process. TS-RT-002 authenticates 
 
 Both processes use one root npm package and the same PostgreSQL database, but start and build independently. Realtime uses `node:http` and `pg`; it does not import Next.js or Better Auth and does not require `BETTER_AUTH_SECRET`, OAuth credentials or browser cookies. The web process works without realtime. Different Railway domains are supported because the browser sends a ticket rather than sharing authentication cookies with realtime.
 
-The existing `/messages` and `/lessons` pages remain protected placeholders, and the unread badge remains zero. Existing sign-in, account roles, UI and database migration ownership are unchanged. PostgreSQL `LISTEN/NOTIFY` currently carries only internal access invalidation signals. [TS-MSG-001](messaging.md) separately adds the persistent messaging schema and server authorization foundations; realtime message events, business notifications, presence, conversation/lesson rooms and SSE migration remain unimplemented. Migration 005 adds only trigger functions and triggers; messaging migration 006 needs no additional dependency or Railway resource.
+The protected `/messages` workspace uses authenticated HTTP APIs; `/lessons` remains a placeholder, and the global unread badge remains zero. Existing sign-in, account roles, UI and database migration ownership are unchanged. PostgreSQL `LISTEN/NOTIFY` currently carries only internal access invalidation signals. [TS-MSG-001](messaging.md) separately adds the persistent messaging schema and server authorization foundations; the messaging HTTP API/workspace now publish minimal transactional message signals, while browser message delivery, business notifications, presence, conversation/lesson rooms and SSE migration remain unimplemented. Migration 005 adds only trigger functions and triggers; messaging migration 006 needs no additional dependency or Railway resource.
 
 ```mermaid
 sequenceDiagram
@@ -311,17 +311,22 @@ sequenceDiagram
 
 PostgreSQL registers `LISTEN` for a database session and removes that registration when the session ends. The service completes `LISTEN` before inspecting current authenticated state, following PostgreSQL's documented subscription/reconciliation order. [PostgreSQL LISTEN](https://www.postgresql.org/docs/17/sql-listen.html)
 
-The internal database contract is separate from `ServerToClientEvents`. Version 1 permits exactly two shapes:
+The internal database contract is separate from `ServerToClientEvents`. Version 1 permits exactly four shapes:
 
 ```ts
 type DatabaseRealtimeEvent =
   | { version: 1; eventId: string; type: "session.revoked";
       occurredAt: string; sessionId: string }
   | { version: 1; eventId: string; type: "user.access_changed";
-      occurredAt: string; userId: string };
+      occurredAt: string; userId: string }
+  | { version: 1; eventId: string; type: "message.created";
+      occurredAt: string; conversationId: string; messageId: string }
+  | { version: 1; eventId: string; type: "message.read";
+      occurredAt: string; conversationId: string; userId: string;
+      sequence: string };
 ```
 
-Runtime validation requires a UUID event ID, canonical UTC ISO timestamp with millisecond precision, a supported type/version, exact permitted keys and an opaque internal identifier of at most 512 characters without whitespace/control characters. The publisher and parser both enforce a 2,048-byte UTF-8 envelope limit. Arrays, extra fields, tokens, arbitrary room/event names, unsupported versions/types and malformed payloads are rejected. Invalid input never selects executable code or reaches a browser. Only sanitized rejection categories and bounded operational counters are retained; raw payloads and identifiers are not logged.
+Runtime validation requires a UUID event ID, canonical UTC ISO timestamp with millisecond precision, a supported type/version, exact permitted keys and opaque internal identifiers of at most 512 characters without whitespace/control characters. Messaging conversation/message IDs must be UUIDs; a read sequence is an exact nonnegative decimal string within the signed-int64 range, never a JavaScript number. The publisher and parser both enforce a 2,048-byte UTF-8 envelope limit. Arrays, extra fields, tokens, subjects, message bodies, arbitrary room/event names, unsupported versions/types and malformed payloads are rejected. Invalid input never selects executable code or reaches a browser. Only sanitized rejection categories and bounded operational counters are retained; raw payloads and identifiers are not logged.
 
 `shared/server/realtime-event-publisher.ts` is Node-only. `publishRealtimeEvent(client, input)` creates a UUID and timestamp when omitted, validates the complete event, and executes parameterized `SELECT pg_catalog.pg_notify($1, $2)` on the supplied query client. It creates no pool, starts no transaction and never commits or rolls back its caller's work. Validation and SQL errors propagate so the caller can roll back.
 
@@ -353,7 +358,7 @@ Choose the import path appropriate to the server module; this utility must not b
 
 Migration `005_realtime_notifications.sql` adds `AFTER DELETE` session invalidation and an `AFTER UPDATE` user trigger guarded by `IS DISTINCT FROM` on `role`, `banned` and `banExpires`. It preserves existing data and applied migrations. User deletion already cascades session deletion, so each affected session signals its own invalidation without a second redundant user-level event. Names, images, session metadata and ordinary renewal do not emit access events. The trigger functions use invoker privileges, a fixed `pg_catalog` search path and qualified built-ins, with no `SECURITY DEFINER`. A defensive byte guard prevents oversized legacy identifiers from blocking existing authentication mutations; connections with invalid/oversized identifiers cannot become trusted application connections.
 
-The dispatcher exhaustively selects `session.revoked` or `user.access_changed` handlers. They ask the existing connection manager to revalidate local affected sessions using authoritative PostgreSQL state. Unknown/offline targets require no validation query. A fabricated or delayed revocation for a currently valid session does not disconnect it. A missing user/session, active ban, expired session or changed role invalidates only the affected trusted registrations; removing a ban creates no connection. Targeted validation and periodic/recovery sweeps share serialized bounded batches, retain generation checks, and queue another fresh pass when an invalidation arrives during a running query.
+The dispatcher exhaustively selects the four allowlisted event types. The `session.revoked` and `user.access_changed` handlers ask the existing connection manager to revalidate local affected sessions using authoritative PostgreSQL state. Unknown/offline targets require no validation query. A fabricated or delayed revocation for a currently valid session does not disconnect it. A missing user/session, active ban, expired session or changed role invalidates only the affected trusted registrations; removing a ban creates no connection. Targeted validation and periodic/recovery sweeps share serialized bounded batches, retain generation checks, and queue another fresh pass when an invalidation arrives during a running query. The `message.created` and `message.read` handlers currently accept committed persistence signals without emitting browser events; the web messaging repository publishes them explicitly in the same transaction as the authorized write/read update, and rollback or an idempotent creation retry produces no duplicate signal.
 
 Event processing has configurable bounded concurrency and a bounded waiting queue. Pending work for the same target coalesces; a new invalidation during running work schedules a fresh follow-up. Saturation or a handler failure produces a rate-limited generic warning and requests a coalesced authoritative reconciliation. Reconciliation failure is contained and does not recursively start an immediate retry loop; periodic validation remains the fallback. No unbounded processed-event-ID history is retained. This is best-effort invalidation, not a claim of guaranteed per-event delivery.
 
@@ -363,23 +368,21 @@ After initial subscription and every recovery, the service requests a fresh boun
 
 To add an approved future event, extend the internal discriminated union and exact-key validator, add a typed trusted handler, retrieve current authorized business state, and use `emitToUser`/`emitToSession` with an approved shared browser event contract. The browser can then use `useRealtimeEvent`. Never forward the internal envelope or accept its strings as room names/browser event names. The server construction API accepts explicit trusted handler/listener injection for tests; no environment flag or HTTP endpoint bypasses authentication.
 
-The following is **future messaging pseudocode only**, requiring contracts, persistence, authorization and unread-count logic from later tickets before it can compile:
+The following is **future browser delivery pseudocode only**. Message persistence, unread queries and the HTTP workspace already exist; authorized delivery and shared browser contracts belong to TS-RT-006/007:
 
 ```ts
-// Inside the same transaction that persists an authorized message change:
-await publishRealtimeEvent(client, {
-  type: "message.unread_count_changed", userId: recipientId,
-});
-
-// Future allowlisted handler: recheck recipient authorization and read PostgreSQL.
-const unreadCount = await loadAuthorizedCurrentUnreadCount(recipientId);
-connections.emitToUser(recipientId, "messages:unread-count", { unreadCount });
+// Future message.created/message.read handler: load the current authorized
+// participants from the referenced conversation, then query their unread state.
+for (const recipient of await loadAuthorizedRecipients(event.conversationId)) {
+  const unreadCount = await loadAuthorizedCurrentUnreadCount(recipient.userId);
+  connections.emitToUser(recipient.userId, "messages:unread-count", { unreadCount });
+}
 
 // Future React consumer after adding the approved shared browser contract:
 useRealtimeEvent("messages:unread-count", ({ unreadCount }) => setCount(unreadCount));
 ```
 
-No such production event, message table, count calculation or UI change is included. PostgreSQL notifications may be missed during service/database disconnection or overload. Persistent business data must live separately in PostgreSQL, and future clients must refetch authoritative state after reconnecting. Durable missed-business-event synchronization remains TS-RT-008; no outbox, event-history table or message broker is introduced.
+The HTTP messaging API, message tables, unread queries and responsive workspace are implemented. Live navbar counts remain TS-RT-006 and live incoming browser delivery remains TS-RT-007; neither is enabled by the new database signals. PostgreSQL notifications may be missed during service/database disconnection or overload. Persistent business data lives separately in PostgreSQL, and future clients must refetch authoritative state after reconnecting. Durable missed-business-event synchronization remains TS-RT-008; no outbox, event-history table or message broker is introduced.
 
 ## Database permissions
 

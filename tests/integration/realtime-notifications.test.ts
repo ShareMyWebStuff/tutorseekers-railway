@@ -227,7 +227,7 @@ test("real PostgreSQL notifications, transactional invalidation and recipient is
   await t.test("trigger envelopes use the same contract and harmless profile/session updates do not notify", async (triggers) => {
     const received = await rawListener(triggers, environment.url);
     const account = await member(pool);
-    const relevant = () => received.filter((event) => event.type === "user.access_changed" ? event.userId === account.userId : event.sessionId === account.sessionId);
+    const relevant = () => received.filter((event) => event.type === "user.access_changed" ? event.userId === account.userId : event.type === "session.revoked" && event.sessionId === account.sessionId);
     await pool.query(`UPDATE "user" SET name='Harmless profile update',"updatedAt"=statement_timestamp() WHERE id=$1`, [account.userId]);
     await pool.query(`UPDATE session SET "updatedAt"=statement_timestamp(),"expiresAt"="expiresAt"+interval '1 hour' WHERE id=$1`, [account.sessionId]);
     await settleNotifications();

@@ -5,6 +5,7 @@ import { resolve } from "node:path";
 import { performance } from "node:perf_hooks";
 import type { Pool } from "pg";
 import { createMessagingRepository } from "../src/lib/messaging/repository.js";
+import { createMessagingViews } from "../src/lib/messaging/views.js";
 import { conversationAccessSql } from "../src/lib/messaging/access-sql.js";
 import { messagingActorFor, messagingFixture } from "../tests/messaging-test-helpers.js";
 
@@ -97,6 +98,21 @@ async function main() {
       timings.push(performance.now() - before);
     }
     assert.deepEqual(await repository.getUnreadCounts(actor), { unreadMessages: "125", unreadConversations: "25" });
+    const views = createMessagingViews(environment.pool);
+    const uiFirstPageMs: number[] = [];
+    for (let iteration = 0; iteration < 3; iteration++) {
+      const before = performance.now();
+      const page = await views.listConversations(actor, { search: "", folder: "all", limit: 20 });
+      uiFirstPageMs.push(performance.now() - before);
+      assert.equal(page.items.length, 20);
+      assert(page.nextCursor && page.capabilities.canStart);
+      assert(page.items.every((item) => item.participants.length === 2 && item.participants.every((member) => member.name.length > 0) && item.preview !== null && item.preview.body.length > 0 && item.unreadCount === "5"));
+    }
+    const filteredStarted = performance.now();
+    const filtered = await views.listConversations(actor, { search: "tutoring enquiry", folder: "unread", limit: 20 });
+    const uiFilteredSearchMs = performance.now() - filteredStarted;
+    assert.equal(filtered.items.length, 20);
+    assert(filtered.items.every((item) => item.unreadCount === "5" && !item.archived));
     const plans = [];
     plans.push(await explain(environment.pool, "member first conversation page", `SELECT c.id,c."lastMessageAt" FROM messaging_identity viewer JOIN conversation_participant own ON own."identityId"=viewer.id JOIN conversation c ON c.id=own."conversationId" WHERE viewer."userId"=$1 AND own."archivedAt" IS NULL AND ${conversationAccessSql("$1")} ORDER BY c."lastMessageAt" DESC,c.id DESC LIMIT 20`, [fixtures.member.userId]));
     plans.push(await explain(environment.pool, "recent conversation messages", `SELECT id,sequence,body FROM message WHERE "conversationId"=$1 ORDER BY sequence DESC LIMIT 50`, [fixtures.conversation.id]));
@@ -105,11 +121,11 @@ async function main() {
     plans.push(await explain(environment.pool, "conversation unread messages", `SELECT count(*)::text FROM message m WHERE m."conversationId"=$1 AND m.sequence>0 AND m."senderIdentityId"<>$2::uuid`, [fixtures.conversation.id, fixtures.member.identityId]));
     plans.push(await explain(environment.pool, "blocking in either direction", `SELECT 1 FROM user_block WHERE ("blockerIdentityId"=$1 AND "blockedIdentityId"=$2) OR ("blockerIdentityId"=$2 AND "blockedIdentityId"=$1) LIMIT 1`, [fixtures.guardian.identityId, fixtures.conversation.tutor.identityId]));
     plans.push(await explain(environment.pool, "verified guardian relationship", `SELECT 1 FROM guardian_student WHERE "guardianIdentityId"=$1 AND "studentIdentityId"=$2 AND status='verified' AND "verifiedAt" IS NOT NULL AND "revokedAt" IS NULL LIMIT 1`, [fixtures.guardian.identityId, fixtures.child.identityId]));
-    const report = { generatedAt: new Date().toISOString(), runtime: process.version, counts, seededAndMeasuredMs: performance.now() - started, repositoryFirstPageMs: timings, plans, notes: "Synthetic local fixture only; no production throughput/capacity guarantee. Plans omit conditions, parameters, identifiers and private content. All triggers/constraints stayed enabled; data exists only in a random disposable test schema." };
+    const report = { generatedAt: new Date().toISOString(), runtime: process.version, counts, seededAndMeasuredMs: performance.now() - started, repositoryFirstPageMs: timings, uiFirstPageMs, uiFilteredSearchMs, plans, notes: "Synthetic local fixture only; no production throughput/capacity guarantee. UI projection samples use the actual approved-name/preview/unread/capability query. Plans omit conditions, parameters, identifiers and private content. All triggers/constraints stayed enabled; data exists only in a random disposable test schema." };
     const output = resolve(__dirname, "../dist/messaging-benchmark/results.json");
     await mkdir(resolve(__dirname, "../dist/messaging-benchmark"), { recursive: true });
     await writeFile(output, `${JSON.stringify(report, null, 2)}\n`, "utf8");
-    console.log(JSON.stringify({ counts, repositoryFirstPageMs: timings, output: "dist/messaging-benchmark/results.json" }));
+    console.log(JSON.stringify({ counts, repositoryFirstPageMs: timings, uiFirstPageMs, uiFilteredSearchMs, output: "dist/messaging-benchmark/results.json" }));
   } finally { await environment.close(); }
 }
 

@@ -8,7 +8,7 @@ const sessionEvent = { ...envelope, type: "session.revoked" as const, sessionId:
 const userEvent = { ...envelope, type: "user.access_changed" as const, userId: "trusted-user" };
 const parse = (value: unknown) => parseDatabaseRealtimeNotification(realtimeNotificationChannel, JSON.stringify(value));
 
-test("database event contracts accept only the two minimal production invalidation envelopes", () => {
+test("database event contracts retain the minimal production access invalidation envelopes", () => {
   for (const event of [sessionEvent, userEvent]) {
     assert.deepEqual(parse(event), { ok: true, event });
     const validated = validateDatabaseRealtimeEvent(event);
@@ -62,7 +62,7 @@ test("notification size is bounded in UTF-8 bytes before JSON parsing", () => {
 
 test("unsupported contract versions and event types have sanitized rejection categories", () => {
   for (const version of [0, 2, "1", null, {}, []]) assert.deepEqual(parse({ ...sessionEvent, version }), { ok: false, reason: "unsupported_version" });
-  for (const type of ["message.created", "system:ping", "disconnectUser", "constructor", "__proto__", "", null, 3]) {
+  for (const type of ["lesson.unapproved", "system:ping", "disconnectUser", "constructor", "__proto__", "", null, 3]) {
     assert.deepEqual(parse({ ...sessionEvent, type }), { ok: false, reason: "unsupported_type" });
   }
 });
@@ -130,13 +130,13 @@ function assertEventContract(event: DatabaseRealtimeEvent) {
     void id;
     // @ts-expect-error Session invalidations cannot supply a user routing target.
     void event.userId;
-  } else {
+  } else if (event.type === "user.access_changed") {
     const id: string = event.userId;
     void id;
     // @ts-expect-error User invalidations cannot supply a session routing target.
     void event.sessionId;
   }
-  // @ts-expect-error No speculative business event is a production database event.
+  // @ts-expect-error A messaging signal cannot carry arbitrary user routing fields.
   const speculative: DatabaseRealtimeEvent = { ...envelope, type: "message.created", userId: "target" };
   void speculative;
 }

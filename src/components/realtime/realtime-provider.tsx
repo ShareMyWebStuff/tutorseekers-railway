@@ -5,7 +5,7 @@ import { authClient } from "../../lib/auth-client";
 import { createRealtimeController, type RealtimeAuthentication } from "../../lib/realtime/connection-controller";
 import { getRealtimeClientConfig } from "../../lib/realtime/config";
 import { RealtimeControllerProvider } from "./realtime-bindings";
-import { createAuthInvalidationChannel, type AuthInvalidationAction, type AuthInvalidationChannel } from "./auth-invalidation";
+import { createAuthInvalidationChannel, publishLocalAuthInvalidation, type AuthInvalidationAction, type AuthInvalidationChannel } from "./auth-invalidation";
 
 type BrowserSession = { user: { id: string }; session: { id: string; expiresAt: Date | string | number } } | null | undefined;
 
@@ -59,7 +59,10 @@ export function RealtimeProvider({ children }: { children: ReactNode }) {
   }, []);
   const controller = useOwnedController(revalidateSession);
 
-  const onAuthInvalidation = useCallback((action: AuthInvalidationAction) => channel.current?.publish(action), []);
+  const onAuthInvalidation = useCallback((action: AuthInvalidationAction) => {
+    if (channel.current) channel.current.publish(action);
+    else publishLocalAuthInvalidation(action);
+  }, []);
   useEffect(() => {
     const ownedChannel = createAuthInvalidationChannel((action) => {
       if (action === "suspend") {

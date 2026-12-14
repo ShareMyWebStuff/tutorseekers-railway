@@ -28,6 +28,8 @@ export function createEventDispatcher(options: { handlers: DatabaseEventHandlers
     switch (event.type) {
       case "session.revoked": await options.handlers["session.revoked"](event); break;
       case "user.access_changed": await options.handlers["user.access_changed"](event); break;
+      case "message.created": await options.handlers["message.created"]?.(event); break;
+      case "message.read": await options.handlers["message.read"]?.(event); break;
     }
     counters.processed++;
   };
@@ -69,7 +71,8 @@ export function createEventDispatcher(options: { handlers: DatabaseEventHandlers
   };
   const enqueue = (event: DatabaseRealtimeEvent): boolean => {
     if (!accepting) return false;
-    const key = event.type === "session.revoked" ? `session:${event.sessionId}` : `user:${event.userId}`;
+    const key = event.type === "session.revoked" ? `session:${event.sessionId}` : event.type === "user.access_changed" ? `user:${event.userId}` :
+      event.type === "message.created" ? `message-created:${event.messageId}` : `message-read:${event.conversationId}:${event.userId}`;
     if (!queue.has(key) && queue.size >= options.queueMax) {
       counters.saturated++;
       reconciliationNeeded = true;

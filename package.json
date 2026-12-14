@@ -28,7 +28,9 @@
     "messaging:test": "node --import tsx --test tests/messaging-*.test.ts",
     "messaging:test:db": "node --import tsx --test tests/integration/messaging-*.test.ts",
     "messaging:benchmark": "node --import tsx benchmarks/messaging.ts",
-    "dev:all": "concurrently --kill-others --kill-signal SIGINT --kill-timeout 10000 --names web,realtime \"npm run dev\" \"npm run realtime:dev\""
+    "dev:all": "concurrently --kill-others --kill-signal SIGINT --kill-timeout 10000 --names web,realtime \"npm run dev\" \"npm run realtime:dev\"",
+    "messaging:seed:local": "node --env-file-if-exists=.env --import tsx scripts/seed-local-messaging.ts",
+    "messaging:test:browser": "node --import tsx --test tests/browser/messaging-browser.test.ts"
   },
   "dependencies": {
     "better-auth": "^1.7.30",

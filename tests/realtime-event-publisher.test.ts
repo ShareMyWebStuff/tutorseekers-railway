@@ -77,7 +77,7 @@ function assertTypedPublisher(client: PoolClient) {
   void publishRealtimeEvent(client, { type: "session.revoked", userId: "other" });
   // @ts-expect-error Application code cannot select an arbitrary PostgreSQL channel.
   void publishRealtimeEvent(client, { type: "session.revoked", sessionId: "valid", channel: "other" });
-  // @ts-expect-error Future message events are not production contracts in TS-RT-005.
+  // @ts-expect-error Message signals require their explicit identifiers, never arbitrary routing fields.
   void publishRealtimeEvent(client, { type: "message.created", userId: "valid" });
 }
 void assertTypedPublisher;
