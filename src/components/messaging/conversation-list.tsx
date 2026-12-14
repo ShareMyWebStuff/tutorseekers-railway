@@ -19,7 +19,7 @@ export function ConversationList({ items, selectedId, folder, search, onFolder, 
     </div>
     {error && <div className="border-b border-border bg-warm-ivory px-4 py-3 text-sm" role="alert"><p>{error}</p><button type="button" onClick={onRefresh} className="mt-1 min-h-9 font-medium underline underline-offset-4">Retry loading messages</button></div>}
     <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain" data-testid="conversation-scroll">
-      {loading && items.length === 0 ? <MessagingSkeleton /> : items.length === 0 ? <EmptyState title={emptyTitle}>{!search && folder === "all" ? "Your conversations will appear here." : undefined}</EmptyState> : <ul aria-label="Conversations" className="divide-y divide-border/55">{items.map((item) => {
+      {loading && items.length === 0 ? <MessagingSkeleton /> : items.length === 0 && nextCursor ? <p role="status" className="px-5 py-8 text-center text-sm text-muted-foreground">More conversations are available. Load more to continue.</p> : items.length === 0 ? <EmptyState title={emptyTitle}>{!search && folder === "all" ? "Your conversations will appear here." : undefined}</EmptyState> : <ul aria-label="Conversations" className="divide-y divide-border/55">{items.map((item) => {
         const name = participantNames(item.participants);
         const unread = BigInt(item.unreadCount) > BigInt(0);
         const others = item.participants.filter((participant) => !participant.isCurrentUser);

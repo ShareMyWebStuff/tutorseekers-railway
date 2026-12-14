@@ -142,8 +142,9 @@ export function WorkspaceSession({ session, onAuthenticationLost }: { session: M
     const id = selectedId;
     try {
       const response = await request("read", (signal) => api.read(id, sequence, signal));
+      updateInboxRead(id, response.unreadCount, response.lastReadSequence);
       if (selected.current !== id) return null;
-      updateHistoryRead(response); updateInboxRead(id, response.unreadCount);
+      updateHistoryRead(response);
       return response;
     } catch (error) { if (!isAbort(error)) { errorHandler(error); if (unavailableError(error)) { lostAccess(id); } } return null; }
   }, [api, errorHandler, lostAccess, request, selectedId, updateHistoryRead, updateInboxRead]);

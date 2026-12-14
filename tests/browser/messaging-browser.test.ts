@@ -121,6 +121,58 @@ async function selectSubject(page: Page, subject: string) {
   await page.getByRole("button", { name: new RegExp(subject.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")) }).first().click();
   await page.getByRole("heading", { name: subject, exact: true }).waitFor();
 }
+async function holdSuccessfulRead(page: Page, conversationId: string) {
+  const pattern = `**/api/messaging/conversations/${conversationId}/read`;
+  let release!: () => void;
+  const gate = new Promise<void>((resolveGate) => { release = resolveGate; });
+  let outcome: { lastReadSequence: string; unreadCount: string } | null = null;
+  const observed: { lastReadSequence: string; unreadCount: string }[] = [];
+  const statuses: number[] = [];
+  let delivered = false;
+  await page.route(pattern, async (route) => {
+    const response = await route.fetch();
+    statuses.push(response.status());
+    if (response.status() !== 200) return route.fulfill({ response });
+    const body: unknown = await response.json();
+    assert(body && typeof body === "object" && "lastReadSequence" in body && typeof body.lastReadSequence === "string" && "unreadCount" in body && typeof body.unreadCount === "string");
+    observed.push({ lastReadSequence: body.lastReadSequence, unreadCount: body.unreadCount });
+    if (body.unreadCount !== "0") return route.fulfill({ response });
+    outcome = { lastReadSequence: body.lastReadSequence, unreadCount: body.unreadCount };
+    // Persist the real authorized read first. Delay only delivery so the test
+    // can place a draft and keyboard focus before the authoritative UI update.
+    await gate;
+    await route.fulfill({ response }).catch(() => undefined);
+    delivered = true;
+  });
+  return {
+    outcome: () => outcome,
+    delivered: () => delivered,
+    release,
+    async wait(description: string) {
+      try { await waitUntil(() => outcome !== null, description); }
+      catch { assert.fail(`${description} Read HTTP statuses: ${JSON.stringify(statuses)}; cursor/count responses: ${JSON.stringify(observed)}`); }
+    },
+    async close() { release(); await page.unroute(pattern); },
+  };
+}
+async function displayMessageHistory(page: Page) {
+  await page.bringToFront();
+  const history = page.locator('[aria-label="Message history"]');
+  await history.scrollIntoViewIfNeeded();
+  await history.evaluate((node) => { node.scrollTop = 0; });
+  for (let step = 0; step < 90; step++) {
+    // Wait for actual paint/visibility observers rather than assuming that
+    // jumping to the latest bubble displayed every preceding unread message.
+    await page.evaluate(() => new Promise<void>((resolveFrame) => requestAnimationFrame(() => requestAnimationFrame(() => resolveFrame()))));
+    const atEnd = await history.evaluate((node) => {
+      const ended = node.scrollTop + node.clientHeight >= node.scrollHeight - 2;
+      node.scrollTop += Math.max(80, node.clientHeight * 0.5);
+      return ended;
+    });
+    if (atEnd) return;
+  }
+  assert.fail("The fixture history could not be displayed completely.");
+}
 
 test("real messaging browser workflows, privacy, read state and responsive accessibility", { timeout: 300_000 }, async (t) => {
   const environment = await fixture(t);
@@ -129,6 +181,7 @@ test("real messaging browser workflows, privacy, read state and responsive acces
   const subject = "GCSE algebra: browser enquiry";
   const initial = "Could we review x² + 4x + 4 = 0?\nI understand that 3 < 5 and would like to practise each step.";
   const reply = "Yes. We can factor the expression as (x + 2)² and work through a few examples.";
+  const archiveReply = "A fresh algebra practice reply should return this archived enquiry to your active inbox.";
   let createdConversationId = "";
 
   await t.test("the inbox uses actual stored conversations and the tutor has a reply-only new-message state", async () => {
@@ -504,6 +557,179 @@ test("real messaging browser workflows, privacy, read state and responsive acces
     assert.equal(environment.pageErrors(), 0);
     assert(!student.page.url().includes(encodeURIComponent(initial)));
     await noHorizontalOverflow(student.page);
+  });
+
+  await t.test("a genuinely new tutor reply restores personal archives with an unread latest preview after manual refresh", async () => {
+    await student.page.setViewportSize({ width: 1440, height: 1000 });
+    const row = (page: Page) => page.getByRole("button", { name: new RegExp(subject) });
+    for (const member of [student, tutor]) {
+      await member.page.bringToFront();
+      await member.page.getByRole("button", { name: "All", exact: true }).click();
+      await member.page.getByRole("button", { name: "Refresh messages", exact: true }).click();
+      await selectSubject(member.page, subject);
+      await member.page.getByRole("button", { name: "Conversation options", exact: true }).click();
+      await member.page.getByRole("menuitem", { name: "Archive conversation", exact: true }).click();
+      await waitUntil(async () => !new URL(member.page.url()).searchParams.has("conversation"), "Archiving did not return to the member's inbox.");
+      await waitUntil(async () => await row(member.page).count() === 0, "The personally archived conversation remains in All.");
+      await member.page.getByRole("button", { name: "Archived", exact: true }).click();
+      await row(member.page).waitFor();
+    }
+    await selectSubject(tutor.page, subject);
+    const incoming = archiveReply;
+    await tutor.page.getByRole("textbox", { name: "Write a reply", exact: true }).fill(incoming);
+    const sent = tutor.page.waitForResponse((response) => response.request().method() === "POST" && new URL(response.url()).pathname === `/api/messaging/conversations/${createdConversationId}/messages`);
+    await tutor.page.getByRole("button", { name: "Send reply", exact: true }).click();
+    assert.equal((await sent).status(), 201);
+    await tutor.page.getByRole("list", { name: "Conversation messages", exact: true }).getByText(incoming, { exact: true }).waitFor();
+    await waitUntil(async () => await row(tutor.page).count() === 0, "The sender's restored conversation remains in Archived.");
+    await student.page.bringToFront();
+    await student.page.getByRole("button", { name: "Refresh messages", exact: true }).click();
+    await waitUntil(async () => await row(student.page).count() === 0, "The recipient's restored conversation remains in Archived.");
+    await student.page.getByRole("button", { name: "All", exact: true }).click();
+    await row(student.page).waitFor();
+    await row(student.page).getByText(incoming, { exact: true }).waitFor();
+    assert.equal(await row(student.page).getByLabel(/^[1-9][0-9]* unread messages$/).count(), 1);
+    const membership = await environment.pool.query<{ archived: boolean }>(`SELECT p."archivedAt" IS NOT NULL AS archived FROM conversation_participant p JOIN messaging_identity i ON i.id=p."identityId" WHERE p."conversationId"=$1 AND i."userId"=ANY($2::text[])`, [createdConversationId, [environment.members.student.userId, environment.members.tutor.userId]]);
+    assert.equal(membership.rowCount, 2);
+    assert(membership.rows.every((member) => !member.archived));
+  });
+
+  await t.test("Unread removes a fully read row without changing the selected history, URL, draft or keyboard focus", async () => {
+    await student.page.bringToFront();
+    const row = student.page.getByRole("button", { name: new RegExp(subject) });
+    const held = await holdSuccessfulRead(student.page, createdConversationId);
+    const draft = "Keep this unsent algebra question and my keyboard focus while the unread row disappears.";
+    try {
+      await student.page.getByRole("button", { name: "Unread", exact: true }).click();
+      await row.waitFor();
+      assert.equal(await row.getByLabel(/^[1-9][0-9]* unread messages$/).count(), 1);
+      await selectSubject(student.page, subject);
+      const selectedURL = student.page.url();
+      const history = student.page.getByRole("list", { name: "Conversation messages", exact: true });
+      await history.getByText(archiveReply, { exact: true }).waitFor({ state: "attached" });
+      await displayMessageHistory(student.page);
+      await held.wait("The displayed incoming messages did not produce a successful read response.");
+      const composer = student.page.getByRole("textbox", { name: "Write a reply", exact: true });
+      await composer.fill(draft);
+      assert(await composer.evaluate((node) => node === document.activeElement));
+      held.release();
+      await waitUntil(() => held.delivered(), "The real read response was not delivered.");
+      await waitUntil(async () => await row.count() === 0, "A fully read conversation remains in Unread without manual refresh.");
+      assert.equal(held.outcome()?.unreadCount, "0");
+      assert.equal(student.page.url(), selectedURL);
+      await student.page.getByRole("heading", { name: subject, exact: true }).waitFor();
+      assert(await history.isVisible());
+      assert(await composer.isEditable());
+      assert.equal(await composer.inputValue(), draft);
+      assert(await composer.evaluate((node) => node === document.activeElement), "Removing the Unread row moved keyboard focus.");
+      await student.page.getByRole("button", { name: "All", exact: true }).click();
+      await row.waitFor();
+      assert.equal(await row.getByLabel(/unread messages$/).count(), 0);
+      await selectSubject(student.page, subject);
+      assert.equal(await composer.inputValue(), draft);
+    } finally { await held.close(); }
+  });
+
+  await t.test("a read acknowledgement received after switching to All updates its real stale inbox snapshot", async () => {
+    await tutor.page.bringToFront();
+    const incoming = "This fresh reply exercises a read acknowledgement crossing an explicit inbox filter change.";
+    await tutor.page.getByRole("textbox", { name: "Write a reply", exact: true }).fill(incoming);
+    const sent = tutor.page.waitForResponse((response) => response.request().method() === "POST" && new URL(response.url()).pathname === `/api/messaging/conversations/${createdConversationId}/messages`);
+    await tutor.page.getByRole("button", { name: "Send reply", exact: true }).click();
+    assert.equal((await sent).status(), 201);
+    const snapshot = await student.context.request.get(`${environment.web.origin}/api/messaging/conversations?folder=all&limit=30`);
+    assert.equal(snapshot.status(), 200);
+    const snapshotBody: unknown = await snapshot.json();
+    assert(snapshotBody && typeof snapshotBody === "object" && "items" in snapshotBody && Array.isArray(snapshotBody.items));
+    const item: unknown = snapshotBody.items.find((value: unknown) => value && typeof value === "object" && "id" in value && value.id === createdConversationId);
+    assert(item && typeof item === "object" && "unreadCount" in item && typeof item.unreadCount === "string" && /^[1-9][0-9]*$/.test(item.unreadCount));
+    const row = student.page.getByRole("button", { name: new RegExp(subject) });
+    const held = await holdSuccessfulRead(student.page, createdConversationId);
+    const listPattern = "**/api/messaging/conversations?*";
+    let allRequests = 0;
+    try {
+      await student.page.bringToFront();
+      await student.page.getByRole("button", { name: "Unread", exact: true }).click();
+      await student.page.getByRole("button", { name: "Refresh messages", exact: true }).click();
+      await row.waitFor();
+      await selectSubject(student.page, subject);
+      await student.page.getByRole("list", { name: "Conversation messages", exact: true }).getByText(incoming, { exact: true }).waitFor({ state: "attached" });
+      await displayMessageHistory(student.page);
+      await held.wait("The pending cross-filter read acknowledgement was not intercepted.");
+      await student.page.route(listPattern, async (route) => {
+        if (route.request().method() !== "GET" || new URL(route.request().url()).searchParams.get("folder") !== "all") return route.continue();
+        allRequests++;
+        // This is the real authenticated pre-read response, never a fabricated
+        // DTO. Its delayed arrival models an ordinary stale network response.
+        if (allRequests === 1) return route.fulfill({ response: snapshot });
+        return route.continue();
+      });
+      await student.page.getByRole("button", { name: "All", exact: true }).click();
+      await waitUntil(async () => allRequests === 1 && await row.getByLabel(/^[1-9][0-9]* unread messages$/).count() === 1, "The saved real All snapshot did not arrive before the read acknowledgement.");
+      assert.equal(new URL(student.page.url()).searchParams.get("conversation"), null);
+      held.release();
+      await waitUntil(() => held.delivered(), "The cross-filter read acknowledgement was not delivered.");
+      await waitUntil(async () => await row.getByLabel(/unread messages$/).count() === 0, "Switching filters discarded the successful read acknowledgement.");
+      assert.equal(await row.count(), 1, "The fully read conversation was removed from All.");
+      assert.equal(allRequests, 1, "Updating the authoritative read result unnecessarily fetched All again.");
+      assert.equal(await student.page.getByRole("button", { name: "All", exact: true }).getAttribute("aria-pressed"), "true");
+    } finally {
+      await held.close(); await student.page.unroute(listPattern); await snapshot.dispose();
+      await student.page.goto(`${environment.web.origin}/messages?conversation=${createdConversationId}`);
+      await student.page.getByRole("heading", { name: subject, exact: true }).waitFor();
+    }
+  });
+
+  await t.test("mobile reading keeps the selected conversation open and Back shows the updated Unread list", async () => {
+    await tutor.page.bringToFront();
+    const incoming = "Here is one more fresh practice question for the mobile unread check.";
+    await tutor.page.getByRole("textbox", { name: "Write a reply", exact: true }).fill(incoming);
+    const sent = tutor.page.waitForResponse((response) => response.request().method() === "POST" && new URL(response.url()).pathname === `/api/messaging/conversations/${createdConversationId}/messages`);
+    await tutor.page.getByRole("button", { name: "Send reply", exact: true }).click();
+    assert.equal((await sent).status(), 201);
+    const row = student.page.getByRole("button", { name: new RegExp(subject) });
+    const held = await holdSuccessfulRead(student.page, createdConversationId);
+    const draft = "This mobile draft must remain while its conversation leaves the unread inbox.";
+    try {
+      await student.page.bringToFront();
+      await student.page.setViewportSize({ width: 390, height: 844 });
+      await student.page.getByRole("button", { name: "Back to messages", exact: true }).click();
+      await student.page.getByRole("button", { name: "Unread", exact: true }).click();
+      await student.page.getByRole("button", { name: "Refresh messages", exact: true }).click();
+      await row.waitFor();
+      await row.getByText(incoming, { exact: true }).waitFor();
+      assert.equal(await row.getByLabel(/^[1-9][0-9]* unread messages$/).count(), 1, "A newly incoming message did not reappear in Unread.");
+      await selectSubject(student.page, subject);
+      const selectedURL = student.page.url();
+      const history = student.page.getByRole("list", { name: "Conversation messages", exact: true });
+      await history.getByText(incoming, { exact: true }).waitFor({ state: "attached" });
+      await displayMessageHistory(student.page);
+      await held.wait("The mobile incoming message did not produce a successful read response.");
+      const composer = student.page.getByRole("textbox", { name: "Write a reply", exact: true });
+      await composer.fill(draft);
+      held.release();
+      await waitUntil(() => held.delivered(), "The mobile read response was not delivered.");
+      // Inspect hidden mobile inbox state too: the update must complete before
+      // Back exposes that panel, without navigating away from the conversation.
+      await waitUntil(async () => await student.page.getByRole("button", { name: new RegExp(subject), includeHidden: true }).count() === 0, "The hidden mobile Unread inbox retains a fully read row.");
+      assert.equal(student.page.url(), selectedURL);
+      await student.page.getByRole("heading", { name: subject, exact: true }).waitFor();
+      assert(await history.isVisible());
+      assert(await composer.isEditable());
+      assert.equal(await composer.inputValue(), draft);
+      assert(await composer.evaluate((node) => node === document.activeElement));
+      await noHorizontalOverflow(student.page);
+      await student.page.getByRole("button", { name: "Back to messages", exact: true }).click();
+      assert.equal(await student.page.getByRole("button", { name: "Unread", exact: true }).getAttribute("aria-pressed"), "true");
+      assert.equal(await row.count(), 0);
+      await student.page.getByRole("button", { name: "All", exact: true }).click();
+      await row.waitFor();
+      assert.equal(await row.getByLabel(/unread messages$/).count(), 0);
+    } finally {
+      await held.close(); await student.page.setViewportSize({ width: 1440, height: 1000 });
+      await student.page.goto(`${environment.web.origin}/messages`);
+      await student.page.getByRole("button", { name: new RegExp(subject) }).waitFor();
+    }
   });
 
   await t.test("sign out clears private DOM and drafts while the HTTP sign-out and an old private response are held", async () => {

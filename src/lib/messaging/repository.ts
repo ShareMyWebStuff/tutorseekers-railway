@@ -7,7 +7,7 @@ import { validateConversationCursor, validateMessageBody, validatePageLimit, val
 import { insertConversation, selectConversation, selectConversations, selectParticipants, type StoredConversation } from "./conversations";
 import { findIdempotentMessage, insertMessage, selectMessages, type StoredMessage } from "./messages";
 import { selectConversationUnreadCount, selectUnreadCounts } from "./unread";
-import { advanceParticipantRead, setParticipantArchive } from "./participants";
+import { advanceParticipantRead, restoreArchivedConversationParticipants, setParticipantArchive } from "./participants";
 import { insertBlock, lockBlockingIdentities, removeBlock } from "./blocking";
 import { publishRealtimeEvent } from "../../../shared/server/realtime-event-publisher";
 
@@ -88,6 +88,7 @@ export function createMessagingRepository(pool: Pick<Pool, "connect">) {
           }
         }
         const message = await insertMessage(client, conversationId, own.identityId, body, clientMessageId);
+        await restoreArchivedConversationParticipants(client, conversationId, context.participants.map((participant) => participant.identityId));
         await publishRealtimeEvent(client, { type: "message.created", conversationId, messageId: message.id });
         return Object.freeze({ message, idempotent: false });
       });

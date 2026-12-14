@@ -20,3 +20,13 @@ export async function setParticipantArchive(client: QueryClient, conversationId:
     WHERE "conversationId"=$1 AND "identityId"=$2
   `, [conversationId, identityId, archived]);
 }
+
+// The caller has authorized and locked these current conversation participants.
+// Restore only their archive flags; membership and read positions stay intact.
+export async function restoreArchivedConversationParticipants(client: QueryClient, conversationId: string, authorizedIdentityIds: readonly string[]): Promise<void> {
+  await client.query(`
+    UPDATE conversation_participant SET "archivedAt"=NULL
+    WHERE "conversationId"=$1 AND "identityId"=ANY($2::uuid[])
+      AND status='active' AND "leftAt" IS NULL AND "archivedAt" IS NOT NULL
+  `, [conversationId, authorizedIdentityIds]);
+}
