@@ -12,8 +12,10 @@ import { createSocketAuthenticator } from "./auth/authenticate-socket";
 import { createSessionMonitor } from "./auth/session-monitor";
 import { createTicketCleanup } from "./auth/ticket-cleanup";
 import { createReadinessCheck } from "./readiness";
+import type { ServerToClientEvents } from "../../shared/realtime";
+import type { EventContract } from "./connections/types";
 
-export function createRealtimeServer(config: RealtimeConfig, logger: Logger = createLogger(config.logLevel), options: { shutdownTimeoutMs?: number; store?: AuthenticationStore } = {}) {
+export function createRealtimeServer<Events extends EventContract<Events> = ServerToClientEvents>(config: RealtimeConfig, logger: Logger = createLogger(config.logLevel), options: { shutdownTimeoutMs?: number; store?: AuthenticationStore } = {}) {
   const shutdownTimeoutMs = options.shutdownTimeoutMs ?? 5_000;
   if (!Number.isSafeInteger(shutdownTimeoutMs) || shutdownTimeoutMs < 1) {
     throw new Error("shutdownTimeoutMs must be a positive integer.");
@@ -24,7 +26,7 @@ export function createRealtimeServer(config: RealtimeConfig, logger: Logger = cr
   let shutdown: Promise<void> | undefined;
   const connections = new Set<NetworkSocket>();
   const store = options.store ?? createAuthenticationStore(config, logger);
-  const authenticator = createSocketAuthenticator(store, { authTimeoutMs: config.authTimeoutMs, isShuttingDown: () => shuttingDown, logger });
+  const authenticator = createSocketAuthenticator<Events>(store, { authTimeoutMs: config.authTimeoutMs, isShuttingDown: () => shuttingDown, logger });
   const monitor = createSessionMonitor(store, { intervalMs: config.sessionCheckIntervalSeconds * 1_000, logger });
   const cleanup = createTicketCleanup(store, { logger });
   const isReady = createReadinessCheck(store, () => started && !shuttingDown);
@@ -44,7 +46,7 @@ export function createRealtimeServer(config: RealtimeConfig, logger: Logger = cr
     connection.once("close", () => connections.delete(connection));
   });
   httpServer.on("error", (error) => logger.error("server_error", { code: operationalErrorCode(error) }));
-  const io = createSocketServer(httpServer, config, logger, () => shuttingDown, authenticator, monitor);
+  const { io, connections: connectionManager } = createSocketServer<Events>(httpServer, config, logger, () => shuttingDown, authenticator, monitor);
 
   function close(): Promise<void> {
     if (shutdown) return shutdown;
@@ -54,7 +56,9 @@ export function createRealtimeServer(config: RealtimeConfig, logger: Logger = cr
     // outstanding database operations are bounded by the driver's timeouts.
     // End the pool concurrently: an in-flight cleanup can finish its current
     // query, but cannot enqueue a second query after shutdown has begun.
-    const stopped = Promise.allSettled([authenticator.stop(), monitor.stop(), cleanup.stop(), store.close()]);
+    const monitorStopped = monitor.stop();
+    connectionManager.stop();
+    const stopped = Promise.allSettled([authenticator.stop(), monitorStopped, cleanup.stop(), store.close()]);
     shutdown = (async () => {
       await startup?.catch(() => undefined);
       await closeRealtimeResources(httpServer, io, connections, shutdownTimeoutMs, logger, async () => {
@@ -69,6 +73,7 @@ export function createRealtimeServer(config: RealtimeConfig, logger: Logger = cr
   return {
     httpServer,
     io,
+    connections: connectionManager,
     get isShuttingDown() { return shuttingDown; },
     listen(): Promise<void> {
       if (shuttingDown) return Promise.reject(new Error("Cannot start a shutting-down realtime server."));

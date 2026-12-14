@@ -2,7 +2,7 @@
 
 TutorSeekers runs on Next.js with Better Auth and PostgreSQL with PostGIS. The navbar shows **Sign In** for visitors and **Dashboard**, **Messages**, **Lessons** and **Sign Out** for signed-in members. Messages displays an outstanding-message badge starting at **0**; `/messages` and `/lessons` are protected pages containing only their headings. Google or email/password authentication opens `/dashboard`, a protected summary of the member's name, email and account type. Signed-in visits to `/` also open the dashboard. **Manage account** opens `/account` for account details and connecting Google.
 
-A separate Node.js Socket.IO process authenticates connections using short-lived, single-use tickets issued by the existing Better Auth web application and atomically consumed in PostgreSQL. It currently exposes only an authenticated connectivity acknowledgement; rooms, messaging events and browser connections are future work. The web and realtime processes build and run independently. See [the realtime guide](docs/realtime.md) for the authentication sequence, environment settings, session revocation, tests and Railway deployment.
+A separate Node.js Socket.IO process authenticates connections using short-lived, single-use tickets issued by the existing Better Auth web application and atomically consumed in PostgreSQL. Authenticated connections join server-managed user and session rooms; internal APIs support private delivery and targeted disconnection across tabs and devices. The only application event remains an authenticated connectivity acknowledgement; business events and browser connections are future work. The web and realtime processes build and run independently. See [the realtime guide](docs/realtime.md) for authentication, room isolation, connection management, environment settings, tests and deployment.
 
 ## Run locally
 
@@ -30,6 +30,7 @@ Realtime runs at http://localhost:3001 with process health at http://localhost:3
 | `npm run realtime:typecheck` | Check strict realtime server and shared event types |
 | `npm run realtime:test` | Run realtime configuration, HTTP, Socket.IO and lifecycle tests |
 | `npm run realtime:test:db` | Run guarded real PostgreSQL authentication/concurrency tests with an explicitly configured disposable database |
+| `npm run realtime:benchmark` | Compare the historical and indexed session schedulers using simulated connections and three-run medians |
 | `npm run realtime:build` | Compile the independent realtime service and shared modules |
 | `npm run realtime:start` | Start compiled realtime JavaScript |
 
@@ -98,5 +99,7 @@ Auth cookies and callback origins use the public website URL. Database traffic u
 Deploy the second service as `tutorseekers-realtime` from the same repository root, using build command `npm run realtime:build`, start command `npm run realtime:start`, readiness path `/ready` and one replica. Keep `/health` for process diagnostics. It has no migration command and does not require web auth secrets; configure `DATABASE_URL` for the same PostgreSQL database, preferably with the restricted grants documented in the realtime guide. Set `NODE_ENV=production` and `REALTIME_ALLOWED_ORIGINS` to the exact web HTTPS origin; Railway supplies `PORT`. Retain the existing web deployment commands and variables above, and apply migration 004 through the web deployment first.
 
 The web-only `POST /api/realtime/ticket` validates the current session and browser origin, defaults to a 60-second ticket lifetime and limits issuance to 30 requests per session per minute. Only hashes are stored. Realtime verifies current roles and bans and rechecks connected sessions periodically (default 60 seconds plus bounded batch work), disconnecting revoked, expired or stale identities and failing closed on validation outages. Revocation is not instant. The next browser ticket must obtain a fresh ticket for every connection/reconnection attempt; no client provider or UI behavior is changed here.
+
+TS-RT-003 adds server-only connection management and an indexed expiry scheduler. User rooms span that member's valid sessions, while session rooms group tabs sharing one Better Auth session. Counts describe this realtime process's current connections, not presence or lesson availability. No new environment variables, migration, Railway settings or infrastructure are required. See [the connection APIs](docs/realtime.md#authenticated-rooms-and-connection-management) and [the repeatable synthetic benchmark](docs/realtime-benchmark.md).
 
 Follow the [complete Railway realtime instructions](docs/realtime.md#railway-deployment) for service settings, public HTTPS networking, watch paths and the supplied `railway.realtime.json`. Railway has [deprecated Config as Code for new services](https://docs.railway.com/infrastructure-as-code), so use the documented dashboard settings for a new service; the JSON manifest is a legacy/reference configuration.

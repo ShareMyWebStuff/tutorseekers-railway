@@ -4,8 +4,9 @@ import process from "node:process";
 import type { RealtimeSocketServer } from "./socket";
 import type { Logger } from "./logger";
 import { operationalErrorCode } from "./logger";
+import type { EventContract } from "./connections/types";
 
-export function closeRealtimeResources(httpServer: HttpServer, io: RealtimeSocketServer, connections: ReadonlySet<NetworkSocket>, timeoutMs: number, logger: Logger, cleanup: () => Promise<void> = async () => undefined, forceCleanup: () => void = () => undefined): Promise<void> {
+export function closeRealtimeResources<Events extends EventContract<Events>>(httpServer: HttpServer, io: RealtimeSocketServer<Events>, connections: ReadonlySet<NetworkSocket>, timeoutMs: number, logger: Logger, cleanup: () => Promise<void> = async () => undefined, forceCleanup: () => void = () => undefined): Promise<void> {
   return new Promise((resolve, reject) => {
     let settled = false;
     const finish = (error?: Error) => {

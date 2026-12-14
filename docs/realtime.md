@@ -1,17 +1,17 @@
 # Realtime service
 
-TS-RT-001 introduced the independent Socket.IO process. TS-RT-002 authenticates every application-level connection with a short-lived, single-use ticket backed by Better Auth's PostgreSQL sessions. Only authenticated connections can use `system:ping`. Browser integration, rooms and business events remain future work.
+TS-RT-001 introduced the independent Socket.IO process. TS-RT-002 authenticates every application-level connection with a short-lived, single-use ticket backed by Better Auth's PostgreSQL sessions. TS-RT-003 adds server-managed user/session rooms, private-delivery primitives, targeted disconnection and an indexed session-expiry scheduler. Only authenticated connections can use `system:ping`; business events and browser integration remain future work.
 
 ## Architecture
 
 | Process | Local endpoint | Responsibility |
 | --- | --- | --- |
 | `tutorseekers-web` | `http://localhost:3000` | Next.js, Better Auth, ticket issuance, existing database access and UI |
-| `tutorseekers-realtime` | `http://localhost:3001` | Node HTTP server, Socket.IO authentication, session validation, ticket cleanup, health and readiness |
+| `tutorseekers-realtime` | `http://localhost:3001` | Node HTTP server, Socket.IO authentication, user/session rooms, private delivery, session validation, cleanup, health and readiness |
 
 Both processes use one root npm package and the same PostgreSQL database, but start and build independently. Realtime uses `node:http` and `pg`; it does not import Next.js or Better Auth and does not require `BETTER_AUTH_SECRET`, OAuth credentials or browser cookies. The web process works without realtime. Different Railway domains are supported because the browser sends a ticket rather than sharing authentication cookies with realtime.
 
-The existing `/messages` and `/lessons` pages remain protected placeholders, and the unread badge remains zero. Existing sign-in, account roles, UI and database migration ownership are unchanged. No messaging, notifications, PostgreSQL `LISTEN/NOTIFY`, rooms, SSE migration or browser Socket.IO provider is implemented.
+The existing `/messages` and `/lessons` pages remain protected placeholders, and the unread badge remains zero. Existing sign-in, account roles, UI and database migration ownership are unchanged. No messaging, notifications, PostgreSQL `LISTEN/NOTIFY`, conversation/lesson rooms, SSE migration or browser Socket.IO provider is implemented. This ticket adds no configuration, migration, dependency or Railway change.
 
 ```mermaid
 sequenceDiagram
@@ -29,6 +29,8 @@ sequenceDiagram
     RT->>DB: Atomically DELETE ticket and resolve current session/user
     DB-->>RT: Minimal trusted identity
     RT->>RT: Populate socket.data and discard handshake auth
+    RT->>RT: Prepare server-owned user/session rooms
+    RT->>RT: Register monitoring/handlers and mark ready
     RT-->>Browser: Accept connection
     loop While sessions are connected
         RT->>DB: Validate deduplicated session IDs in bounded batches
@@ -47,11 +49,14 @@ shared/server/realtime-ticket.ts     # Node crypto; never import into browser co
 shared/server/realtime-auth-config.ts
 realtime/src/database.ts             # one bounded pg pool per process
 realtime/src/auth/                   # redemption, middleware, monitoring, cleanup
+realtime/src/auth/expiry-queue.ts     # indexed minimum heap for trusted expiry
+realtime/src/connections/            # server-only room naming and management
 realtime/src/readiness.ts            # coalesced/cached readiness probes
 realtime/src/server.ts               # construction, listening and lifecycle
 db/migrations/004_realtime_auth_tickets.sql
 tests/realtime-*.test.ts             # isolated Node/Socket.IO tests
 tests/integration/realtime-auth.test.ts # real disposable PostgreSQL suite
+benchmarks/realtime-session-monitor.ts # opt-in compiled scheduler benchmark
 ```
 
 Only browser-safe contracts belong in client imports. The web import boundary rejects `realtime/src` imports; Node server modules and cryptographic utilities stay outside browser code.
@@ -76,6 +81,7 @@ Setup creates `.env` only when missing, preserves existing values, starts local 
 | `npm run realtime:typecheck` | Strict source, shared-contract and realtime test checks |
 | `npm run realtime:test` | Isolated configuration, HTTP, authentication and Socket.IO tests |
 | `npm run realtime:test:db` | Explicit real PostgreSQL integration suite described below |
+| `npm run realtime:benchmark` | Three-run median comparison at 1k, 2k, 4k, 8k and 20k simulated connections |
 | `npm run realtime:build` | Compile Node source and required shared modules to `dist/realtime/` |
 | `npm run realtime:start` | Run compiled `dist/realtime/realtime/src/index.js` without TypeScript tooling |
 
@@ -143,11 +149,61 @@ authenticated client -> system:ping(acknowledge)
 server -> acknowledge({success: true, timestamp: Date.now()})
 ```
 
-The acknowledgement contains no private information. No room subscriptions, client broadcasts or business handlers exist. Future names such as `message:created`, `message:read`, `message:unread-count`, `notification:created`, `presence:changed`, `typing:started`, `typing:stopped`, `lesson:updated` remain documentation only.
+The acknowledgement contains no private information. No client-controlled room subscriptions, broadcasts or business handlers exist. Future names such as `message:created`, `message:read`, `message:unread-count`, `notification:created`, `presence:changed`, `typing:started`, `typing:stopped`, `lesson:updated` remain documentation only.
 
 Restricted origins are checked for handshakes, subsequent HTTP polling requests and WebSocket upgrades, including existing transport sessions. Missing Origin is rejected for Socket.IO, including non-browser clients. CORS alone does not protect WebSockets; an allowed Origin alone does not authenticate a member. `/health` and `/ready` require neither Origin nor authentication.
 
 The standard `/socket.io/` path, both transports, polling-to-WebSocket upgrades, 16 KiB incoming limit, 25-second heartbeat interval, 20-second heartbeat timeout and 10-second namespace/upgrade limits are retained. This is not an attachment, image or video upload service.
+
+## Authenticated rooms and connection management
+
+Room assignment runs after ticket authentication and uses only validated `socket.data`. The namespace middleware prepares the user and session rooms before accepting the connection. The synchronous connection handler then registers session monitoring and the permitted handlers before marking the socket ready for internal delivery. An event sent immediately after the client receives its connection acknowledgement can therefore reach its registered handler. Connections that expire, disconnect, fail room setup or encounter shutdown during preparation are rolled back and cannot receive private delivery.
+
+| Identity | Meaning |
+| --- | --- |
+| User ID | One TutorSeekers member, shared across their tabs, devices and authenticated sessions |
+| Session ID | One Better Auth session; several browser tabs may share it |
+| Socket ID | One current Socket.IO connection; a reconnect receives a new socket identity |
+| User room | `user:<trusted-user-id>`, containing that user's ready connections across sessions |
+| Session room | `session:<trusted-session-id>`, containing the ready tabs/connections for one session |
+
+`getUserRoom` and `getSessionRoom` generate deterministic names with distinct prefixes. Identifiers are preserved exactly, without case folding, trimming or encoding that can merge distinct values. Empty, oversized, whitespace-containing or control-character identifiers are rejected. Room names use the database IDs, never an email, display name, session token or client claim. Socket.IO's own socket-ID room remains intact. Internal room names and connection counts are not sent to browsers.
+
+The server's `.connections` service reuses the local Socket.IO adapter's room-to-socket relationships. It does not maintain another complete socket/user/session registry. Small lifecycle state tracks readiness and pending initialization, while the existing monitor owns its authentication-validation and expiry entries. Room membership is ephemeral process memory and is never written to PostgreSQL; counts and delivery do not issue per-socket database queries. Registration, removal and repeated disconnect calls are idempotent. The following APIs are internal, never public HTTP or client events:
+
+| Operation | Purpose |
+| --- | --- |
+| `hasUserConnections(userId)` / `getUserConnectionCount(userId)` | Inspect eligible connections for one user in this process |
+| `hasSessionConnections(sessionId)` / `getSessionConnectionCount(sessionId)` | Inspect one session's eligible local connections |
+| `emitToUser(userId, event, ...args)` | Attempt typed private delivery to all eligible connections for one user |
+| `emitToSession(sessionId, event, ...args)` | Attempt typed private delivery to one session without reaching the user's other sessions |
+| `disconnectSocket(socketId, reason)` | Disconnect one current socket |
+| `disconnectSession(sessionId, reason)` | Disconnect a session's tabs while preserving other valid sessions |
+| `disconnectUser(userId, reason)` | Disconnect that user's connections across all sessions/devices |
+
+Delivery and counts look up the target room's members, not every connection on the server. Each recipient must still be connected, fully initialized, consistent with its trusted identity and inside the monitor's last verified expiry. The check happens at delivery time, even if the expiry timer has not run because the event loop was busy. Expired or invalid connections are cleaned up instead of receiving the event. Each eligible socket is attempted once per call, even though it also has its socket-ID, user and session memberships. There is no combined-target broadcast API.
+
+No-target delivery returns zero without retaining a payload or throwing. The numeric delivery result counts local attempts, not delivery guarantees or received client acknowledgements. This service does not queue undelivered events or persist notifications. Future business operations must authorize their current application data before asking for delivery: membership is a routing primitive, not business authorization.
+
+The production `ServerToClientEvents` map remains empty. Future tickets can extend it with approved contracts; tests use their own event map rather than adding artificial production business events. A conceptual server-side example with a **test-only** contract is:
+
+```ts
+interface ExampleEvents {
+  "example:private": (payload: { text: string }) => void;
+}
+
+const service = createRealtimeServer<ExampleEvents>(config, logger, { store });
+// Future business code must authorize the operation before this call.
+const attempted = service.connections.emitToUser(userId, "example:private", { text: "test-only" });
+service.connections.emitToSession(sessionId, "example:private", { text: "test-only" });
+service.connections.disconnectSession(sessionId, "session_revoked");
+```
+
+These methods disconnect transports; they do not mutate Better Auth sessions or database users. Durable sign-out, bans or account revocation must first happen in Better Auth/PostgreSQL, followed by the corresponding disconnect operation when immediate local cleanup is needed. Otherwise a still-valid session may obtain a fresh ticket and reconnect.
+
+Targeted disconnection cancels matching pending room initialization as well as ready connections. If it overlaps an earlier ticket-redemption query, authentication revalidates the resulting session before acceptance within the existing timeout. This uses one process-local operation counter, not retained user/session tombstones. Periodic validation still governs revocation changes made elsewhere unless an immediate local disconnect is requested.
+
+Clients have no join/leave/subscribe/broadcast/disconnect-user handlers, generic emit endpoint, room inspector, or member/count enumeration endpoint. Spoofed user IDs, session IDs, roles and room names cannot influence membership. Multiple tabs and devices remain supported without evicting earlier connections. Local counts describe this single realtime process; a live transport does not prove that a person is viewing the website, is online in a product sense, or is available for a lesson. Presence remains a separate feature.
 
 ## Authentication errors and future clients
 
@@ -165,6 +221,10 @@ TS-RT-004 must request a fresh ticket before **every** new Socket.IO connection 
 ## Session monitoring, revocation and outages
 
 One process-wide scheduler deduplicates active session IDs and checks batches of at most 100. It does not run database checks when no sockets are connected, retain disconnected sockets or overlap validation sweeps. Another shared deadline timer enforces the earliest known verified expiry, including while a database check is pending. There is no database timer per socket.
+
+TS-RT-003 replaces repeated whole-collection expiry scans with an indexed minimum heap: one entry per monitored socket, efficient removal/update and constant-time access to the next deadline. Registration, individual removal and renewal updates are `O(log n)`; the former scheduler scanned `O(n)` and recreated a timer on every connection change, causing `O(n²)` bursts. The expiry timer is retained when the earliest deadline is unchanged. Bulk expiry, disconnection and outage cleanup batch timer scheduling so they do not rebuild thousands of timers or repeatedly scan unrelated connections. Entries are removed eagerly; there is no unbounded lazy-entry accumulation.
+
+Validation snapshots identify the exact monitored connection generation at query start. A late response cannot overwrite a newer connection's state after disconnect/reconnect or reuse. Renewals update the indexed deadline only for still-current, unexpired connections. The scheduler retains one expiry timer and one validation timer, and shutdown removes listeners, entries and timers. Deterministic tests cover ordering, equal deadlines, remove/re-add races, timer rearming, bulk work and bounded memory. See [the before/after benchmark and reproduction instructions](realtime-benchmark.md); its synthetic timings do not measure production server capacity.
 
 A missing/expired session, deleted user, active ban, changed user identity or changed role disconnects affected sockets. Renewing a still-valid Better Auth session updates the trusted expiry after successful validation; role changes require reconnection with fresh identity. If renewal is not verified before the previous known deadline, the socket is disconnected and needs a fresh ticket. Two tabs sharing a session are checked together. Other sessions for the same user remain independent unless that user's account changes.
 
@@ -247,6 +307,8 @@ npm run realtime:build
 npm run build
 ```
 
+Run `npm run realtime:benchmark` separately for the opt-in synthetic performance comparison. It compiles the service and historical benchmark fixture, tests 1,000 through 20,000 simulated connections three times per implementation, and writes raw samples/median results under ignored `dist/realtime-benchmark/`. It covers registration, one removal, bulk removal, expiry renewal, simultaneous expiry, database-failure disconnection and timer/listener/index cleanup. The 20k historical scan implementation can take several minutes; do not run it against a live service. No network connections or database are used, and normal unit tests have no machine-specific elapsed-time assertions.
+
 Ordinary tests use isolated dependencies and real Socket.IO clients with ephemeral ports. No test/development environment variable disables authentication. `npm test` includes existing authentication regressions and all root realtime tests. Production starts run compiled JavaScript without `tsx` or TypeScript installed at runtime.
 
 The separate `npm run realtime:test:db` command requires `REALTIME_TEST_DATABASE_URL`, never falls back to normal `DATABASE_URL`, and fails rather than silently skipping when missing. Its safety checks require loopback, the exact database name `tutorseekers_realtime_test`, no URL query overrides and no production/Railway environment. It creates/removes only its own random schema and temporary permission-test role. The database must be disposable and its test principal must be able to create schemas, install PostGIS and create/drop that temporary role.
@@ -289,6 +351,6 @@ For TS-RT-004, the supported browser sequence is same-origin ticket fetch → So
 
 ## Next tickets and scaling
 
-TS-RT-003 can build authenticated user rooms and connection management on trusted `socket.data`. TS-RT-004 must implement fresh-ticket issuance/reconnection in the browser. Neither is implemented here. PostgreSQL remains the source of truth for messages and unread counts; future `LISTEN/NOTIFY` can carry change notifications, with recovery and authorization designed separately.
+TS-RT-003 supplies authenticated user/session rooms and internal connection management. TS-RT-004 can now add the React provider/hooks and must implement fresh-ticket issuance before reconnecting. No browser provider or business event is implemented here. PostgreSQL remains the source of truth for messages and unread counts; future `LISTEN/NOTIFY` can carry change notifications, with recovery and authorization designed separately.
 
 Keep one realtime replica initially. Multiple instances need a compatible Socket.IO adapter and careful transport routing; an adapter alone does not provide HTTP polling session affinity. Railway's current [scaling documentation](https://docs.railway.com/deployments/scaling) says sticky sessions are unsupported. Resolve that constraint before adding replicas with polling. Future work may introduce event-driven revocation and admission/rate controls, while privileged business operations must always authorize their own current data.

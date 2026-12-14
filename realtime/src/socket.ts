@@ -1,17 +1,20 @@
 import type { IncomingMessage, ServerResponse, Server as HttpServer } from "node:http";
 import { Server } from "socket.io";
-import type { ClientToServerEvents, ServerToClientEvents, InterServerEvents, SocketData } from "../../shared/realtime";
+import type { ServerToClientEvents, PingAcknowledgement } from "../../shared/realtime";
 import type { RealtimeConfig } from "./config";
 import type { Logger } from "./logger";
 import type { createSocketAuthenticator } from "./auth/authenticate-socket";
 import type { createSessionMonitor } from "./auth/session-monitor";
+import { socketAuthenticationError } from "./auth/errors";
+import { createConnectionManager } from "./connections/connection-manager";
+import type { EventContract, RealtimeSocketServer } from "./connections/types";
 
-export type RealtimeSocketServer = Server<ClientToServerEvents, ServerToClientEvents, InterServerEvents, SocketData>;
+export type { RealtimeSocketServer } from "./connections/types";
 
-export function createSocketServer(httpServer: HttpServer, config: RealtimeConfig, logger: Logger, isShuttingDown: () => boolean, authenticator: ReturnType<typeof createSocketAuthenticator>, monitor: ReturnType<typeof createSessionMonitor>): RealtimeSocketServer {
+export function createSocketServer<Events extends EventContract<Events> = ServerToClientEvents>(httpServer: HttpServer, config: RealtimeConfig, logger: Logger, isShuttingDown: () => boolean, authenticator: ReturnType<typeof createSocketAuthenticator<Events>>, monitor: ReturnType<typeof createSessionMonitor>) {
   const origins = new Set(config.allowedOrigins);
   const isAllowed = (origin: string | undefined) => origin !== undefined && origins.has(origin);
-  const io: RealtimeSocketServer = new Server(httpServer, {
+  const io: RealtimeSocketServer<Events> = new Server(httpServer, {
     path: "/socket.io/",
     serveClient: false,
     transports: ["polling", "websocket"],
@@ -33,6 +36,7 @@ export function createSocketServer(httpServer: HttpServer, config: RealtimeConfi
       callback(permitted ? null : "Connection not permitted", permitted);
     },
   });
+  const connections = createConnectionManager<Events>(io, monitor, { timeoutMs: config.authTimeoutMs, isShuttingDown, logger, onDisconnect: () => authenticator.noteDisconnect() });
 
   io.engine.on("connection", (connection) => {
     // Engine.IO otherwise buffers a non-writable polling transport's close for
@@ -58,23 +62,30 @@ export function createSocketServer(httpServer: HttpServer, config: RealtimeConfi
     next(isShuttingDown() ? new Error("Service shutting down") : undefined);
   });
   io.use(authenticator.middleware);
-
-  io.on("connection", (socket) => {
-    monitor.add(socket);
-    logger.debug("client_connected");
-    socket.on("system:ping", (acknowledge) => {
-      if (socket.data.sessionExpiresAt <= Date.now()) {
-        socket.disconnect(true);
-        return;
-      }
-      // TypeScript contracts do not validate untrusted runtime packets.
-      if (!isShuttingDown() && typeof acknowledge === "function") {
-        acknowledge({ success: true, timestamp: Date.now() });
-      }
-    });
-    socket.on("disconnect", () => logger.debug("client_disconnected"));
-    socket.on("error", () => logger.warn("socket_error"));
+  io.use((socket, next) => {
+    void connections.register(socket).then(() => next(), () => next(socketAuthenticationError("AUTH_UNAVAILABLE")));
   });
 
-  return io;
+  io.on("connection", (socket) => {
+    connections.activate(socket, (activeSocket) => {
+      const onPing = (acknowledge: (response: PingAcknowledgement) => void) => {
+        if (!connections.isReady(activeSocket)) { connections.disconnectSocket(activeSocket.id, "session_expired"); return; }
+        // TypeScript contracts do not validate untrusted runtime packets.
+        if (typeof acknowledge === "function") acknowledge({ success: true, timestamp: Date.now() });
+      };
+      const onDisconnect = () => logger.debug("client_disconnected");
+      const onError = () => logger.warn("socket_error");
+      activeSocket.on("system:ping", onPing);
+      activeSocket.on("disconnect", onDisconnect);
+      activeSocket.on("error", onError);
+      logger.debug("client_connected");
+      return () => {
+        activeSocket.off("system:ping", onPing);
+        activeSocket.off("disconnect", onDisconnect);
+        activeSocket.off("error", onError);
+      };
+    });
+  });
+
+  return { io, connections };
 }

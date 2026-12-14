@@ -19,12 +19,14 @@ import { loadRealtimeConfig } from "../../realtime/src/config.js";
 import type { Logger } from "../../realtime/src/logger.js";
 import type { AuthenticationStore } from "../../realtime/src/auth/store.js";
 import { createRealtimeServer } from "../../realtime/src/server.js";
-import type { ClientToServerEvents, ServerToClientEvents } from "../../shared/realtime/index.js";
+import type { ClientToServerEvents } from "../../shared/realtime/index.js";
+import { getSessionRoom, getUserRoom } from "../../realtime/src/connections/rooms.js";
 
 const webOrigin = "http://localhost:3000";
 const issuanceConfig = { ttlSeconds: 60, rateLimitPerMinute: 30 };
 const quietLogger: Logger = { debug() {}, info() {}, warn() {}, error() {} };
-type TestSocket = Socket<ServerToClientEvents, ClientToServerEvents>;
+interface IntegrationEvents { "test:private": (payload: { value: string }) => void; }
+type TestSocket = Socket<IntegrationEvents, ClientToServerEvents>;
 
 function dedicatedDatabaseURL(): string {
   const configured = process.env.REALTIME_TEST_DATABASE_URL;
@@ -90,7 +92,7 @@ async function startRealService(t: TestContext, schema: string) {
   // public-schema application tables in this disposable database.
   url.searchParams.set("options", `-c search_path=${schema}`);
   const config = { ...loadRealtimeConfig({ DATABASE_URL: url.toString(), REALTIME_SESSION_CHECK_INTERVAL_SECONDS: "1", REALTIME_LOG_LEVEL: "error" }), port: 0 };
-  const service = createRealtimeServer(config, quietLogger);
+  const service = createRealtimeServer<IntegrationEvents>(config, quietLogger);
   t.after(() => service.close());
   await service.listen();
   const address = service.httpServer.address();
@@ -391,6 +393,10 @@ test("real PostgreSQL realtime authentication, concurrency and integrity", { tim
       assert.equal(trusted.data.userId, member.userId);
       assert.equal(trusted.data.sessionId, member.sessionId);
       assert.equal(trusted.data.role, role);
+      assert.deepEqual(new Set(trusted.rooms), new Set([trusted.id, getUserRoom(member.userId), getSessionRoom(member.sessionId)]));
+      assert.equal(service.connections.isReady(trusted), true);
+      assert.equal(service.connections.getUserConnectionCount(member.userId), 1);
+      assert.equal(service.connections.getSessionConnectionCount(member.sessionId), 1);
       assert.deepEqual(Object.keys(trusted.data).sort(), ["authenticatedAt", "role", "sessionExpiresAt", "sessionId", "userId"]);
       assert.deepEqual(trusted.handshake.auth, {});
       assert.deepEqual(Object.keys(await client.timeout(2_000).emitWithAck("system:ping")).sort(), ["success", "timestamp"]);
@@ -408,6 +414,41 @@ test("real PostgreSQL realtime authentication, concurrency and integrity", { tim
     const allowed = socketClient(sockets, url, generated.ticket);
     await connectSocket(allowed);
     assert.equal((await allowed.timeout(2_000).emitWithAck("system:ping")).success, true);
+  });
+
+  await t.test("real authenticated user/session delivery and disconnection stay isolated across tabs and devices", async (sockets) => {
+    const { service, url } = await startRealService(sockets, schema);
+    const member = await seedMember(pool);
+    const otherMember = await seedMember(pool, "parent_guardian");
+    const mobileSession = randomUUID();
+    await pool.query(`INSERT INTO session (id, "expiresAt", token, "updatedAt", "userId") VALUES ($1, statement_timestamp()+interval '1 hour', $2, statement_timestamp(), $3)`, [mobileSession, randomUUID(), member.userId]);
+    const clients = [
+      socketClient(sockets, url, (await storedTicket(pool, member.sessionId)).ticket),
+      socketClient(sockets, url, (await storedTicket(pool, member.sessionId)).ticket, "polling"),
+      socketClient(sockets, url, (await storedTicket(pool, mobileSession)).ticket),
+      socketClient(sockets, url, (await storedTicket(pool, otherMember.sessionId)).ticket),
+    ];
+    const received = clients.map(() => [] as string[]);
+    clients.forEach((client, index) => client.on("test:private", (payload) => received[index].push(payload.value)));
+    await Promise.all(clients.map(connectSocket));
+    assert.equal(service.connections.getUserConnectionCount(member.userId), 3);
+    assert.equal(service.connections.getSessionConnectionCount(member.sessionId), 2);
+    assert.equal(service.connections.emitToUser(member.userId, "test:private", { value: "member-only" }), 3);
+    assert.equal(service.connections.emitToSession(member.sessionId, "test:private", { value: "desktop-only" }), 2);
+    await Promise.all(clients.map((client) => client.timeout(2_000).emitWithAck("system:ping")));
+    assert.deepEqual(received, [["member-only", "desktop-only"], ["member-only", "desktop-only"], ["member-only"], []]);
+    assert.equal(service.connections.disconnectSession(member.sessionId), 2);
+    await waitUntil(() => !clients[0].connected && !clients[1].connected);
+    assert.equal(clients[2].connected, true);
+    assert.equal(clients[3].connected, true);
+    assert.equal(service.connections.getUserConnectionCount(member.userId), 1);
+    assert.equal((await pool.query('SELECT count(*)::int AS count FROM session WHERE id=$1', [member.sessionId])).rows[0].count, 1, "Transport disconnection must not revoke a Better Auth session");
+    assert.equal(service.connections.disconnectUser(member.userId), 1);
+    await waitUntil(() => !clients[2].connected);
+    assert.equal(clients[3].connected, true);
+    assert.equal(service.connections.getUserConnectionCount(member.userId), 0);
+    assert.equal(service.io.sockets.adapter.rooms.has(getUserRoom(member.userId)), false);
+    assert.equal(service.io.sockets.adapter.rooms.has(getSessionRoom(mobileSession)), false);
   });
 
   await t.test("ticket expiry does not expire an established authenticated session", async (sockets) => {
@@ -438,13 +479,41 @@ test("real PostgreSQL realtime authentication, concurrency and integrity", { tim
     await waitUntil(() => trusted.data.sessionExpiresAt > oldExpiry);
     await pool.query(`DELETE FROM session WHERE id=$1`, [member.sessionId]);
     await waitUntil(() => !first.connected && !second.connected);
+    assert.equal(service.connections.getSessionConnectionCount(member.sessionId), 0);
+    assert.equal(service.io.sockets.adapter.rooms.has(getSessionRoom(member.sessionId)), false);
+    assert.equal(service.connections.getUserConnectionCount(member.userId), 1);
     assert.equal(independent.connected, true);
     await pool.query(`UPDATE "user" SET role='student' WHERE id=$1`, [member.userId]);
     await waitUntil(() => !independent.connected);
+    assert.equal(service.connections.getUserConnectionCount(member.userId), 0);
+    assert.equal(service.io.sockets.adapter.rooms.has(getUserRoom(member.userId)), false);
     const shortSession = await seedMember(pool, "tutor", 0.4);
     const expiring = socketClient(sockets, url, (await storedTicket(pool, shortSession.sessionId)).ticket);
     await connectSocket(expiring);
     await waitUntil(() => !expiring.connected, 1_000);
+  });
+
+  await t.test("active bans and user deletion remove every affected application room", async (sockets) => {
+    const { service, url } = await startRealService(sockets, schema);
+    const unrelatedMember = await seedMember(pool);
+    const unrelated = socketClient(sockets, url, (await storedTicket(pool, unrelatedMember.sessionId)).ticket);
+    await connectSocket(unrelated);
+    for (const restriction of ["ban", "delete"] as const) {
+      const member = await seedMember(pool);
+      const clients = [
+        socketClient(sockets, url, (await storedTicket(pool, member.sessionId)).ticket),
+        socketClient(sockets, url, (await storedTicket(pool, member.sessionId)).ticket, "polling"),
+      ];
+      await Promise.all(clients.map(connectSocket));
+      if (restriction === "ban") await pool.query('UPDATE "user" SET banned=true WHERE id=$1', [member.userId]);
+      else await pool.query('DELETE FROM "user" WHERE id=$1', [member.userId]);
+      await waitUntil(() => clients.every((client) => !client.connected));
+      assert.equal(service.connections.getUserConnectionCount(member.userId), 0);
+      assert.equal(service.connections.getSessionConnectionCount(member.sessionId), 0);
+      assert.equal(service.io.sockets.adapter.rooms.has(getUserRoom(member.userId)), false);
+      assert.equal(service.io.sockets.adapter.rooms.has(getSessionRoom(member.sessionId)), false);
+      assert.equal(unrelated.connected, true);
+    }
   });
 
   await t.test("database authentication outages fail readiness and disconnect clients while health remains available", async (sockets) => {

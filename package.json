@@ -21,6 +21,7 @@
     "realtime:typecheck": "tsc --noEmit -p realtime/tsconfig.json && tsc -p realtime/tsconfig.test.json",
     "realtime:test": "node --import tsx --test tests/realtime-*.test.ts",
     "realtime:test:db": "node --import tsx --test tests/integration/realtime-*.test.ts",
+    "realtime:benchmark": "npm run realtime:build && tsc -p realtime/tsconfig.benchmark.json && node dist/realtime-benchmark/benchmarks/realtime-session-monitor.js",
     "dev:all": "concurrently --kill-others --kill-signal SIGINT --kill-timeout 10000 --names web,realtime \"npm run dev\" \"npm run realtime:dev\""
   },
   "dependencies": {

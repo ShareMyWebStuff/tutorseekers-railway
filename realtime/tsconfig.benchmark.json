@@ -1,0 +1,7 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "outDir": "../dist/realtime-benchmark"
+  },
+  "include": ["src/**/*.ts", "../shared/**/*.ts", "../benchmarks/**/*.ts"]
+}

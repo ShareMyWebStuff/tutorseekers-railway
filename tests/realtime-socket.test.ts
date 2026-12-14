@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { PingAcknowledgement } from "../shared/realtime/index.js";
+import { getSessionRoom, getUserRoom } from "../realtime/src/connections/rooms.js";
 import { allowedOrigin, connect, createClient, disconnected, startHarness, testTimeout, upgradeStatus } from "./realtime-helpers.js";
 
 for (const transport of ["websocket", "polling"] as const) {
@@ -118,7 +119,7 @@ test("untrusted clients cannot assign identity, join application rooms or broadc
   assert(attacker.id);
   const serverSocket = service.io.sockets.sockets.get(attacker.id);
   assert(serverSocket);
-  assert.deepEqual([...serverSocket.rooms], [attacker.id]);
+  assert.deepEqual(new Set(serverSocket.rooms), new Set([attacker.id, getUserRoom("trusted-user"), getSessionRoom("trusted-session")]));
   assert.deepEqual(Object.keys(serverSocket.data).sort(), ["userId", "sessionId", "role", "sessionExpiresAt", "authenticatedAt"].sort());
   assert.equal(serverSocket.data.userId, "trusted-user");
   assert.equal(serverSocket.data.sessionId, "trusted-session");

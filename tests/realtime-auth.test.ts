@@ -60,7 +60,7 @@ async function harness(t: TestContext, consume?: AuthenticationStore["consumeTic
     tickets.set(hashRealtimeTicket(ticket), member);
     return ticket;
   };
-  return { server, authenticator, client, issue, tickets, queries };
+  return { server, authenticator, client, issue, tickets, queries, store };
 }
 
 function connect(client: TestClient): Promise<void> {
@@ -175,4 +175,108 @@ test("an identity whose verified session lifetime elapsed cannot connect", { tim
   const fixture = await harness(t);
   const ticket = fixture.issue({ ...identity(), sessionExpiresAt: Date.now() - 1 });
   await rejection(fixture.client({ ticket }), "AUTH_INVALID");
+});
+
+test("targeted disconnection during ticket redemption rechecks durable session revocation", { timeout: 5_000 }, async (t) => {
+  let signalStarted: () => void = () => undefined;
+  const started = new Promise<void>((resolve) => { signalStarted = resolve; });
+  let release: (value: SocketData) => void = () => undefined;
+  const result = new Promise<SocketData>((resolve) => { release = resolve; });
+  const fixture = await harness(t, () => { signalStarted(); return result; });
+  let validations = 0;
+  fixture.store.validateSessions = async (ids) => { assert.deepEqual(ids, ["trusted-session"]); validations++; return new Map(); };
+  const denied = rejection(fixture.client({ ticket: generateRealtimeTicket() }), "AUTH_INVALID");
+  await started;
+  fixture.authenticator.noteDisconnect();
+  release(identity());
+  await denied;
+  assert.equal(validations, 1);
+  assert.equal(fixture.server.sockets.sockets.size, 0);
+});
+
+test("an unrelated targeted disconnect revalidates a still-valid identity without rejecting it", { timeout: 5_000 }, async (t) => {
+  let signalStarted: () => void = () => undefined;
+  const started = new Promise<void>((resolve) => { signalStarted = resolve; });
+  let release: (value: SocketData) => void = () => undefined;
+  const result = new Promise<SocketData>((resolve) => { release = resolve; });
+  const fixture = await harness(t, () => { signalStarted(); return result; });
+  const original = { ...identity(), authenticatedAt: Date.now() - 100 };
+  const current = { ...identity("admin"), sessionExpiresAt: original.sessionExpiresAt + 10_000 };
+  let validations = 0;
+  fixture.store.validateSessions = async () => { validations++; return new Map([[current.sessionId, current]]); };
+  const client = fixture.client({ ticket: generateRealtimeTicket() });
+  const accepted = connect(client);
+  await started;
+  fixture.authenticator.noteDisconnect();
+  release(original);
+  await accepted;
+  assert(client.id);
+  assert.deepEqual(fixture.server.sockets.sockets.get(client.id)?.data, {
+    userId: current.userId, sessionId: current.sessionId, role: current.role,
+    sessionExpiresAt: current.sessionExpiresAt, authenticatedAt: original.authenticatedAt,
+  });
+  assert.equal(validations, 1);
+});
+
+test("a second targeted disconnect during revalidation requires another current database check", { timeout: 5_000 }, async (t) => {
+  let signalStarted: () => void = () => undefined;
+  const started = new Promise<void>((resolve) => { signalStarted = resolve; });
+  let releaseTicket: (value: SocketData) => void = () => undefined;
+  const ticketResult = new Promise<SocketData>((resolve) => { releaseTicket = resolve; });
+  const fixture = await harness(t, () => { signalStarted(); return ticketResult; });
+  let signalValidation: () => void = () => undefined;
+  const validating = new Promise<void>((resolve) => { signalValidation = resolve; });
+  let releaseValidation: (value: ReadonlyMap<string, SocketData>) => void = () => undefined;
+  const firstValidation = new Promise<ReadonlyMap<string, SocketData>>((resolve) => { releaseValidation = resolve; });
+  let calls = 0;
+  fixture.store.validateSessions = async () => {
+    if (++calls === 1) { signalValidation(); return firstValidation; }
+    return new Map();
+  };
+  const denied = rejection(fixture.client({ ticket: generateRealtimeTicket() }), "AUTH_INVALID");
+  await started;
+  fixture.authenticator.noteDisconnect();
+  releaseTicket(identity());
+  await validating;
+  fixture.authenticator.noteDisconnect();
+  releaseValidation(new Map([["trusted-session", identity()]]));
+  await denied;
+  assert.equal(calls, 2);
+});
+
+test("late overlap revalidation cannot undo the authentication deadline", { timeout: 5_000 }, async (t) => {
+  let signalStarted: () => void = () => undefined;
+  const started = new Promise<void>((resolve) => { signalStarted = resolve; });
+  let releaseTicket: (value: SocketData) => void = () => undefined;
+  const ticketResult = new Promise<SocketData>((resolve) => { releaseTicket = resolve; });
+  const fixture = await harness(t, () => { signalStarted(); return ticketResult; }, 40);
+  let signalValidation: () => void = () => undefined;
+  const validating = new Promise<void>((resolve) => { signalValidation = resolve; });
+  let releaseValidation: (value: ReadonlyMap<string, SocketData>) => void = () => undefined;
+  fixture.store.validateSessions = () => { signalValidation(); return new Promise((resolve) => { releaseValidation = resolve; }); };
+  let connected = 0;
+  fixture.server.on("connection", () => { connected++; });
+  const denied = rejection(fixture.client({ ticket: generateRealtimeTicket() }), "AUTH_UNAVAILABLE");
+  await started;
+  fixture.authenticator.noteDisconnect();
+  releaseTicket(identity());
+  await validating;
+  await denied;
+  releaseValidation(new Map([["trusted-session", identity()]]));
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(connected, 0);
+});
+
+test("overlap revalidation never changes the consumed ticket's user or session association", { timeout: 5_000 }, async (t) => {
+  let signalStarted: () => void = () => undefined;
+  const started = new Promise<void>((resolve) => { signalStarted = resolve; });
+  let release: (value: SocketData) => void = () => undefined;
+  const result = new Promise<SocketData>((resolve) => { release = resolve; });
+  const fixture = await harness(t, () => { signalStarted(); return result; });
+  fixture.store.validateSessions = async () => new Map([["trusted-session", { ...identity(), userId: "other-member" }]]);
+  const denied = rejection(fixture.client({ ticket: generateRealtimeTicket() }), "AUTH_INVALID");
+  await started;
+  fixture.authenticator.noteDisconnect();
+  release(identity());
+  await denied;
 });
