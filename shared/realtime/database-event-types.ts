@@ -1,0 +1,22 @@
+type DatabaseEventEnvelope = Readonly<{
+  version: 1;
+  eventId: string;
+  occurredAt: string;
+}>;
+
+// Internal invalidation signals are distinct from browser-facing Socket.IO
+// events. They identify authoritative records, never credentials or room names.
+export type DatabaseRealtimeEvent = DatabaseEventEnvelope & (
+  | Readonly<{ type: "session.revoked"; sessionId: string }>
+  | Readonly<{ type: "user.access_changed"; userId: string }>
+);
+
+export type DatabaseRealtimeEventInput = Partial<DatabaseEventEnvelope> & (
+  | Readonly<{ type: "session.revoked"; sessionId: string }>
+  | Readonly<{ type: "user.access_changed"; userId: string }>
+);
+
+export type DatabaseEventRejection = "unexpected_channel" | "empty_payload" | "oversized_payload" | "invalid_json" | "invalid_event" | "unsupported_version" | "unsupported_type";
+export type DatabaseEventParseResult =
+  | Readonly<{ ok: true; event: DatabaseRealtimeEvent }>
+  | Readonly<{ ok: false; reason: DatabaseEventRejection }>;

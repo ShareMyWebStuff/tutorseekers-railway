@@ -17,6 +17,11 @@ test("realtime development configuration has safe defaults without Better Auth s
   assert.equal(config.dbPoolMax, 5);
   assert.equal(config.authTimeoutMs, 5_000);
   assert.equal(config.sessionCheckIntervalSeconds, 60);
+  assert.equal(config.listenerDatabaseUrl, databaseUrl);
+  assert.equal(config.listenerConnectTimeoutMs, 5_000);
+  assert.equal(config.listenerRetryMaxMs, 30_000);
+  assert.equal(config.eventConcurrency, 4);
+  assert.equal(config.eventQueueMax, 1_000);
 });
 
 test("realtime accepts an explicit development port and log level", () => {
@@ -33,6 +38,32 @@ for (const port of ["0", "-1", "65536", "3.1", "3e3", "3001abc", "NaN", "3000"])
   test(`realtime rejects invalid or conflicting local port ${port}`, () => {
     assert.throws(() => loadRealtimeConfig({ REALTIME_PORT: port }), /port/i);
     assert.throws(() => loadRealtimeConfig({ PORT: port }), /port/i);
+  });
+}
+
+test("a direct listener can use another host or principal for the same application database", () => {
+  const direct = "postgresql://listener:private-password@direct.example/realtime_unit_test";
+  assert.equal(loadRealtimeConfig({ REALTIME_LISTENER_DATABASE_URL: direct }).listenerDatabaseUrl, direct);
+});
+
+for (const value of ["", "not-a-url", "https://localhost/realtime_unit_test", "postgresql://localhost/other_database", "postgresql://localhost/realtime_unit_test?database=other_database", "postgresql://localhost/realtime_unit_test?database=realtime_unit_test&database=other_database"]) {
+  test("a separate listener URL must name the same PostgreSQL database without echoing credentials", () => {
+    assert.throws(() => loadRealtimeConfig({ REALTIME_LISTENER_DATABASE_URL: value }), (error: unknown) => error instanceof Error && /REALTIME_LISTENER_DATABASE_URL/.test(error.message) && !error.message.includes("private-password"));
+  });
+}
+
+for (const [name, property, minimum, maximum] of [
+  ["REALTIME_LISTENER_CONNECT_TIMEOUT_MS", "listenerConnectTimeoutMs", 250, 15_000],
+  ["REALTIME_LISTENER_RETRY_MAX_MS", "listenerRetryMaxMs", 1_000, 60_000],
+  ["REALTIME_EVENT_CONCURRENCY", "eventConcurrency", 1, 8],
+  ["REALTIME_EVENT_QUEUE_MAX", "eventQueueMax", 1, 10_000],
+] as const) {
+  test(`notification configuration validates ${name} bounds`, () => {
+    assert.equal(loadRealtimeConfig({ [name]: String(minimum) })[property], minimum);
+    assert.equal(loadRealtimeConfig({ [name]: String(maximum) })[property], maximum);
+    for (const value of ["", "0", "-1", String(minimum - 1), String(maximum + 1), "1.5", "1e2", "private-value"]) {
+      assert.throws(() => loadRealtimeConfig({ [name]: value }), (error: unknown) => error instanceof Error && error.message.includes(name) && !error.message.includes("private-value"));
+    }
   });
 }
 

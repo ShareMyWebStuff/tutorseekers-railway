@@ -13,6 +13,11 @@ export type RealtimeConfig = Readonly<{
   dbPoolMax: number;
   authTimeoutMs: number;
   sessionCheckIntervalSeconds: number;
+  listenerDatabaseUrl: string;
+  listenerConnectTimeoutMs: number;
+  listenerRetryMaxMs: number;
+  eventConcurrency: number;
+  eventQueueMax: number;
 }>;
 
 export class ConfigurationError extends Error {
@@ -87,11 +92,34 @@ export function loadRealtimeConfig(environment: Readonly<Record<string, string |
     throw new ConfigurationError("DATABASE_URL must be a PostgreSQL connection URL with a database name.");
   }
 
+  const listenerDatabaseUrl = environment.REALTIME_LISTENER_DATABASE_URL ?? databaseUrl!;
+  try {
+    const listener = new URL(listenerDatabaseUrl);
+    const authentication = new URL(databaseUrl!);
+    if (!["postgres:", "postgresql:"].includes(listener.protocol) || !listener.hostname || /\s/.test(listenerDatabaseUrl) ||
+        decodeURIComponent(listener.pathname) !== decodeURIComponent(authentication.pathname)) throw new Error();
+    // pg accepts query parameters that override the database in the URL path.
+    // Different public/private hosts or credentials are permitted for a direct
+    // listener, but both connections must still name the application database.
+    for (const url of [listener, authentication]) {
+      for (const key of ["database", "dbname"]) {
+        if (url.searchParams.getAll(key).some((override) => override !== decodeURIComponent(authentication.pathname.slice(1)))) throw new Error();
+      }
+    }
+  } catch {
+    throw new ConfigurationError("REALTIME_LISTENER_DATABASE_URL must name the same PostgreSQL database as DATABASE_URL.");
+  }
+
   return Object.freeze({
     nodeEnv, port, allowedOrigins, logLevel,
     databaseUrl: databaseUrl!,
     dbPoolMax: integerSetting(environment, "REALTIME_DB_POOL_MAX", 5, 1, 20),
     authTimeoutMs: integerSetting(environment, "REALTIME_AUTH_TIMEOUT_MS", 5_000, 250, 15_000),
     sessionCheckIntervalSeconds: integerSetting(environment, "REALTIME_SESSION_CHECK_INTERVAL_SECONDS", 60, 1, 300),
+    listenerDatabaseUrl,
+    listenerConnectTimeoutMs: integerSetting(environment, "REALTIME_LISTENER_CONNECT_TIMEOUT_MS", 5_000, 250, 15_000),
+    listenerRetryMaxMs: integerSetting(environment, "REALTIME_LISTENER_RETRY_MAX_MS", 30_000, 1_000, 60_000),
+    eventConcurrency: integerSetting(environment, "REALTIME_EVENT_CONCURRENCY", 4, 1, 8),
+    eventQueueMax: integerSetting(environment, "REALTIME_EVENT_QUEUE_MAX", 1_000, 1, 10_000),
   });
 }

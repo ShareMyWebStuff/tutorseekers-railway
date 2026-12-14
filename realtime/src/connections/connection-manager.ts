@@ -1,11 +1,12 @@
 import type { ServerToClientEvents } from "../../../shared/realtime";
 import type { createSessionMonitor } from "../auth/session-monitor";
 import type { Logger } from "../logger";
+import type { AuthenticationStore } from "../auth/store";
 import { createConnectionLifecycle } from "./connection-lifecycle";
 import { getSessionRoom, getUserRoom } from "./rooms";
 import type { AuthenticatedSocket, ConnectionDisconnectReason, EventContract, PrivateEventName, RealtimeSocketServer } from "./types";
 
-export function createConnectionManager<Events extends EventContract<Events> = ServerToClientEvents>(io: RealtimeSocketServer<Events>, monitor: ReturnType<typeof createSessionMonitor>, options: { timeoutMs: number; isShuttingDown: () => boolean; logger: Logger; onDisconnect?: () => void }) {
+export function createConnectionManager<Events extends EventContract<Events> = ServerToClientEvents>(io: RealtimeSocketServer<Events>, monitor: ReturnType<typeof createSessionMonitor>, options: { timeoutMs: number; isShuttingDown: () => boolean; logger: Logger; onDisconnect?: () => void; validateSessions: AuthenticationStore["validateSessions"] }) {
   const lifecycle = createConnectionLifecycle<Events>(monitor, options);
   const reasons = new Set<ConnectionDisconnectReason>(["server_request", "session_revoked", "user_revoked", "session_expired", "shutdown", "initialisation_failed"]);
   const operationalReason = (reason: ConnectionDisconnectReason) => reasons.has(reason) ? reason : "server_request";
@@ -48,6 +49,18 @@ export function createConnectionManager<Events extends EventContract<Events> = S
     hasSessionConnections: (sessionId: string) => countSession(sessionId) > 0,
     getUserConnectionCount: countUser,
     getSessionConnectionCount: countSession,
+    async revalidateSession(sessionId: string): Promise<void> {
+      if (options.isShuttingDown()) return;
+      // Fence ticket queries already in flight as well as sockets currently
+      // joining their rooms. A signal never disconnects a valid identity alone.
+      options.onDisconnect?.();
+      await Promise.all([monitor.revalidateSession(sessionId), lifecycle.revalidatePending({ sessionId }, options.validateSessions)]);
+    },
+    async revalidateUser(userId: string): Promise<void> {
+      if (options.isShuttingDown()) return;
+      options.onDisconnect?.();
+      await Promise.all([monitor.revalidateUser(userId), lifecycle.revalidatePending({ userId }, options.validateSessions)]);
+    },
     emitToUser<Event extends PrivateEventName<Events>>(userId: string, event: Event, ...args: Parameters<Events[Event]>): number {
       return visit(getUserRoom(userId), (socket) => socket.data.userId === userId, (socket) => { socket.emit(event, ...args); return 1; });
     },

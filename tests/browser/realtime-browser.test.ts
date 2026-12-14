@@ -85,7 +85,7 @@ async function fixture(t: TestContext) {
 
   await admin.query(`CREATE SCHEMA "${schema}"`);
   await admin.query("CREATE EXTENSION IF NOT EXISTS postgis WITH SCHEMA public");
-  for (const name of ["001_auth.sql", "002_account_onboarding.sql", "003_default_tutor_accounts.sql", "004_realtime_auth_tickets.sql"]) {
+  for (const name of ["001_auth.sql", "002_account_onboarding.sql", "003_default_tutor_accounts.sql", "004_realtime_auth_tickets.sql", "005_realtime_notifications.sql"]) {
     await pool.query(await readFile(resolve(repositoryRoot, "db/migrations", name), "utf8"));
   }
   const startRealtime = async () => {
@@ -105,6 +105,7 @@ async function fixture(t: TestContext) {
       transportPrivacy.websocketCookiesAbsent &&= request.headers.cookie === undefined;
     });
     await service.listen();
+    await waitUntil(() => service?.notifications.listener.isListening() === true, "The test PostgreSQL listener did not subscribe.");
   };
   await startRealtime();
   const webProcess = resources.webProcess = spawn(process.execPath, ["node_modules/next/dist/bin/next", "start", "--hostname", "127.0.0.1", "--port", web.port], {
@@ -361,6 +362,36 @@ test("real browser authenticated realtime lifecycle", { timeout: 150_000 }, asyn
     assert(statistics.pollingRequests > 0);
     await polling.close();
     await waitUntil(() => environment.service().connections.getUserConnectionCount(userId) === 0, "Closing the polling-only browser did not release its connection.");
+  });
+
+  await t.test("committed role changes reconnect with current identity and external session revocation refreshes anonymous authentication", async (roleChange) => {
+    const context = await environment.browser.newContext();
+    roleChange.after(() => context.close());
+    const statistics = observe(context, environment.realtime);
+    const memberPage = await context.newPage();
+    const email = `${randomUUID()}@example.test`;
+    await register(memberPage, environment.web, email, randomBytes(24).toString("base64url"));
+    const userId = (await environment.pool.query<{ id: string }>('SELECT id FROM "user" WHERE email=$1', [email])).rows[0].id;
+    const sockets = () => [...environment.service().io.sockets.sockets.values()].filter((candidate) => candidate.data.userId === userId);
+    await waitUntil(() => sockets().length === 1, "The disposable role-change browser did not connect.");
+    const previousSocketId = sockets()[0].id;
+    const before = statistics.ticketRequests;
+    await environment.pool.query(`UPDATE "user" SET role='student' WHERE id=$1`, [userId]);
+    await waitUntil(() => sockets().length === 1 && sockets()[0].id !== previousSocketId && sockets()[0].data.role === "student", "The role-change signal did not replace the stale browser identity.");
+    assert(statistics.ticketRequests > before, "Role-change recovery must request a fresh single-use ticket.");
+    assert.equal(statistics.pageErrors, 0);
+    assert.equal(environment.service().connections.getUserConnectionCount(account.userId), 1);
+    // Reuse this disposable account so the suite respects Better Auth's normal
+    // sensitive-endpoint rate limit rather than creating gratuitous signups.
+    const trusted = [...environment.service().io.sockets.sockets.values()].find((candidate) => candidate.data.userId === userId);
+    assert(trusted);
+    await environment.pool.query(`DELETE FROM session WHERE id=$1`, [trusted.data.sessionId]);
+    await waitUntil(() => environment.service().connections.getUserConnectionCount(userId) === 0, "The committed external revocation did not close its browser socket.");
+    await memberPage.locator("header").getByRole("link", { name: "Sign In", exact: true }).waitFor();
+    await memberPage.getByRole("link", { name: "About us", exact: true }).click();
+    await memberPage.waitForURL(`${environment.web.origin}/about`);
+    assert.equal(statistics.pageErrors, 0);
+    assert.equal(environment.service().connections.getUserConnectionCount(account.userId), 1);
   });
 
   await t.test("browser requests retain no ticket URL/body data and produce no unhandled page errors", () => {

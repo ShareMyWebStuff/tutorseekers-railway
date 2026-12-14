@@ -62,11 +62,15 @@ async function fixture(t: TestContext) {
     await pool.query(await readFile(resolve(__dirname, "../../db/migrations", name), "utf8"));
   }
   const preserved = await seedMember(pool, "admin");
-  const migration = await readFile(resolve(__dirname, "../../db/migrations/004_realtime_auth_tickets.sql"), "utf8");
   const migrationClient = await pool.connect();
   try {
     await migrationClient.query("BEGIN");
-    try { await migrationClient.query(migration); await migrationClient.query("COMMIT"); }
+    try {
+      for (const name of ["004_realtime_auth_tickets.sql", "005_realtime_notifications.sql"]) {
+        await migrationClient.query(await readFile(resolve(__dirname, "../../db/migrations", name), "utf8"));
+      }
+      await migrationClient.query("COMMIT");
+    }
     catch (error) { await migrationClient.query("ROLLBACK"); throw error; }
   } finally { migrationClient.release(); }
   return { pool, schema, preserved };
@@ -95,6 +99,7 @@ async function startRealService(t: TestContext, schema: string) {
   const service = createRealtimeServer<IntegrationEvents>(config, quietLogger);
   t.after(() => service.close());
   await service.listen();
+  await waitUntil(() => service.notifications.listener.isListening());
   const address = service.httpServer.address();
   assert(address && typeof address !== "string");
   return { service, url: `http://127.0.0.1:${address.port}` };

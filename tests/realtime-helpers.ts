@@ -1,3 +1,4 @@
+import { createTestNotificationListener } from "./realtime-notification-helpers.js";
 import assert from "node:assert/strict";
 import { request } from "node:http";
 import type { TestContext } from "node:test";
@@ -68,7 +69,7 @@ const harnessStores = new Map<string, TestAuthenticationStore>();
 export async function startHarness(t: TestContext, options: { store?: TestAuthenticationStore; config?: Partial<RealtimeConfig> } = {}) {
   const store = options.store ?? new TestAuthenticationStore();
   const config = { ...loadTestRealtimeConfig(), port: 0, ...options.config };
-  const service = createRealtimeServer(config, undefined, { store });
+  const service = createRealtimeServer(config, undefined, { store, notificationListenerFactory: createTestNotificationListener });
   t.after(() => service.close());
   await service.listen();
   const address = service.httpServer.address();

@@ -1,17 +1,17 @@
 # Realtime service
 
-TS-RT-001 introduced the independent Socket.IO process. TS-RT-002 authenticates every application-level connection with a short-lived, single-use ticket backed by Better Auth's PostgreSQL sessions. TS-RT-003 adds server-managed user/session rooms, private-delivery primitives, targeted disconnection and an indexed session-expiry scheduler. TS-RT-004 adds the persistent browser provider, typed hooks, fresh-ticket reconnection and immediate sign-out cleanup. Only authenticated connections can use `system:ping`; business events remain future work.
+TS-RT-001 introduced the independent Socket.IO process. TS-RT-002 authenticates every application-level connection with a short-lived, single-use ticket backed by Better Auth's PostgreSQL sessions. TS-RT-003 adds server-managed user/session rooms, private-delivery primitives, targeted disconnection and an indexed session-expiry scheduler. TS-RT-004 adds the persistent browser provider, typed hooks, fresh-ticket reconnection and immediate sign-out cleanup. TS-RT-005 adds transactional PostgreSQL notifications, a dedicated reconnecting listener and authoritative account/session invalidation. Only authenticated connections can use `system:ping`; browser business events remain future work.
 
 ## Architecture
 
 | Process | Local endpoint | Responsibility |
 | --- | --- | --- |
 | `tutorseekers-web` | `http://localhost:3000` | Next.js, Better Auth, ticket issuance, browser provider/hooks, existing database access and UI |
-| `tutorseekers-realtime` | `http://localhost:3001` | Node HTTP server, Socket.IO authentication, user/session rooms, private delivery, session validation, cleanup, health and readiness |
+| `tutorseekers-realtime` | `http://localhost:3001` | Node HTTP server, Socket.IO authentication, user/session rooms, private delivery, dedicated database listener, session validation, cleanup, health and readiness |
 
 Both processes use one root npm package and the same PostgreSQL database, but start and build independently. Realtime uses `node:http` and `pg`; it does not import Next.js or Better Auth and does not require `BETTER_AUTH_SECRET`, OAuth credentials or browser cookies. The web process works without realtime. Different Railway domains are supported because the browser sends a ticket rather than sharing authentication cookies with realtime.
 
-The existing `/messages` and `/lessons` pages remain protected placeholders, and the unread badge remains zero. Existing sign-in, account roles, UI and database migration ownership are unchanged. No messaging, notifications, presence, PostgreSQL `LISTEN/NOTIFY`, conversation/lesson rooms or SSE migration is implemented. TS-RT-004 promotes the existing `socket.io-client` version to a runtime dependency and adds development-only DOM/browser test tools. It adds no migration or live Railway resource change.
+The existing `/messages` and `/lessons` pages remain protected placeholders, and the unread badge remains zero. Existing sign-in, account roles, UI and database migration ownership are unchanged. PostgreSQL `LISTEN/NOTIFY` currently carries only internal access invalidation signals. No messaging model, business notifications, presence, conversation/lesson rooms or SSE migration is implemented. Migration 005 adds only trigger functions and triggers; no new database tables, dependencies or Railway resources are needed.
 
 ```mermaid
 sequenceDiagram
@@ -50,15 +50,20 @@ shared/account-roles.ts              # browser-safe role definitions
 shared/realtime/                     # browser-safe events, socket data and errors
 shared/server/realtime-ticket.ts     # Node crypto; never import into browser code
 shared/server/realtime-auth-config.ts
+shared/server/realtime-event-publisher.ts # parameterized transactional pg_notify; Node only
+shared/realtime/database-event*.ts    # strict internal database contract; distinct from browser events
 realtime/src/database.ts             # one bounded pg pool per process
+realtime/src/notifications/           # dedicated pg Client, parser boundary, bounded dispatcher and handlers
 realtime/src/auth/                   # redemption, middleware, monitoring, cleanup
 realtime/src/auth/expiry-queue.ts     # indexed minimum heap for trusted expiry
 realtime/src/connections/            # server-only room naming and management
 realtime/src/readiness.ts            # coalesced/cached readiness probes
 realtime/src/server.ts               # construction, listening and lifecycle
 db/migrations/004_realtime_auth_tickets.sql
+db/migrations/005_realtime_notifications.sql
 tests/realtime-*.test.ts             # isolated Node/Socket.IO tests
 tests/integration/realtime-auth.test.ts # real disposable PostgreSQL suite
+tests/integration/realtime-notifications.test.ts # transactions, triggers, recovery and targeted delivery
 tests/browser/realtime-browser.test.ts # installed browser + production web + disposable PostgreSQL
 benchmarks/realtime-session-monitor.ts # opt-in compiled scheduler benchmark
 ```
@@ -75,7 +80,7 @@ npm run setup:local
 npm run dev:all
 ```
 
-Setup creates `.env` only when missing, preserves existing values, starts local PostgreSQL and applies pending migrations without resetting data. An existing installation needs migration 004: `npm run db:up` followed by `npm run db:migrate`. Never replace a working `.env` with the example or reset an existing database to install this ticket.
+Setup creates `.env` only when missing, preserves existing values, starts local PostgreSQL and applies pending migrations without resetting data. An existing installation needs pending migrations through 005: `npm run db:up` followed by `npm run db:migrate`. Never replace a working `.env` with the example or reset an existing database to install this ticket.
 
 | Command | Behavior |
 | --- | --- |
@@ -115,6 +120,11 @@ Browser cookies are scoped by hostname, rather than port. For local verification
 | `REALTIME_SESSION_CHECK_INTERVAL_SECONDS` | 60; integer 1–300 | Realtime |
 | `REALTIME_DB_POOL_MAX` | 5; integer 1–20 | Realtime |
 | `REALTIME_AUTH_TIMEOUT_MS` | 5000; integer 250–15000 | Realtime |
+| `REALTIME_LISTENER_DATABASE_URL` | Optional; defaults to `DATABASE_URL`; same intended database through a direct/session-preserving connection | Realtime only, private |
+| `REALTIME_LISTENER_CONNECT_TIMEOUT_MS` | 5000; integer 250–15000 | Realtime |
+| `REALTIME_LISTENER_RETRY_MAX_MS` | 30000; integer 1000–60000 | Realtime |
+| `REALTIME_EVENT_CONCURRENCY` | 4; integer 1–8 | Realtime dispatcher |
+| `REALTIME_EVENT_QUEUE_MAX` | 1000; integer 1–10000 | Realtime pending distinct targets |
 | `NEXT_PUBLIC_REALTIME_URL` | Local `http://localhost:3001`; required public HTTPS origin in production | Web browser build; public, contains no secrets |
 | `REALTIME_TEST_DATABASE_URL` | Explicit local disposable test database only | Integration test command only |
 
@@ -211,9 +221,9 @@ service.connections.emitToSession(sessionId, "example:private", { text: "test-on
 service.connections.disconnectSession(sessionId, "session_revoked");
 ```
 
-These methods disconnect transports; they do not mutate Better Auth sessions or database users. Durable sign-out, bans or account revocation must first happen in Better Auth/PostgreSQL, followed by the corresponding disconnect operation when immediate local cleanup is needed. Otherwise a still-valid session may obtain a fresh ticket and reconnect.
+These methods disconnect transports; they do not mutate Better Auth sessions or database users. Durable sign-out, bans or account revocation must first happen in Better Auth/PostgreSQL. Migration 005 then signals committed changes automatically; handlers compare authoritative state before invalidating transports. Otherwise a still-valid session may obtain a fresh ticket and reconnect.
 
-Targeted disconnection cancels matching pending room initialization as well as ready connections. If it overlaps an earlier ticket-redemption query, authentication revalidates the resulting session before acceptance within the existing timeout. This uses one process-local operation counter, not retained user/session tombstones. Periodic validation still governs revocation changes made elsewhere unless an immediate local disconnect is requested.
+Targeted disconnection cancels matching pending room initialization as well as ready connections. If it overlaps an earlier ticket-redemption query, authentication revalidates the resulting session before acceptance within the existing timeout. This uses one process-local operation counter, not retained user/session tombstones. Database invalidation handlers also use the manager's targeted validation operations; periodic validation remains the fallback if a signal is missed.
 
 Clients have no join/leave/subscribe/broadcast/disconnect-user handlers, generic emit endpoint, room inspector, or member/count enumeration endpoint. Spoofed user IDs, session IDs, roles and room names cannot influence membership. Multiple tabs and devices remain supported without evicting earlier connections. Local counts describe this single realtime process; a live transport does not prove that a person is viewing the website, is online in a product sense, or is available for a lesson. Presence remains a separate feature.
 
@@ -268,11 +278,108 @@ Validation snapshots identify the exact monitored connection generation at query
 
 A missing/expired session, deleted user, active ban, changed user identity or changed role disconnects affected sockets. Renewing a still-valid Better Auth session updates the trusted expiry after successful validation; role changes require reconnection with fresh identity. If renewal is not verified before the previous known deadline, the socket is disconnected and needs a fresh ticket. Two tabs sharing a session are checked together. Other sessions for the same user remain independent unless that user's account changes.
 
-Revocation is periodic, not instant. The default validation interval is 60 seconds **after the previous sweep finishes**. The expected maximum delay includes that interval and current/new sweep work. For `B = ceil(active unique sessions / 100)`, budget conservatively for the interval plus up to two sweeps of bounded database work. Acquisition and query budgets total about 4.1 seconds per batch by default; a new connection may add a bounded initialization query of up to 2.1 seconds. A conservative database-work budget is therefore the interval plus `2 * B * 6.2` seconds, apart from event-loop scheduling. A small healthy deployment normally observes revocation within roughly 60 seconds plus query latency. The last verified session expiry is always an earlier hard deadline and is never extended by a pending or failed check. Database-relative lifetimes are conservatively anchored to the beginning of the server query, so initial clock skew/query latency cannot extend trust.
+Committed session deletion and account access updates normally trigger prompt targeted validation through database notifications. This has no hard delivery-time guarantee: notifications can be lost during disconnection or processing overload. Periodic validation remains the fallback, with a default interval of 60 seconds **after the previous sweep finishes**. Its conservative budget includes that interval plus two sweeps of bounded database work. For `B = ceil(active unique sessions / 100)`, acquisition/query budgets and initialization work are about `2 * B * 6.2` seconds by default, apart from event-loop scheduling. Known session expiry remains an earlier hard deadline and is never extended by a pending or failed check. Database-relative lifetimes are conservatively anchored to the beginning of the server query, so initial clock skew/query latency cannot extend trust.
 
-On the first validation query failure, **all** tracked sockets are disconnected immediately; there is no outage grace period that indefinitely trusts cached sessions. An outage is detected by the next scheduled validation, not instantly when the database fails. New authentication fails closed with `AUTH_UNAVAILABLE`. A recovered client must obtain a new ticket. Future privileged operations still need their own authorization checks; future event-driven revocation can shorten this delay.
+On the first authoritative validation query failure, **all** tracked sockets are disconnected immediately; there is no outage grace period that indefinitely trusts cached sessions. An outage is detected by the next validation, not instantly when the database fails. New authentication fails closed with `AUTH_UNAVAILABLE`. A recovered client must obtain a new ticket. A notification-listener-only interruption changes readiness but does not itself disconnect healthy authenticated sockets while ordinary validation remains available. Future privileged operations still need their own authorization checks.
 
 One cleanup scheduler runs after each previous cleanup completes, normally every 60 seconds. It deletes at most 500 expired ticket rows and 500 expired rate-window rows per run using expiry indexes and rechecks, without scanning the full table on every authentication. Cleanup does not overlap or create a timer per ticket; failures are logged generically and retried on the next run. Session deletion cascades outstanding tickets and rate state immediately.
+
+## PostgreSQL notifications
+
+The static channel is `tutorseekers_realtime`. One dedicated `pg.Client` per realtime process subscribes to it; adding browser connections does not add database listeners. The existing bounded authentication pool continues to handle ordinary SQL. `REALTIME_LISTENER_DATABASE_URL` optionally selects a direct or session-preserving connection; otherwise the listener uses `DATABASE_URL`. Both must address the same application database and cluster. Configuration checks matching database names and rejects contradictory database query overrides, but cannot prove that different hostnames identify the same cluster. Transaction pooling cannot retain a `LISTEN` subscription on one backend session. No public PostgreSQL environment variable is added.
+
+```mermaid
+sequenceDiagram
+    participant Web as Trusted Next.js server logic
+    participant DB as PostgreSQL
+    participant Listener as Dedicated pg Client
+    participant Dispatcher as Validated dispatcher / handlers
+    participant Monitor as Connection manager / session monitor
+    participant Browser as Authenticated Socket.IO tabs
+    Web->>DB: BEGIN; persist authorized state change
+    Web->>DB: pg_notify(channel, minimal event) using same transaction client
+    Note over DB: Existing access/session mutations use migration 005 triggers instead
+    Web->>DB: COMMIT
+    DB-->>Listener: Committed notification
+    Listener->>Dispatcher: Validate channel, byte limit and exact envelope
+    Dispatcher->>Monitor: Revalidate affected local session(s)
+    Monitor->>DB: Read current session, role, ban and expiry
+    DB-->>Monitor: Authoritative state
+    Monitor-->>Browser: Disconnect revoked or stale identities only
+    Note over Dispatcher,Browser: Future authorized handlers may emit typed private business events
+```
+
+PostgreSQL registers `LISTEN` for a database session and removes that registration when the session ends. The service completes `LISTEN` before inspecting current authenticated state, following PostgreSQL's documented subscription/reconciliation order. [PostgreSQL LISTEN](https://www.postgresql.org/docs/17/sql-listen.html)
+
+The internal database contract is separate from `ServerToClientEvents`. Version 1 permits exactly two shapes:
+
+```ts
+type DatabaseRealtimeEvent =
+  | { version: 1; eventId: string; type: "session.revoked";
+      occurredAt: string; sessionId: string }
+  | { version: 1; eventId: string; type: "user.access_changed";
+      occurredAt: string; userId: string };
+```
+
+Runtime validation requires a UUID event ID, canonical UTC ISO timestamp with millisecond precision, a supported type/version, exact permitted keys and an opaque internal identifier of at most 512 characters without whitespace/control characters. The publisher and parser both enforce a 2,048-byte UTF-8 envelope limit. Arrays, extra fields, tokens, arbitrary room/event names, unsupported versions/types and malformed payloads are rejected. Invalid input never selects executable code or reaches a browser. Only sanitized rejection categories and bounded operational counters are retained; raw payloads and identifiers are not logged.
+
+`shared/server/realtime-event-publisher.ts` is Node-only. `publishRealtimeEvent(client, input)` creates a UUID and timestamp when omitted, validates the complete event, and executes parameterized `SELECT pg_catalog.pg_notify($1, $2)` on the supplied query client. It creates no pool, starts no transaction and never commits or rolls back its caller's work. Validation and SQL errors propagate so the caller can roll back.
+
+This illustrative server operation expires an authorized session without deleting its row; session expiry updates do not also have a notification trigger:
+
+```ts
+// Example import from a server module under src/lib/:
+import { publishRealtimeEvent } from "../../shared/server/realtime-event-publisher";
+
+const client = await pool.connect();
+try {
+  await client.query("BEGIN");
+  // Authorize this operation before entering the transaction.
+  await client.query(
+    'UPDATE "session" SET "expiresAt"=CURRENT_TIMESTAMP WHERE id=$1',
+    [sessionId],
+  );
+  await publishRealtimeEvent(client, { type: "session.revoked", sessionId });
+  await client.query("COMMIT");
+} catch (error) {
+  await client.query("ROLLBACK");
+  throw error;
+} finally {
+  client.release();
+}
+```
+
+Choose the import path appropriate to the server module; this utility must not be imported by a Client Component. `DELETE FROM session` and updates to user access fields already publish through triggers: do not publish the same change again in application code. Notifications are delivered after the surrounding transaction commits, and a rollback emits nothing. Identical payloads within one transaction can be coalesced; this mechanism provides no durable history or replay while the subscriber is disconnected. [PostgreSQL NOTIFY](https://www.postgresql.org/docs/17/sql-notify.html)
+
+Migration `005_realtime_notifications.sql` adds `AFTER DELETE` session invalidation and an `AFTER UPDATE` user trigger guarded by `IS DISTINCT FROM` on `role`, `banned` and `banExpires`. It preserves existing data and applied migrations. User deletion already cascades session deletion, so each affected session signals its own invalidation without a second redundant user-level event. Names, images, session metadata and ordinary renewal do not emit access events. The trigger functions use invoker privileges, a fixed `pg_catalog` search path and qualified built-ins, with no `SECURITY DEFINER`. A defensive byte guard prevents oversized legacy identifiers from blocking existing authentication mutations; connections with invalid/oversized identifiers cannot become trusted application connections.
+
+The dispatcher exhaustively selects `session.revoked` or `user.access_changed` handlers. They ask the existing connection manager to revalidate local affected sessions using authoritative PostgreSQL state. Unknown/offline targets require no validation query. A fabricated or delayed revocation for a currently valid session does not disconnect it. A missing user/session, active ban, expired session or changed role invalidates only the affected trusted registrations; removing a ban creates no connection. Targeted validation and periodic/recovery sweeps share serialized bounded batches, retain generation checks, and queue another fresh pass when an invalidation arrives during a running query.
+
+Event processing has configurable bounded concurrency and a bounded waiting queue. Pending work for the same target coalesces; a new invalidation during running work schedules a fresh follow-up. Saturation or a handler failure produces a rate-limited generic warning and requests a coalesced authoritative reconciliation. Reconciliation failure is contained and does not recursively start an immediate retry loop; periodic validation remains the fallback. No unbounded processed-event-ID history is retained. This is best-effort invalidation, not a claim of guaranteed per-event delivery.
+
+The dedicated listener owns connection/retry/heartbeat resources. It handles `error`, `end`, connect/subscription failures and a bounded low-cost `SELECT 1` liveness check every 30 seconds; this checks the transport rather than polling application events. Native TCP keepalive is also enabled. A failed client is disposed before replacement, and each new connection reissues `LISTEN`. Retries use equal-jitter exponential delays with nominal 1/2/4/8/16 seconds and the configured maximum, normally 30 seconds; stable success resets retry state. [node-postgres Client API](https://node-postgres.com/apis/client)
+
+After initial subscription and every recovery, the service requests a fresh bounded reconciliation of active sessions. Overlapping requests are serialized/coalesced, with follow-up work retained. This repairs access changes missed during interruption; ordinary periodic validation is still active. Listener loss promptly changes `/ready` to 503 even if an authentication readiness result was cached, while `/health` remains 200 and healthy sockets remain active until authoritative validation says otherwise. Shutdown stops event admission/retries, closes the dedicated client and drains or cancels work within the existing global deadline before releasing the authentication pool.
+
+To add an approved future event, extend the internal discriminated union and exact-key validator, add a typed trusted handler, retrieve current authorized business state, and use `emitToUser`/`emitToSession` with an approved shared browser event contract. The browser can then use `useRealtimeEvent`. Never forward the internal envelope or accept its strings as room names/browser event names. The server construction API accepts explicit trusted handler/listener injection for tests; no environment flag or HTTP endpoint bypasses authentication.
+
+The following is **future messaging pseudocode only**, requiring contracts, persistence, authorization and unread-count logic from later tickets before it can compile:
+
+```ts
+// Inside the same transaction that persists an authorized message change:
+await publishRealtimeEvent(client, {
+  type: "message.unread_count_changed", userId: recipientId,
+});
+
+// Future allowlisted handler: recheck recipient authorization and read PostgreSQL.
+const unreadCount = await loadAuthorizedCurrentUnreadCount(recipientId);
+connections.emitToUser(recipientId, "messages:unread-count", { unreadCount });
+
+// Future React consumer after adding the approved shared browser contract:
+useRealtimeEvent("messages:unread-count", ({ unreadCount }) => setCount(unreadCount));
+```
+
+No such production event, message table, count calculation or UI change is included. PostgreSQL notifications may be missed during service/database disconnection or overload. Persistent business data must live separately in PostgreSQL, and future clients must refetch authoritative state after reconnecting. Durable missed-business-event synchronization remains TS-RT-008; no outbox, event-history table or message broker is introduced.
 
 ## Database permissions
 
@@ -293,6 +400,10 @@ GRANT SELECT ("sessionId", "windowExpiresAt"), DELETE
 
 No `account` access, session token/email reads, role/password/account writes, ticket insertion, table creation or migration permissions are needed by realtime. Review inherited/public privileges as well as explicit grants: do not use the database owner or an administrative account for the restricted service. Readiness verifies required table access and deletion permissions without modifying data. The real PostgreSQL test suite verifies these column grants and confirms that sensitive reads and role writes are denied. See [PostgreSQL GRANT](https://www.postgresql.org/docs/17/sql-grant.html) for column privileges.
 
+The listener can reuse this restricted principal. A separate listener-only principal needs database `CONNECT` and permission for the ordinary `LISTEN`/liveness commands; it needs no table read/write privileges. PostgreSQL channels do not provide per-member authorization and notifications can be observed by other database users, so channel access is never trusted as an authorization boundary. Keep payloads minimal and validate every signal against application data. [PostgreSQL NOTIFY](https://www.postgresql.org/docs/17/sql-notify.html)
+
+Web retains its existing authentication/business data permissions and ability to call `pg_notify`; trigger installation does not require granting realtime user/account writes. The migration principal must own or be allowed to alter the existing user/session tables and create the trigger functions in the application schema. It needs no new administrative extension for UUIDs on the supported PostgreSQL installation. Keep migration privileges separate from restricted service credentials where deployment setup permits. The normal process connection budget is the configured authentication pool maximum **plus one** dedicated listener, independent of browser socket count.
+
 ## Health, readiness, logging and shutdown
 
 ```sh
@@ -300,15 +411,23 @@ curl http://localhost:3001/health
 curl http://localhost:3001/ready
 ```
 
-`GET /health` remains a lightweight process check returning HTTP 200 and operational JSON (`status`, `service`, `uptime`, `timestamp`), independent of PostgreSQL. `GET /ready` returns 200 only after startup, outside shutdown, when the authentication database, tables and required access are available; otherwise it returns 503 with a generic body. Readiness probes are coalesced and cached for two seconds to limit repeated database traffic. Unknown routes return 404. Shutdown marks both endpoints unavailable where a request can still be served.
+`GET /health` remains a lightweight process check returning HTTP 200 and operational JSON (`status`, `service`, `uptime`, `timestamp`), independent of PostgreSQL. `GET /ready` returns 200 only after startup, outside shutdown, when the authentication database, tables, required access, enabled migration 005 triggers and dedicated `LISTEN` subscription are available; otherwise it returns 503 with a generic body. Authentication readiness probes remain coalesced and cached for two seconds, but current listener/shutdown state is checked outside that cache. Listener loss therefore cannot leave stale cached HTTP 200 readiness. Unknown routes return 404. Shutdown marks both endpoints unavailable where a request can still be served.
 
 Logs contain structured operational events, not cookies, raw tickets, complete hashes, credentials, headers, query strings, payloads or user records. Connection/authentication diagnostics use debug level; infrastructure failures are generic. No database exception text is returned to clients.
 
-SIGINT/SIGTERM stop new authentication, mark readiness unavailable, stop monitoring/cleanup schedules, reject pending middleware, disconnect sockets, close HTTP/Socket.IO and close the shared pool. Shutdown is bounded and idempotent; normal exit succeeds and a deadline overrun force-closes resources and fails. Startup failures release allocated resources. Signal handlers belong only to the executable entry point, not server construction/tests.
+Look for `listener_starting`, `listener_subscribed`, `listener_connection_lost`, `listener_subscription_failed`, `listener_reconnection_scheduled` and `listener_stopped`. Repetitive listener/dispatcher warnings are rate-limited. Debug diagnostics report reconciliation start/completion; internal listener/dispatcher snapshots expose only lifecycle state, retry/queue counts and aggregate processing counters. They are not public debugging endpoints and expose no users, sessions, connection strings or database payloads.
+
+SIGINT/SIGTERM stop new authentication and event admission, mark readiness unavailable, cancel listener retries, close the dedicated client, drain/cancel event work, stop monitoring/cleanup schedules, reject pending middleware, disconnect sockets, close HTTP/Socket.IO and close the shared pool. Shutdown is bounded and idempotent; normal exit succeeds and a deadline overrun force-closes resources and fails. Late listener callbacks cannot restart work or deliver events. Startup failures release allocated resources. Signal handlers belong only to the executable entry point, not server construction/tests.
 
 ## Railway deployment
 
-Both services use repository root `/`, the existing npm lockfile and Node.js 24. Keep web build `npm run build`, start `npm start`, existing variables, and Pre-deploy Command `npm run db:migrate`. Deploy the additive migration before the new realtime code starts accepting authenticated clients.
+Both services use repository root `/`, the existing npm lockfile and Node.js 24. Keep web build `npm run build`, start `npm start`, existing variables, and Pre-deploy Command `npm run db:migrate`. Deployment order for TS-RT-005 is:
+
+1. Apply additive migration 005 through the existing migration process; do not reset data or edit previous migrations.
+2. Deploy the updated existing realtime service.
+3. Verify `listener_subscribed` and HTTP 200 from `/ready`.
+4. Deploy updated web code if required, retaining the existing auth/public realtime URL configuration.
+5. Verify authentication, a test session revocation and account access invalidation using disposable test accounts.
 
 Configure `tutorseekers-realtime` separately:
 
@@ -322,7 +441,7 @@ Configure `tutorseekers-realtime` separately:
 | Restart | On Failure, maximum 10 retries |
 | Draining | 10 seconds, longer than the normal five-second shutdown bound |
 
-On web, retain Better Auth/OAuth variables and `DATABASE_URL`, and set `NEXT_PUBLIC_REALTIME_URL` to realtime's public HTTPS origin before building; optionally configure ticket TTL/rate. On realtime, configure its restricted private `DATABASE_URL`, `NODE_ENV=production`, exact web HTTPS origin(s) in `REALTIME_ALLOWED_ORIGINS`, and optional log/pool/auth/validation settings. Let Railway supply `PORT`. Do not copy Better Auth or Google secrets to realtime. No additional database, Redis, volume or storage service is introduced.
+On web, retain Better Auth/OAuth variables and `DATABASE_URL`, and set `NEXT_PUBLIC_REALTIME_URL` to realtime's public HTTPS origin before building; optionally configure ticket TTL/rate. On realtime, configure its restricted private `DATABASE_URL`, `NODE_ENV=production`, exact web HTTPS origin(s) in `REALTIME_ALLOWED_ORIGINS`, and optional log/pool/auth/validation settings. If query connections use a transaction pooler, configure private `REALTIME_LISTENER_DATABASE_URL` with a direct or session-preserving URL to the same application database and cluster. Allow one additional connection in the database budget. Let Railway supply `PORT`. Do not copy Better Auth or Google secrets to realtime. No additional database, Redis, volume or storage service is introduced.
 
 Generate a realtime public domain under **Settings → Networking → Public Networking**, or attach your custom domain; use its HTTPS URL and matching target `PORT`. HTTPS Socket.IO uses secure WebSocket upgrades and HTTPS polling on the same endpoint. The browser's origin is the web domain, not the realtime domain. A public client URL change requires a Next.js rebuild. Verify `/ready` for deployment and `/health` for process diagnostics. Railway's [deployment health check](https://docs.railway.com/deployments/healthchecks) gates traffic switching and is not continuous uptime monitoring.
 
@@ -369,7 +488,9 @@ docker stop tutorseekers-realtime-test
 
 Use `$env:REALTIME_TEST_DATABASE_URL='...'` in PowerShell or `export REALTIME_TEST_DATABASE_URL='...'` in a POSIX shell. Do not commit credentials or a real test URL. The container uses no existing named volume and `--rm` removes it after stopping.
 
-The suite executes the real migration and SQL against PostgreSQL: concurrent single-use redemption, row-lock expiry, atomic rate limiting beyond redemption, session expiry caps, all roles/bans, cascade deletion, indexed bounded cleanup, session renewal/revocation, least-privilege readiness and denied sensitive access. It also exercises actual Better Auth cookies through ticket issuance and actual authenticated Socket.IO transports, upgrades, replay rejection, multiple tabs, trusted identity, session disconnection and database-outage health/readiness behavior.
+The suite executes real migrations and SQL against PostgreSQL: concurrent single-use redemption, row-lock expiry, atomic rate limiting beyond redemption, session expiry caps, all roles/bans, cascade deletion, indexed bounded cleanup, session renewal/revocation, least-privilege readiness and denied sensitive access. It also exercises actual Better Auth cookies through ticket issuance and actual authenticated Socket.IO transports, upgrades, replay rejection, multiple tabs, trusted identity, session disconnection and database-outage health/readiness behavior.
+
+The notification suite additionally verifies publisher commit/rollback and no delivery before commit, trigger/publisher envelope compatibility, native identical-payload coalescing, data/ticket preservation, harmless profile/session updates, A's two desktop tabs plus mobile/B/C recipient isolation, invalid/stale/duplicate signals, bans/role changes/deletion, expired/offline private recipients, and one dedicated listening client despite multiple sockets. It terminates only the captured isolated listener backend, verifies health/readiness separation and valid socket continuity, revokes a session while disconnected, then confirms re-subscription, reconciliation, exactly one subsequent test delivery and no listener backend after shutdown. The test principal must be able to terminate its own captured test backend; no production process is targeted.
 
 ### Installed-browser suite
 
@@ -388,7 +509,7 @@ npm run realtime:test:browser
 
 Use equivalent `export NAME=value` assignments in a POSIX shell. The browser suite refuses missing test variables, non-loopback URLs, the wrong database name, URL query overrides and production/Railway execution. It applies migrations only in a new random schema, starts the production Next.js build and realtime with that schema's database connection, and removes only that schema afterward. Existing `.env` values and the normal database are not modified. The suite generates temporary account credentials in memory and signs up/signs in through the real email UI. It records only counters and boolean assertions, with no screenshots, traces, cookie captures, ticket contents or private payload dumps.
 
-The real browser checks anonymous rendering, one authenticated connection, polling/WebSocket upgrade, persistent client navigation, multiple tabs and independent sessions, fresh-ticket reconnection, realtime downtime without blocking web navigation, failed sign-out recovery, both successful sign-out controls, cross-tab account changes and polling fallback when upgrades are unavailable. Server room/socket inspection stays inside the Node harness through the existing server-construction API; no client diagnostic endpoint or public `window` socket is added.
+The real browser checks anonymous rendering, one authenticated connection, polling/WebSocket upgrade, persistent client navigation, multiple tabs and independent sessions, fresh-ticket reconnection, realtime downtime without blocking web navigation, failed sign-out recovery, both successful sign-out controls, cross-tab account changes and polling fallback when upgrades are unavailable. It also applies a committed role change to a separate disposable member and verifies a fresh-ticket replacement socket with the current role, then externally deletes that member's session and verifies immediate server cleanup and anonymous browser authentication. Server room/socket inspection stays inside the Node harness through the existing server-construction API; no client diagnostic endpoint or public `window` socket is added.
 
 ## Testing with two accounts and troubleshooting
 
@@ -402,8 +523,10 @@ In DevTools Network, filter by `realtime/ticket` and `socket.io`. Verify a no-bo
 | Ticket endpoint 403 | Exact `BETTER_AUTH_URL` Origin, same-origin request, active ban or unsupported role. |
 | Ticket endpoint 429 | Respect `Retry-After`; tabs share one session allowance. |
 | `AUTH_INVALID` | Obtain a fresh ticket; it may have expired or a previous attempt consumed it. |
-| `AUTH_UNAVAILABLE` / readiness 503 | Database reachability, migration 004, restricted grants and bounded pool capacity. |
-| Health 200 but readiness 503 | Process is running while authentication infrastructure is unavailable; this is intentional. |
+| `AUTH_UNAVAILABLE` / readiness 503 | Database reachability, migrations through 005, enabled invalidation triggers, restricted grants and bounded pool capacity. |
+| Health 200 but readiness 503 | Check authentication readiness and `listener_subscribed`; the process can remain healthy during a listener/database interruption. |
+| Listener repeatedly reconnects | Verify its private URL reaches the same database through a direct/session-preserving connection, database connection budget, firewall and TLS requirements. |
+| Committed invalidation appears delayed | Verify migration 005 triggers are enabled, listener is subscribed, dispatcher is not saturated and the relevant authoritative validation can complete; periodic checks remain the fallback. |
 | Trusted Origin still cannot connect | Origin is only a browser boundary; a fresh valid ticket is also required. |
 | Polling works but upgrade fails | Check HTTPS URL, `/socket.io/`, proxy upgrade support and upgrade Origin. |
 | Local port collision | Unset inherited `PORT`; use web 3000 and realtime 3001. |
@@ -413,6 +536,6 @@ In DevTools Network, filter by `realtime/ticket` and `socket.io`. Verify a no-bo
 
 ## Next tickets and scaling
 
-TS-RT-003 supplies authenticated user/session rooms and internal connection management. TS-RT-004 supplies the browser provider/hooks, fresh-ticket recovery and sign-out cleanup. Future tickets can add approved business contracts and UI, with authorization and missed-event recovery designed separately. PostgreSQL remains the source of truth for messages and unread counts; future `LISTEN/NOTIFY` can carry change notifications. TS-RT-008 is responsible for recovering missed business state after reconnection.
+TS-RT-003 supplies authenticated user/session rooms and internal connection management. TS-RT-004 supplies the browser provider/hooks, fresh-ticket recovery and sign-out cleanup. TS-RT-005 supplies the internal transactional publisher, validated event distribution and account/session invalidation. Future tickets can add approved business contracts and UI, with authorization and missed-event recovery designed separately. PostgreSQL remains the source of truth for messages and unread counts; `LISTEN/NOTIFY` is only a transient change signal. TS-RT-008 is responsible for recovering missed business state after reconnection.
 
-Keep one realtime replica initially. Multiple instances need a compatible Socket.IO adapter and careful transport routing; an adapter alone does not provide HTTP polling session affinity. Railway's current [scaling documentation](https://docs.railway.com/deployments/scaling) says sticky sessions are unsupported. Resolve that constraint before adding replicas with polling. Future work may introduce event-driven revocation and admission/rate controls, while privileged business operations must always authorize their own current data.
+Keep one realtime replica initially. Multiple instances need a compatible Socket.IO adapter and careful transport routing; an adapter alone does not provide HTTP polling session affinity. Railway's current [scaling documentation](https://docs.railway.com/deployments/scaling) says sticky sessions are unsupported. Resolve that constraint before adding replicas with polling. Future work may add admission/rate controls, while privileged business operations must always authorize their own current data.

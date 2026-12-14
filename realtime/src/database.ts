@@ -11,7 +11,9 @@ import { cleanupExpiredTickets } from "./auth/ticket-cleanup";
 const readinessQuery = `
   SELECT
     has_table_privilege(current_user, 'realtime_auth_ticket', 'DELETE') AND
-    has_table_privilege(current_user, 'realtime_ticket_rate_limit', 'DELETE') AS permitted,
+    has_table_privilege(current_user, 'realtime_ticket_rate_limit', 'DELETE') AND
+    EXISTS (SELECT 1 FROM pg_catalog.pg_trigger WHERE tgrelid = 'session'::regclass AND tgname = 'realtime_session_revoked' AND tgenabled IN ('O', 'A')) AND
+    EXISTS (SELECT 1 FROM pg_catalog.pg_trigger WHERE tgrelid = '"user"'::regclass AND tgname = 'realtime_user_access_changed' AND tgenabled IN ('O', 'A')) AS permitted,
     EXISTS (SELECT 1 FROM realtime_auth_ticket WHERE false AND "ticketHash" = '' AND "sessionId" = '' AND "expiresAt" > now()) AS ticket_probe,
     EXISTS (SELECT 1 FROM realtime_ticket_rate_limit WHERE false AND "sessionId" = '' AND "windowExpiresAt" > now()) AS rate_probe,
     EXISTS (SELECT 1 FROM "session" WHERE false AND "id" = '' AND "userId" = '' AND "expiresAt" > now()) AS session_probe,

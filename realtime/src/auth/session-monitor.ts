@@ -28,6 +28,7 @@ export function createSessionMonitor(store: AuthenticationStore, options: { inte
     throw new Error("Invalid session monitoring configuration.");
   }
   const sessions = new Map<string, Set<Registration>>();
+  const users = new Map<string, Set<Registration>>();
   const registrations = new Map<MonitoredSocket, Registration>();
   const expiries = new ExpiryQueue<Registration>();
   let stopped = false;
@@ -36,6 +37,8 @@ export function createSessionMonitor(store: AuthenticationStore, options: { inte
   let scheduledDeadline: number | undefined;
   let expiryTimerSchedules = 0;
   let running: Promise<void> | undefined;
+  let reconcileAll = false;
+  const pendingSessions = new Set<string>();
   let mutationDepth = 0;
 
   const scheduleExpiry = () => {
@@ -80,7 +83,10 @@ export function createSessionMonitor(store: AuthenticationStore, options: { inte
     entry.socket.off("disconnect", entry.onDisconnect);
     const siblings = sessions.get(entry.sessionId);
     siblings?.delete(entry);
-    if (siblings?.size === 0) sessions.delete(entry.sessionId);
+    if (siblings?.size === 0) { sessions.delete(entry.sessionId); pendingSessions.delete(entry.sessionId); }
+    const peers = users.get(entry.userId);
+    peers?.delete(entry);
+    if (peers?.size === 0) users.delete(entry.userId);
     expiries.delete(entry);
   };
   const remove = (socket: MonitoredSocket) => {
@@ -114,6 +120,9 @@ export function createSessionMonitor(store: AuthenticationStore, options: { inte
     for (const entry of registrations.values()) entry.socket.off("disconnect", entry.onDisconnect);
     registrations.clear();
     sessions.clear();
+    users.clear();
+    pendingSessions.clear();
+    reconcileAll = false;
     expiries.clear();
   };
   const matchesRegistration = (entry: Registration) => {
@@ -125,42 +134,57 @@ export function createSessionMonitor(store: AuthenticationStore, options: { inte
     const entry = registrations.get(socket);
     return !stopped && socket.connected && entry !== undefined && matchesRegistration(entry) && entry.deadline > now();
   };
-  const validateNow = (): Promise<void> => {
+  const requestValidation = (ids?: readonly string[], fresh = false): Promise<void> => {
+    if (stopped) return Promise.resolve();
+    if (registrations.size === 0) {
+      reconcileAll = false;
+      pendingSessions.clear();
+      return running ?? Promise.resolve();
+    }
+    if (running && !fresh) return running;
+    if (ids) { for (const id of ids) if (sessions.has(id)) pendingSessions.add(id); }
+    else reconcileAll = true;
     if (running) return running;
     clearTimeout(validationTimer);
     validationTimer = undefined;
     if (stopped || registrations.size === 0) return Promise.resolve();
     expireKnownSessions();
-    const sessionIds = [...sessions.keys()];
     running = (async () => {
-      for (let offset = 0; offset < sessionIds.length && !stopped; offset += batchSize) {
-        // Snapshot registrations, not just IDs, before awaiting the DB. A later
-        // connection cannot be updated/revoked by this older query response.
-        const batch = new Map<string, Registration[]>();
-        for (const id of sessionIds.slice(offset, offset + batchSize)) {
-          const entries = sessions.get(id);
-          if (entries?.size) batch.set(id, [...entries]);
-        }
-        if (batch.size === 0) continue;
-        const verified = await store.validateSessions([...batch.keys()]);
-        if (stopped) return;
-        mutate(() => {
-          for (const [sessionId, entries] of batch) {
-            const identity = verified.get(sessionId);
-            for (const entry of entries) {
-              if (registrations.get(entry.socket) !== entry) continue;
-              if (!entry.socket.connected || !matchesRegistration(entry) || !identity || identity.sessionId !== sessionId ||
-                  identity.userId !== entry.userId || identity.role !== entry.role ||
-                  !Number.isFinite(identity.sessionExpiresAt) || identity.sessionExpiresAt <= now() || entry.deadline <= now()) {
-                disconnect(entry);
-              } else {
-                entry.deadline = identity.sessionExpiresAt;
-                entry.socket.data.sessionExpiresAt = entry.deadline;
-                expiries.set(entry, entry.deadline);
+      // Notifications arriving during a query request another authoritative
+      // pass. The pending set is bounded by currently tracked sessions.
+      while (!stopped && (reconcileAll || pendingSessions.size > 0)) {
+        const sessionIds = reconcileAll ? [...sessions.keys()] : [...pendingSessions];
+        reconcileAll = false;
+        pendingSessions.clear();
+        for (let offset = 0; offset < sessionIds.length && !stopped; offset += batchSize) {
+          // Snapshot registrations, not just IDs, before awaiting the DB. A later
+          // connection cannot be updated/revoked by this older query response.
+          const batch = new Map<string, Registration[]>();
+          for (const id of sessionIds.slice(offset, offset + batchSize)) {
+            const entries = sessions.get(id);
+            if (entries?.size) batch.set(id, [...entries]);
+          }
+          if (batch.size === 0) continue;
+          const verified = await store.validateSessions([...batch.keys()]);
+          if (stopped) return;
+          mutate(() => {
+            for (const [sessionId, entries] of batch) {
+              const identity = verified.get(sessionId);
+              for (const entry of entries) {
+                if (registrations.get(entry.socket) !== entry) continue;
+                if (!entry.socket.connected || !matchesRegistration(entry) || !identity || identity.sessionId !== sessionId ||
+                    identity.userId !== entry.userId || identity.role !== entry.role ||
+                    !Number.isFinite(identity.sessionExpiresAt) || identity.sessionExpiresAt <= now() || entry.deadline <= now()) {
+                  disconnect(entry);
+                } else {
+                  entry.deadline = identity.sessionExpiresAt;
+                  entry.socket.data.sessionExpiresAt = entry.deadline;
+                  expiries.set(entry, entry.deadline);
+                }
               }
             }
-          }
-        });
+          });
+        }
       }
     })().catch(() => {
       // Clear indexes/listeners once before disconnection. Later disconnect
@@ -176,10 +200,15 @@ export function createSessionMonitor(store: AuthenticationStore, options: { inte
       }
     }).finally(() => {
       running = undefined;
+      // A notification can arrive after the last await completes but before
+      // this promise's finalizer runs. Keep that caller attached to a fresh
+      // pass instead of leaving its request until the periodic fallback.
+      if (!stopped && (reconcileAll || pendingSessions.size > 0)) return requestValidation([...pendingSessions], true);
       refreshSchedules();
     });
     return running;
   };
+  const validateNow = () => requestValidation();
 
   return {
     add(socket: MonitoredSocket): void {
@@ -202,6 +231,9 @@ export function createSessionMonitor(store: AuthenticationStore, options: { inte
         const siblings = sessions.get(entry.sessionId) ?? new Set<Registration>();
         siblings.add(entry);
         sessions.set(entry.sessionId, siblings);
+        const peers = users.get(entry.userId) ?? new Set<Registration>();
+        peers.add(entry);
+        users.set(entry.userId, peers);
         socket.once("disconnect", entry.onDisconnect);
         expiries.set(entry, entry.deadline);
       });
@@ -210,6 +242,9 @@ export function createSessionMonitor(store: AuthenticationStore, options: { inte
     batch: mutate,
     isCurrent,
     validateNow,
+    reconcile: () => requestValidation(undefined, true),
+    revalidateSession: (sessionId: string) => requestValidation([sessionId], true),
+    revalidateUser: (userId: string) => requestValidation([...new Set([...users.get(userId) ?? []].map((entry) => entry.sessionId))], true),
     getDiagnostics() {
       return Object.freeze({
         socketCount: registrations.size,

@@ -7,11 +7,12 @@ import type { createSocketAuthenticator } from "./auth/authenticate-socket";
 import type { createSessionMonitor } from "./auth/session-monitor";
 import { socketAuthenticationError } from "./auth/errors";
 import { createConnectionManager } from "./connections/connection-manager";
+import type { AuthenticationStore } from "./auth/store";
 import type { EventContract, RealtimeSocketServer } from "./connections/types";
 
 export type { RealtimeSocketServer } from "./connections/types";
 
-export function createSocketServer<Events extends EventContract<Events> = ServerToClientEvents>(httpServer: HttpServer, config: RealtimeConfig, logger: Logger, isShuttingDown: () => boolean, authenticator: ReturnType<typeof createSocketAuthenticator<Events>>, monitor: ReturnType<typeof createSessionMonitor>) {
+export function createSocketServer<Events extends EventContract<Events> = ServerToClientEvents>(httpServer: HttpServer, config: RealtimeConfig, logger: Logger, isShuttingDown: () => boolean, authenticator: ReturnType<typeof createSocketAuthenticator<Events>>, monitor: ReturnType<typeof createSessionMonitor>, store: AuthenticationStore) {
   const origins = new Set(config.allowedOrigins);
   const isAllowed = (origin: string | undefined) => origin !== undefined && origins.has(origin);
   const io: RealtimeSocketServer<Events> = new Server(httpServer, {
@@ -36,7 +37,7 @@ export function createSocketServer<Events extends EventContract<Events> = Server
       callback(permitted ? null : "Connection not permitted", permitted);
     },
   });
-  const connections = createConnectionManager<Events>(io, monitor, { timeoutMs: config.authTimeoutMs, isShuttingDown, logger, onDisconnect: () => authenticator.noteDisconnect() });
+  const connections = createConnectionManager<Events>(io, monitor, { timeoutMs: config.authTimeoutMs, isShuttingDown, logger, onDisconnect: () => authenticator.noteDisconnect(), validateSessions: (ids) => store.validateSessions(ids) });
 
   io.engine.on("connection", (connection) => {
     // Engine.IO otherwise buffers a non-writable polling transport's close for

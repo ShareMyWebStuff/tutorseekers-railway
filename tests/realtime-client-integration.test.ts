@@ -1,3 +1,4 @@
+import { createTestNotificationListener } from "./realtime-notification-helpers.js";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { io, type Socket } from "socket.io-client";
@@ -34,7 +35,7 @@ function nodeSocketPort(socket: TestSocket): RealtimeSocketPort<BrowserTestEvent
 
 test("the browser controller reconnects to a real authenticated Socket.IO server with fresh tickets and isolated account delivery", { timeout: 12_000 }, async (t) => {
   const store = new TestAuthenticationStore();
-  const service = createRealtimeServer<BrowserTestEvents>({ ...loadTestRealtimeConfig(), port: 0 }, undefined, { store });
+  const service = createRealtimeServer<BrowserTestEvents>({ ...loadTestRealtimeConfig(), port: 0 }, undefined, { store, notificationListenerFactory: createTestNotificationListener });
   t.after(() => service.close());
   await service.listen();
   const address = service.httpServer.address();

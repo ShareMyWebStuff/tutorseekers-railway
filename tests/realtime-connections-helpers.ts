@@ -1,3 +1,4 @@
+import { createTestNotificationListener } from "./realtime-notification-helpers.js";
 import assert from "node:assert/strict";
 import type { TestContext } from "node:test";
 import { io, type Socket } from "socket.io-client";
@@ -21,7 +22,7 @@ export async function startConnectionHarness(t: TestContext, options: {
   configure?: (service: ConnectionTestService) => void;
 } = {}) {
   const store = options.store ?? new TestAuthenticationStore();
-  const service = createRealtimeServer<PrivateTestEvents>({ ...loadTestRealtimeConfig(), port: 0, ...options.config }, options.logger, { store });
+  const service = createRealtimeServer<PrivateTestEvents>({ ...loadTestRealtimeConfig(), port: 0, ...options.config }, options.logger, { store, notificationListenerFactory: createTestNotificationListener });
   t.after(() => service.close());
   options.configure?.(service);
   await service.listen();

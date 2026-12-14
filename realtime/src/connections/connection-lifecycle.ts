@@ -3,6 +3,7 @@ import type { SocketData } from "../../../shared/realtime";
 import type { createSessionMonitor } from "../auth/session-monitor";
 import { socketAuthenticationError } from "../auth/errors";
 import type { Logger } from "../logger";
+import type { AuthenticationStore } from "../auth/store";
 import { getSessionRoom, getUserRoom } from "./rooms";
 import type { AuthenticatedSocket, EventContract } from "./types";
 
@@ -17,6 +18,7 @@ type Registration = {
   releasePending: () => void;
   disposeHandlers?: () => void;
   disposeDisconnect?: () => void;
+  validation?: Promise<void>;
 };
 
 function snapshotIdentity(data: SocketData): Readonly<SocketData> {
@@ -105,6 +107,10 @@ export function createConnectionLifecycle<Events extends EventContract<Events>>(
       const initialise = (async () => {
         try {
           await socket.join([record.userRoom, record.sessionRoom]);
+          // An invalidation can arrive after ticket authentication, while the
+          // adapter is still joining rooms. Do not activate that older identity
+          // before every newer authoritative check has completed.
+          while (record.validation && record.phase !== "closed") await record.validation;
           if (record.phase === "closed" || stopped || options.isShuttingDown() || socket.conn.readyState !== "open" ||
               !unchangedIdentity(socket, record) || socket.data.sessionExpiresAt !== identity.sessionExpiresAt || identity.sessionExpiresAt <= Date.now()) {
             throw socketAuthenticationError("AUTH_INVALID");
@@ -126,7 +132,7 @@ export function createConnectionLifecycle<Events extends EventContract<Events>>(
     activate(socket: AuthenticatedSocket<Events>, registerHandlers: (socket: AuthenticatedSocket<Events>) => () => void): boolean {
       const record = states.get(socket);
       if (record?.phase === "ready") return true;
-      if (!record || record.phase !== "prepared" || stopped || options.isShuttingDown() || !socket.connected ||
+      if (!record || record.phase !== "prepared" || record.validation || stopped || options.isShuttingDown() || !socket.connected ||
           !unchangedIdentity(socket, record) || socket.data.sessionExpiresAt !== record.identity.sessionExpiresAt || record.identity.sessionExpiresAt <= Date.now()) {
         remove(socket);
         try { socket.disconnect(true); } catch { closeTransport(socket); }
@@ -157,6 +163,34 @@ export function createConnectionLifecycle<Events extends EventContract<Events>>(
     remove,
     getPending(socketId: string): AuthenticatedSocket<Events> | undefined {
       return pending.get(socketId)?.socket;
+    },
+    async revalidatePending(target: { userId: string } | { sessionId: string }, validate: AuthenticationStore["validateSessions"]): Promise<void> {
+      const snapshot = [...pending.values()].filter(({ record }) => "userId" in target ? record.identity.userId === target.userId : record.identity.sessionId === target.sessionId);
+      const ids = [...new Set(snapshot.map(({ record }) => record.identity.sessionId))];
+      if (ids.length === 0) return;
+      const validation = Promise.resolve().then(async () => {
+        for (let offset = 0; offset < ids.length && !stopped && !options.isShuttingDown(); offset += 100) {
+          const batch = ids.slice(offset, offset + 100);
+          let verified: Awaited<ReturnType<typeof validate>>;
+          try { verified = await validate(batch); }
+          catch { verified = new Map(); }
+          if (stopped || options.isShuttingDown()) return;
+          for (const { socket, record } of snapshot) {
+            if (!batch.includes(record.identity.sessionId) || states.get(socket) !== record || record.phase === "closed" || record.validation !== validation) continue;
+            const identity = verified.get(record.identity.sessionId);
+            if (!identity || identity.sessionId !== record.identity.sessionId || identity.userId !== record.identity.userId ||
+                identity.role !== record.identity.role || !Number.isFinite(identity.sessionExpiresAt) || identity.sessionExpiresAt <= Date.now()) {
+              remove(socket);
+              if (socket.connected) socket.disconnect(true);
+              else closeTransport(socket);
+            }
+          }
+        }
+      }).finally(() => {
+        for (const { record } of snapshot) if (record.validation === validation) record.validation = undefined;
+      });
+      for (const { record } of snapshot) record.validation = validation;
+      await validation;
     },
     cancelPending(target: { userId: string } | { sessionId: string }): number {
       let count = 0;

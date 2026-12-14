@@ -1,3 +1,4 @@
+import { createTestNotificationListener } from "./realtime-notification-helpers.js";
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import { connect as connectTCP } from "node:net";
@@ -8,7 +9,7 @@ import { connect, createClient, disconnected, loadTestRealtimeConfig, startHarne
 test("constructing a realtime server does not start listening or register process signal handlers", { timeout: testTimeout }, async (t) => {
   const before = { SIGINT: process.listenerCount("SIGINT"), SIGTERM: process.listenerCount("SIGTERM") };
   const store = new TestAuthenticationStore();
-  const service = createRealtimeServer({ ...loadTestRealtimeConfig(), port: 0 }, undefined, { store });
+  const service = createRealtimeServer({ ...loadTestRealtimeConfig(), port: 0 }, undefined, { store, notificationListenerFactory: createTestNotificationListener });
   t.after(() => service.close());
   assert.equal(service.httpServer.listening, false);
   assert.equal(process.listenerCount("SIGINT"), before.SIGINT);
@@ -25,7 +26,7 @@ test("realtime starts on all interfaces and releases its port on close", { timeo
   assert.equal(address.address, "0.0.0.0");
   await service.close();
   assert.equal(service.httpServer.listening, false);
-  const replacement = createRealtimeServer({ ...config, port }, undefined, { store: new TestAuthenticationStore() });
+  const replacement = createRealtimeServer({ ...config, port }, undefined, { store: new TestAuthenticationStore(), notificationListenerFactory: createTestNotificationListener });
   t.after(() => replacement.close());
   await replacement.listen();
   assert.equal(replacement.httpServer.listening, true);
@@ -34,7 +35,7 @@ test("realtime starts on all interfaces and releases its port on close", { timeo
 test("port conflicts reject startup cleanly", { timeout: testTimeout }, async (t) => {
   const { config, port } = await startHarness(t);
   const store = new TestAuthenticationStore();
-  const conflicting = createRealtimeServer({ ...config, port }, undefined, { store });
+  const conflicting = createRealtimeServer({ ...config, port }, undefined, { store, notificationListenerFactory: createTestNotificationListener });
   t.after(() => conflicting.close());
   await assert.rejects(conflicting.listen(), { code: "EADDRINUSE" });
   assert.equal(conflicting.httpServer.listening, false);
@@ -62,7 +63,7 @@ test("shutdown is idempotent and closes active WebSocket and polling clients", {
 
 test("shutdown force-closes a stalled HTTP response within its time limit", { timeout: testTimeout }, async (t) => {
   const store = new TestAuthenticationStore();
-  const service = createRealtimeServer({ ...loadTestRealtimeConfig(), port: 0 }, undefined, { shutdownTimeoutMs: 30, store });
+  const service = createRealtimeServer({ ...loadTestRealtimeConfig(), port: 0 }, undefined, { shutdownTimeoutMs: 30, store, notificationListenerFactory: createTestNotificationListener });
   t.after(() => service.close().catch(() => undefined));
   await service.listen();
   const address = service.httpServer.address();
@@ -94,7 +95,7 @@ test("the global shutdown deadline also terminates stalled database resources", 
   const databaseStore = Object.assign(store, {
     forceClose() { forced = true; completeClose(); },
   });
-  const service = createRealtimeServer({ ...loadTestRealtimeConfig(), port: 0 }, undefined, { store: databaseStore, shutdownTimeoutMs: 30 });
+  const service = createRealtimeServer({ ...loadTestRealtimeConfig(), port: 0 }, undefined, { store: databaseStore, shutdownTimeoutMs: 30, notificationListenerFactory: createTestNotificationListener });
   t.after(() => service.close().catch(() => undefined));
   await service.listen();
   await assert.rejects(service.close(), /time limit/);
