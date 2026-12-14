@@ -1,47 +1,64 @@
 # Realtime service
 
-TS-RT-001 adds a dedicated Socket.IO service for connectivity infrastructure. It implements one public, harmless `system:ping` acknowledgement. Authentication and business events belong to later tickets.
+TS-RT-001 introduced the independent Socket.IO process. TS-RT-002 authenticates every application-level connection with a short-lived, single-use ticket backed by Better Auth's PostgreSQL sessions. Only authenticated connections can use `system:ping`. Browser integration, rooms and business events remain future work.
 
-## Architecture and existing application
-
-The repository has one root npm package and two independent processes:
+## Architecture
 
 | Process | Local endpoint | Responsibility |
 | --- | --- | --- |
-| `tutorseekers-web` | `http://localhost:3000` | Next.js App Router, React, Better Auth, database access, API routes and UI |
-| `tutorseekers-realtime` | `http://localhost:3001` | Node.js HTTP server, Socket.IO connections and `GET /health` |
+| `tutorseekers-web` | `http://localhost:3000` | Next.js, Better Auth, ticket issuance, existing database access and UI |
+| `tutorseekers-realtime` | `http://localhost:3001` | Node HTTP server, Socket.IO authentication, session validation, ticket cleanup, health and readiness |
 
-The realtime process uses `node:http` directly. It starts without Next.js, PostgreSQL, `DATABASE_URL` or `BETTER_AUTH_SECRET`. The web process starts without the realtime service. Separate processes allow Railway to build, restart and deploy either service independently, and give long-lived connections a lifecycle separate from Next.js requests.
+Both processes use one root npm package and the same PostgreSQL database, but start and build independently. Realtime uses `node:http` and `pg`; it does not import Next.js or Better Auth and does not require `BETTER_AUTH_SECRET`, OAuth credentials or browser cookies. The web process works without realtime. Different Railway domains are supported because the browser sends a ticket rather than sharing authentication cookies with realtime.
 
-The existing web authentication initializes Better Auth and a `pg` pool lazily in `src/lib/auth.ts`. SQL migrations and PostGIS stay with the web/database deployment. At this baseline, `/messages` and `/lessons` are protected placeholder pages and the navbar unread badge is fixed at zero. There is no message persistence, notification implementation, PostgreSQL `LISTEN/NOTIFY`, SSE or polling to migrate. Existing authentication, pages and unread behavior are unchanged by this ticket.
+The existing `/messages` and `/lessons` pages remain protected placeholders, and the unread badge remains zero. Existing sign-in, account roles, UI and database migration ownership are unchanged. No messaging, notifications, PostgreSQL `LISTEN/NOTIFY`, rooms, SSE migration or browser Socket.IO provider is implemented.
 
-```text
-realtime/
-  src/
-    index.ts       # executable startup and process signals
-    server.ts      # construction/listen/close for independent instances
-    config.ts      # environment validation
-    socket.ts      # origin enforcement and connectivity handler
-    health.ts      # public health response
-    shutdown.ts    # bounded cleanup
-    logger.ts      # small structured operational logger
-  tsconfig.json    # strict Node compilation, independent of Next.js
-  tsconfig.test.json # strict checks for source, contracts and integration tests
-shared/
-  realtime/
-    events.ts      # event names
-    types.ts       # framework-independent contracts
-    index.ts       # public contract exports
-tests/
-  realtime-*.test.ts
-railway.realtime.json
+```mermaid
+sequenceDiagram
+    participant Browser
+    participant Web as Next.js / Better Auth
+    participant DB as PostgreSQL
+    participant RT as Realtime Socket.IO
+    Browser->>Web: Sign in using existing Better Auth flow
+    Browser->>Web: POST /api/realtime/ticket (web session cookie)
+    Web->>Web: Check Origin / CSRF and fresh Better Auth session
+    Web->>DB: Validate current session, role and ban; atomically limit issuance
+    Web->>DB: Store SHA-256 ticket hash with session and capped expiry
+    Web-->>Browser: {ticket, expiresAt}, Cache-Control: no-store
+    Browser->>RT: Socket.IO handshake auth: {ticket}
+    RT->>DB: Atomically DELETE ticket and resolve current session/user
+    DB-->>RT: Minimal trusted identity
+    RT->>RT: Populate socket.data and discard handshake auth
+    RT-->>Browser: Accept connection
+    loop While sessions are connected
+        RT->>DB: Validate deduplicated session IDs in bounded batches
+        RT->>RT: Disconnect revoked, expired, banned or stale-role connections
+    end
 ```
 
-Only `shared/realtime` is intended for future imports from browser code. Keep the HTTP server, configuration and all other `realtime/src` modules in the Node process. The web application does not import or connect to this service yet.
+Relevant files:
+
+```text
+src/app/api/realtime/ticket/route.ts  # web-only POST endpoint
+src/lib/realtime-ticket-*.ts         # testable issuance/store/HTTP behavior
+shared/account-roles.ts              # browser-safe role definitions
+shared/realtime/                     # browser-safe events, socket data and errors
+shared/server/realtime-ticket.ts     # Node crypto; never import into browser code
+shared/server/realtime-auth-config.ts
+realtime/src/database.ts             # one bounded pg pool per process
+realtime/src/auth/                   # redemption, middleware, monitoring, cleanup
+realtime/src/readiness.ts            # coalesced/cached readiness probes
+realtime/src/server.ts               # construction, listening and lifecycle
+db/migrations/004_realtime_auth_tickets.sql
+tests/realtime-*.test.ts             # isolated Node/Socket.IO tests
+tests/integration/realtime-auth.test.ts # real disposable PostgreSQL suite
+```
+
+Only browser-safe contracts belong in client imports. The web import boundary rejects `realtime/src` imports; Node server modules and cryptographic utilities stay outside browser code.
 
 ## Local development
 
-Use Node.js 24 and npm. Start Docker Desktop or Docker Engine with Compose v2 for the existing web database, then run from the repository root:
+Use Node.js 24, npm and Docker with Compose v2 for PostgreSQL/PostGIS. From repository root:
 
 ```sh
 npm ci
@@ -49,135 +66,179 @@ npm run setup:local
 npm run dev:all
 ```
 
-Open the web application at `http://localhost:3000` and health at `http://localhost:3001/health`. `setup:local` preserves existing `.env` values; a newly created `.env` includes the realtime defaults. Existing `.env` files do not need changing for the default realtime setup. Never replace a working `.env` with the example file.
+Setup creates `.env` only when missing, preserves existing values, starts local PostgreSQL and applies pending migrations without resetting data. An existing installation needs migration 004: `npm run db:up` followed by `npm run db:migrate`. Never replace a working `.env` with the example or reset an existing database to install this ticket.
 
 | Command | Behavior |
 | --- | --- |
-| `npm run dev` | Start only Next.js on port 3000 |
-| `npm run realtime:dev` | Start only realtime on port 3001 with Node's watch mode and `tsx` |
-| `npm run dev:all` | Start both watchers; Ctrl+C stops both, and either process exiting stops its peer |
-| `npm run realtime:typecheck` | Check the strict Node service, shared contracts and integration tests |
-| `npm run realtime:test` | Run the realtime tests with Node's test runner and real Socket.IO clients |
-| `npm run realtime:build` | Compile the service and shared modules to `dist/realtime/` |
-| `npm run realtime:start` | Run compiled JavaScript without `tsx` or other development tooling |
+| `npm run dev` | Next.js only, normally port 3000 |
+| `npm run realtime:dev` | Realtime only, normally port 3001, with automatic source restart |
+| `npm run dev:all` | Both watchers; stopping the supervisor stops both processes |
+| `npm run realtime:typecheck` | Strict source, shared-contract and realtime test checks |
+| `npm run realtime:test` | Isolated configuration, HTTP, authentication and Socket.IO tests |
+| `npm run realtime:test:db` | Explicit real PostgreSQL integration suite described below |
+| `npm run realtime:build` | Compile Node source and required shared modules to `dist/realtime/` |
+| `npm run realtime:start` | Run compiled `dist/realtime/realtime/src/index.js` without TypeScript tooling |
 
-The realtime development and production commands use Node's `--env-file-if-exists=.env`, matching the existing database scripts. Shell and Railway variables take precedence over `.env`. Next.js keeps its own `.env*` loading behavior; use root `.env` for values intended for both local processes. Realtime does not expand variable references such as `$OTHER_VARIABLE` in `.env`.
+Realtime now requires `DATABASE_URL` at runtime. It can listen while PostgreSQL is temporarily unavailable: `/health` remains a process diagnostic, `/ready` reports unavailable, and authentication fails closed. Builds and type checks require neither credentials nor a live database. Authenticated connections require the migrated database.
 
-An inherited shell `PORT` takes precedence over `REALTIME_PORT`. Unset it locally before running both services so Next.js uses 3000 and realtime uses 3001. Realtime refuses port 3000 outside production to catch accidental conflicts. To select another local realtime port, change `REALTIME_PORT` and update `NEXT_PUBLIC_REALTIME_URL` to match. Port conflicts fail startup with a nonzero exit rather than silently choosing a different port.
+Realtime commands load root `.env` using Node's `--env-file-if-exists=.env`, consistently with the migration scripts. Shell/Railway variables override `.env`. Realtime does not load Next.js-specific `.env.local` or expand `$OTHER_VARIABLE` references. An inherited `PORT` takes precedence over `REALTIME_PORT`; unset `PORT` locally when running both services. Port 3000 is reserved for local Next.js and rejected by realtime outside production.
 
-The realtime service can be developed without Docker: run `npm run realtime:dev` alone. Docker and auth configuration are needed when exercising the existing database-backed web features.
+## Environment variables
 
-## Environment reference
-
-| Variable | Local value/default | Production requirement and scope |
+| Variable | Default / bounds | Service |
 | --- | --- | --- |
-| `NODE_ENV` | Unset means `development` for realtime | Set `production` on the realtime Railway service. Accepted values are `development`, `test`, `production`. |
-| `PORT` | Usually unset | Railway supplies the listening port; highest precedence. |
-| `REALTIME_PORT` | `3001` | Fallback if `PORT` is absent; production requires an explicit port from one of these variables. |
-| `REALTIME_ALLOWED_ORIGINS` | `http://localhost:3000` | Required in production: comma-separated exact browser HTTP(S) origins, for example `https://tutorseekers.example,https://www.tutorseekers.example`. |
-| `REALTIME_LOG_LEVEL` | `info` | Optional: `debug`, `info`, `warn`, `error`. Use `info` normally. |
-| `NEXT_PUBLIC_REALTIME_URL` | `http://localhost:3001` | Web-service value for a future client integration, for example `https://realtime.example`. It is unused by this ticket and is not server configuration. |
+| `DATABASE_URL` | Required PostgreSQL URL | Both; same database, preferably separate database principals |
+| `BETTER_AUTH_URL` | Existing exact web origin | Web only; also authoritative Origin for ticket issuance |
+| `BETTER_AUTH_SECRET` | Existing stable signing secret | Web only |
+| `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` | Existing optional provider settings | Web only |
+| `REALTIME_TICKET_TTL_SECONDS` | 60; integer 5–300 | Web only |
+| `REALTIME_TICKET_RATE_LIMIT_PER_MINUTE` | 30; integer 1–300 | Web only |
+| `NODE_ENV` | Realtime defaults to development; set production on Railway | Both deployment processes |
+| `PORT` | Railway supplies it; highest port precedence | Each Railway service independently |
+| `REALTIME_PORT` | 3001 locally; 1–65535 | Realtime |
+| `REALTIME_ALLOWED_ORIGINS` | Local `http://localhost:3000`; explicit comma-separated allowlist required in production | Realtime |
+| `REALTIME_LOG_LEVEL` | `info`; `debug`, `info`, `warn`, `error` | Realtime |
+| `REALTIME_SESSION_CHECK_INTERVAL_SECONDS` | 60; integer 1–300 | Realtime |
+| `REALTIME_DB_POOL_MAX` | 5; integer 1–20 | Realtime |
+| `REALTIME_AUTH_TIMEOUT_MS` | 5000; integer 250–15000 | Realtime |
+| `NEXT_PUBLIC_REALTIME_URL` | Local `http://localhost:3001`; future public HTTPS URL | Web; reserved for TS-RT-004 and currently unused |
+| `REALTIME_TEST_DATABASE_URL` | Explicit local disposable test database only | Integration test command only |
 
-Ports must be decimal integers from 1 through 65535. The development fallback of 3001 is not used in production. Allowed origins must contain a scheme and host, with an optional port; paths, credentials, query strings, fragments, wildcard entries and `null` origins are rejected. An optional trailing slash is normalized. A malformed or empty configured value fails startup; omitted origins use the local default only outside production.
+Allowed origins are exact HTTP(S) origins: scheme, hostname and optional port. Credentials, paths, queries, fragments, wildcards and `null` are rejected; an optional trailing slash is normalized. Missing or malformed production configuration fails safely without echoing its value. Pool acquisition and database statements are capped at two seconds each (or the smaller configured auth timeout); the driver query deadline adds a 100 ms safety margin and idle connections expire after 30 seconds.
 
-`DATABASE_URL`, `BETTER_AUTH_SECRET`, OAuth credentials and other web secrets are not required by or shared with the realtime process. Do not add secrets to any `NEXT_PUBLIC_*` variable: Next.js treats those variables as browser-visible build configuration. Keep `NODE_ENV=development` out of shared `.env` so it does not interfere with `next build`; the example documents it as a comment.
+Keep secrets out of `NEXT_PUBLIC_*`: Next.js exposes those variables in browser builds. Realtime receives no Better Auth secret or session token. Do not set `NODE_ENV=development` in shared `.env`, because the installed Next.js production build rejects that setting; development is already the realtime default.
 
-## Event contract and security boundary
+## Ticket endpoint and rate limiting
 
-`shared/realtime/index.ts` exports `ClientToServerEvents`, `ServerToClientEvents`, `InterServerEvents`, `SocketData` and the ping acknowledgement type. The Socket.IO server and integration client use these event maps as generics. Shared files have no dependency on Next.js, React, the HTTP server, authentication or the database.
+`POST /api/realtime/ticket` requires no body. It validates `getAuth().api.getSession({headers: request.headers, query: {disableCookieCache: true}})`, then independently verifies the current PostgreSQL session, user, supported role and ban state. Body-supplied user, session or role fields are never read.
 
-The only application event is:
+The browser must call its own web origin with its existing Better Auth cookie. Requests require an `Origin` equal to configured `BETTER_AUTH_URL`; missing/untrusted origins and `Sec-Fetch-Site: cross-site` are rejected. Host/forwarded headers and the realtime CORS allowlist do not establish web authentication trust. No cross-service cookie sharing or permissive CORS is needed.
 
-```text
-client -> system:ping(acknowledge)
-server -> acknowledge({ success: true, timestamp: Date.now() })
+A successful response is HTTP 200 with only:
+
+```json
+{"ticket":"<single-use-random-ticket>","expiresAt":"<ISO-8601 timestamp>"}
 ```
 
-`timestamp` is Unix time in milliseconds. There is no user ID, role, connection list, room list, notification data or message content in the response. No business event handlers, custom room subscriptions or client broadcast handlers are registered. The default Socket.IO connection ID is transport metadata, not an application identity. Unknown events cannot access data or relay events to another client.
+Every ticket POST response has `Cache-Control: no-store`. Failures use generic 401 (invalid/missing session), 403 (origin, ban or role denied), 429 (issuance allowance exhausted, with `Retry-After`) or 503 (authentication infrastructure unavailable). No internal identifiers, errors, cookies or user records appear in responses.
 
-The server uses the standard `/socket.io/` path and supports WebSocket and HTTP long-polling, including polling-to-WebSocket upgrades. Exact origin checks cover Socket.IO handshakes, polling requests and WebSocket upgrades; CORS alone would not protect a WebSocket. Requests without an `Origin` header are rejected for both transports, including non-browser clients. A test or command-line Socket.IO client must explicitly supply an allowed Origin. This restriction does not apply to `/health`.
+Tickets contain 32 cryptographically random bytes encoded as 43-character canonical base64url. Only their SHA-256 hashes are persisted. PostgreSQL determines expiry, capped at the earlier of the configured ticket TTL and current session expiry. The plaintext is returned once and must remain in transient memory. Never log it, put it in URLs or persist it in local storage.
 
-Origin checks are a browser boundary, not authentication: non-browser clients can supply an Origin. Do not build privileged behavior on an origin check, `socket.id`, handshake `auth`, client-supplied user IDs or roles. Cookies and auth payloads are not interpreted in this ticket. Future authenticated sessions and server-authorized rooms must be added before any private data or business functionality is exposed.
+Issuance defaults to 30 successful requests per authenticated session per 60-second window. A short transaction locks that session and atomically updates a PostgreSQL counter before storing a ticket, so concurrent requests and consumed tickets cannot bypass the limit. Multiple tabs share the session allowance; separate sessions have independent allowances. Existing Better Auth login limits are unchanged.
 
-Incoming Socket.IO messages are limited to 16 KiB. Heartbeats use a 25-second interval and a 20-second timeout; namespace connection and transport upgrade timeouts are 10 seconds. This service is not an upload endpoint; attachments, images and video will use suitable storage infrastructure in a later ticket.
+Migration 004 adds only `realtime_auth_ticket` and `realtime_ticket_rate_limit`. Both reference `session.id` with cascading deletion. Hash format, required fields and ticket expiry order are constrained, and expiry/session indexes support bounded cleanup and cascading access. Users, sessions and existing role constraints are preserved; earlier migrations are unchanged.
 
-Future event names should use `resource:action`, for example `message:created`, `message:read`, `message:unread-count`, `notification:created`, `presence:changed`, `typing:started`, `typing:stopped`, `lesson:updated`. These names are proposals only; no contracts or handlers for them exist yet.
+## Socket authentication and shared contracts
 
-## Health, logging and shutdown
+Every new namespace connection must supply `socket.handshake.auth.ticket`. The service rejects malformed encoding/length before querying PostgreSQL, and rejects query-string tickets, unknown, expired or previously consumed tickets, invalid sessions/users, active bans and unsupported roles. Authentication completes before connection handlers run and has a bounded deadline. No environment switch bypasses authentication.
+
+One `DELETE ... RETURNING` operation atomically consumes a matching unexpired ticket and resolves its current session/user. Fresh database time is rechecked after any row-lock wait. Simultaneous attempts cannot authenticate twice. Expired bans are treated as inactive, consistently with Better Auth; permanent or unexpired bans are denied.
+
+The server assigns only `userId`, `sessionId`, `role`, `sessionExpiresAt` and `authenticatedAt` to `socket.data`, from trusted database information. Supported roles are `admin`, `student`, `tutor`, `parent_guardian`. No email, name, session token, password, OAuth credential or ticket is retained there. Handshake auth is cleared; extra client claims cannot override identity. `socket.data` is never emitted to the client.
+
+`shared/realtime` defines `ClientToServerEvents`, `ServerToClientEvents`, `InterServerEvents`, `SocketData`, acknowledgement types and authentication error codes. The only application event remains:
+
+```text
+authenticated client -> system:ping(acknowledge)
+server -> acknowledge({success: true, timestamp: Date.now()})
+```
+
+The acknowledgement contains no private information. No room subscriptions, client broadcasts or business handlers exist. Future names such as `message:created`, `message:read`, `message:unread-count`, `notification:created`, `presence:changed`, `typing:started`, `typing:stopped`, `lesson:updated` remain documentation only.
+
+Restricted origins are checked for handshakes, subsequent HTTP polling requests and WebSocket upgrades, including existing transport sessions. Missing Origin is rejected for Socket.IO, including non-browser clients. CORS alone does not protect WebSockets; an allowed Origin alone does not authenticate a member. `/health` and `/ready` require neither Origin nor authentication.
+
+The standard `/socket.io/` path, both transports, polling-to-WebSocket upgrades, 16 KiB incoming limit, 25-second heartbeat interval, 20-second heartbeat timeout and 10-second namespace/upgrade limits are retained. This is not an attachment, image or video upload service.
+
+## Authentication errors and future clients
+
+Rejected namespace connections receive `connect_error`; `error.data.code` is a shared machine-readable code. Messages remain generic.
+
+| Code | Future client response |
+| --- | --- |
+| `AUTH_REQUIRED` | Obtain a ticket from the web app; if its endpoint returns 401, request sign-in. |
+| `AUTH_INVALID` | Discard the ticket and obtain a fresh one before a new attempt; never retry a consumed ticket. |
+| `AUTH_UNAVAILABLE` | Back off and retry the web/service flow with a new ticket when infrastructure recovers. |
+| `SESSION_REVOKED` | Reserved shared sign-in-required classification for session-management/client work; monitored sockets currently receive a server disconnect rather than a new private event. |
+
+TS-RT-004 must request a fresh ticket before **every** new Socket.IO connection attempt, including reconnection. Do not let automatic reconnect reuse the original `auth.ticket`. A browser should obtain tickets with a same-origin `fetch('/api/realtime/ticket', {method:'POST', credentials:'same-origin', cache:'no-store'})`, then provide the returned value through the Socket.IO auth object. Tickets expire only for establishment; an accepted connection is governed by its verified session rather than its consumed ticket lifetime.
+
+## Session monitoring, revocation and outages
+
+One process-wide scheduler deduplicates active session IDs and checks batches of at most 100. It does not run database checks when no sockets are connected, retain disconnected sockets or overlap validation sweeps. Another shared deadline timer enforces the earliest known verified expiry, including while a database check is pending. There is no database timer per socket.
+
+A missing/expired session, deleted user, active ban, changed user identity or changed role disconnects affected sockets. Renewing a still-valid Better Auth session updates the trusted expiry after successful validation; role changes require reconnection with fresh identity. If renewal is not verified before the previous known deadline, the socket is disconnected and needs a fresh ticket. Two tabs sharing a session are checked together. Other sessions for the same user remain independent unless that user's account changes.
+
+Revocation is periodic, not instant. The default validation interval is 60 seconds **after the previous sweep finishes**. The expected maximum delay includes that interval and current/new sweep work. For `B = ceil(active unique sessions / 100)`, budget conservatively for the interval plus up to two sweeps of bounded database work. Acquisition and query budgets total about 4.1 seconds per batch by default; a new connection may add a bounded initialization query of up to 2.1 seconds. A conservative database-work budget is therefore the interval plus `2 * B * 6.2` seconds, apart from event-loop scheduling. A small healthy deployment normally observes revocation within roughly 60 seconds plus query latency. The last verified session expiry is always an earlier hard deadline and is never extended by a pending or failed check. Database-relative lifetimes are conservatively anchored to the beginning of the server query, so initial clock skew/query latency cannot extend trust.
+
+On the first validation query failure, **all** tracked sockets are disconnected immediately; there is no outage grace period that indefinitely trusts cached sessions. An outage is detected by the next scheduled validation, not instantly when the database fails. New authentication fails closed with `AUTH_UNAVAILABLE`. A recovered client must obtain a new ticket. Future privileged operations still need their own authorization checks; future event-driven revocation can shorten this delay.
+
+One cleanup scheduler runs after each previous cleanup completes, normally every 60 seconds. It deletes at most 500 expired ticket rows and 500 expired rate-window rows per run using expiry indexes and rechecks, without scanning the full table on every authentication. Cleanup does not overlap or create a timer per ticket; failures are logged generically and retried on the next run. Session deletion cascades outstanding tickets and rate state immediately.
+
+## Database permissions
+
+Use the existing web/database migration principal for web authentication and ticket issuance. Realtime does not run migrations and can use a separate login restricted to the following grants, adjusted for your database/schema and an existing `realtime_service` role. Provision its password privately, outside this repository.
+
+```sql
+GRANT CONNECT ON DATABASE tutorseekers TO realtime_service;
+GRANT USAGE ON SCHEMA public TO realtime_service;
+GRANT SELECT ("id", "role", "banned", "banExpires")
+  ON TABLE public."user" TO realtime_service;
+GRANT SELECT ("id", "userId", "expiresAt")
+  ON TABLE public."session" TO realtime_service;
+GRANT SELECT ("ticketHash", "sessionId", "expiresAt"), DELETE
+  ON TABLE public.realtime_auth_ticket TO realtime_service;
+GRANT SELECT ("sessionId", "windowExpiresAt"), DELETE
+  ON TABLE public.realtime_ticket_rate_limit TO realtime_service;
+```
+
+No `account` access, session token/email reads, role/password/account writes, ticket insertion, table creation or migration permissions are needed by realtime. Review inherited/public privileges as well as explicit grants: do not use the database owner or an administrative account for the restricted service. Readiness verifies required table access and deletion permissions without modifying data. The real PostgreSQL test suite verifies these column grants and confirms that sensitive reads and role writes are denied. See [PostgreSQL GRANT](https://www.postgresql.org/docs/17/sql-grant.html) for column privileges.
+
+## Health, readiness, logging and shutdown
 
 ```sh
 curl http://localhost:3001/health
+curl http://localhost:3001/ready
 ```
 
-`GET /health` returns HTTP 200 with `Content-Type: application/json` and a body shaped like:
+`GET /health` remains a lightweight process check returning HTTP 200 and operational JSON (`status`, `service`, `uptime`, `timestamp`), independent of PostgreSQL. `GET /ready` returns 200 only after startup, outside shutdown, when the authentication database, tables and required access are available; otherwise it returns 503 with a generic body. Readiness probes are coalesced and cached for two seconds to limit repeated database traffic. Unknown routes return 404. Shutdown marks both endpoints unavailable where a request can still be served.
 
-```json
-{
-  "status": "ok",
-  "service": "tutorseekers-realtime",
-  "uptime": 123,
-  "timestamp": "2026-12-14T12:00:00.000Z"
-}
-```
+Logs contain structured operational events, not cookies, raw tickets, complete hashes, credentials, headers, query strings, payloads or user records. Connection/authentication diagnostics use debug level; infrastructure failures are generic. No database exception text is returned to clients.
 
-The endpoint requires neither authentication nor a database and exposes no environment values or client details. Unknown HTTP routes return 404. While shutdown is in progress, health returns 503 if a request can still be served; once the listener closes it is unavailable.
-
-Logs are structured JSON operational events. Startup, listening, validation failures, server errors and shutdown are logged at suitable levels. Connection/disconnection diagnostics are available at `debug` to keep production logs small. Logs omit cookies, tokens, passwords, database URLs, full request headers, payloads and user details. Configuration validation errors name the invalid setting without echoing its value.
-
-SIGINT and SIGTERM initiate an idempotent shutdown: mark the service as stopping, reject new connections, disconnect active sockets and close the HTTP listener. A five-second deadline bounds cleanup and force-closes remaining network resources. Normal shutdown exits successfully; exceeding the deadline logs an error and exits unsuccessfully after releasing those resources. Signal handlers are installed only by the executable entry point, so tests can construct and dispose of multiple servers without adding process handlers.
-
-## Production build
-
-From the repository root:
-
-```sh
-npm ci
-npm run realtime:typecheck
-npm run realtime:build
-npm run realtime:start
-```
-
-Supply `NODE_ENV=production`, an explicit port and `REALTIME_ALLOWED_ORIGINS` through the deployment environment before starting. The start script runs `dist/realtime/realtime/src/index.js`; the same output tree contains the compiled shared modules. Production starts need only Node.js and installed runtime dependencies, not `tsx` or the TypeScript compiler. Build output is ignored by Git. The web service retains `npm run build` and `npm start` and has no dependency on the realtime build.
+SIGINT/SIGTERM stop new authentication, mark readiness unavailable, stop monitoring/cleanup schedules, reject pending middleware, disconnect sockets, close HTTP/Socket.IO and close the shared pool. Shutdown is bounded and idempotent; normal exit succeeds and a deadline overrun force-closes resources and fails. Startup failures release allocated resources. Signal handlers belong only to the executable entry point, not server construction/tests.
 
 ## Railway deployment
 
-Create a second application service from this same repository; do not replace the web service. Both services use repository root `/`, the same root `package.json` and `package-lock.json`, and Node.js 24 from `engines.node`.
+Both services use repository root `/`, the existing npm lockfile and Node.js 24. Keep web build `npm run build`, start `npm start`, existing variables, and Pre-deploy Command `npm run db:migrate`. Deploy the additive migration before the new realtime code starts accepting authenticated clients.
 
-Railway's current [Infrastructure as Code documentation](https://docs.railway.com/infrastructure-as-code) says new services cannot opt into legacy `railway.json`/`railway.toml` Config as Code. Legacy files stop being read on **1 January 2027**. Configure a new realtime service through its dashboard as below. `railway.realtime.json` is a schema-validated legacy/reference manifest; it does not automatically configure a new service. No Railway resources are created or changed by this repository change.
+Configure `tutorseekers-realtime` separately:
 
-| Setting | `tutorseekers-web` | `tutorseekers-realtime` |
-| --- | --- | --- |
-| Repository | Existing `ShareMyWebStuff/tutorseekers-railway` | Same repository and intended deployment branch |
-| Root directory | `/` | `/` |
-| Build command | `npm run build` | `npm run realtime:build` |
-| Start command | `npm start` | `npm run realtime:start` |
-| Pre-deploy command | Retain `npm run db:migrate` | Leave empty; no migrations |
-| Health check | Retain existing web setting | `/health`, timeout 30 seconds |
-| Initial replicas | Retain existing setting | 1 in a single region |
-| Restart policy | Retain existing setting | On Failure, maximum 10 retries |
-| Draining period | Retain existing setting | 10 seconds, longer than the service's 5-second shutdown bound |
-
-1. In the existing Railway project, create a new service from the GitHub repository and name it `tutorseekers-realtime`. Leave the existing web/database services and their variables intact. Use root `/`, install with the lockfile (`npm ci`) and keep development dependencies available during the TypeScript build.
-2. Set the realtime service's build, start, health, replicas, restart and draining settings from the table. Keep Pre-deploy Command empty. Do not attach a database or volume to realtime and do not copy the web service's auth or database secrets.
-3. On realtime, set `NODE_ENV=production`, `REALTIME_ALLOWED_ORIGINS` to the exact public HTTPS origin(s) of the web service, and `REALTIME_LOG_LEVEL=info`. Let Railway supply `PORT`; it overrides `REALTIME_PORT`. Do not set the allowlist to the realtime service's own domain unless that domain actually serves the browser application.
-4. In realtime **Settings -> Networking -> Public Networking**, generate a public domain or attach a custom domain. Railway's [public networking](https://docs.railway.com/networking/public-networking) supplies HTTPS certificates. Point the public networking target port at the service's `PORT`. HTTPS Socket.IO URLs use secure WebSocket (`wss`) when upgraded and HTTPS for polling; no separate TCP proxy or WebSocket port is needed.
-5. Optionally set `NEXT_PUBLIC_REALTIME_URL=https://<realtime-public-domain>` on the **web service** for the later client ticket. It contains no secret, is unused now, and future Next.js client usage will require a web rebuild when the URL changes.
-6. Deploy realtime and request `https://<realtime-public-domain>/health`. Railway's [health check](https://docs.railway.com/deployments/healthchecks) uses `PORT` and gates deployment readiness; it is not continuous uptime monitoring. Verify a permitted client and a rejected origin using the integration approach below.
-
-For a legacy service that still supports Config as Code, explicitly select **Railway Config File** `/railway.realtime.json` on the realtime service only. This is a repository-absolute path, independent of Root Directory, as described in [Railway build configuration](https://docs.railway.com/builds/build-configuration). The manifest uses the current [Railway JSON schema](https://railway.com/railway.schema.json) and contains no pre-deploy command. Its values override equivalent dashboard settings on supported legacy deployments. Do not select this path on the web service, and do not rename it to the auto-detected root `railway.json`. Migrate legacy config before the cutoff; this ticket does not introduce project-wide IaC or manage live infrastructure.
-
-Optional independent watch paths can be set on each service. Patterns are repository-root-relative even when a Root Directory is set. Include shared files and both package manifests so dependency or contract changes redeploy the affected service:
-
-| Service | Suggested watch paths, one per line |
+| Setting | Value |
 | --- | --- |
-| Realtime | `/realtime/**`, `/shared/realtime/**`, `/package.json`, `/package-lock.json`, `/railway.realtime.json` |
-| Web | `/src/**`, `/public/**`, `/db/**`, `/scripts/migrate.mjs`, `/shared/realtime/**`, `/package.json`, `/package-lock.json`, `/next.config.ts`, `/tsconfig.json`, `/postcss.config.*` |
+| Build | `npm run realtime:build` |
+| Start | `npm run realtime:start` |
+| Pre-deploy | Empty; no migrations |
+| Deployment health/readiness path | `/ready`, timeout 30 seconds |
+| Initial replicas | 1 in one region |
+| Restart | On Failure, maximum 10 retries |
+| Draining | 10 seconds, longer than the normal five-second shutdown bound |
 
-Review these lists when adding build inputs. Watch paths only control deployment triggers; they do not determine what is included in a build.
+On web, retain Better Auth/OAuth variables and `DATABASE_URL`; optionally configure ticket TTL/rate and future `NEXT_PUBLIC_REALTIME_URL`. On realtime, configure its restricted private `DATABASE_URL`, `NODE_ENV=production`, exact web HTTPS origin(s) in `REALTIME_ALLOWED_ORIGINS`, and optional log/pool/auth/validation settings. Let Railway supply `PORT`. Do not copy Better Auth or Google secrets to realtime. No additional database, Redis, volume or storage service is introduced.
 
-## Automated validation and integration clients
+Generate a realtime public domain under **Settings → Networking → Public Networking**, or attach your custom domain; use its HTTPS URL and matching target `PORT`. HTTPS Socket.IO uses secure WebSocket upgrades and HTTPS polling on the same endpoint. The browser's origin is the web domain, not the realtime domain. A future public client URL change requires a Next.js rebuild. Verify `/ready` for deployment and `/health` for process diagnostics. Railway's [deployment health check](https://docs.railway.com/deployments/healthchecks) gates traffic switching and is not continuous uptime monitoring.
+
+Current [Railway Infrastructure as Code documentation](https://docs.railway.com/infrastructure-as-code) deprecates legacy `railway.json`/`railway.toml`: new services cannot opt in, and existing files stop being read on **1 January 2027**. Use dashboard settings for a new service. `railway.realtime.json` remains a schema-valid legacy/reference manifest, now recommending `/ready`; where legacy Config as Code is supported, select repository-absolute `/railway.realtime.json` on realtime only. Never apply it to the web service or rename it to auto-detected root `railway.json`. This ticket changes no live Railway resource and introduces no project-wide IaC framework.
+
+Optional independent watch paths should include all relevant shared source and both package manifests:
+
+| Service | Suggested root-relative patterns |
+| --- | --- |
+| Realtime | `/realtime/**`, `/shared/**`, `/package.json`, `/package-lock.json`, `/railway.realtime.json` |
+| Web | `/src/**`, `/public/**`, `/db/**`, `/scripts/migrate.mjs`, `/shared/**`, `/package.json`, `/package-lock.json`, `/next.config.ts`, `/tsconfig.json`, `/postcss.config.*` |
+
+## Automated testing
 
 ```sh
+npm ci
 npm run lint
 npm test
 npm run realtime:typecheck
@@ -186,34 +247,48 @@ npm run realtime:build
 npm run build
 ```
 
-The realtime tests use the existing Node.js test runner, ephemeral ports and real `socket.io-client` connections. They cover environment validation, health and unknown routes, both transports' origin enforcement, ping acknowledgements, independent clients, absence of application rooms/broadcasting/private data, shutdown and connection cleanup. Cleanup is registered even when assertions fail. `npm test` includes these tests alongside the existing authentication and database reset regressions.
+Ordinary tests use isolated dependencies and real Socket.IO clients with ephemeral ports. No test/development environment variable disables authentication. `npm test` includes existing authentication regressions and all root realtime tests. Production starts run compiled JavaScript without `tsx` or TypeScript installed at runtime.
 
-For a manual connectivity check from the repository root while the service is running, this Node command connects with an allowed origin, sends the only application event and closes its socket:
+The separate `npm run realtime:test:db` command requires `REALTIME_TEST_DATABASE_URL`, never falls back to normal `DATABASE_URL`, and fails rather than silently skipping when missing. Its safety checks require loopback, the exact database name `tutorseekers_realtime_test`, no URL query overrides and no production/Railway environment. It creates/removes only its own random schema and temporary permission-test role. The database must be disposable and its test principal must be able to create schemas, install PostGIS and create/drop that temporary role.
+
+Create a separate disposable local container; do not reuse your developer or production database. For example, set shell `POSTGRES_PASSWORD` to a fresh temporary password, then:
 
 ```sh
-node -e "const {io}=require('socket.io-client');const s=io('http://localhost:3001',{extraHeaders:{Origin:'http://localhost:3000'},reconnection:false,timeout:5000});s.on('connect',()=>s.timeout(5000).emit('system:ping',(error,reply)=>{console.log(error?'ping failed':reply);s.close();process.exitCode=error?1:0}));s.on('connect_error',()=>{console.error('connection rejected');s.close();process.exitCode=1})"
+docker run --rm --detach --name tutorseekers-realtime-test --env POSTGRES_DB=tutorseekers_realtime_test --env POSTGRES_USER=rt_test --env POSTGRES_PASSWORD --publish 127.0.0.1:55439:5432 postgis/postgis:17-3.7
 ```
 
-Use the deployed HTTPS URL and its configured web origin for a Railway check. Replace the Origin with `https://untrusted.example` to verify rejection. `socket.io-client` is a development dependency for integration testing; production does not use it or open browser connections.
+Wait for `docker exec tutorseekers-realtime-test pg_isready -U rt_test -d tutorseekers_realtime_test`. Set `REALTIME_TEST_DATABASE_URL` to `postgresql://rt_test:<URL-encoded-temporary-password>@127.0.0.1:55439/tutorseekers_realtime_test` in that shell, then run:
 
-## Troubleshooting
+```sh
+npm run realtime:test:db
+docker stop tutorseekers-realtime-test
+```
+
+Use `$env:REALTIME_TEST_DATABASE_URL='...'` in PowerShell or `export REALTIME_TEST_DATABASE_URL='...'` in a POSIX shell. Do not commit credentials or a real test URL. The container uses no existing named volume and `--rm` removes it after stopping.
+
+The suite executes the real migration and SQL against PostgreSQL: concurrent single-use redemption, row-lock expiry, atomic rate limiting beyond redemption, session expiry caps, all roles/bans, cascade deletion, indexed bounded cleanup, session renewal/revocation, least-privilege readiness and denied sensitive access. It also exercises actual Better Auth cookies through ticket issuance and actual authenticated Socket.IO transports, upgrades, replay rejection, multiple tabs, trusted identity, session disconnection and database-outage health/readiness behavior.
+
+## Testing with two accounts and troubleshooting
+
+Use two separate browser profiles or private windows and sign into two existing test accounts through the unchanged UI. In each profile, request `POST /api/realtime/ticket` from that web origin and keep the returned ticket only in transient memory. A local test harness can pass that ticket to `socket.io-client` with `auth: {ticket}` and an allowed Origin; do not send its web cookie or Better Auth session token to realtime. Use a fresh ticket for every separate connection or tab. Never paste cookies, account passwords or tickets into repository files, shell history, logs, issue comments or URLs. The disposable integration suite demonstrates independent identities/sessions without committing credentials or revealing their tokens.
+
+For TS-RT-004, the supported browser sequence is same-origin ticket fetch → Socket.IO handshake auth → ping acknowledgement. Repeat the ticket fetch before reconnecting. Signing out in one profile should disconnect that session's connections after periodic validation; the other account/session remains connected. An account-level ban or role change affects all of that account's stale connections on subsequent validation.
 
 | Symptom | Check |
 | --- | --- |
-| Configuration validation fails | Check the named variable, exact HTTP(S) origins and numeric port. Production requires an explicit port and allowlist. |
-| Port in use or local services collide | Stop the other listener; unset shell `PORT` locally; reserve 3000 for Next.js and 3001 for realtime. |
-| `/health` works but Socket.IO is rejected | Compare the browser's exact Origin (scheme, host, port) with `REALTIME_ALLOWED_ORIGINS`. Missing Origin is intentionally rejected, including Node clients. |
-| HTTP polling works but upgrades fail | Check the public HTTPS URL, `/socket.io/` path and proxy WebSocket support; origin validation applies to the upgrade too. |
-| Browser mixed-content error | Serve both sites over HTTPS in production and use the realtime HTTPS URL. |
-| Railway health check fails | Check `PORT`, build/start overrides, compiled entry, service logs and `/health`; the server binds to `0.0.0.0`. |
-| Railway starts Next.js in the realtime service | Explicitly set the realtime build/start commands rather than relying on root package detection. |
-| Editing `.env` has no effect | Restart the realtime process and inspect shell/Railway overrides. Realtime loads root `.env`, not Next.js-specific `.env.local`. |
-| Connection logs are absent | Set `REALTIME_LOG_LEVEL=debug` temporarily. Do not log cookies, tokens or private payloads. |
+| Ticket endpoint 401 | Sign in on the web origin; the session may be revoked/expired. |
+| Ticket endpoint 403 | Exact `BETTER_AUTH_URL` Origin, same-origin request, active ban or unsupported role. |
+| Ticket endpoint 429 | Respect `Retry-After`; tabs share one session allowance. |
+| `AUTH_INVALID` | Obtain a fresh ticket; it may have expired or a previous attempt consumed it. |
+| `AUTH_UNAVAILABLE` / readiness 503 | Database reachability, migration 004, restricted grants and bounded pool capacity. |
+| Health 200 but readiness 503 | Process is running while authentication infrastructure is unavailable; this is intentional. |
+| Trusted Origin still cannot connect | Origin is only a browser boundary; a fresh valid ticket is also required. |
+| Polling works but upgrade fails | Check HTTPS URL, `/socket.io/`, proxy upgrade support and upgrade Origin. |
+| Local port collision | Unset inherited `PORT`; use web 3000 and realtime 3001. |
+| Environment edits have no effect | Restart realtime and check shell/Railway overrides; it loads `.env`, not `.env.local`. |
 
 ## Next tickets and scaling
 
-The next authentication ticket can add Better Auth session verification to the connection boundary, populate server-owned `SocketData` and authorize rooms. Until that is implemented, expose only connectivity and health checks. Do not treat origin validation as proof of a logged-in account.
+TS-RT-003 can build authenticated user rooms and connection management on trusted `socket.data`. TS-RT-004 must implement fresh-ticket issuance/reconnection in the browser. Neither is implemented here. PostgreSQL remains the source of truth for messages and unread counts; future `LISTEN/NOTIFY` can carry change notifications, with recovery and authorization designed separately.
 
-PostgreSQL will remain the source of truth for messages and unread counts. A future ticket can use PostgreSQL `LISTEN/NOTIFY` to notify realtime of committed changes; it should fetch authoritative data and define reconnect/recovery behavior instead of treating notifications as durable storage. No database listener or schema change is implemented here.
-
-Keep one realtime replica initially. An in-memory Socket.IO adapter cannot coordinate business events across processes; Redis or another compatible adapter may be needed for multiple instances. HTTP long-polling also needs session affinity: an adapter alone does not solve transport routing. Railway's current [scaling documentation](https://docs.railway.com/deployments/scaling) says its load balancer has no sticky-session support, so resolve that constraint before enabling multiple replicas with polling. Future scaling must also cover authenticated reconnects, missed events, admission/rate limits and deployment draining. None of those integrations are part of TS-RT-001.
+Keep one realtime replica initially. Multiple instances need a compatible Socket.IO adapter and careful transport routing; an adapter alone does not provide HTTP polling session affinity. Railway's current [scaling documentation](https://docs.railway.com/deployments/scaling) says sticky sessions are unsupported. Resolve that constraint before adding replicas with polling. Future work may introduce event-driven revocation and admission/rate controls, while privileged business operations must always authorize their own current data.

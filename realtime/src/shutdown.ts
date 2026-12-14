@@ -5,7 +5,7 @@ import type { RealtimeSocketServer } from "./socket";
 import type { Logger } from "./logger";
 import { operationalErrorCode } from "./logger";
 
-export function closeRealtimeResources(httpServer: HttpServer, io: RealtimeSocketServer, connections: ReadonlySet<NetworkSocket>, timeoutMs: number, logger: Logger): Promise<void> {
+export function closeRealtimeResources(httpServer: HttpServer, io: RealtimeSocketServer, connections: ReadonlySet<NetworkSocket>, timeoutMs: number, logger: Logger, cleanup: () => Promise<void> = async () => undefined, forceCleanup: () => void = () => undefined): Promise<void> {
   return new Promise((resolve, reject) => {
     let settled = false;
     const finish = (error?: Error) => {
@@ -21,11 +21,22 @@ export function closeRealtimeResources(httpServer: HttpServer, io: RealtimeSocke
       // HTTP requests. Track raw TCP sockets to bound those lifetimes as well.
       for (const connection of connections) connection.destroy();
       httpServer.closeAllConnections();
+      try { forceCleanup(); } catch { logger.error("forced_cleanup_failed"); }
       finish(new Error("Realtime shutdown exceeded its time limit."));
     }, timeoutMs);
 
-    // Socket.IO closes clients, its engine and then its attached HTTP server.
-    void io.close((error?: Error) => finish(error)).catch(finish);
+    // The single deadline also covers pending authentication, background work
+    // and the database pool, rather than granting each resource its own budget.
+    const networkClosed = new Promise<void>((complete, fail) => {
+      void io.close((error?: Error) => {
+        if (error && operationalErrorCode(error) !== "ERR_SERVER_NOT_RUNNING") fail(error);
+        else complete();
+      }).catch(fail);
+    });
+    void Promise.allSettled([networkClosed, cleanup()]).then((results) => {
+      const failed = results.find((result) => result.status === "rejected");
+      finish(failed?.status === "rejected" ? new Error("Realtime resource cleanup failed.") : undefined);
+    });
     httpServer.closeIdleConnections();
   });
 }

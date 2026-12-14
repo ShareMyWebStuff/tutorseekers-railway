@@ -3,5 +3,5 @@
   "compilerOptions": {
     "noEmit": true
   },
-  "include": ["src/**/*.ts", "../shared/realtime/**/*.ts", "../tests/realtime-*.ts"]
+  "include": ["src/**/*.ts", "../shared/realtime/**/*.ts", "../tests/realtime-*.ts", "../tests/integration/realtime-*.ts"]
 }

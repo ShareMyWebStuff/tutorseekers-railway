@@ -2,7 +2,7 @@
 
 TutorSeekers runs on Next.js with Better Auth and PostgreSQL with PostGIS. The navbar shows **Sign In** for visitors and **Dashboard**, **Messages**, **Lessons** and **Sign Out** for signed-in members. Messages displays an outstanding-message badge starting at **0**; `/messages` and `/lessons` are protected pages containing only their headings. Google or email/password authentication opens `/dashboard`, a protected summary of the member's name, email and account type. Signed-in visits to `/` also open the dashboard. **Manage account** opens `/account` for account details and connecting Google.
 
-A separate Node.js Socket.IO process supplies realtime infrastructure and a public health endpoint. It currently exposes only a harmless connectivity acknowledgement; authentication, messaging events and browser connections are future work. The web and realtime processes can run independently. See [the realtime guide](docs/realtime.md) for architecture, event contracts, environment settings, tests and Railway deployment.
+A separate Node.js Socket.IO process authenticates connections using short-lived, single-use tickets issued by the existing Better Auth web application and atomically consumed in PostgreSQL. It currently exposes only an authenticated connectivity acknowledgement; rooms, messaging events and browser connections are future work. The web and realtime processes build and run independently. See [the realtime guide](docs/realtime.md) for the authentication sequence, environment settings, session revocation, tests and Railway deployment.
 
 ## Run locally
 
@@ -16,7 +16,7 @@ npm run dev:all
 
 Open http://localhost:3000/account. Setup creates a private `.env` with a random database password and auth secret, starts PostgreSQL 17 with PostGIS, waits for it to accept connections and applies the migrations. Re-running setup preserves the existing environment and database. If you already have a custom `.env`, use `.env.example` for the variable names. Keep the same database password when reusing a volume.
 
-Realtime runs at http://localhost:3001 with health at http://localhost:3001/health. `npm run dev` still starts only Next.js; `npm run realtime:dev` starts only realtime and requires neither the database nor auth credentials. Ctrl+C in `dev:all` stops both processes. Existing `.env` values are preserved and the default realtime configuration works without replacing the file.
+Realtime runs at http://localhost:3001 with process health at http://localhost:3001/health and database-backed readiness at http://localhost:3001/ready. It now requires `DATABASE_URL` and migration 004; it never needs Better Auth or Google secrets. `npm run dev` still starts only Next.js, and `npm run realtime:dev` starts only realtime. Ctrl+C in `dev:all` stops both processes. Existing `.env` values are preserved. On an existing database, run `npm run db:migrate` to install the additive ticket/rate-limit tables without resetting data.
 
 | Command | Purpose |
 | --- | --- |
@@ -29,6 +29,7 @@ Realtime runs at http://localhost:3001 with health at http://localhost:3001/heal
 | `npm test` | Run authentication, database reset and realtime regressions with Node's test runner |
 | `npm run realtime:typecheck` | Check strict realtime server and shared event types |
 | `npm run realtime:test` | Run realtime configuration, HTTP, Socket.IO and lifecycle tests |
+| `npm run realtime:test:db` | Run guarded real PostgreSQL authentication/concurrency tests with an explicitly configured disposable database |
 | `npm run realtime:build` | Compile the independent realtime service and shared modules |
 | `npm run realtime:start` | Start compiled realtime JavaScript |
 
@@ -94,6 +95,8 @@ node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))"
 
 Auth cookies and callback origins use the public website URL. Database traffic uses the private connection. Migrations under `db/migrations/` are applied transactionally, recorded once, and serialized across concurrent deploys. Add a new numbered SQL file for each future schema change.
 
-Deploy the second service as `tutorseekers-realtime` from the same repository root, using build command `npm run realtime:build`, start command `npm run realtime:start`, health path `/health` and one replica. It has no database migration command and does not require web secrets. Set `NODE_ENV=production` and `REALTIME_ALLOWED_ORIGINS` to the exact web HTTPS origin; Railway supplies `PORT`. Retain the existing web deployment commands and variables above.
+Deploy the second service as `tutorseekers-realtime` from the same repository root, using build command `npm run realtime:build`, start command `npm run realtime:start`, readiness path `/ready` and one replica. Keep `/health` for process diagnostics. It has no migration command and does not require web auth secrets; configure `DATABASE_URL` for the same PostgreSQL database, preferably with the restricted grants documented in the realtime guide. Set `NODE_ENV=production` and `REALTIME_ALLOWED_ORIGINS` to the exact web HTTPS origin; Railway supplies `PORT`. Retain the existing web deployment commands and variables above, and apply migration 004 through the web deployment first.
+
+The web-only `POST /api/realtime/ticket` validates the current session and browser origin, defaults to a 60-second ticket lifetime and limits issuance to 30 requests per session per minute. Only hashes are stored. Realtime verifies current roles and bans and rechecks connected sessions periodically (default 60 seconds plus bounded batch work), disconnecting revoked, expired or stale identities and failing closed on validation outages. Revocation is not instant. The next browser ticket must obtain a fresh ticket for every connection/reconnection attempt; no client provider or UI behavior is changed here.
 
 Follow the [complete Railway realtime instructions](docs/realtime.md#railway-deployment) for service settings, public HTTPS networking, watch paths and the supplied `railway.realtime.json`. Railway has [deprecated Config as Code for new services](https://docs.railway.com/infrastructure-as-code), so use the documented dashboard settings for a new service; the JSON manifest is a legacy/reference configuration.

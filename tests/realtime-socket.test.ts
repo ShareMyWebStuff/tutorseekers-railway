@@ -100,7 +100,7 @@ test("multiple clients remain independent and disconnecting releases rooms and c
 test("untrusted clients cannot assign identity, join application rooms or broadcast private events", { timeout: testTimeout }, async (t) => {
   const { service, url } = await startHarness(t);
   const attacker = createClient(t, url);
-  attacker.auth = { userId: "victim-account", role: "admin" };
+  attacker.auth = { ...attacker.auth, userId: "victim-account", sessionId: "victim-session", role: "admin" };
   const observer = createClient(t, url);
   await Promise.all([connect(attacker), connect(observer)]);
   const events: string[] = [];
@@ -119,7 +119,13 @@ test("untrusted clients cannot assign identity, join application rooms or broadc
   const serverSocket = service.io.sockets.sockets.get(attacker.id);
   assert(serverSocket);
   assert.deepEqual([...serverSocket.rooms], [attacker.id]);
-  assert.deepEqual(serverSocket.data, {});
+  assert.deepEqual(Object.keys(serverSocket.data).sort(), ["userId", "sessionId", "role", "sessionExpiresAt", "authenticatedAt"].sort());
+  assert.equal(serverSocket.data.userId, "trusted-user");
+  assert.equal(serverSocket.data.sessionId, "trusted-session");
+  assert.equal(serverSocket.data.role, "tutor");
+  assert(Number.isFinite(serverSocket.data.sessionExpiresAt));
+  assert(Number.isFinite(serverSocket.data.authenticatedAt));
+  assert.deepEqual(serverSocket.handshake.auth, {});
   assert.equal(service.io.sockets.adapter.rooms.has(payload.room), false);
 });
 

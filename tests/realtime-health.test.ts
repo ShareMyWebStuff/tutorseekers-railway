@@ -3,7 +3,7 @@ import { once } from "node:events";
 import { createServer } from "node:http";
 import { test } from "node:test";
 import { handleHealthRequest } from "../realtime/src/health.js";
-import { startHarness, testTimeout } from "./realtime-helpers.js";
+import { startHarness, TestAuthenticationStore, testTimeout } from "./realtime-helpers.js";
 
 test("GET /health is public JSON with only operational information", { timeout: testTimeout }, async (t) => {
   const { url } = await startHarness(t);
@@ -40,4 +40,32 @@ test("health reports HTTP 503 when a shutdown-state request is already being han
   assert.equal(response.status, 503);
   const health = await response.json() as { status: string };
   assert.equal(health.status, "shutting_down");
+});
+
+test("process health remains healthy during an authentication database outage while readiness fails", { timeout: testTimeout }, async (t) => {
+  const store = new TestAuthenticationStore();
+  store.available = false;
+  const { url } = await startHarness(t, { store });
+  const health = await fetch(`${url}/health`, { signal: AbortSignal.timeout(2_000) });
+  assert.equal(health.status, 200);
+  await health.text();
+  const readiness = await fetch(`${url}/ready`, { signal: AbortSignal.timeout(2_000) });
+  assert.equal(readiness.status, 503);
+  assert.equal(readiness.headers.get("cache-control"), "no-store");
+  assert.deepEqual(await readiness.json(), { status: "unavailable", service: "tutorseekers-realtime" });
+});
+
+test("readiness returns operational JSON and coalesces concurrent database probes", { timeout: testTimeout }, async (t) => {
+  const { url, store } = await startHarness(t);
+  const probes = await Promise.all(Array.from({ length: 8 }, () => fetch(`${url}/ready`, { signal: AbortSignal.timeout(2_000) })));
+  for (const readiness of probes) {
+    assert.equal(readiness.status, 200);
+    assert.match(readiness.headers.get("content-type") ?? "", /^application\/json/);
+    assert.deepEqual(await readiness.json(), { status: "ready", service: "tutorseekers-realtime" });
+  }
+  assert.equal(store.readinessCount, 1);
+  const repeated = await fetch(`${url}/ready`, { signal: AbortSignal.timeout(2_000) });
+  assert.equal(repeated.status, 200);
+  await repeated.text();
+  assert.equal(store.readinessCount, 1);
 });

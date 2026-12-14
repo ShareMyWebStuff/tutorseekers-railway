@@ -11,5 +11,5 @@ try {
   console.log("Created .env with a local database password and auth secret.");
 } catch (error) {
   if (error.code !== "EEXIST") throw error;
-  console.log("Using the existing .env without changing its values. Realtime defaults work locally; see .env.example for optional overrides.");
+  console.log("Using the existing .env without changing its values. Realtime uses DATABASE_URL; see .env.example for optional overrides.");
 }

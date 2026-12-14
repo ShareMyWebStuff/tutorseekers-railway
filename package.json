@@ -20,6 +20,7 @@
     "realtime:start": "node --env-file-if-exists=.env dist/realtime/realtime/src/index.js",
     "realtime:typecheck": "tsc --noEmit -p realtime/tsconfig.json && tsc -p realtime/tsconfig.test.json",
     "realtime:test": "node --import tsx --test tests/realtime-*.test.ts",
+    "realtime:test:db": "node --import tsx --test tests/integration/realtime-*.test.ts",
     "dev:all": "concurrently --kill-others --kill-signal SIGINT --kill-timeout 10000 --names web,realtime \"npm run dev\" \"npm run realtime:dev\""
   },
   "dependencies": {

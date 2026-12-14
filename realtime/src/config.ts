@@ -1,4 +1,5 @@
 import { env as processEnvironment } from "node:process";
+import { readBoundedInteger } from "../../shared/server/realtime-auth-config";
 
 export type LogLevel = "debug" | "info" | "warn" | "error";
 export type NodeEnvironment = "development" | "test" | "production";
@@ -8,12 +9,24 @@ export type RealtimeConfig = Readonly<{
   port: number;
   allowedOrigins: readonly string[];
   logLevel: LogLevel;
+  databaseUrl: string;
+  dbPoolMax: number;
+  authTimeoutMs: number;
+  sessionCheckIntervalSeconds: number;
 }>;
 
 export class ConfigurationError extends Error {
   constructor(message: string) {
     super(message);
     this.name = "ConfigurationError";
+  }
+}
+
+function integerSetting(environment: Readonly<Record<string, string | undefined>>, name: string, fallback: number, minimum: number, maximum: number): number {
+  try {
+    return readBoundedInteger(environment, name, fallback, minimum, maximum);
+  } catch {
+    throw new ConfigurationError(`${name} must be an integer between ${minimum} and ${maximum}.`);
   }
 }
 
@@ -64,5 +77,21 @@ export function loadRealtimeConfig(environment: Readonly<Record<string, string |
     throw new ConfigurationError("REALTIME_LOG_LEVEL must be debug, info, warn or error.");
   }
 
-  return Object.freeze({ nodeEnv, port, allowedOrigins, logLevel });
+  const databaseUrl = environment.DATABASE_URL;
+  try {
+    const url = new URL(databaseUrl ?? "");
+    if (!["postgres:", "postgresql:"].includes(url.protocol) || !url.hostname || url.pathname.length < 2 || /\s/.test(databaseUrl ?? "")) {
+      throw new Error("Invalid database URL");
+    }
+  } catch {
+    throw new ConfigurationError("DATABASE_URL must be a PostgreSQL connection URL with a database name.");
+  }
+
+  return Object.freeze({
+    nodeEnv, port, allowedOrigins, logLevel,
+    databaseUrl: databaseUrl!,
+    dbPoolMax: integerSetting(environment, "REALTIME_DB_POOL_MAX", 5, 1, 20),
+    authTimeoutMs: integerSetting(environment, "REALTIME_AUTH_TIMEOUT_MS", 5_000, 250, 15_000),
+    sessionCheckIntervalSeconds: integerSetting(environment, "REALTIME_SESSION_CHECK_INTERVAL_SECONDS", 60, 1, 300),
+  });
 }

@@ -2,19 +2,20 @@ import assert from "node:assert/strict";
 import { once } from "node:events";
 import { connect as connectTCP } from "node:net";
 import { test } from "node:test";
-import { loadRealtimeConfig } from "../realtime/src/config.js";
 import { createRealtimeServer } from "../realtime/src/server.js";
-import { connect, createClient, disconnected, startHarness, testTimeout } from "./realtime-helpers.js";
+import { connect, createClient, disconnected, loadTestRealtimeConfig, startHarness, TestAuthenticationStore, testTimeout } from "./realtime-helpers.js";
 
 test("constructing a realtime server does not start listening or register process signal handlers", { timeout: testTimeout }, async (t) => {
   const before = { SIGINT: process.listenerCount("SIGINT"), SIGTERM: process.listenerCount("SIGTERM") };
-  const service = createRealtimeServer({ ...loadRealtimeConfig({ REALTIME_LOG_LEVEL: "error" }), port: 0 });
+  const store = new TestAuthenticationStore();
+  const service = createRealtimeServer({ ...loadTestRealtimeConfig(), port: 0 }, undefined, { store });
   t.after(() => service.close());
   assert.equal(service.httpServer.listening, false);
   assert.equal(process.listenerCount("SIGINT"), before.SIGINT);
   assert.equal(process.listenerCount("SIGTERM"), before.SIGTERM);
   await service.close();
   assert.equal(service.httpServer.listening, false);
+  assert.equal(store.closeCount, 1);
 });
 
 test("realtime starts on all interfaces and releases its port on close", { timeout: testTimeout }, async (t) => {
@@ -24,7 +25,7 @@ test("realtime starts on all interfaces and releases its port on close", { timeo
   assert.equal(address.address, "0.0.0.0");
   await service.close();
   assert.equal(service.httpServer.listening, false);
-  const replacement = createRealtimeServer({ ...config, port });
+  const replacement = createRealtimeServer({ ...config, port }, undefined, { store: new TestAuthenticationStore() });
   t.after(() => replacement.close());
   await replacement.listen();
   assert.equal(replacement.httpServer.listening, true);
@@ -32,14 +33,17 @@ test("realtime starts on all interfaces and releases its port on close", { timeo
 
 test("port conflicts reject startup cleanly", { timeout: testTimeout }, async (t) => {
   const { config, port } = await startHarness(t);
-  const conflicting = createRealtimeServer({ ...config, port });
+  const store = new TestAuthenticationStore();
+  const conflicting = createRealtimeServer({ ...config, port }, undefined, { store });
   t.after(() => conflicting.close());
   await assert.rejects(conflicting.listen(), { code: "EADDRINUSE" });
   assert.equal(conflicting.httpServer.listening, false);
+  assert.equal(store.closed, true);
+  assert.equal(store.closeCount, 1);
 });
 
 test("shutdown is idempotent and closes active WebSocket and polling clients", { timeout: testTimeout }, async (t) => {
-  const { service, url } = await startHarness(t);
+  const { service, store, url } = await startHarness(t);
   const clients = [createClient(t, url, "websocket"), createClient(t, url, "polling")];
   await Promise.all(clients.map(connect));
   assert.equal(service.io.sockets.sockets.size, 2);
@@ -52,10 +56,13 @@ test("shutdown is idempotent and closes active WebSocket and polling clients", {
   assert.equal(service.io.sockets.sockets.size, 0);
   assert.equal(service.io.engine.clientsCount, 0);
   assert(clients.every((client) => !client.connected));
+  assert.equal(store.closeCount, 1);
+  assert.equal(store.closed, true);
 });
 
 test("shutdown force-closes a stalled HTTP response within its time limit", { timeout: testTimeout }, async (t) => {
-  const service = createRealtimeServer({ ...loadRealtimeConfig({ REALTIME_LOG_LEVEL: "error" }), port: 0 }, undefined, { shutdownTimeoutMs: 30 });
+  const store = new TestAuthenticationStore();
+  const service = createRealtimeServer({ ...loadTestRealtimeConfig(), port: 0 }, undefined, { shutdownTimeoutMs: 30, store });
   t.after(() => service.close().catch(() => undefined));
   await service.listen();
   const address = service.httpServer.address();
@@ -76,5 +83,21 @@ test("shutdown force-closes a stalled HTTP response within its time limit", { ti
   await assert.rejects(service.close(), /time limit/);
   await closed;
   assert(Date.now() - started < 2_000);
+  assert.equal(service.httpServer.listening, false);
+});
+
+test("the global shutdown deadline also terminates stalled database resources", { timeout: testTimeout }, async (t) => {
+  const store = new TestAuthenticationStore();
+  let forced = false;
+  let completeClose: () => void = () => undefined;
+  store.close = () => new Promise<void>((resolve) => { completeClose = resolve; });
+  const databaseStore = Object.assign(store, {
+    forceClose() { forced = true; completeClose(); },
+  });
+  const service = createRealtimeServer({ ...loadTestRealtimeConfig(), port: 0 }, undefined, { store: databaseStore, shutdownTimeoutMs: 30 });
+  t.after(() => service.close().catch(() => undefined));
+  await service.listen();
+  await assert.rejects(service.close(), /time limit/);
+  assert.equal(forced, true);
   assert.equal(service.httpServer.listening, false);
 });

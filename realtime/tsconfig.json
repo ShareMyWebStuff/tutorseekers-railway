@@ -13,6 +13,6 @@
     "rootDir": "..",
     "outDir": "../dist/realtime"
   },
-  "include": ["src/**/*.ts", "../shared/realtime/**/*.ts"],
+  "include": ["src/**/*.ts", "../shared/realtime/**/*.ts", "../shared/server/**/*.ts", "../shared/account-roles.ts"],
   "exclude": ["../node_modules", "../dist"]
 }

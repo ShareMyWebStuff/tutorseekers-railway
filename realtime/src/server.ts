@@ -6,17 +6,37 @@ import { createLogger, operationalErrorCode } from "./logger";
 import type { Logger } from "./logger";
 import { closeRealtimeResources } from "./shutdown";
 import { createSocketServer } from "./socket";
+import { createAuthenticationStore } from "./database";
+import type { AuthenticationStore } from "./auth/store";
+import { createSocketAuthenticator } from "./auth/authenticate-socket";
+import { createSessionMonitor } from "./auth/session-monitor";
+import { createTicketCleanup } from "./auth/ticket-cleanup";
+import { createReadinessCheck } from "./readiness";
 
-export function createRealtimeServer(config: RealtimeConfig, logger: Logger = createLogger(config.logLevel), options: { shutdownTimeoutMs?: number } = {}) {
+export function createRealtimeServer(config: RealtimeConfig, logger: Logger = createLogger(config.logLevel), options: { shutdownTimeoutMs?: number; store?: AuthenticationStore } = {}) {
   const shutdownTimeoutMs = options.shutdownTimeoutMs ?? 5_000;
   if (!Number.isSafeInteger(shutdownTimeoutMs) || shutdownTimeoutMs < 1) {
     throw new Error("shutdownTimeoutMs must be a positive integer.");
   }
   let shuttingDown = false;
+  let started = false;
   let startup: Promise<void> | undefined;
   let shutdown: Promise<void> | undefined;
   const connections = new Set<NetworkSocket>();
+  const store = options.store ?? createAuthenticationStore(config, logger);
+  const authenticator = createSocketAuthenticator(store, { authTimeoutMs: config.authTimeoutMs, isShuttingDown: () => shuttingDown, logger });
+  const monitor = createSessionMonitor(store, { intervalMs: config.sessionCheckIntervalSeconds * 1_000, logger });
+  const cleanup = createTicketCleanup(store, { logger });
+  const isReady = createReadinessCheck(store, () => started && !shuttingDown);
   const httpServer = createServer({ requestTimeout: 15_000, headersTimeout: 10_000, keepAliveTimeout: 5_000 }, (request, response) => {
+    if (request.method === "GET" && request.url?.split("?", 1)[0] === "/ready") {
+      void isReady().then((ready) => {
+        if (response.destroyed) return;
+        response.writeHead(ready ? 200 : 503, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" });
+        response.end(JSON.stringify({ status: ready ? "ready" : "unavailable", service: "tutorseekers-realtime" }));
+      });
+      return;
+    }
     handleHealthRequest(request, response, shuttingDown);
   });
   httpServer.on("connection", (connection) => {
@@ -24,7 +44,27 @@ export function createRealtimeServer(config: RealtimeConfig, logger: Logger = cr
     connection.once("close", () => connections.delete(connection));
   });
   httpServer.on("error", (error) => logger.error("server_error", { code: operationalErrorCode(error) }));
-  const io = createSocketServer(httpServer, config, logger, () => shuttingDown);
+  const io = createSocketServer(httpServer, config, logger, () => shuttingDown, authenticator, monitor);
+
+  function close(): Promise<void> {
+    if (shutdown) return shutdown;
+    shuttingDown = true;
+    logger.info("shutdown_initiated");
+    // stop() synchronously removes schedules and rejects pending middleware;
+    // outstanding database operations are bounded by the driver's timeouts.
+    // End the pool concurrently: an in-flight cleanup can finish its current
+    // query, but cannot enqueue a second query after shutdown has begun.
+    const stopped = Promise.allSettled([authenticator.stop(), monitor.stop(), cleanup.stop(), store.close()]);
+    shutdown = (async () => {
+      await startup?.catch(() => undefined);
+      await closeRealtimeResources(httpServer, io, connections, shutdownTimeoutMs, logger, async () => {
+        const results = await stopped;
+        if (results.some((result) => result.status === "rejected")) throw new Error("Realtime background cleanup failed.");
+      }, () => store.forceClose?.());
+      logger.info("shutdown_completed");
+    })();
+    return shutdown;
+  }
 
   return {
     httpServer,
@@ -41,6 +81,8 @@ export function createRealtimeServer(config: RealtimeConfig, logger: Logger = cr
         };
         const onListening = () => {
           httpServer.off("error", onError);
+          started = true;
+          if (!shuttingDown) cleanup.start();
           const address = httpServer.address();
           logger.info("service_listening", { host: "0.0.0.0", port: typeof address === "object" && address ? address.port : config.port });
           resolve();
@@ -55,19 +97,11 @@ export function createRealtimeServer(config: RealtimeConfig, logger: Logger = cr
           reject(error);
         }
       });
-      return startup;
+      return startup.catch(async (error: unknown) => {
+        await close().catch(() => undefined);
+        throw error;
+      });
     },
-    close(): Promise<void> {
-      if (shutdown) return shutdown;
-      shuttingDown = true;
-      logger.info("shutdown_initiated");
-      shutdown = (async () => {
-        // A signal can arrive while the initial listen() is still pending.
-        await startup?.catch(() => undefined);
-        await closeRealtimeResources(httpServer, io, connections, shutdownTimeoutMs, logger);
-        logger.info("shutdown_completed");
-      })();
-      return shutdown;
-    },
+    close,
   };
 }

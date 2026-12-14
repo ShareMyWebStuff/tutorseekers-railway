@@ -1,6 +1,2 @@
-export const roleLabels = {
-  admin: "Admin",
-  student: "Student",
-  tutor: "Tutor",
-  parent_guardian: "Parent / Guardian",
-} as const;
+export { roleLabels } from "../../shared/account-roles";
+export type { AccountRole } from "../../shared/account-roles";

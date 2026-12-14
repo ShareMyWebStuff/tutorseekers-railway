@@ -1,13 +1,22 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { loadRealtimeConfig } from "../realtime/src/config.js";
+import { loadRealtimeConfig as loadSourceConfig } from "../realtime/src/config.js";
 
-test("realtime development configuration has safe defaults without database or auth secrets", () => {
+const databaseUrl = "postgresql://test:test@127.0.0.1:5432/realtime_unit_test";
+function loadRealtimeConfig(environment: Readonly<Record<string, string | undefined>> = {}) {
+  return loadSourceConfig({ DATABASE_URL: databaseUrl, ...environment });
+}
+
+test("realtime development configuration has safe defaults without Better Auth secrets", () => {
   const config = loadRealtimeConfig({});
   assert.equal(config.nodeEnv, "development");
   assert.equal(config.port, 3001);
   assert.deepEqual(config.allowedOrigins, ["http://localhost:3000"]);
   assert.equal(config.logLevel, "info");
+  assert.equal(config.databaseUrl, databaseUrl);
+  assert.equal(config.dbPoolMax, 5);
+  assert.equal(config.authTimeoutMs, 5_000);
+  assert.equal(config.sessionCheckIntervalSeconds, 60);
 });
 
 test("realtime accepts an explicit development port and log level", () => {
@@ -71,3 +80,36 @@ test("realtime rejects invalid runtime mode and log level without echoing suppli
     return true;
   });
 });
+
+for (const value of [undefined, "", "not-a-url", "https://database.example/test", "postgresql://localhost", "postgresql:///test", "postgresql://user:private-password@localhost/test database"]) {
+  test(`realtime requires a valid database URL (${value === undefined ? "missing" : value === "" ? "empty" : "malformed"})`, () => {
+    assert.throws(() => loadSourceConfig({ DATABASE_URL: value }), (error: unknown) => {
+      assert(error instanceof Error);
+      assert.match(error.message, /DATABASE_URL/);
+      assert.doesNotMatch(error.message, /private-password/);
+      return true;
+    });
+  });
+}
+
+for (const [name, minimum, maximum] of [
+  ["REALTIME_DB_POOL_MAX", 1, 20],
+  ["REALTIME_AUTH_TIMEOUT_MS", 250, 15_000],
+  ["REALTIME_SESSION_CHECK_INTERVAL_SECONDS", 1, 300],
+] as const) {
+  test(`realtime validates numeric limits for ${name}`, () => {
+    const low = loadRealtimeConfig({ [name]: String(minimum) });
+    const high = loadRealtimeConfig({ [name]: String(maximum) });
+    const property = name === "REALTIME_DB_POOL_MAX" ? "dbPoolMax" : name === "REALTIME_AUTH_TIMEOUT_MS" ? "authTimeoutMs" : "sessionCheckIntervalSeconds";
+    assert.equal(low[property], minimum);
+    assert.equal(high[property], maximum);
+    for (const value of ["", "0", "-1", String(minimum - 1), String(maximum + 1), "1.5", "1e2", "private-value"]) {
+      assert.throws(() => loadRealtimeConfig({ [name]: value }), (error: unknown) => {
+        assert(error instanceof Error);
+        assert.match(error.message, new RegExp(name));
+        assert.doesNotMatch(error.message, /private-value/);
+        return true;
+      });
+    }
+  });
+}
