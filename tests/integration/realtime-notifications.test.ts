@@ -86,6 +86,7 @@ async function fixture(t: TestContext) {
   try {
     await migration.query("BEGIN");
     await migration.query(await readFile(resolve(__dirname, "../../db/migrations/005_realtime_notifications.sql"), "utf8"));
+    await migration.query(await readFile(resolve(__dirname, "../../db/migrations/006_messaging_foundations.sql"), "utf8"));
     await migration.query("COMMIT");
   } catch (error) { await migration.query("ROLLBACK"); throw error; }
   finally { migration.release(); }
@@ -181,8 +182,10 @@ test("real PostgreSQL notifications, transactional invalidation and recipient is
   await t.test("the additive migration preserves existing members, sessions, roles and tickets", async () => {
     const result = await pool.query<{ role: string; sessionId: string; ticketHash: string }>(`SELECT u.role,s.id AS "sessionId",t."ticketHash" FROM "user" u JOIN session s ON s."userId"=u.id JOIN realtime_auth_ticket t ON t."sessionId"=s.id WHERE u.id=$1`, [environment.preserved.userId]);
     assert.deepEqual(result.rows, [{ role: "tutor", sessionId: environment.preserved.sessionId, ticketHash: environment.preservedTicketHash }]);
-    const messaging = await pool.query<{ count: number }>(`SELECT count(*)::int AS count FROM information_schema.tables WHERE table_schema=current_schema() AND table_name IN ('message','conversation','realtime_event_history','outbox')`);
-    assert.equal(messaging.rows[0].count, 0);
+    // Messaging tables belong to additive migration 006. Notifications still
+    // introduce no durable event history or outbox infrastructure.
+    const unexpectedTables = await pool.query<{ count: number }>(`SELECT count(*)::int AS count FROM information_schema.tables WHERE table_schema=current_schema() AND table_name IN ('realtime_event_history','outbox')`);
+    assert.equal(unexpectedTables.rows[0].count, 0);
   });
 
   await t.test("the publisher delivers only after commit and rollback delivers nothing", async (transaction) => {

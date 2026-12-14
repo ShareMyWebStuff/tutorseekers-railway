@@ -30,5 +30,5 @@
     ".next/dev/types/**/*.ts",
     "**/*.mts"
   ],
-  "exclude": ["node_modules", "dist", "realtime", "tests/realtime-*.ts", "tests/integration", "tests/browser", "benchmarks"]
+  "exclude": ["node_modules", "dist", "realtime", "tests/realtime-*.ts", "tests/messaging-*.ts", "tests/integration", "tests/browser", "benchmarks"]
 }

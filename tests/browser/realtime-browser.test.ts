@@ -85,7 +85,7 @@ async function fixture(t: TestContext) {
 
   await admin.query(`CREATE SCHEMA "${schema}"`);
   await admin.query("CREATE EXTENSION IF NOT EXISTS postgis WITH SCHEMA public");
-  for (const name of ["001_auth.sql", "002_account_onboarding.sql", "003_default_tutor_accounts.sql", "004_realtime_auth_tickets.sql", "005_realtime_notifications.sql"]) {
+  for (const name of ["001_auth.sql", "002_account_onboarding.sql", "003_default_tutor_accounts.sql", "004_realtime_auth_tickets.sql", "005_realtime_notifications.sql", "006_messaging_foundations.sql"]) {
     await pool.query(await readFile(resolve(repositoryRoot, "db/migrations", name), "utf8"));
   }
   const startRealtime = async () => {

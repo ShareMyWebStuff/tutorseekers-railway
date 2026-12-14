@@ -11,7 +11,7 @@ TS-RT-001 introduced the independent Socket.IO process. TS-RT-002 authenticates 
 
 Both processes use one root npm package and the same PostgreSQL database, but start and build independently. Realtime uses `node:http` and `pg`; it does not import Next.js or Better Auth and does not require `BETTER_AUTH_SECRET`, OAuth credentials or browser cookies. The web process works without realtime. Different Railway domains are supported because the browser sends a ticket rather than sharing authentication cookies with realtime.
 
-The existing `/messages` and `/lessons` pages remain protected placeholders, and the unread badge remains zero. Existing sign-in, account roles, UI and database migration ownership are unchanged. PostgreSQL `LISTEN/NOTIFY` currently carries only internal access invalidation signals. No messaging model, business notifications, presence, conversation/lesson rooms or SSE migration is implemented. Migration 005 adds only trigger functions and triggers; no new database tables, dependencies or Railway resources are needed.
+The existing `/messages` and `/lessons` pages remain protected placeholders, and the unread badge remains zero. Existing sign-in, account roles, UI and database migration ownership are unchanged. PostgreSQL `LISTEN/NOTIFY` currently carries only internal access invalidation signals. [TS-MSG-001](messaging.md) separately adds the persistent messaging schema and server authorization foundations; realtime message events, business notifications, presence, conversation/lesson rooms and SSE migration remain unimplemented. Migration 005 adds only trigger functions and triggers; messaging migration 006 needs no additional dependency or Railway resource.
 
 ```mermaid
 sequenceDiagram

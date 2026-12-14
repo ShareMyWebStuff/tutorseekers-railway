@@ -1,0 +1,15 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "incremental": false,
+    "target": "ES2022"
+  },
+  "include": [
+    "src/lib/messaging/**/*.ts",
+    "tests/messaging-*.ts",
+    "tests/integration/messaging-*.ts",
+    "benchmarks/messaging.ts"
+  ],
+  "exclude": ["node_modules", "dist"]
+}

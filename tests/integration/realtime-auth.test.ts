@@ -66,7 +66,7 @@ async function fixture(t: TestContext) {
   try {
     await migrationClient.query("BEGIN");
     try {
-      for (const name of ["004_realtime_auth_tickets.sql", "005_realtime_notifications.sql"]) {
+      for (const name of ["004_realtime_auth_tickets.sql", "005_realtime_notifications.sql", "006_messaging_foundations.sql"]) {
         await migrationClient.query(await readFile(resolve(__dirname, "../../db/migrations", name), "utf8"));
       }
       await migrationClient.query("COMMIT");

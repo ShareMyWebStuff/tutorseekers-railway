@@ -4,6 +4,8 @@ TutorSeekers runs on Next.js with Better Auth and PostgreSQL with PostGIS. The n
 
 A separate Node.js Socket.IO process authenticates connections using short-lived, single-use tickets issued by the existing Better Auth web application and atomically consumed in PostgreSQL. A persistent React provider opens one connection per authenticated browser tab, obtains a fresh ticket for every attempt and closes immediately on sign-out or account changes. Authenticated connections join server-managed user and session rooms. One dedicated PostgreSQL listener receives committed session/account invalidation signals, checks current database state and promptly removes revoked or stale connections. The only browser application event remains an authenticated connectivity acknowledgement; messaging and status UI remain future work. The web and realtime processes build and run independently, and the website works during realtime outages. See [the realtime guide](docs/realtime.md) for transactional publishing, provider hooks, authentication, room isolation, environment settings, tests and deployment.
 
+TS-MSG-001 adds the persistent messaging schema and server-side authorization foundations, independently of realtime: explicit messaging eligibility, verified guardian supervision, protected identities, ordered immutable messages, idempotent writes, read cursors and blocking. Existing members are not automatically verified or enabled. Migration 006 preserves authentication data, and no public messaging API, UI or badge behavior changes. See [the messaging guide](docs/messaging.md) for the data model, initial product policies, concurrency, retention decisions and isolated tests.
+
 ## Run locally
 
 Use Node.js 24 and start Docker Desktop or Docker Engine with Compose v2. From the repository root, run:
@@ -35,6 +37,10 @@ Realtime runs at http://localhost:3001 with process health at http://localhost:3
 | `npm run realtime:benchmark` | Compare the historical and indexed session schedulers using simulated connections and three-run medians |
 | `npm run realtime:build` | Compile the independent realtime service and shared modules |
 | `npm run realtime:start` | Start compiled realtime JavaScript |
+| `npm run messaging:typecheck` | Check messaging server modules, fixtures, database tests and benchmark types |
+| `npm run messaging:test` | Run messaging policy, validation and database-fixture safeguard tests |
+| `npm run messaging:test:db` | Run isolated real PostgreSQL messaging schema, access, read-state and concurrency tests |
+| `npm run messaging:benchmark` | Opt-in guarded 1,000-member / 10,000-conversation / 100,000-message query benchmark |
 
 The named Docker volume `tutorseekers_postgis_data` is mounted at `/var/lib/postgresql/data`. Deleting that volume erases the local accounts and sessions.
 

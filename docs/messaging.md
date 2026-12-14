@@ -1,0 +1,218 @@
+# Messaging database foundations
+
+TS-MSG-001 supplies persistent messaging records, current-state authorization and internal transactional repositories. TS-RT-001 through TS-RT-005 are present in this branch, but messaging works without a running realtime service. No public messaging endpoint, server action, message UI, badge update, email notification or Socket.IO message event is introduced.
+
+Migration `006_messaging_foundations.sql` follows the existing migration runner. It adds seven tables and integrity triggers without changing earlier migrations or existing users, sessions, account roles or authentication tickets. Existing members receive no eligibility profile or automatic verification. The existing `/messages` placeholder and navbar badge are unchanged.
+
+## Data model
+
+```mermaid
+erDiagram
+    user ||--o| messaging_profile : "current eligibility"
+    user o|--o| messaging_identity : "nullable account link"
+    messaging_identity ||--o{ guardian_student : "guardian"
+    messaging_identity ||--o{ guardian_student : "student"
+    messaging_identity ||--o{ conversation : "created by"
+    conversation ||--|{ conversation_participant : "membership"
+    messaging_identity ||--o{ conversation_participant : "participant"
+    conversation ||--|{ message : "ordered history"
+    conversation_participant ||--o{ message : "composite sender membership"
+    messaging_identity ||--o{ user_block : "blocker"
+    messaging_identity ||--o{ user_block : "blocked member"
+```
+
+| Table | Responsibility |
+| --- | --- |
+| `messaging_identity` | Protected UUID identity with a unique nullable `userId` reference to the existing Better Auth text ID. Account deletion removes this link while preserving message authorship and conversation relationships. It stores no name, email, role or authentication credential. |
+| `messaging_profile` | Current server-controlled age category, tutor verification and messaging status, keyed by Better Auth `user.id`. Defaults are `unknown`, `unverified` and `pending`; a missing profile is ineligible. |
+| `guardian_student` | Explicit guardian/student identity relationship with pending/verified/revoked/rejected status and verification/revocation timestamps. Self-links and duplicate pending/verified pairs are rejected. Terminal history is preserved; a later verified relationship is a new row. |
+| `conversation` | UUID, trimmed plain-text subject, direct/supervised type, creator identity, active/closed/restricted status, database timestamps and bigint next-message allocator. Subjects are required, non-whitespace and at most 150 Unicode characters. Multiple conversations between the same members are permitted. |
+| `conversation_participant` | Composite conversation/identity membership, participant type, active/removed/restricted status, independent read cursor, personal archive timestamp and leaving timestamp. Identity/type/joining information cannot be rewritten. |
+| `message` | Immutable UUID message with a composite foreign key to its sender's conversation membership, positive bigint sequence, database timestamp, plain-text body and optional sender-scoped client UUID. Bodies must contain meaningful content and be at most 10,000 Unicode characters. |
+| `user_block` | Unique directional block between two protected identities. Self-blocking is rejected; duplicate insertion is harmless. A block is not a deletion of conversation evidence. |
+
+The protected identity is the extra table needed to preserve valid foreign keys and authorship when Better Auth deletes an account. Direct user foreign keys on every message would either prevent deletion or destroy history. Current authorization always resolves the nullable identity link back to the live user and current messaging profile; the protected UUID is never proof of eligibility.
+
+Subject normalization removes surrounding Unicode whitespace and preserves meaningful internal spacing. Message bodies preserve line breaks, Unicode, emoji and intentional surrounding whitespace. Markup is stored as literal text, never trusted HTML. Future UI must render it as escaped text and must not use `dangerouslySetInnerHTML` for subjects or bodies. No end-to-end encryption is implemented or claimed.
+
+## Trusted actor and server boundaries
+
+Future application routes should call `getMessagingService(headers)` from `src/lib/messaging/service.ts`. That module has a `server-only` boundary, uses the existing Better Auth session lookup with cookie-cache bypass, and reuses the existing cached authentication PostgreSQL pool. It does not create a pool for each operation.
+
+The resolved actor is an opaque, non-serializable handle. A user ID, role, participant type or verification flag received from a browser cannot construct that authority. Every repository transaction rechecks the current database session, expiry and active account ban, including after operations that may have waited for locks. Injected session resolution in tests is server-side dependency injection, not an environment bypass or public authentication API.
+
+`permissions.ts` centralizes the product policy in typed decisions. Database loaders retrieve current accounts, messaging profiles, participant memberships, relationships and blocks before applying it. List and unread SQL use the same policy as a set-based predicate, so inaccessible conversations are filtered before their metadata or counts are returned. Integration tests compare individual access, listing and unread behavior after restrictions change.
+
+`MessagingError` exposes a generic message with a typed internal code and optional decision reason. Future public routes must keep sensitive internal reasons private, including who blocked whom, a ban status or a guardian relationship. Detailed PostgreSQL exceptions, subjects, bodies, tokens and relationship data are not logged or returned by these operations. No message-browsing administrative bypass exists, and no browser receives database credentials. PostgreSQL row-level security is not claimed: the application boundary and current-state checks authorize members; trusted database maintenance remains privileged.
+
+## Initial permission matrix
+
+These are conservative initial product assumptions, not a statement that account roles establish age, verification or legal/safeguarding compliance. A confirmed business policy can later change the centralized rules.
+
+| Initiator / context | Initial policy |
+| --- | --- |
+| Adult student → tutor | Permit only when both messaging profiles are enabled, the student is confirmed adult, the tutor is confirmed adult and verified, neither account is actively banned, and neither has blocked the other. |
+| Adult parent/guardian → tutor | Permit an enquiry on the parent's own behalf under the same eligibility/block restrictions; no student information or guardian relationship is implied. |
+| Tutor → adult student or guardian | Permit replies only within a currently authorized conversation; unsolicited tutor initiation is denied. |
+| Under-18 student → tutor | Require an enabled under-18 student, eligible verified adult tutor and eligible adult supervising guardian with a current verified relationship, included from creation. |
+| Guardian → supervised student/tutor conversation | Require that guardian's verified link to the intended under-18 student, plus the same complete eligible arrangement. |
+| Tutor → under-18 student | Permit replies only in the existing authorized supervised arrangement. |
+| Student ↔ student, tutor ↔ tutor, guardian ↔ guardian | Denied. |
+| Administrator | No automatic private-message access. Future moderation requires its own explicit, auditable access workflow. |
+| Unknown age, missing profile, disabled messaging or unverified tutor | Deny the affected arrangement. A role, Google login, email or name does not supply the missing eligibility. |
+
+The application checks every required participant, rather than allowing one eligible actor to override another member's restrictions. Expired bans use the existing Better Auth semantics and are inactive; permanent or unexpired bans deny access. Changed account roles are evaluated from current PostgreSQL values, never a historical client claim.
+
+Examples:
+
+- An enabled adult student can create a conversation with a verified adult tutor and send its first message atomically. The tutor may then reply; their own outgoing messages do not count as unread for them.
+- An enabled adult parent can enquire privately with a verified tutor without disclosing information about an unverified student.
+- An enabled under-18 student and linked guardian can create one supervised conversation with a verified tutor. All three are participants from the first persisted message.
+- An unrelated guardian cannot read that conversation even when they know its UUID. A relationship by itself does not grant access to other conversations.
+
+## Guardian supervision and changes
+
+The initial repository permits exactly three participants in a supervised conversation: one under-18 student, one eligible verified tutor and one active authorized guardian. The relational schema can represent additional supervising guardians for a future approved policy; it does not expose unrestricted group creation or current access to arbitrary additional participants.
+
+Deferred database constraints require a complete conversation arrangement, creator membership and initial message in the same transaction. A message cannot first be stored in a private tutor/child conversation and have supervision added afterward. New messages also require the structural arrangement to remain active. The permission service additionally requires current age, account eligibility and a verified guardian link.
+
+Revoking a guardian relationship, removing/restricting a required participant, deleting a required account, or an applicable block makes a supervised conversation inaccessible for reading, sending, read updates, archiving and unread aggregation. History remains stored for a future authorized safeguarding workflow; the repository does not silently select another unrelated guardian or downgrade the conversation.
+
+When a student becomes an adult, an existing supervised conversation remains supervised and fails its original under-18 arrangement checks. An explicit future transition workflow must decide continued access and guardian involvement. It is not automatically converted into a private conversation.
+
+## Blocking, closed conversations and archives
+
+A block in either direction prevents new direct conversations and further sending in existing direct conversations, irrespective of who initiated the conversation. Otherwise-authorized participants retain direct historical read/read-cursor/archive access. Removing the block explicitly restores sending only if all other permissions still pass.
+
+For supervised conversations, a block between any required participants denies the entire arrangement's current access; it never removes the guardian or destroys messages. Removing a restriction does not send a message or create a new conversation automatically.
+
+Closed conversations retain otherwise-authorized historical read access but reject sending. Restricted conversations deny access and contribute no unread information. Archiving is personal, excludes that participant's conversation from the default list, and does not mute or reset unread messages. `includeArchived: true` explicitly includes archived conversations in listings. Unarchiving changes only that participant's archive state.
+
+## Ordering, idempotency and read positions
+
+The allocator lives on `conversation.nextMessageSequence`, starting at 1. A checked-out transaction client atomically advances it with `UPDATE ... RETURNING`; no application code computes an unprotected `MAX(sequence)+1`. Unique `(conversationId, sequence)` plus an insertion trigger enforce monotonic allocated values. Database-generated message timestamps update `lastMessageAt` and `updatedAt` in the same transaction. A rollback restores the allocator and metadata along with the message.
+
+Sequences, read cursors and aggregate counts are decimal **strings** in repository DTOs. PostgreSQL bigint values must not pass through JavaScript `Number`; tests cover values beyond `Number.MAX_SAFE_INTEGER`. Ordering inside a conversation uses sequence, including when timestamps are equal. Message history is paginated newest first with `beforeSequence`; conversation lists use an exact UTC microsecond timestamp plus UUID tie-breaker. Converting the latter cursor through a millisecond JavaScript `Date` would lose ordering precision.
+
+The optional client UUID is unique for the authenticated sender's protected identity across conversations. Exact retries return the original logical result after current authorization is rechecked. Reusing the key for another body or conversation returns a generic conflict and does not disclose the other conversation. Initial conversation retries must also match subject, participant arrangement and initial message. Concurrent retries serialize on participant identity locks and do not leave orphan conversations. When a client UUID is omitted, the caller has not requested an idempotency guarantee.
+
+Each participant has one durable `lastReadSequence`. Explicit updates use a monotonic database update and can only target an existing permitted message sequence in that conversation. One member cannot supply another member as the read-cursor owner. Two devices sharing an account share that participant cursor: if one advances to 12 and a stale device later submits 8, the cursor remains 12. Reading does not move anyone else's cursor, and sending does not implicitly read earlier incoming messages.
+
+Unread messages are counted in SQL when their sequence is greater than the current participant's read cursor and the sender is another participant, after current access checks. The repository provides per-conversation unread messages, total unread messages and a separate count of conversations with unread messages. For example, three unread messages in one conversation and two in another produce five unread messages and two unread conversations. A supervising guardian has an independent cursor. No denormalized unread counter or per-message receipt table is added; the future navbar badge should use unread **messages**.
+
+## Transactions and concurrency
+
+Every repository operation uses the same checked-out client for its transaction and releases it in `finally`. The operation is bounded by statement, lock and idle-transaction timeouts. Failed writes roll back; deadlocks/serialization failures receive at most two retries. No transaction waits for an external service.
+
+Permission-sensitive operations use deterministic account and identity locking, then the conversation, current participant rows, profiles, guardian relationships and block rows. Native user/profile/relationship updates conflict with the matching shared row locks. Identity `FOR UPDATE` locks also conflict with the foreign-key key-share locks taken by a newly inserted block or guardian relationship, protecting an absence check from a concurrent insertion. Participant changes lock their conversation through the database guard. A changed participant set causes a fresh transaction retry rather than authorizing an unchecked new member.
+
+Operations sharing a participant identity serialize while these locks are held, including operations in different conversations. This is a conservative authorization tradeoff for the initial model; the synthetic read benchmark does not measure write throughput under contention. A profile missing from the locking snapshot is denied for that operation, even if trusted onboarding inserts it before the next query.
+
+If a restriction or guardian revocation wins the relevant lock first and commits, a waiting operation sees that state and is denied. If the authorized operation has already acquired the protective locks, the conflicting restriction waits until it commits or rolls back. Permissions are checked within the transaction, not in a separate request before writing. The final session check prevents a lock wait from extending an expired session's authority. Listings and aggregate reads use one current SQL snapshot for visibility rather than loading all messages into application memory.
+
+## Repository entry points
+
+The supported server interface is `getMessagingService(headers)`; lower-level repository and persistence modules are internal. A future route can use the established actor and then call:
+
+```ts
+const { actor, repository } = await getMessagingService(request.headers);
+
+const result = await repository.createConversation(actor, {
+  subject: "Maths tuition enquiry",
+  tutorUserId,
+  initialMessage: "Could we discuss support for algebra?",
+  clientMessageId,
+});
+
+await repository.sendMessage(actor, {
+  conversationId: result.conversation.id,
+  body: "A subsequent plain-text message",
+  clientMessageId: anotherClientMessageId,
+});
+```
+
+This is a server-use example, not a new route or permission to trust a browser-supplied actor. The repository also provides `getConversation`, `listConversations`, `listMessages`, `getUnreadCounts`, `getConversationUnreadCount`, `advanceReadPosition`, `archiveConversation`, `blockUser` and `unblockUser`. List sizes are bounded; knowing a UUID never grants access. Guardian/profile verification setters are deliberately absent from the public repository interface.
+
+## Indexes
+
+| Index / constraint | Purpose |
+| --- | --- |
+| `messaging_identity(userId)` unique | Resolve a current Better Auth user to one protected messaging identity. |
+| Participant composite primary key | Unique membership and the composite sender foreign key. |
+| `conversation_participant_identity_status_idx` | Locate a member's conversations by identity/status, with read/archive fields available for visibility/count queries. |
+| `conversation_latest_idx` | Stable newest-first conversation ordering by timestamp and UUID. |
+| `message_conversation_sequence_key` | Unique ordered messages and bounded sequence keyset/range scans; includes sender identity for unread filtering. |
+| `message_sender_client_key_idx` | Sender-scoped idempotency where a client UUID is present. No body text is indexed. |
+| `guardian_student_active_pair_idx` | Prevent duplicate pending/verified relationships and locate a current active pair. |
+| `guardian_student_student_status_idx` | Find relationships for an intended student. |
+| Block primary key and `user_block_reverse_idx` | Check a block efficiently in either direction. |
+
+Primary keys and unique constraints already provide indexes; duplicate indexes are avoided. Authorization is shared by bounded individual reads and set-based list/count queries rather than issuing an N+1 query per listed conversation. Count queries aggregate in PostgreSQL rather than loading message bodies.
+
+## Account deletion, safeguarding and retention decisions
+
+Deleting a Better Auth user deletes their current messaging profile and sets `messaging_identity.userId` to null. It does not cascade through participants, conversations, messages, guardian history or blocks. Stable UUID relationships retain referential integrity without copying the deleted account's name, email, role or authentication data. Ordinary access to arrangements requiring that missing account is denied. Existing SQL account deletion remains possible; it is not blocked by message-author foreign keys.
+
+This is preservation for a future explicit workflow, not a permanent retention policy. Product, privacy and safeguarding decisions remain outstanding for retention duration, justified evidence access, removal/anonymization of message content, export, participant removal, account deletion requests and role/age transitions. Message text itself may contain personal information even after its account link is removed. No retention deadline, permanent deletion/anonymization job, administrator browsing UI or claim of complete safeguarding/legal compliance is introduced.
+
+Future trusted onboarding must explicitly establish confirmed age category, tutor verification, adult guardian eligibility, verified guardian/student relationships and messaging status. Public registration remains unchanged and does not set these fields. Tests use private disposable fixtures; there is no production grant-all-members convenience operation.
+
+## Local verification and deployment
+
+For an existing installation, preserve `.env` and the normal database:
+
+```sh
+npm ci
+npm run db:up
+npm run db:migrate
+npm run dev:all
+```
+
+The existing migration runner applies 006 additively after 005; do not run `db:reset` to install messaging. On Railway, retain the existing web pre-deploy `npm run db:migrate`, apply migration 006 before a release that uses its repositories, and keep database credentials private. No new hosted service, production environment variable or dependency is required. The realtime service continues using its existing grants and does not need private message-table access for this ticket.
+
+```sh
+npm run messaging:typecheck
+npm run messaging:test
+npm test
+```
+
+Real database tests and the opt-in benchmark require a separate disposable PostgreSQL/PostGIS database. They **never** fall back to `DATABASE_URL`. `MESSAGING_TEST_DATABASE_URL` must use loopback, the exact database name `tutorseekers_messaging_test`, no query overrides/fragments, and no production/Railway environment. Each run creates and drops only its own random schema; fixture guards are unit tested.
+
+For example, privately set a fresh temporary `POSTGRES_PASSWORD` in the shell, then create a new container without an existing named volume:
+
+```sh
+docker run --rm --detach --name tutorseekers-messaging-test --env POSTGRES_DB=tutorseekers_messaging_test --env POSTGRES_USER=msg_test --env POSTGRES_PASSWORD --publish 127.0.0.1:55440:5432 postgis/postgis:17-3.7
+docker exec tutorseekers-messaging-test pg_isready -U msg_test -d tutorseekers_messaging_test
+```
+
+Set `MESSAGING_TEST_DATABASE_URL` privately to `postgresql://msg_test:<URL-encoded-temporary-password>@127.0.0.1:55440/tutorseekers_messaging_test` in that shell. Use `$env:MESSAGING_TEST_DATABASE_URL='...'` in PowerShell or `export MESSAGING_TEST_DATABASE_URL='...'` in a POSIX shell. Then:
+
+```sh
+npm run messaging:test:db
+npm run messaging:benchmark
+docker stop tutorseekers-messaging-test
+```
+
+Do not put real credentials, message content or private network/database captures in logs, shell examples committed to the repository, issues or test artifacts. Existing realtime database/browser suites retain their own separate `REALTIME_TEST_DATABASE_URL` safeguards and now apply migration 006 to verify compatibility.
+
+The benchmark seeds 1,000 synthetic members, 10,000 conversations and 100,000 messages, with every constraint and trigger enabled. It checks the real repository first page/unread results and captures `EXPLAIN ANALYZE` plans for conversation pages, recent/older messages, total/per-conversation unread, blocking and guardian lookup. It records only aggregate times and plan node/index names, omitting raw conditions, identifiers and content, under ignored `dist/messaging-benchmark/results.json`. Normal tests have no machine-specific elapsed-time assertions. These local measurements do not establish production capacity.
+
+On the local Node.js 24.10 / PostgreSQL 17 disposable fixture on 14 December 2026, the full dataset and assertions passed. The measured SQL execution times below exclude planning and network/repository transaction overhead:
+
+| Query | Local `EXPLAIN ANALYZE` execution |
+| --- | ---: |
+| Member's first 20 conversations | 2.442 ms |
+| Conversation's recent messages | 0.068 ms |
+| Older sequence keyset page | 0.194 ms |
+| Total unread messages/conversations | 3.496 ms |
+| Per-conversation unread messages | 0.063 ms |
+| Blocking in either direction | 0.059 ms |
+| Verified guardian relationship | 0.038 ms |
+
+The actual repository first-page samples were 42.28, 29.80 and 26.72 ms. The large message and membership queries used their intended indexes rather than scanning all messages. PostgreSQL chose a sequential scan for the small 100-row guardian table; at this fixture size that was a cheap plan, not evidence that the relationship index was missing. Unexecuted branches of the shared direct/supervised policy can appear in a plan with zero loops. Review fresh plans when membership distributions, participant counts or message volumes change; do not turn these timings into production service-level promises.
+
+## Future realtime and messaging API work
+
+TS-RT-005's publisher is available for a later approved database event contract. Future create/send operations can publish a minimal invalidation using the same transaction client after persistence and before commit. No message notification trigger, production database message event, Socket.IO message event or unread UI is added here. PostgreSQL remains the source of message history; durable missed-event recovery belongs to TS-RT-008.
+
+TS-MSG-002 can add authorized conversation creation, sending and reply routes around these foundations, with request validation, abuse/rate controls and safe generic responses at that boundary. Recipient discovery, moderation access, onboarding and any retention workflow require separate explicit product decisions.
