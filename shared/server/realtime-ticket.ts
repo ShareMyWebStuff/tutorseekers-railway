@@ -1,12 +1,9 @@
 import { createHash, randomBytes } from "node:crypto";
+import { isRealtimeTicket } from "../realtime/ticket-format";
+export { isRealtimeTicket } from "../realtime/ticket-format";
 
 export function generateRealtimeTicket(): string {
   return randomBytes(32).toString("base64url");
-}
-
-export function isRealtimeTicket(value: unknown): value is string {
-  return typeof value === "string" && /^[A-Za-z0-9_-]{43}$/.test(value) &&
-    Buffer.from(value, "base64url").toString("base64url") === value;
 }
 
 export function hashRealtimeTicket(ticket: string): string {

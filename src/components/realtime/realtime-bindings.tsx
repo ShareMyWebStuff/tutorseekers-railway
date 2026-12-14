@@ -1,0 +1,100 @@
+"use client";
+
+import { createContext, useContext, useEffect, useLayoutEffect, useMemo, useRef, useSyncExternalStore, type ReactNode } from "react";
+import type { ServerToClientEvents } from "../../../shared/realtime";
+import type { RealtimeAuthentication, RealtimeController } from "../../lib/realtime/connection-controller";
+import type { RealtimeConnectionState } from "../../lib/realtime/connection-state";
+import type { RealtimeEventMap, RealtimeEventName } from "../../lib/realtime/client";
+import type { AuthInvalidationAction } from "./auth-invalidation";
+
+export type RealtimeProviderAuthentication = RealtimeAuthentication;
+export type RealtimeProviderSnapshot = RealtimeConnectionState;
+
+// A deliberately restricted bridge. React context never receives the socket,
+// ticket, handshake or authenticated member/session identifiers.
+export type RealtimeReactController<Events extends RealtimeEventMap<Events>> = Omit<RealtimeController<Events>, "dispose">;
+
+type RealtimeFacade<Events extends RealtimeEventMap<Events>> = Pick<RealtimeReactController<Events>, "getSnapshot" | "subscribe" | "getScope" | "subscribeScope" | "subscribeEvent" | "reconnect" | "suspendForSignOut" | "recoverAfterSignOutFailure"> & {
+  getServerSnapshot(): RealtimeProviderSnapshot;
+  notifyAuthenticationChanged(): void;
+};
+
+export function createRealtimeBindings<Events extends RealtimeEventMap<Events>>() {
+  const Context = createContext<RealtimeFacade<Events> | null>(null);
+
+  function useFacade() {
+    const value = useContext(Context);
+    if (!value) throw new Error("Realtime hooks must be used inside RealtimeProvider.");
+    return value;
+  }
+
+  function Provider({ controller, authentication, onAuthInvalidation, children }: { controller: RealtimeReactController<Events>; authentication: RealtimeProviderAuthentication; onAuthInvalidation?: (action: AuthInvalidationAction) => void; children?: ReactNode }) {
+    const value = useMemo<RealtimeFacade<Events>>(() => ({
+      getSnapshot: () => controller.getSnapshot(),
+      getServerSnapshot: () => controller.getServerSnapshot?.() ?? controller.getSnapshot(),
+      subscribe: (listener) => controller.subscribe(listener),
+      getScope: () => controller.getScope(),
+      subscribeScope: (listener) => controller.subscribeScope(listener),
+      subscribeEvent: (event, listener) => controller.subscribeEvent(event, listener),
+      reconnect: () => controller.reconnect(),
+      suspendForSignOut() { controller.suspendForSignOut(); onAuthInvalidation?.("suspend"); },
+      recoverAfterSignOutFailure() { onAuthInvalidation?.("revalidate"); return controller.recoverAfterSignOutFailure(); },
+      notifyAuthenticationChanged: () => onAuthInvalidation?.("revalidate"),
+    }), [controller, onAuthInvalidation]);
+
+    useEffect(() => {
+      controller.start();
+      return () => controller.stop();
+    }, [controller]);
+
+    const userId = authentication.status === "authenticated" ? authentication.userId : null;
+    const sessionId = authentication.status === "authenticated" ? authentication.sessionId : null;
+    const expiresAt = authentication.status === "authenticated" ? authentication.expiresAt : null;
+    useLayoutEffect(() => {
+      if (authentication.status === "authenticated") {
+        controller.setAuthentication({ status: "authenticated", userId: userId!, sessionId: sessionId!, expiresAt: expiresAt! });
+      } else {
+        controller.setAuthentication({ status: authentication.status });
+      }
+    }, [controller, authentication.status, userId, sessionId, expiresAt]);
+
+    return <Context.Provider value={value}>{children}</Context.Provider>;
+  }
+
+  function useRealtimeStatus(): RealtimeProviderSnapshot {
+    const value = useFacade();
+    return useSyncExternalStore(value.subscribe, value.getSnapshot, value.getServerSnapshot);
+  }
+
+  function useRealtime() {
+    const value = useFacade();
+    const isConnected = useSyncExternalStore(value.subscribe, () => value.getSnapshot().isConnected, () => false);
+    return useMemo(() => ({ isConnected, reconnect: value.reconnect }), [isConnected, value.reconnect]);
+  }
+
+  function useRealtimeEvent<Event extends RealtimeEventName<Events>>(event: Event, listener: (...args: Parameters<Events[Event]>) => void): void {
+    const value = useFacade();
+    const scope = useSyncExternalStore(value.subscribeScope, value.getScope, () => 0);
+    const currentListener = useRef(listener);
+    useLayoutEffect(() => { currentListener.current = listener; }, [listener]);
+    useEffect(() => value.subscribeEvent<Event>(event, (...args) => currentListener.current(...args)), [value, event, scope]);
+  }
+
+  function useRealtimeAuthLifecycle() {
+    const value = useFacade();
+    return useMemo(() => ({
+      suspendForSignOut: value.suspendForSignOut,
+      recoverAfterSignOutFailure: value.recoverAfterSignOutFailure,
+      notifyAuthenticationChanged: value.notifyAuthenticationChanged,
+    }), [value]);
+  }
+
+  return { Provider, useRealtime, useRealtimeStatus, useRealtimeEvent, useRealtimeAuthLifecycle };
+}
+
+const bindings = createRealtimeBindings<ServerToClientEvents>();
+export const RealtimeControllerProvider = bindings.Provider;
+export const useRealtime = bindings.useRealtime;
+export const useRealtimeStatus = bindings.useRealtimeStatus;
+export const useRealtimeEvent = bindings.useRealtimeEvent;
+export const useRealtimeAuthLifecycle = bindings.useRealtimeAuthLifecycle;

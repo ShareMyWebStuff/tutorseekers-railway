@@ -3,5 +3,6 @@
   "compilerOptions": {
     "noEmit": true
   },
-  "include": ["src/**/*.ts", "../shared/realtime/**/*.ts", "../tests/realtime-*.ts", "../tests/integration/realtime-*.ts"]
+  "include": ["src/**/*.ts", "../shared/realtime/**/*.ts", "../tests/realtime-*.ts", "../tests/integration/realtime-*.ts"],
+  "exclude": ["../node_modules", "../dist", "../tests/realtime-client*.ts", "../tests/realtime-provider*.ts", "../tests/realtime-retry.test.ts", "../tests/integration/realtime-client*.ts"]
 }

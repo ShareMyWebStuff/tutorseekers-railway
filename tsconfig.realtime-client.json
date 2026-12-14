@@ -1,0 +1,20 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "incremental": false
+  },
+  "include": [
+    "src/lib/realtime/**/*.ts",
+    "src/components/realtime/**/*.ts",
+    "src/components/realtime/**/*.tsx",
+    "src/hooks/use-realtime*.ts",
+    "shared/realtime/**/*.ts",
+    "tests/realtime-client*.ts",
+    "tests/realtime-provider*.ts",
+    "tests/realtime-retry.test.ts",
+    "tests/integration/realtime-client*.ts",
+    "tests/browser/**/*.ts"
+  ],
+  "exclude": ["node_modules", "dist"]
+}

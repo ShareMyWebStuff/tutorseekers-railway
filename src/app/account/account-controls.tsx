@@ -5,6 +5,7 @@ import { useRouter } from "next/navigation";
 import { Button } from "@/components/ui/button";
 import { authClient } from "@/lib/auth-client";
 import { authErrorMessage } from "@/lib/auth-messages";
+import { useRealtimeAuthLifecycle } from "@/hooks/use-realtime-auth-lifecycle";
 
 const field = "mt-1 block min-h-11 w-full rounded-md border border-input bg-background px-3 py-2 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring disabled:opacity-60";
 const networkError = "We could not reach TutorSeekers. Check your connection and try again.";
@@ -16,6 +17,7 @@ type AccountFormProps = {
 };
 
 export function AccountForm({ googleEnabled, initialRegister, errorCode }: AccountFormProps) {
+  const realtime = useRealtimeAuthLifecycle();
   const router = useRouter();
   const register = initialRegister;
   const [modePending, startModeTransition] = useTransition();
@@ -31,18 +33,22 @@ export function AccountForm({ googleEnabled, initialRegister, errorCode }: Accou
     const password = String(form.get("password"));
     setPending("email");
     setError("");
+    realtime.suspendForSignOut();
     try {
       const registration = { email: submittedEmail, password, name: String(form.get("name")).trim() };
       const result = register
         ? await authClient.signUp.email(registration)
         : await authClient.signIn.email({ email: submittedEmail, password });
       if (result.error) {
+        await realtime.recoverAfterSignOutFailure().catch(() => undefined);
         setError(authErrorMessage(result.error.code || "unknown", "We could not complete your request. Check your details and try again."));
       } else {
+        realtime.notifyAuthenticationChanged();
         // Start a fresh authenticated document instead of restoring a cached redirect.
         window.location.replace("/dashboard");
       }
     } catch {
+      await realtime.recoverAfterSignOutFailure().catch(() => undefined);
       setError(networkError);
     } finally {
       setPending(null);
@@ -52,6 +58,7 @@ export function AccountForm({ googleEnabled, initialRegister, errorCode }: Accou
   async function continueWithGoogle() {
     setPending("google");
     setError("");
+    realtime.suspendForSignOut();
     try {
       const result = await authClient.signIn.social({
         provider: "google",
@@ -59,10 +66,14 @@ export function AccountForm({ googleEnabled, initialRegister, errorCode }: Accou
         errorCallbackURL: register ? "/account?mode=register" : "/account",
       });
       if (result.error || !result.data?.url) {
+        await realtime.recoverAfterSignOutFailure().catch(() => undefined);
         setError(authErrorMessage(result.error?.code || "unknown"));
         setPending(null);
+      } else {
+        realtime.notifyAuthenticationChanged();
       }
     } catch {
+      await realtime.recoverAfterSignOutFailure().catch(() => undefined);
       setError(networkError);
       setPending(null);
     }
@@ -127,6 +138,7 @@ export function AccountActions({ googleEnabled, googleConnected, errorCode }: {
   googleConnected: boolean;
   errorCode?: string;
 }) {
+  const realtime = useRealtimeAuthLifecycle();
   const [pending, setPending] = useState<"google" | "signout" | null>(null);
   const [error, setError] = useState(authErrorMessage(errorCode));
 
@@ -148,11 +160,14 @@ export function AccountActions({ googleEnabled, googleConnected, errorCode }: {
   async function signOut() {
     setPending("signout");
     setError("");
+    realtime.suspendForSignOut();
     try {
       const result = await authClient.signOut();
       if (result.error) throw new Error();
+      realtime.notifyAuthenticationChanged();
       window.location.replace("/account");
     } catch {
+      await realtime.recoverAfterSignOutFailure().catch(() => undefined);
       setError("Sign-out failed. Please try again.");
       setPending(null);
     }

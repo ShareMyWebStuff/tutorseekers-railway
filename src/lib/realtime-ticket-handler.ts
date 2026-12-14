@@ -1,4 +1,5 @@
 import type { TicketIdentity, TicketIssueResult } from "./realtime-ticket-store";
+import { expectedSessionHeader, expectedUserHeader } from "../../shared/realtime/ticket-format";
 
 export type TicketSession = {
   session: { id: string; expiresAt: Date };
@@ -35,6 +36,15 @@ export function createRealtimeTicketHandler({ trustedOrigins, getSession, issueT
     try {
       const authenticated = await getSession(request);
       if (!authenticated?.session.id || !authenticated.user.id) {
+        return reply(401, { error: "Authentication required." });
+      }
+      // Optional consistency hints prevent a pending browser request for one
+      // confirmed account from silently receiving a different account's ticket.
+      // Better Auth remains authoritative; these headers never authenticate.
+      const expectedUser = request.headers.get(expectedUserHeader);
+      const expectedSession = request.headers.get(expectedSessionHeader);
+      if ((expectedUser !== null || expectedSession !== null) &&
+          (expectedUser !== authenticated.user.id || expectedSession !== authenticated.session.id)) {
         return reply(401, { error: "Authentication required." });
       }
       // The request body is deliberately never read. Better Auth owns identity;

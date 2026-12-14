@@ -4,10 +4,12 @@ import { useState } from "react";
 import Link from "next/link";
 import { authClient } from "@/lib/auth-client";
 import { Button } from "@/components/ui/button";
+import { useRealtimeAuthLifecycle } from "@/hooks/use-realtime-auth-lifecycle";
 
 const outstandingMessages = 0;
 
 export function NavbarAuthButton() {
+  const realtime = useRealtimeAuthLifecycle();
   const { data: session, isPending } = authClient.useSession();
   const [signingOut, setSigningOut] = useState(false);
   const [error, setError] = useState("");
@@ -15,12 +17,15 @@ export function NavbarAuthButton() {
   async function signOut() {
     setSigningOut(true);
     setError("");
+    realtime.suspendForSignOut();
     try {
       const result = await authClient.signOut();
       if (result.error) throw new Error("Sign-out failed");
+      realtime.notifyAuthenticationChanged();
       // Discard preserved account screens and form errors after ending the session.
       window.location.replace("/account");
     } catch {
+      await realtime.recoverAfterSignOutFailure().catch(() => undefined);
       setError("Sign out failed. Please try again.");
       setSigningOut(false);
     }

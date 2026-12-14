@@ -1,0 +1,191 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { createRealtimeTicketHandler } from "../src/lib/realtime-ticket-handler.js";
+import { expectedSessionHeader, expectedUserHeader } from "../shared/realtime/ticket-format.js";
+import { RealtimeClientError } from "../src/lib/realtime/errors.js";
+import { clientFixture, deferred, flushWork, randomTicket } from "./realtime-client-helpers.js";
+import type { RealtimeAuthentication } from "../src/lib/realtime/connection-controller.js";
+
+const origin = "http://localhost:3000";
+const trustedIdentity = { userId: "authoritative-user", sessionId: "authoritative-session" };
+
+function ticketHandler() {
+  const issued: typeof trustedIdentity[] = [];
+  const handler = createRealtimeTicketHandler({
+    trustedOrigins: [origin],
+    getSession: async () => ({ session: { id: trustedIdentity.sessionId, expiresAt: new Date(Date.now() + 3_600_000) }, user: { id: trustedIdentity.userId } }),
+    issueTicket: async (identity) => { issued.push(identity); return { kind: "issued", ticket: "non-secret-test-response", expiresAt: new Date(Date.now() + 60_000) }; },
+  });
+  return { handler, issued };
+}
+
+function request(headers: Record<string, string>) {
+  return new Request(`${origin}/api/realtime/ticket`, { method: "POST", headers: { Origin: origin, ...headers } });
+}
+
+test("matching browser identity hints preserve Better Auth's authoritative ticket identity", async () => {
+  const { handler, issued } = ticketHandler();
+  const response = await handler(request({ [expectedUserHeader]: trustedIdentity.userId, [expectedSessionHeader]: trustedIdentity.sessionId }));
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get("cache-control"), "no-store");
+  assert.deepEqual(issued, [trustedIdentity]);
+});
+
+for (const [label, headers] of [
+  ["a different account", { [expectedUserHeader]: "previous-account", [expectedSessionHeader]: trustedIdentity.sessionId }],
+  ["a different session", { [expectedUserHeader]: trustedIdentity.userId, [expectedSessionHeader]: "previous-session" }],
+  ["only a user hint", { [expectedUserHeader]: trustedIdentity.userId }],
+  ["only a session hint", { [expectedSessionHeader]: trustedIdentity.sessionId }],
+] as const) {
+  test(`ticket issuance rejects ${label} without issuing an authentication ticket`, async () => {
+    const { handler, issued } = ticketHandler();
+    const response = await handler(request(headers));
+    assert.equal(response.status, 401);
+    assert.equal(response.headers.get("cache-control"), "no-store");
+    assert.deepEqual(issued, []);
+    assert.doesNotMatch(await response.text(), /authoritative|previous-account|previous-session/);
+  });
+}
+
+test("identity hints cannot authenticate an anonymous request or bypass origin validation", async () => {
+  let issuances = 0;
+  const handler = createRealtimeTicketHandler({ trustedOrigins: [origin], getSession: async () => null, issueTicket: async () => { issuances++; return { kind: "invalid" }; } });
+  assert.equal((await handler(request({ [expectedUserHeader]: "forged", [expectedSessionHeader]: "forged" }))).status, 401);
+  assert.equal((await handler(request({ Origin: "https://untrusted.example", [expectedUserHeader]: "forged", [expectedSessionHeader]: "forged" }))).status, 403);
+  assert.equal(issuances, 0);
+});
+
+test("HTTP 401 revalidates authoritative authentication and stops a confirmed anonymous retry loop", async (t) => {
+  const fixture = clientFixture(t, { requestTicket: async () => { throw new RealtimeClientError("AUTH_REQUIRED"); }, revalidateSession: async () => ({ status: "unauthenticated" }) });
+  fixture.controller.start(); fixture.authenticate(); await flushWork();
+  assert.equal(fixture.requests.length, 1);
+  assert(fixture.revalidations.length >= 1);
+  assert.equal(fixture.sockets.length, 0);
+  await fixture.clock.advance(300_000);
+  fixture.controller.reconnect(); await flushWork();
+  assert.equal(fixture.requests.length, 1);
+});
+
+test("HTTP 401 with a still-valid session uses backoff instead of an immediate ticket loop", async (t) => {
+  const fixture = clientFixture(t, { requestTicket: async () => { throw new RealtimeClientError("AUTH_REQUIRED"); } });
+  fixture.controller.start(); fixture.authenticate(); await flushWork();
+  assert.equal(fixture.requests.length, 1);
+  assert(fixture.revalidations.length >= 1);
+  assert((fixture.controller.getSnapshot().nextRetryAt ?? 0) >= fixture.clock.now() + 500);
+  await fixture.clock.advance(499);
+  assert.equal(fixture.requests.length, 1);
+});
+
+test("HTTP 403 stops automatic retries without signing the member out", async (t) => {
+  const fixture = clientFixture(t, { requestTicket: async () => { throw new RealtimeClientError("FORBIDDEN"); } });
+  fixture.controller.start(); fixture.authenticate(); await flushWork();
+  assert.equal(fixture.controller.getSnapshot().errorCode, "FORBIDDEN");
+  assert.equal(fixture.revalidations.length, 0);
+  await fixture.clock.advance(300_000);
+  assert.equal(fixture.requests.length, 1);
+});
+
+test("server Retry-After applies to automatic and manual reconnection", async (t) => {
+  let attempts = 0;
+  const fixture = clientFixture(t, { requestTicket: async () => {
+    if (++attempts === 1) throw new RealtimeClientError("RATE_LIMITED", { retryAfterMs: 60_000 });
+    return { ticket: randomTicket(), expiresAt: 1_800_000_120_000 };
+  } });
+  fixture.controller.start(); fixture.authenticate(); await flushWork();
+  const permittedAt = fixture.clock.now() + 60_000;
+  assert((fixture.controller.getSnapshot().nextRetryAt ?? 0) >= permittedAt);
+  for (let count = 0; count < 8; count++) fixture.controller.reconnect();
+  await fixture.clock.advance(59_999);
+  assert.equal(fixture.requests.length, 1);
+  fixture.controller.reconnect(); await flushWork();
+  assert.equal(fixture.requests.length, 1);
+  await fixture.clock.advance(1);
+  assert.equal(fixture.requests.length, 2);
+  assert.equal(fixture.sockets.length, 1);
+});
+
+test("failed sign-out revalidation preserves a rate limit for the same authenticated session", async (t) => {
+  const fixture = clientFixture(t, { requestTicket: async () => { throw new RealtimeClientError("RATE_LIMITED", { retryAfterMs: 60_000 }); } });
+  fixture.controller.start(); fixture.authenticate(); await flushWork();
+  fixture.controller.suspendForSignOut();
+  await fixture.controller.recoverAfterSignOutFailure(); await flushWork();
+  fixture.controller.reconnect();
+  await fixture.clock.advance(59_999);
+  assert.equal(fixture.requests.length, 1);
+});
+
+test("connectivity and page restoration cannot bypass an existing ticket rate limit", async (t) => {
+  const fixture = clientFixture(t, { requestTicket: async () => { throw new RealtimeClientError("RATE_LIMITED", { retryAfterMs: 60_000 }); } });
+  fixture.controller.start(); fixture.authenticate(); await flushWork();
+  fixture.environment.emit("offline"); fixture.environment.emit("online");
+  fixture.environment.emit("pagehide"); fixture.environment.emit("pageshow");
+  fixture.controller.reconnect(); await fixture.clock.advance(59_999);
+  assert.equal(fixture.requests.length, 1);
+  await fixture.clock.advance(1);
+  assert.equal(fixture.requests.length, 2);
+});
+
+test("transient ticket failures back off and obtain a new ticket on recovery", async (t) => {
+  let calls = 0;
+  const fixture = clientFixture(t, { requestTicket: async () => {
+    if (++calls === 1) throw new RealtimeClientError("AUTH_UNAVAILABLE");
+    return { ticket: randomTicket(), expiresAt: 1_800_000_060_000 };
+  } });
+  fixture.controller.start(); fixture.authenticate(); await flushWork();
+  assert.equal(fixture.sockets.length, 0);
+  assert.equal(fixture.requests.length, 1);
+  await fixture.clock.advance(500);
+  assert.equal(fixture.sockets.length, 1);
+  fixture.sockets[0].succeed();
+  assert.equal(fixture.controller.getSnapshot().status, "connected");
+});
+
+test("post-ticket session revalidation prevents cross-account response races", async (t) => {
+  const validation = deferred<RealtimeAuthentication>();
+  const fixture = clientFixture(t, { revalidateSession: () => validation.promise });
+  fixture.controller.start(); fixture.authenticate(); await flushWork();
+  assert.equal(fixture.requests.length, 1);
+  assert.equal(fixture.sockets.length, 0, "namespace authentication must wait for current browser identity");
+  validation.resolve({ status: "authenticated", userId: "member-b", sessionId: "session-b", expiresAt: fixture.clock.now() + 3_600_000 });
+  await flushWork();
+  assert.equal(fixture.sockets.filter((socket) => socket.tickets.includes(fixture.requests[0].ticket!)).length, 0);
+  assert(fixture.requests.slice(1).every((request) => request.identity.userId === "member-b"));
+});
+
+test("a generic server disconnect revalidates rather than assuming that the member signed out", async (t) => {
+  const fixture = clientFixture(t);
+  const socket = await fixture.connect();
+  const before = fixture.revalidations.length;
+  socket.serverDisconnect("io server disconnect"); await flushWork();
+  assert(fixture.revalidations.length > before);
+  assert.equal(fixture.controller.getSnapshot().isConnected, false);
+  await fixture.clock.advance(500);
+  assert.equal(fixture.sockets.length, 2);
+  fixture.sockets[1].succeed();
+  assert.equal(fixture.controller.getSnapshot().isConnected, true);
+});
+
+test("server revocation followed by confirmed anonymous authentication prevents reconnect", async (t) => {
+  const fixture = clientFixture(t);
+  const socket = await fixture.connect();
+  fixture.setAuthoritative({ status: "unauthenticated" });
+  socket.serverDisconnect("io server disconnect"); await flushWork();
+  await fixture.clock.advance(300_000);
+  assert.equal(fixture.requests.length, 1);
+  assert.equal(fixture.controller.getSnapshot().isConnected, false);
+});
+
+test("repeated invalid socket authentication revalidates the session and never reuses an old ticket", async (t) => {
+  const fixture = clientFixture(t);
+  fixture.controller.start(); fixture.authenticate(); await flushWork();
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const validations = fixture.revalidations.length;
+    fixture.sockets[attempt].fail({ data: { code: "AUTH_INVALID" }, message: "private exception" });
+    await flushWork();
+    if (attempt === 2) assert(fixture.revalidations.length > validations, "repeated failures must trigger an authoritative session check");
+    else await fixture.clock.advance(fixture.controller.getSnapshot().nextRetryAt! - fixture.clock.now());
+  }
+  assert.equal(new Set(fixture.requests.map((request) => request.ticket)).size, fixture.requests.length);
+  assert(fixture.sockets.every((socket) => socket.authTicket === undefined));
+  assert.equal(JSON.stringify(fixture.controller.getSnapshot()).includes("private exception"), false);
+});
