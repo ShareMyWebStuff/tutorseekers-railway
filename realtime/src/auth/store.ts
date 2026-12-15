@@ -11,6 +11,7 @@ export interface AuthenticationStore {
   consumeTicket(ticketHash: string): Promise<SocketData | null>;
   validateSessions(sessionIds: readonly string[]): Promise<ReadonlyMap<string, SocketData>>;
   cleanupExpiredTickets(batchSize: number): Promise<void>;
+  cleanupMessagingSyncChanges?(batchSize: number): Promise<number>;
   readiness(): Promise<boolean>;
   close(): Promise<void>;
   forceClose?(): void;

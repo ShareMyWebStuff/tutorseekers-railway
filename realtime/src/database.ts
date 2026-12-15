@@ -33,7 +33,25 @@ const readinessQuery = `
     EXISTS (SELECT 1 FROM pg_catalog.pg_trigger WHERE tgrelid='conversation_participant'::regclass AND tgname='messaging_participant_read_generation' AND tgenabled IN ('O','A')) AND
     EXISTS (SELECT 1 FROM pg_catalog.pg_trigger WHERE tgrelid='guardian_student'::regclass AND tgname='messaging_guardian_read_generation' AND tgenabled IN ('O','A')) AND
     EXISTS (SELECT 1 FROM pg_catalog.pg_trigger WHERE tgrelid='user_block'::regclass AND tgname='messaging_block_read_generation' AND tgenabled IN ('O','A')) AND
-    EXISTS (SELECT 1 FROM pg_catalog.pg_trigger WHERE tgrelid='conversation'::regclass AND tgname='messaging_conversation_read_generation' AND tgenabled IN ('O','A')) AS permitted,
+    EXISTS (SELECT 1 FROM pg_catalog.pg_trigger WHERE tgrelid='conversation'::regclass AND tgname='messaging_conversation_read_generation' AND tgenabled IN ('O','A')) AND
+    has_column_privilege(current_user, 'messaging_sync_state', 'retainedThrough', 'UPDATE') AND
+    has_table_privilege(current_user, 'messaging_sync_change', 'DELETE') AND
+    has_function_privilege(current_user, 'messaging_cleanup_sync_changes(text,integer)', 'EXECUTE') AND
+    NOT EXISTS (
+      SELECT 1 FROM (VALUES
+        ('message','messaging_message_sync_changed'),
+        ('conversation_participant','messaging_participant_sync_changed'),
+        ('messaging_profile','messaging_profile_sync_changed'),
+        ('guardian_student','messaging_guardian_sync_changed'),
+        ('user_block','messaging_block_sync_changed'),
+        ('conversation','messaging_conversation_sync_changed'),
+        ('"user"','messaging_user_sync_changed'),
+        ('"user"','messaging_user_sync_before_delete')
+      ) required(relation,trigger_name)
+      WHERE NOT EXISTS (SELECT 1 FROM pg_catalog.pg_trigger WHERE tgrelid=to_regclass(required.relation) AND tgname=required.trigger_name AND tgenabled IN ('O','A'))
+    ) AS permitted,
+    EXISTS (SELECT 1 FROM messaging_sync_state WHERE false AND "userId"='' AND version>=0 AND "retainedThrough">=0) AS sync_state_probe,
+    EXISTS (SELECT 1 FROM messaging_sync_change WHERE false AND "userId"='' AND version>0 AND kind='' AND "conversationId" IS NULL AND "createdAt"<now()) AS sync_change_probe,
     EXISTS (SELECT 1 FROM realtime_auth_ticket WHERE false AND "ticketHash" = '' AND "sessionId" = '' AND "expiresAt" > now()) AS ticket_probe,
     EXISTS (SELECT 1 FROM realtime_ticket_rate_limit WHERE false AND "sessionId" = '' AND "windowExpiresAt" > now()) AS rate_probe,
     EXISTS (SELECT 1 FROM "session" WHERE false AND "id" = '' AND "userId" = '' AND "expiresAt" > now()) AS session_probe,
@@ -82,6 +100,11 @@ export function createAuthenticationStore(config: RealtimeConfig, logger: Logger
     consumeTicket: (ticketHash) => consumeTicket(pool, ticketHash),
     validateSessions: (sessionIds) => validateSessions(pool, sessionIds),
     cleanupExpiredTickets: (batchSize) => cleanupExpiredTickets(pool, batchSize),
+    async cleanupMessagingSyncChanges(batchSize) {
+      if (!Number.isSafeInteger(batchSize) || batchSize < 1 || batchSize > 1_000) throw new Error("Invalid messaging recovery cleanup batch size.");
+      const result = await pool.query<{ deleted: number }>(`SELECT messaging_cleanup_sync_changes(n.nspname,$1) AS deleted FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE c.oid='messaging_sync_state'::regclass`, [batchSize]);
+      return result.rows[0]?.deleted ?? 0;
+    },
     async readiness() {
       try {
         const result = await pool.query<{ permitted: boolean }>(readinessQuery);

@@ -6,6 +6,7 @@ import { isUnreadResponse } from "./unread-count";
 import type { MessagingUnreadResponse } from "../../../../shared/messaging";
 import type { MessagingConversationSummaryResponse, MessagingDraftAccessResponse } from "../../../../shared/messaging";
 import { isUnreadCount } from "./unread-count";
+import { isMessagingSyncResponse, type MessagingSyncResponse } from "../../../../shared/messaging-sync";
 
 export type MessagingClientIdentity = Readonly<{ userId: string; sessionId: string }>;
 const object = (value: unknown): value is Record<string, unknown> => !!value && typeof value === "object" && !Array.isArray(value);
@@ -24,11 +25,11 @@ function retryAfter(value: string | null): number {
   return parseRetryAfterMs(value);
 }
 export function createMessagingClient(identity: MessagingClientIdentity) {
-  type Action = "browse" | "unread" | "recipients" | "create" | "send" | "read" | "archive" | "draft-access";
+  type Action = "browse" | "unread" | "recipients" | "create" | "send" | "read" | "archive" | "draft-access" | "sync";
   const retryDeadlines = new Map<Action, number>();
-  async function request<Result>(path: string, validate: (value: unknown) => boolean, options: { signal?: AbortSignal; method?: "GET" | "POST" | "PATCH"; body?: unknown; search?: string } = {}): Promise<Result> {
+  async function request<Result>(path: string, validate: (value: unknown) => boolean, options: { signal?: AbortSignal; method?: "GET" | "POST" | "PATCH"; body?: unknown; search?: string; syncCursor?: string } = {}): Promise<Result> {
     if (options.signal?.aborted) throw new DOMException("Request cancelled", "AbortError");
-    const action: Action = path === "draft-access" ? "draft-access" : path === "unread-count" ? "unread" : path.startsWith("recipients?") ? "recipients" : options.method === "POST" ? path === "conversations" ? "create" : "send" : options.method === "PATCH" ? path.endsWith("/read") ? "read" : "archive" : "browse";
+    const action: Action = path.startsWith("sync?") ? "sync" : path === "draft-access" ? "draft-access" : path === "unread-count" ? "unread" : path.startsWith("recipients?") ? "recipients" : options.method === "POST" ? path === "conversations" ? "create" : "send" : options.method === "PATCH" ? path.endsWith("/read") ? "read" : "archive" : "browse";
     const remaining = (retryDeadlines.get(action) ?? 0) - Date.now();
     if (remaining > 0) throw new MessagingClientError(429, remaining);
     retryDeadlines.delete(action);
@@ -43,7 +44,7 @@ export function createMessagingClient(identity: MessagingClientIdentity) {
     const receive = async (): Promise<Result> => {
       if (signal.aborted) throw new DOMException("Request cancelled", "AbortError");
       const response = await fetch(`/api/messaging/${path}`, { method: options.method ?? "GET", credentials: "same-origin", cache: "no-store", signal,
-        headers: { [messagingExpectedUserHeader]: identity.userId, [messagingExpectedSessionHeader]: identity.sessionId, ...(options.body === undefined ? {} : { "Content-Type": "application/json" }), ...(options.search ? { "X-Messaging-Search": encodeURIComponent(options.search) } : {}) },
+        headers: { [messagingExpectedUserHeader]: identity.userId, [messagingExpectedSessionHeader]: identity.sessionId, ...(options.body === undefined ? {} : { "Content-Type": "application/json" }), ...(options.search ? { "X-Messaging-Search": encodeURIComponent(options.search) } : {}), ...(options.syncCursor ? { "X-Messaging-Sync-Cursor": options.syncCursor } : {}) },
         ...(options.body === undefined ? {} : { body: JSON.stringify(options.body) }) });
       if (signal.aborted) throw new DOMException("Request cancelled", "AbortError");
       if (!response.ok) {
@@ -61,6 +62,11 @@ export function createMessagingClient(identity: MessagingClientIdentity) {
     finally { clearTimeout(timer); options.signal?.removeEventListener("abort", abort); }
   }
   return {
+    sync: (options: { cursor?: string; limit?: number; signal?: AbortSignal } = {}) => {
+      const limit = options.limit ?? 100;
+      if (!Number.isInteger(limit) || limit < 1 || limit > 200 || options.cursor !== undefined && (typeof options.cursor !== "string" || options.cursor.length < 1 || options.cursor.length > 2048 || !/^[\x21-\x7e]+$/.test(options.cursor))) return Promise.reject(new MessagingClientError(400));
+      return request<MessagingSyncResponse>(`sync?limit=${limit}`, isMessagingSyncResponse, { signal: options.signal, syncCursor: options.cursor });
+    },
     draftAccess: (conversationIds: readonly string[], signal?: AbortSignal) => {
       if (!Array.isArray(conversationIds) || conversationIds.length > 20 || conversationIds.some((id) => typeof id !== "string")) return Promise.reject(new MessagingClientError(400));
       const ids = [...new Set(conversationIds.map((id) => id.toLowerCase()))];

@@ -15,6 +15,26 @@ function clock() {
   return { value, timers, async tick(milliseconds: number) { const target = now + milliseconds; for (;;) { const next = [...timers].filter(([, timer]) => timer.at <= target).sort((first, second) => first[1].at - second[1].at)[0]; if (!next) break; now = next[1].at; timers.delete(next[0]); next[1].callback(); await flush(); } now = target; await flush(); } };
 }
 
+test("recovery completion waits for its own history continuation without waiting for newer unrelated work", async () => {
+  const time = clock(); const id = randomUUID(); const other = randomUUID(); const held = deferred<void>(); let calls = 0; let completed = false;
+  const controller = createMessagingRealtimeController({ clock: time.value, conversation: async (current) => { if (current === other) { await held.promise; return; } return ++calls === 1; }, workspace: noop }); controller.start();
+  const completion = controller.reconcileAndWait({ conversationIds: [id] }, new AbortController().signal).then(() => { completed = true; }); await time.tick(150); assert.equal(completed, false); controller.invalidateConversation(other); await time.tick(1000); await completion; assert.equal(completed, true); assert.equal(calls, 2); held.resolve(); await flush(); controller.stop();
+});
+
+test("recovery completion includes independent drafts and does not resolve on a mere enqueue", async () => {
+  const time = clock(); const held = deferred<void>(); let browse = 0; let completed = false;
+  const controller = createMessagingRealtimeController({ clock: time.value, conversation: async () => { browse++; }, workspace: noop, draftAccess: async () => held.promise }); controller.start(); const completion = controller.reconcileAndWait({ conversationIds: [randomUUID()], drafts: true }, new AbortController().signal).then(() => { completed = true; }); await time.tick(150); assert.equal(browse, 1); assert.equal(completed, false); controller.invalidateConversation(randomUUID()); await time.tick(1000); assert.equal(browse, 2); held.resolve(); await completion; assert.equal(completed, true); controller.stop();
+});
+
+test("recovery completions survive bounded overflow and authoritative denied work resolves safely", async () => {
+  const time = clock(); let workspaces = 0; const controller = createMessagingRealtimeController({ clock: time.value, conversation: async () => { throw new MessagingClientError(404); }, workspace: async () => { workspaces++; } }); controller.start();
+  const overflow = controller.reconcileAndWait({ conversationIds: Array.from({ length: 101 }, () => randomUUID()) }, new AbortController().signal); await time.tick(150); await overflow; assert.equal(workspaces, 1); const denied = controller.reconcileAndWait({ conversationIds: [randomUUID()] }, new AbortController().signal); await time.tick(1000); await denied; controller.stop();
+});
+
+test("recovery completion rejects exhausted work and disposed ownership instead of acknowledging it", async () => {
+  const time = clock(); const held = deferred<void>(); let hold = false; const controller = createMessagingRealtimeController({ clock: time.value, conversation: async () => { if (hold) await held.promise; else throw new MessagingClientError(503); }, workspace: noop }); controller.start(); const failed = controller.reconcileAndWait({ conversationIds: [randomUUID()] }, new AbortController().signal); const rejected = assert.rejects(failed, (error: unknown) => error instanceof MessagingClientError && error.status === 503); await time.tick(7150); await rejected; hold = true; const disposed = controller.reconcileAndWait({ conversationIds: [randomUUID()] }, new AbortController().signal); const aborted = assert.rejects(disposed, { name: "AbortError" }); await time.tick(1000); controller.stop(); held.resolve(); await aborted;
+});
+
 test("a1000-event burst coalesces per conversation and retains its highest bigint target", async () => {
   const time = clock(); const observed: string[] = []; const id = randomUUID();
   const controller = createMessagingRealtimeController({ clock: time.value, conversation: async (_id, work) => { observed.push(work.sequence!); }, workspace: noop }); controller.start();

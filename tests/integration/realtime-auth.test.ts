@@ -68,7 +68,7 @@ async function fixture(t: TestContext) {
   try {
     await migrationClient.query("BEGIN");
     try {
-      for (const name of ["004_realtime_auth_tickets.sql", "005_realtime_notifications.sql", "006_messaging_foundations.sql", "007_messaging_api_limits.sql", "008_unread_refresh_rate_limit.sql", "009_messaging_unread_access_notifications.sql", "010_messaging_reply_permission_notifications.sql", "011_messaging_read_access_generations.sql"]) {
+      for (const name of ["004_realtime_auth_tickets.sql", "005_realtime_notifications.sql", "006_messaging_foundations.sql", "007_messaging_api_limits.sql", "008_unread_refresh_rate_limit.sql", "009_messaging_unread_access_notifications.sql", "010_messaging_reply_permission_notifications.sql", "011_messaging_read_access_generations.sql", "012_messaging_durable_recovery.sql"]) {
         await migrationClient.query(await readFile(resolve(__dirname, "../../db/migrations", name), "utf8"));
       }
       await migrationClient.query("COMMIT");
@@ -349,6 +349,10 @@ test("real PostgreSQL realtime authentication, concurrency and integrity", { tim
     await pool.query(`GRANT SELECT ("userId","ageCategory","tutorVerificationStatus","messagingStatus") ON messaging_profile TO "${role}"`);
     await pool.query(`GRANT SELECT ("guardianIdentityId","studentIdentityId",status,"verifiedAt","revokedAt") ON guardian_student TO "${role}"`);
     await pool.query(`GRANT SELECT ("blockerIdentityId","blockedIdentityId") ON user_block TO "${role}"`);
+    await pool.query(`GRANT SELECT ON messaging_sync_state,messaging_sync_change TO "${role}"`);
+    await pool.query(`GRANT UPDATE ("retainedThrough") ON messaging_sync_state TO "${role}"`);
+    await pool.query(`GRANT DELETE ON messaging_sync_change TO "${role}"`);
+    await pool.query(`GRANT EXECUTE ON FUNCTION messaging_cleanup_sync_changes(text,integer) TO "${role}"`);
     const url = new URL(dedicatedDatabaseURL());
     url.searchParams.set("options", `-c search_path=${schema},public -c role=${role}`);
     const store = resources.store = createAuthenticationStore(loadRealtimeConfig({ DATABASE_URL: url.toString() }), quietLogger);
@@ -371,11 +375,15 @@ test("real PostgreSQL realtime authentication, concurrency and integrity", { tim
     assert.equal((await store.consumeTicket(hashRealtimeTicket(issued.ticket)))?.userId, member.userId);
     assert.equal((await store.validateSessions([member.sessionId])).size, 1);
     await store.cleanupExpiredTickets(10);
+    await pool.query(`UPDATE messaging_sync_change SET "createdAt"=clock_timestamp()-interval '8 days'`);
+    assert((await store.cleanupMessagingSyncChanges!(10)) > 0);
     await assert.rejects(restrictedPool.query(`SELECT email FROM "user" LIMIT 1`), { code: "42501" });
     await assert.rejects(restrictedPool.query(`SELECT token FROM session LIMIT 1`), { code: "42501" });
     await assert.rejects(restrictedPool.query(`SELECT body FROM message LIMIT 1`), { code: "42501" });
     await assert.rejects(restrictedPool.query(`SELECT subject FROM conversation LIMIT 1`), { code: "42501" });
     await assert.rejects(restrictedPool.query(`DELETE FROM message WHERE false`), { code: "42501" });
+    await assert.rejects(restrictedPool.query(`UPDATE messaging_sync_state SET version=version+1 WHERE false`), { code: "42501" });
+    await assert.rejects(restrictedPool.query(`INSERT INTO messaging_sync_change ("userId",version,kind) VALUES ($1,1,'workspace')`, [member.userId]), { code: "42501" });
     await assert.rejects(restrictedPool.query(`UPDATE "user" SET role='admin' WHERE id=$1`, [member.userId]), { code: "42501" });
     await pool.query(`REVOKE SELECT ("role") ON "user" FROM "${role}"`);
     assert.equal(await store.readiness(), false);
@@ -383,6 +391,13 @@ test("real PostgreSQL realtime authentication, concurrency and integrity", { tim
     await pool.query(`REVOKE SELECT ("lastReadSequence") ON conversation_participant FROM "${role}"`);
     assert.equal(await store.readiness(), false);
     await pool.query(`GRANT SELECT ("lastReadSequence") ON conversation_participant TO "${role}"`);
+    await pool.query(`REVOKE UPDATE ("retainedThrough") ON messaging_sync_state FROM "${role}"`);
+    assert.equal(await store.readiness(), false);
+    await pool.query(`GRANT UPDATE ("retainedThrough") ON messaging_sync_state TO "${role}"`);
+    await pool.query(`ALTER TABLE message DISABLE TRIGGER messaging_message_sync_changed`);
+    try { assert.equal(await store.readiness(), false); }
+    finally { await pool.query(`ALTER TABLE message ENABLE TRIGGER messaging_message_sync_changed`); }
+    assert.equal(await store.readiness(), true);
   });
 
   await t.test("real Better Auth sign-in session issues a private no-store ticket through the HTTP handler", async () => {

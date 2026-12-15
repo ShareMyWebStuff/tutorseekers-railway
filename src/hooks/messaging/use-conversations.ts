@@ -8,6 +8,7 @@ import { isAbort, safeErrorMessage, unavailableError } from "../../lib/messaging
 import { compareSequence } from "../../lib/messaging/client/formatting";
 import { belongsToFolder, boundConversationPage, compareConversationPosition, conversationBoundary, orderConversations } from "../../lib/messaging/client/live-state";
 import { useRequestScope } from "./use-request-scope";
+import { waitForOwnedPromise } from "../../lib/messaging/client/request-ownership";
 
 type LocalChange = { readRevision?: number; lastReadSequence?: string; unreadCount?: string; removedRevision?: number; summaryRevision?: number; summaryKey?: string; summary?: MessagingConversationSummaryResponse };
 type State = { key: string; folder: MessagingFolder; items: readonly MessagingConversationSummary[]; capabilities: MessagingCapabilities | null; nextCursor: string | null; previousCursor: string | null; loading: boolean; loadingMore: boolean; loadingNewer: boolean; error: string | null };
@@ -34,7 +35,7 @@ function boundedWindow(window: State, items: readonly MessagingConversationSumma
   return { ...window, items: retained, nextCursor, previousCursor };
 }
 
-export function useConversations(api: MessagingClient, folder: MessagingFolder, search: string, onError: (error: unknown) => void, onUnavailable?: () => void) {
+export function useConversations(api: MessagingClient, folder: MessagingFolder, search: string, onError: (error: unknown) => void, onUnavailable?: () => void, enabled = true) {
   const { request, cancel } = useRequestScope();
   const key = JSON.stringify([folder, search]);
   const keyRef = useRef(key);
@@ -50,6 +51,7 @@ export function useConversations(api: MessagingClient, folder: MessagingFolder, 
   const summaries = useRef(new Set<string>());
   const [revision, setRevision] = useState(0);
   const [state, setState] = useState<State>(() => empty(key, folder));
+  const windowRequest = useRef<{ key: string; promise: Promise<void> } | null>(null);
   const current = useRef(state);
   const commit = useCallback((update: (value: State) => State) => { const next = update(current.current); current.current = next; setState(next); }, []);
   useLayoutEffect(() => { const owned = changes.current; active.current = true; return () => { active.current = false; owned.clear(); }; }, []);
@@ -89,7 +91,9 @@ export function useConversations(api: MessagingClient, folder: MessagingFolder, 
     commit(() => ({ ...empty(keyRef.current, current.current.folder), loading: false, error: error ? safeErrorMessage(error) : "Messaging is currently unavailable." }));
   }, [cancel, commit]);
   const unavailable = useCallback((error?: unknown) => { invalidate(error); onUnavailable?.(); }, [invalidate, onUnavailable]);
-  useEffect(() => {
+  const loadWindow = useCallback((signal?: AbortSignal, join = false): Promise<void> => {
+    if (!active.current || signal?.aborted) return Promise.reject(new DOMException("List cancelled", "AbortError"));
+    if (join && windowRequest.current?.key === key) return waitForOwnedPromise(windowRequest.current.promise, signal);
     // A refresh owns a new window. A page from its predecessor must neither
     // append at an obsolete cursor nor release a newer page's busy guard.
     windowRevision.current++; cancel("more-list"); cancel("newer-list"); paging.current = false;
@@ -101,7 +105,7 @@ export function useConversations(api: MessagingClient, folder: MessagingFolder, 
     const anchor = preserveOlder ? previous.previousCursor : null;
     const wanted = sameWindow ? Math.max(30, previous.items.length) : 30;
     commit((value) => ({ ...(value.key === key ? value : empty(key, folder)), key, folder, loading: true, loadingMore: false, loadingNewer: false, error: null }));
-    void request("list", async (signal) => {
+    const promise = request("list", async (signal) => {
       let items: MessagingConversationSummary[] = [];
       let cursor = anchor ?? undefined;
       let response: MessagingConversationsResponse | undefined;
@@ -117,7 +121,7 @@ export function useConversations(api: MessagingClient, folder: MessagingFolder, 
       if (!response) throw new Error("Conversation list unavailable");
       return { ...response, items, previousCursor };
     }).then((response) => {
-      if (!active.current || keyRef.current !== key || invalidation.current !== expected) return;
+      if (!active.current || keyRef.current !== key || invalidation.current !== expected) throw new DOMException("List cancelled", "AbortError");
       if (response.capabilities.mode === "unavailable") {
         if (hadAvailableCapabilities.current) unavailable();
         else commit(() => ({ ...empty(key, folder), capabilities: response.capabilities, loading: false }));
@@ -129,11 +133,24 @@ export function useConversations(api: MessagingClient, folder: MessagingFolder, 
       if (preserveOlder && upper) items = items.filter((item) => compareConversationPosition(item, upper) >= 0);
       commit(() => boundedWindow({ ...empty(key, folder), capabilities: response.capabilities, nextCursor: response.nextCursor, previousCursor: response.previousCursor, loading: false }, items, preserveOlder ? "older" : "newer"));
     }).catch((error: unknown) => {
-      if (isAbort(error) || !active.current || keyRef.current !== key || invalidation.current !== expected) return;
-      onError(error); if (unavailableError(error)) { unavailable(error); return; } commit((value) => ({ ...value, loading: false, error: safeErrorMessage(error) }));
+      if (!isAbort(error) && active.current && keyRef.current === key && invalidation.current === expected) {
+        onError(error); if (unavailableError(error)) unavailable(error); else commit((value) => ({ ...value, loading: false, error: safeErrorMessage(error) }));
+      }
+      throw error;
     });
-    return () => cancel("list");
-  }, [api, cancel, commit, folder, key, onError, project, request, revision, search, unavailable]);
+    const owned = { key, promise }; windowRequest.current = owned;
+    const complete = () => { if (windowRequest.current === owned) windowRequest.current = null; };
+    void promise.then(complete, complete);
+    return waitForOwnedPromise(promise, signal);
+  }, [api, cancel, commit, folder, key, onError, project, request, search, unavailable]);
+  useEffect(() => {
+    if (!enabled) return;
+    void loadWindow(undefined, true).catch(() => undefined);
+    return () => { windowRequest.current = null; cancel("list"); };
+  }, [cancel, enabled, loadWindow, revision]);
+  const ensureSnapshot = useCallback((signal?: AbortSignal) => current.current.key === key && !current.current.loading && !current.current.error && current.current.capabilities ? Promise.resolve() : loadWindow(signal, true), [key, loadWindow]);
+  const reconcileWindow = useCallback((signal?: AbortSignal) => loadWindow(signal), [loadWindow]);
+  const hasAvailableSnapshot = useCallback(() => current.current.key === keyRef.current && !current.current.loading && !current.current.error && !!current.current.capabilities && current.current.capabilities.mode !== "unavailable", []);
   const load = useCallback(async (direction: "older" | "newer") => {
     const snapshot = current.current;
     const cursor = direction === "older" ? snapshot.nextCursor : snapshot.previousCursor;
@@ -212,5 +229,5 @@ export function useConversations(api: MessagingClient, folder: MessagingFolder, 
     } catch (error) { if (!isAbort(error) && active.current && keyRef.current === key && invalidation.current === expected) { onError(error); if (unavailableError(error)) remove(id); } throw error; }
     finally { summaries.current.delete(id); signal?.removeEventListener("abort", abort); }
   }, [api, applySummary, cancel, key, onError, remove, request, search]);
-  return { ...state, key, search, items: state.key === key ? state.items : [], loading: state.key !== key || state.loading, refresh, loadMore, loadNewer, remove, updateRead, invalidate, reconcileConversation, applySummary, getProjectionVersion };
+  return { ...state, key, search, items: state.key === key ? state.items : [], loading: state.key !== key || state.loading, refresh, loadMore, loadNewer, remove, updateRead, invalidate, reconcileConversation, applySummary, getProjectionVersion, ensureSnapshot, reconcileWindow, hasAvailableSnapshot };
 }

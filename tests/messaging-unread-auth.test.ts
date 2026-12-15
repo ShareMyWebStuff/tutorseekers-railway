@@ -19,9 +19,10 @@ test("the real Better Auth unread adapter shares routine authentication and conf
   let releaseAuthentication!: () => void;
   const authenticationGate = new Promise<void>((resolve) => { releaseAuthentication = resolve; });
   const member = { user: { id: "adapter-member", name: "Fictional member", email: "fixture@example.test", role: "student" }, session: { id: "adapter-session", expiresAt: new Date(Date.now() + 3600_000).toISOString() } };
-  t.mock.method(globalThis, "fetch", async (input: string | URL | Request) => {
+  t.mock.method(globalThis, "fetch", async (input: string | URL | Request, options: RequestInit = {}) => {
     const url = new URL(typeof input === "string" || input instanceof URL ? String(input) : input.url, dom.window.location.origin);
     if (url.pathname === "/api/auth/get-session") { sessionReads++; if (holdAuthentication) await authenticationGate; return Response.json(member); }
+    if (url.pathname === "/api/messaging/sync") { const headers = typeof input === "object" && input instanceof Request ? input.headers : new Headers(options.headers); return Response.json({ version: 1, nextCursor: "fixture-current", hasMore: false, requiresFullSync: !headers.has("X-Messaging-Sync-Cursor"), changes: [] }); }
     if (url.pathname === "/api/messaging/unread-count") { countReads++; const status = nextCountStatus; nextCountStatus = 200; return status === 200 ? Response.json({ unreadMessages: "7", unreadConversations: "2" }) : Response.json({ error: { code: "AUTHENTICATION_REQUIRED", message: "Sign in again." } }, { status }); }
     throw new Error("Unexpected fixture HTTP route");
   });

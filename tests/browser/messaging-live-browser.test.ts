@@ -1,234 +1,22 @@
 import assert from "node:assert/strict";
-import { spawn, type ChildProcess } from "node:child_process";
-import { randomBytes, randomUUID } from "node:crypto";
-import { once } from "node:events";
-import { mkdir, writeFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { test, type TestContext } from "node:test";
-import { betterAuth } from "better-auth";
-import { chromium, type Browser, type BrowserContext, type Page, type Request as BrowserRequest, type Route } from "playwright-core";
-import { messagingFixture } from "../messaging-test-helpers.js";
-import { seedLocalMessagingFixture, type LocalMessagingAccountKey } from "../../scripts/lib/local-messaging-fixture.js";
-import { createAuthOptions } from "../../src/lib/auth-options.js";
-import { createMessagingActorResolver } from "../../src/lib/messaging/actor.js";
+import { type BrowserContext, type Page, type Request as BrowserRequest, type Route } from "playwright-core";
+import { type LocalMessagingAccountKey } from "../../scripts/lib/local-messaging-fixture.js";
 import { createMessagingRepository } from "../../src/lib/messaging/repository.js";
-import { createRealtimeServer } from "../../realtime/src/server.js";
-import { loadRealtimeConfig } from "../../realtime/src/config.js";
-import type { Logger } from "../../realtime/src/logger.js";
-import type { MessagingDraftAccessResponse } from "../../shared/messaging.js";
-import type { ServerToClientEvents } from "../../shared/realtime/index.js";
 import { publishRealtimeEvent } from "../../shared/server/realtime-event-publisher.js";
-import { waitForAccountPageReady } from "./account-page-readiness.js";
 import { cleanupBrowserFixture, withBrowserCleanup } from "./browser-test-cleanup.js";
+import { holdMessagingAuthority } from "./messaging-authority-gate.js";
+import { observeRecoveryRequests, prepareWorkspaceSnapshot, recoveryReady } from "./messaging-recovery-observer.js";
+
+import { until, fixture, displayHistory, messagesLink, badge, count, historyList, historyRegion, conversationRow, workspace, choose, orderedHistory, draftSelection, visibleAnchor, bottom, frames, bounded, holdResponses, absentConversation, enterDraft, retainDraftState, draftAccessResponse, authoritativeDraftAccess, authorizedDraft, draftAbsent, observeDraftResponses } from "./messaging-browser-fixture.js";
 
 const root = resolve(__dirname, "../..");
 const screenshots = resolve(root, "dist/messaging-live-browser/screenshots");
-const logger: Logger = { debug() {}, info() {}, warn() {}, error() {} };
 const navbarGeometry = new Map<number, { x: number; y: number; width: number; height: number }[]>();
 
-function localOrigin(name: string) {
-  const configured = process.env[name];
-  assert(configured, `Set ${name} to an explicitly reserved local HTTP origin.`);
-  const url = new URL(configured);
-  assert(url.protocol === "http:" && ["localhost", "127.0.0.1"].includes(url.hostname) && url.port);
-  assert(!url.username && !url.password && !url.search && !url.hash && url.pathname === "/");
-  return url;
-}
-async function until(condition: () => boolean | Promise<boolean>, description: string, timeout = 25_000) {
-  const deadline = Date.now() + timeout;
-  while (!await condition()) { assert(Date.now() < deadline, description); await new Promise((resolveDelay) => setTimeout(resolveDelay, 30)); }
-}
-async function stop(child?: ChildProcess) {
-  if (!child || child.exitCode !== null) return;
-  const closed = once(child, "exit"); child.kill(); await closed;
-}
-const badgeName = (count: string) => count === "0" ? "Messages, no unread messages" : `Messages, ${count} unread message${count === "1" ? "" : "s"}`;
-const messagesLink = (page: Page) => page.locator("header").getByRole("link", { name: /^Messages/ });
-async function badge(page: Page, count: string) {
-  await until(async () => await messagesLink(page).getAttribute("aria-label") === badgeName(count), "The navigation badge did not converge to the authoritative unread total.");
-  const visible = (await messagesLink(page).locator('[aria-hidden="true"]').last().innerText()).trim();
-  assert.equal(visible, BigInt(count) > BigInt(99) ? "99+" : count);
-}
-async function count(context: BrowserContext, origin: string) {
-  const response = await context.request.get(`${origin}/api/messaging/unread-count`);
-  assert.equal(response.status(), 200);
-  assert(response.headers()["cache-control"]?.includes("no-store"));
-  const value: unknown = await response.json();
-  assert(value && typeof value === "object" && "unreadMessages" in value && typeof value.unreadMessages === "string" && /^(0|[1-9][0-9]*)$/.test(value.unreadMessages));
-  return value.unreadMessages;
-}
-type Statistics = { unreadRequests: number; active: number; maxActive: number; errors: number; webSockets: number; failures: number; historyRequests: number; summaryRequests: number; listRequests: number; readRequests: number; sendRequests: number; historyActive: number; maxHistoryActive: number; draftRequests: number; draftActive: number; maxDraftActive: number; maximumDraftBatch: number; draftRequestsMinimal: boolean; statuses: Record<string, number> };
-function observe(page: Page) {
-  const statistics: Statistics = { unreadRequests: 0, active: 0, maxActive: 0, errors: 0, webSockets: 0, failures: 0, historyRequests: 0, summaryRequests: 0, listRequests: 0, readRequests: 0, sendRequests: 0, historyActive: 0, maxHistoryActive: 0, draftRequests: 0, draftActive: 0, maxDraftActive: 0, maximumDraftBatch: 0, draftRequestsMinimal: true, statuses: {} };
-  const pending = new Set<unknown>();
-  const histories = new Set<unknown>();
-  const drafts = new Set<unknown>();
-  page.on("request", (request) => {
-    const url = new URL(request.url());
-    if (request.method() === "GET" && /\/api\/messaging\/conversations\/[^/]+\/messages$/.test(url.pathname)) { statistics.historyRequests++; histories.add(request); statistics.historyActive++; statistics.maxHistoryActive = Math.max(statistics.maxHistoryActive, statistics.historyActive); }
-    if (request.method() === "GET" && url.pathname.endsWith("/summary")) statistics.summaryRequests++;
-    if (request.method() === "GET" && url.pathname === "/api/messaging/conversations") statistics.listRequests++;
-    if (request.method() === "PATCH" && url.pathname.endsWith("/read")) statistics.readRequests++;
-    if (request.method() === "POST" && /\/api\/messaging\/conversations\/[^/]+\/messages$/.test(url.pathname)) statistics.sendRequests++;
-    if (url.pathname === "/api/messaging/draft-access") {
-      statistics.draftRequests++; drafts.add(request); statistics.draftActive++; statistics.maxDraftActive = Math.max(statistics.maxDraftActive, statistics.draftActive);
-      try {
-        const body: unknown = request.postDataJSON();
-        const valid = !!body && typeof body === "object" && !Array.isArray(body) && Object.keys(body).join(",") === "conversationIds" && "conversationIds" in body && Array.isArray(body.conversationIds) && body.conversationIds.length <= 20 && new Set(body.conversationIds).size === body.conversationIds.length && body.conversationIds.every((id: unknown) => typeof id === "string" && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(id));
-        statistics.draftRequestsMinimal &&= valid;
-        if (valid && body && typeof body === "object" && "conversationIds" in body && Array.isArray(body.conversationIds)) statistics.maximumDraftBatch = Math.max(statistics.maximumDraftBatch, body.conversationIds.length);
-      } catch { statistics.draftRequestsMinimal = false; }
-    }
-    if (url.pathname !== "/api/messaging/unread-count") return;
-    statistics.unreadRequests++; pending.add(request); statistics.active++; statistics.maxActive = Math.max(statistics.maxActive, statistics.active);
-  });
-  const finished = (request: BrowserRequest) => { if (pending.delete(request)) statistics.active--; if (histories.delete(request)) statistics.historyActive--; if (drafts.delete(request)) statistics.draftActive--; };
-  page.on("requestfinished", finished); page.on("requestfailed", finished);
-  page.on("response", (response) => { const path = new URL(response.url()).pathname; if (path.startsWith("/api/messaging/")) statistics.statuses[response.status()] = (statistics.statuses[response.status()] ?? 0) + 1; if (path === "/api/messaging/unread-count" && response.status() >= 400) statistics.failures++; });
-  page.on("pageerror", () => { statistics.errors++; });
-  page.on("websocket", () => { statistics.webSockets++; });
-  return statistics;
-}
-async function fixture(t: TestContext) {
-  const web = localOrigin("MESSAGING_BROWSER_WEB_URL");
-  const realtime = localOrigin("MESSAGING_BROWSER_REALTIME_URL");
-  assert.notEqual(web.hostname, realtime.hostname, "Distinct loopback hostnames keep web cookies off realtime transports.");
-  type Service = ReturnType<typeof createRealtimeServer<ServerToClientEvents>>;
-  let service: Service | undefined;
-  const services = new Set<Service>();
-  const shutdowns = new Map<Service, Promise<void>>();
-  const closeService = (owned: Service) => {
-    let stopped = shutdowns.get(owned);
-    if (!stopped) { stopped = Promise.resolve().then(() => owned.close()); shutdowns.set(owned, stopped); }
-    return stopped;
-  };
-  const resources: { browser?: Browser; child?: ChildProcess } = {};
-  const database = await messagingFixture(undefined, { maxConnections: 10 });
-  t.after(() => cleanupBrowserFixture([
-    { name: "live browser", run: () => resources.browser?.close() },
-    ...[...services].reverse().map((owned) => ({ name: "live realtime instance", run: () => closeService(owned) })),
-    { name: "live web process", run: () => bounded(stop(resources.child), "The owned live web process did not stop.") },
-    { name: "live database fixture", run: () => database.close() },
-  ]));
-  const password = randomBytes(24).toString("base64url");
-  const secret = randomBytes(32).toString("hex");
-  const seeded = await seedLocalMessagingFixture({ pool: database.pool, password, baseURL: web.origin, secret });
-  const privacy = { cookieFree: true, minimalEvents: true, events: 0 };
-  const createdEvents = new Map<string, number>();
-  const startRealtime = async () => {
-    if (service && !service.isShuttingDown && service.httpServer.listening && service.notifications.listener.isListening()) return;
-    if (service && !service.isShuttingDown) await closeService(service);
-    if (service) await until(() => !service!.httpServer.listening, "The obsolete live realtime listener did not release its test port.");
-    service = createRealtimeServer(loadRealtimeConfig({ NODE_ENV: "test", DATABASE_URL: database.connectionString, REALTIME_PORT: realtime.port, REALTIME_ALLOWED_ORIGINS: web.origin, REALTIME_SESSION_CHECK_INTERVAL_SECONDS: "60", REALTIME_DB_POOL_MAX: "4", REALTIME_LOG_LEVEL: "error" }), logger);
-    services.add(service);
-    service.httpServer.prependListener("request", (request) => { if (request.url?.startsWith("/socket.io/")) privacy.cookieFree &&= request.headers.cookie === undefined; });
-    service.httpServer.on("upgrade", (request) => { privacy.cookieFree &&= request.headers.cookie === undefined; });
-    service.io.on("connection", (socket) => socket.onAnyOutgoing((event, ...args: unknown[]) => {
-      privacy.events++;
-      if (event === "message:created" && socket.data.userId) createdEvents.set(socket.data.userId, (createdEvents.get(socket.data.userId) ?? 0) + 1);
-      const value = args[0];
-      const record = !!value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
-      const uuid = (item: unknown) => typeof item === "string" && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(item);
-      const sequence = (item: unknown) => typeof item === "string" && /^[1-9][0-9]{0,18}$/.test(item) && BigInt(item) <= BigInt("9223372036854775807");
-      const keys = record ? Object.keys(record).sort().join(",") : "";
-      privacy.minimalEvents &&= args.length === 1 && record?.version === 1 && (
-        event === "message:unread-count-changed" && keys === "version" ||
-        event === "message:created" && keys === "conversationId,messageId,sequence,version" && uuid(record?.conversationId) && uuid(record?.messageId) && sequence(record?.sequence) ||
-        event === "conversation:read-position-changed" && keys === "conversationId,sequence,version" && uuid(record?.conversationId) && sequence(record?.sequence) ||
-        event === "conversation:changed" && keys === "conversationId,version" && (record?.conversationId === null || uuid(record?.conversationId))
-      );
-    }));
-    await service.listen();
-    await until(() => service?.notifications.listener.isListening() === true, "The real PostgreSQL listener did not subscribe.");
-    const ready = await fetch(`${realtime.origin}/ready`); assert.equal(ready.status, 200); await ready.arrayBuffer();
-  };
-  await startRealtime();
-  const child = resources.child = spawn(process.execPath, ["node_modules/next/dist/bin/next", "start", "--hostname", "127.0.0.1", "--port", web.port], { cwd: root, env: { ...process.env, NODE_ENV: "production", DATABASE_URL: database.connectionString, BETTER_AUTH_URL: web.origin, BETTER_AUTH_SECRET: secret, GOOGLE_CLIENT_ID: "", GOOGLE_CLIENT_SECRET: "" }, stdio: ["ignore", "pipe", "pipe"] });
-  child.stdout?.on("data", () => undefined); child.stderr?.on("data", () => undefined);
-  await until(async () => { assert.equal(child?.exitCode, null); try { const response = await fetch(`${web.origin}/help`, { signal: AbortSignal.timeout(1_000) }); await response.arrayBuffer(); return response.ok; } catch { return false; } }, "The production web process did not start.");
-  const browser = resources.browser = await chromium.launch({ executablePath: process.env.MESSAGING_BROWSER_EXECUTABLE ?? "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe", headless: true });
-  await mkdir(screenshots, { recursive: true });
-  const auth = betterAuth(createAuthOptions({ database: database.pool, baseURL: web.origin, secret }));
-  const sessionHeaders = async (context: BrowserContext) => new Headers({ cookie: (await context.cookies(web.origin)).map((cookie) => `${cookie.name}=${cookie.value}`).join("; ") });
-  const currentSession = async (context: BrowserContext) => auth.api.getSession({ headers: await sessionHeaders(context), query: { disableCookieCache: true } });
-  const requireAccount = async (page: Page, key: LocalMessagingAccountKey) => {
-    assert(!page.isClosed() && new URL(page.url()).origin === web.origin, "An authenticated live scenario has an unavailable or unexpected-origin page.");
-    const session = await currentSession(page.context());
-    assert(session?.user.id === seeded.members[key].userId, "The live scenario prerequisite does not have the expected authenticated fixture account.");
-    await until(async () => await page.locator("header").getByRole("button", { name: "Sign Out", exact: true }).isVisible() && await messagesLink(page).isVisible(), "The expected authenticated fixture interface did not become ready.");
-  };
-  const observeSignOut = (page: Page) => {
-    const completion = Promise.all([
-      page.waitForResponse((response) => new URL(response.url()).origin === web.origin && new URL(response.url()).pathname === "/api/auth/sign-out" && response.request().method() === "POST").then((response) => { assert.equal(response.status(), 200, "The actual live sign-out request did not succeed."); }),
-      page.waitForURL((url) => url.origin === web.origin && url.pathname === "/account", { waitUntil: "domcontentloaded" }),
-    ]).then(() => ({ ok: true as const }), (error: unknown) => ({ ok: false as const, error }));
-    return async () => { const result = await completion; if (!result.ok) throw result.error; };
-  };
-  const signOutThroughUi = async (page: Page) => {
-    const completed = observeSignOut(page);
-    await withBrowserCleanup(async () => { await page.locator("header").getByRole("button", { name: "Sign Out", exact: true }).click(); await completed(); }, [{ name: "actual live sign-out completion", run: () => completed() }]);
-  };
-  const authenticate = async (page: Page, key: LocalMessagingAccountKey) => {
-    const ready = await waitForAccountPageReady(page, web);
-    assert.equal(await ready.submit.innerText(), "Sign in with email", "Live authentication requires the visible sign-in form.");
-    try { await ready.email.fill(seeded.members[key].email); await ready.password.fill(password); }
-    catch { throw new Error("The ready live account form could not accept the private fixture credentials."); }
-    for (let attempt = 0; attempt < 3; attempt++) {
-      const received = page.waitForResponse((response) => new URL(response.url()).pathname === "/api/auth/sign-in/email" && response.request().method() === "POST");
-      await ready.submit.click();
-      const response = await received;
-      if (response.status() === 200) break;
-      assert.equal(response.status(), 429);
-      const delay = Number(response.headers()["retry-after"] ?? "10");
-      await page.waitForTimeout(Math.max(1_000, Math.min(15_000, Number.isFinite(delay) ? delay * 1_000 : 10_000)));
-    }
-    await page.waitForURL(`${web.origin}/dashboard`, { waitUntil: "domcontentloaded" }); await requireAccount(page, key);
-  };
-  const restoreAccount = async (page: Page, key: LocalMessagingAccountKey) => {
-    assert(!page.isClosed() && new URL(page.url()).origin === web.origin, "The live authentication cleanup cannot recover an unavailable or unexpected-origin page.");
-    const session = await currentSession(page.context());
-    if (session?.user.id !== seeded.members[key].userId) {
-      if (session) await signOutThroughUi(page);
-      else if (new URL(page.url()).pathname !== "/account") {
-        const signInLink = page.locator("header").getByRole("link", { name: "Sign In", exact: true }); await signInLink.waitFor({ state: "visible" });
-        await Promise.all([page.waitForURL((url) => url.origin === web.origin && url.pathname === "/account", { waitUntil: "domcontentloaded" }), signInLink.click()]);
-      }
-      await authenticate(page, key);
-    }
-    await requireAccount(page, key);
-  };
-  const newPage = async (context: BrowserContext) => { const page = await context.newPage(); page.setDefaultTimeout(20_000); const statistics = observe(page); return { page, statistics }; };
-  const signIn = async (key: LocalMessagingAccountKey) => {
-    assert(browser); const context = await browser.newContext({ viewport: { width: 1440, height: 1000 } }); let authenticated = false;
-    return withBrowserCleanup(async () => { const observed = await newPage(context); await authenticate(observed.page, key); authenticated = true; return { context, ...observed }; }, [{ name: "failed live sign-in context", run: () => authenticated ? undefined : context.close() }]);
-  };
-  const resolver = createMessagingActorResolver((headers) => auth.api.getSession({ headers, query: { disableCookieCache: true } }));
-  const actor = async (context: BrowserContext) => resolver(await sessionHeaders(context));
-  const send = async (context: BrowserContext, body: string, conversationId = seeded.conversations.maths) => {
-    const response = await context.request.post(`${web.origin}/api/messaging/conversations/${conversationId}/messages`, { headers: { Origin: web.origin, "Sec-Fetch-Site": "same-origin" }, data: { body, clientMessageId: randomUUID() } });
-    assert.equal(response.status(), 201);
-    const value: unknown = await response.json();
-    assert(value && typeof value === "object" && "message" in value && value.message && typeof value.message === "object" && "id" in value.message && typeof value.message.id === "string" && "sequence" in value.message && typeof value.message.sequence === "string");
-    return { id: value.message.id, sequence: value.message.sequence };
-  };
-  const create = async (context: BrowserContext, subject: string, body: string) => {
-    const response = await context.request.post(`${web.origin}/api/messaging/conversations`, { headers: { Origin: web.origin, "Sec-Fetch-Site": "same-origin" }, data: { tutorUserId: seeded.members.tutor.userId, subject, initialMessage: body, clientMessageId: randomUUID() } });
-    assert.equal(response.status(), 201);
-    const value: unknown = await response.json(); assert(value && typeof value === "object" && "conversation" in value && value.conversation && typeof value.conversation === "object" && "id" in value.conversation && typeof value.conversation.id === "string"); return value.conversation.id;
-  };
-  return { ...database, ...seeded, web, realtime, privacy, createdEvents, signIn, authenticate, requireAccount, restoreAccount, observeSignOut, signOutThroughUi, newPage, actor, send, create, service: () => { assert(service); return service; }, async stopRealtime() { assert(service); await closeService(service); }, startRealtime };
-}
-async function displayHistory(page: Page, newest: string) {
-  const list = page.getByRole("list", { name: "Conversation messages", exact: true });
-  await list.getByText(newest, { exact: true }).waitFor({ state: "attached" });
-  const history = page.locator('[aria-label="Message history"]');
-  await page.bringToFront(); await history.scrollIntoViewIfNeeded(); await history.evaluate((node) => { node.scrollTop = 0; });
-  for (let step = 0; step < 90; step++) {
-    await page.evaluate(() => new Promise<void>((resolveFrame) => requestAnimationFrame(() => requestAnimationFrame(() => resolveFrame()))));
-    if (await history.evaluate((node) => { const ended = node.scrollTop + node.clientHeight >= node.scrollHeight - 2; node.scrollTop += Math.max(80, node.clientHeight * 0.5); return ended; })) return;
-  }
-  assert.fail("The fictional message history could not be displayed completely.");
-}
 async function captureNavbar(page: Page, state: string, expected: string) {
   for (const width of [360, 390, 768, 1024, 1440]) {
     await page.setViewportSize({ width, height: width < 768 ? 844 : 1000 }); await badge(page, expected);
@@ -249,138 +37,6 @@ async function captureNavbar(page: Page, state: string, expected: string) {
     await page.locator("header").first().screenshot({ path: resolve(screenshots, `navbar-${state}-${width}.png`) });
   }
   await page.setViewportSize({ width: 1440, height: 1000 });
-}
-
-const historyList = (page: Page) => page.getByRole("list", { name: "Conversation messages", exact: true });
-const historyRegion = (page: Page) => page.locator('[aria-label="Message history"]');
-const conversationRow = (page: Page, id: string) => page.getByRole("list", { name: "Conversations", exact: true }).locator(`button[data-conversation-id="${id}"]`);
-async function workspace(page: Page) {
-  if (new URL(page.url()).pathname !== "/messages") await messagesLink(page).click();
-  await page.waitForURL(/\/messages(?:\?|$)/);
-}
-async function choose(page: Page, id: string, subject: string) {
-  await workspace(page);
-  const back = page.getByRole("button", { name: "Back to messages", exact: true });
-  if (await back.isVisible()) await back.click();
-  await conversationRow(page, id).click();
-  await until(() => new URL(page.url()).searchParams.get("conversation") === id, "Conversation selection did not update the URL.");
-  await page.getByRole("heading", { name: subject, exact: true }).waitFor();
-}
-async function orderedHistory(page: Page, expected?: readonly { id: string; sequence: string }[]) {
-  const items = await historyList(page).locator("li[data-message-id][data-message-sequence]").evaluateAll((nodes) => nodes.map((node) => ({ id: (node as HTMLElement).dataset.messageId!, sequence: (node as HTMLElement).dataset.messageSequence! })));
-  assert(items.length > 0);
-  assert.equal(new Set(items.map((item) => item.id)).size, items.length, "A live message was rendered more than once.");
-  for (let index = 1; index < items.length; index++) assert(BigInt(items[index].sequence) > BigInt(items[index - 1].sequence), "History is not in authoritative sequence order.");
-  if (expected) assert.deepEqual(items, expected);
-  return items;
-}
-async function draftSelection(page: Page, value: string) {
-  const composer = page.getByRole("textbox", { name: "Write a reply", exact: true });
-  await composer.fill(value); await composer.focus();
-  await composer.evaluate((node) => (node as HTMLTextAreaElement).setSelectionRange(7, 22));
-  return async () => {
-    assert(await composer.inputValue() === value, "The authorized draft body changed.");
-    assert.deepEqual(await composer.evaluate((node) => ({ focused: node === document.activeElement, start: (node as HTMLTextAreaElement).selectionStart, end: (node as HTMLTextAreaElement).selectionEnd })), { focused: true, start: 7, end: 22 });
-  };
-}
-async function visibleAnchor(page: Page, preferredId?: string) {
-  return historyRegion(page).evaluate((node, id) => {
-    const top = node.getBoundingClientRect().top;
-    const item = [...node.querySelectorAll<HTMLElement>("li[data-message-id]")].find((element) => id ? element.dataset.messageId === id : (element.querySelector("[data-message-content]") ?? element.querySelector("article") ?? element).getBoundingClientRect().bottom > top + 5);
-    if (!item) return null;
-    return { id: item.dataset.messageId!, offset: (item.querySelector("[data-message-content]") ?? item.querySelector("article") ?? item).getBoundingClientRect().top - top };
-  }, preferredId);
-}
-async function bottom(page: Page) {
-  await historyRegion(page).evaluate((node) => { node.scrollTop = node.scrollHeight; });
-  await page.evaluate(() => new Promise<void>((resolveFrame) => requestAnimationFrame(() => requestAnimationFrame(() => resolveFrame()))));
-}
-async function frames(page: Page) {
-  await page.evaluate(() => new Promise<void>((resolveFrame) => requestAnimationFrame(() => requestAnimationFrame(() => resolveFrame()))));
-}
-async function bounded<Result>(operation: Promise<Result>, description: string, timeout = 10_000): Promise<Result> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  try { return await Promise.race([operation, new Promise<never>((_resolve, reject) => { timer = setTimeout(() => reject(new Error(description)), timeout); })]); }
-  finally { clearTimeout(timer); }
-}
-async function holdResponses(page: Page, pattern: string, status: number, accepts: (request: BrowserRequest) => boolean = () => true) {
-  let release!: () => void; let held = 0; let settled = 0;
-  const gate = new Promise<void>((resolveGate) => { release = resolveGate; });
-  const handler = async (route: Route) => {
-    if (!accepts(route.request())) return route.continue();
-    const response = await route.fetch();
-    if (response.status() !== status) { await route.fulfill({ response }).catch(() => undefined); return; }
-    held++;
-    await gate;
-    try { await route.fulfill({ response }); } catch { /* Cancellation is an expected privacy fence. */ }
-    finally { settled++; }
-  };
-  await page.route(pattern, handler);
-  return { release, wait: () => until(() => held > 0, "The real authenticated response was not intercepted."), async completed() { await until(() => settled === held, "Held response handlers did not settle."); await frames(page); }, async dispose() { release(); await page.unroute(pattern, handler); } };
-}
-async function absentConversation(page: Page, id: string, subject: string, body: string, draft: string) {
-  await until(async () => new URL(page.url()).searchParams.get("conversation") !== id && await page.getByText(body, { exact: true }).count() === 0 && await page.getByRole("heading", { name: subject, exact: true, includeHidden: true }).count() === 0 && await page.locator("textarea").evaluateAll((nodes, value) => nodes.every((node) => (node as HTMLTextAreaElement).value !== value), draft), "Confirmed access loss retained a URL, private history, heading or draft, including hidden route DOM.");
-}
-async function enterDraft(page: Page, body: string) {
-  const editor = page.getByRole("textbox", { name: "Write a reply", exact: true });
-  await editor.waitFor();
-  try { await editor.fill(body); } catch { throw new Error("The reply editor could not accept the fictional draft fixture."); }
-  return editor;
-}
-async function retainDraftState(page: Page, body: string) {
-  const editor = await enterDraft(page, body); await editor.focus();
-  await editor.evaluate((node) => (node as HTMLTextAreaElement).setSelectionRange(7, 22));
-  return async () => {
-    assert(await editor.inputValue() === body, "An unrelated authorized draft changed.");
-    assert.deepEqual(await editor.evaluate((node) => ({ focused: node === document.activeElement, start: (node as HTMLTextAreaElement).selectionStart, end: (node as HTMLTextAreaElement).selectionEnd })), { focused: true, start: 7, end: 22 });
-  };
-}
-function draftAccessResponse(value: unknown): MessagingDraftAccessResponse {
-  assert(value && typeof value === "object" && !Array.isArray(value) && Object.keys(value).join(",") === "items" && "items" in value && Array.isArray(value.items), "Draft access returned an invalid response envelope.");
-  assert(value.items.length <= 20, "Draft access returned an unbounded batch.");
-  const items = value.items.map((item: unknown) => {
-    assert(item && typeof item === "object" && !Array.isArray(item) && Object.keys(item).sort().join(",") === "canRead,conversationId,readAccessGeneration", "Draft access returned unnecessary or private fields.");
-    assert("conversationId" in item && typeof item.conversationId === "string" && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(item.conversationId), "Draft access returned an invalid identifier.");
-    assert("canRead" in item && typeof item.canRead === "boolean" && "readAccessGeneration" in item, "Draft access returned an invalid permission decision.");
-    const generation = item.readAccessGeneration;
-    assert(generation === null || typeof generation === "string" && /^(0|[1-9][0-9]{0,18})$/.test(generation) && BigInt(generation) <= BigInt("9223372036854775807"), "Draft access returned an invalid generation.");
-    assert(item.canRead ? generation !== null : generation === null, "An inaccessible conversation exposed a generation.");
-    return { conversationId: item.conversationId, canRead: item.canRead, readAccessGeneration: generation };
-  });
-  assert(new Set(items.map((item) => item.conversationId)).size === items.length, "Draft access duplicated a conversation decision.");
-  return { items };
-}
-async function authoritativeDraftAccess(context: BrowserContext, origin: string, conversationIds: readonly string[]) {
-  const response = await context.request.post(`${origin}/api/messaging/draft-access`, { headers: { Origin: origin, "Sec-Fetch-Site": "same-origin" }, data: { conversationIds } });
-  assert.equal(response.status(), 200); assert(response.headers()["cache-control"]?.includes("no-store"));
-  return draftAccessResponse(await response.json());
-}
-async function authorizedDraft(page: Page, expected: string) {
-  const editor = page.getByRole("textbox", { name: "Write a reply", exact: true });
-  await until(async () => editor.evaluate((node, body) => { const input = node as HTMLTextAreaElement; return !input.readOnly && !input.disabled && input.value === body; }, expected).catch(() => false), "The draft did not recover its exact authorized local state after permission verification.");
-  assert(await editor.inputValue() === expected, "The authorized draft did not retain its expected local state.");
-}
-async function draftAbsent(page: Page, values: readonly string[]) {
-  assert(await page.locator("textarea").evaluateAll((nodes, forbidden) => nodes.every((node) => !forbidden.includes((node as HTMLTextAreaElement).value)), values), "A quarantined or discarded draft is still exposed in a textarea.");
-}
-async function observeDraftResponses(page: Page, options: { holdFirst?: boolean; holdBeforeFetch?: boolean; failFirst?: boolean; holdDeniedConversationId?: string; onResult?(result: MessagingDraftAccessResponse): void } = {}) {
-  const pattern = "**/api/messaging/draft-access";
-  let release!: () => void; let requested = 0; let held = false; let delivered = 0; let failures = 0;
-  const gate = new Promise<void>((resolveGate) => { release = resolveGate; });
-  const handler = async (route: Route) => {
-    if (route.request().method() !== "POST") return route.continue();
-    const ordinal = ++requested;
-    if (options.failFirst && ordinal === 1) { failures++; await route.abort("connectionreset"); return; }
-    if (options.holdBeforeFetch) { held = true; await gate; }
-    const actual = await route.fetch({ timeout: 10_000 }); assert.equal(actual.status(), 200);
-    let value: unknown;
-    try { value = await bounded(actual.json(), "The actual draft access response did not complete."); } catch { throw new Error("The actual draft access response could not be validated."); }
-    const result = draftAccessResponse(value); options.onResult?.(result);
-    if (options.holdFirst && ordinal === (options.failFirst ? 2 : 1) || options.holdDeniedConversationId && result.items.some((item) => item.conversationId === options.holdDeniedConversationId && !item.canRead)) { held = true; await gate; }
-    await route.fulfill({ response: actual }).catch(() => undefined); delivered++;
-  };
-  await page.route(pattern, handler);
-  return { release, requested: () => requested, failures: () => failures, delivered: () => delivered, isHeld: () => held, wait: () => until(() => held, "The real draft permission response was not held."), async dispose() { release(); await bounded(page.unroute(pattern, handler), "The draft permission interception did not clean up."); } };
 }
 
 function observePermissionScheduling(environment: Awaited<ReturnType<typeof fixture>>, page: Page, conversationId: string, userId: string) {
@@ -418,9 +74,13 @@ function observePermissionScheduling(environment: Awaited<ReturnType<typeof fixt
 }
 
 async function schedulingParticipants(t: TestContext) {
-  const environment = await fixture(t); const student = await environment.signIn("student"); const tutor = await environment.signIn("tutor");
+  const environment = await fixture(t); let recovery!: ReturnType<typeof observeRecoveryRequests>;
+  const student = await environment.signIn("student", async (page) => { recovery = observeRecoveryRequests(page); }); const tutor = await environment.signIn("tutor");
+  t.after(() => recovery.dispose());
   await until(() => environment.service().connections.getUserConnectionCount(environment.members.student.userId) === 1 && environment.service().connections.getUserConnectionCount(environment.members.tutor.userId) === 1, "The independent scheduling sessions did not connect.");
-  return { environment, student, tutor };
+  await workspace(student.page); const baseline = await prepareWorkspaceSnapshot({ ...student, recovery });
+  console.log("Sanitized controlled scheduling baseline:", { ...baseline, retainedDrafts: 0, faultRoutesInstalled: 0 });
+  return { environment, student, tutor, recovery };
 }
 async function settleDisplayedRead(environment: Awaited<ReturnType<typeof fixture>>, page: Page, conversationId: string) {
   await until(async () => (await environment.pool.query<{ complete: boolean }>(`SELECT cp."lastReadSequence">=COALESCE((SELECT max(m.sequence) FROM message m WHERE m."conversationId"=cp."conversationId"),0) AS complete
@@ -450,7 +110,7 @@ async function temporaryDraftFailures(page: Page, options: { status: 429 | 503; 
 }
 
 test("Draft rate limiting does not delay selected conversation access revocation", { timeout: 90_000 }, async (t) => {
-  const environment = await fixture(t); const student = await environment.signIn("student"); await environment.signIn("tutor");
+  const { environment, student } = await schedulingParticipants(t);
   await until(() => environment.service().connections.getUserConnectionCount(environment.members.student.userId) === 1 && environment.service().connections.getUserConnectionCount(environment.members.tutor.userId) === 1, "The scheduling-regression sessions did not connect.");
   const selected = environment.conversations.maths; const other = environment.conversations.history;
   const privateDraft = "A fictional selected draft must remain protected while its permission endpoint backs off.";
@@ -594,16 +254,23 @@ test("switching selected conversations fences a pending draft result and preserv
   const draftA = "Discard this fictional A draft after loss while another conversation is selected."; const draftB = "Keep the independent B draft and its authorized conversation state.";
   await choose(student.page, other, "Exam practice and revision notes"); await enterDraft(student.page, draftB); await choose(student.page, selected, "GCSE Mathematics tuition"); await enterDraft(student.page, draftA);
   const held = await observeDraftResponses(student.page, { holdFirst: true });
+  let otherAuthorities = 0;
+  const otherAuthority = (response: import("playwright-core").Response) => { if (new URL(response.url()).pathname === `/api/messaging/conversations/${other}/summary` && response.status() === 200) otherAuthorities++; };
+  student.page.on("response", otherAuthority);
   await withBrowserCleanup(async () => {
     await notifyAccess(environment); await held.wait(); await choose(student.page, other, "Exam practice and revision notes"); const selectedUrl = student.page.url();
+    const beforeOtherAuthority = otherAuthorities;
     await environment.pool.query("UPDATE conversation SET status='restricted' WHERE id=$1", [selected]); await until(async () => await conversationRow(student.page, selected).count() === 0, "Independent inbox reconciliation did not remove the revoked unselected row.");
-    assert.equal(student.page.url(), selectedUrl); assert(await student.page.getByRole("heading", { name: "Exam practice and revision notes", exact: true }).isVisible());
+    assert.equal(student.page.url(), selectedUrl);
+    await until(async () => otherAuthorities > beforeOtherAuthority && !await student.page.getByRole("status").filter({ hasText: "Checking conversation access" }).count() && await student.page.getByRole("heading", { name: "Exam practice and revision notes", exact: true }).isVisible(), "The unrelated selected conversation did not finish its own authoritative access check.");
+    assert(await student.page.getByRole("heading", { name: "Exam practice and revision notes", exact: true }).isVisible());
     held.release(); await until(() => held.requested() >= 2 && held.delivered() >= 2, "The newer access invalidation lost its pending draft batch."); await authorizedDraft(student.page, draftB);
     await environment.pool.query("UPDATE conversation SET status='active' WHERE id=$1", [selected]); await conversationRow(student.page, selected).waitFor();
     await choose(student.page, selected, "GCSE Mathematics tuition"); await authorizedDraft(student.page, ""); await choose(student.page, other, "Exam practice and revision notes"); await authorizedDraft(student.page, draftB);
     assert.equal(student.statistics.sendRequests, 0);
   }, [
     { name: "selected-change held response", run: () => held.dispose() },
+    { name: "unrelated authoritative-summary listener", run: () => student.page.off("response", otherAuthority) },
     { name: "restricted conversation", run: () => environment.pool.query("UPDATE conversation SET status='active' WHERE id=$1", [selected]) },
   ]);
 });
@@ -631,25 +298,55 @@ test("independent devices clear selected restricted history when one draft endpo
 });
 
 test("exhausted draft retries remain finite while messages reconcile and manual refresh recovers authorization", { timeout: 120_000 }, async (t) => {
-  const { environment, student, tutor } = await schedulingParticipants(t); const selected = environment.conversations.maths;
-  await choose(student.page, selected, "GCSE Mathematics tuition"); const body = "Keep this fictional authorized draft in memory after its finite retry budget is exhausted."; await enterDraft(student.page, body);
+  const { environment, student, tutor, recovery: replay } = await schedulingParticipants(t); const selected = environment.conversations.maths;
+  await choose(student.page, selected, "GCSE Mathematics tuition"); await settleDisplayedRead(environment, student.page, selected);
+  const readBaseline = await prepareWorkspaceSnapshot({ ...student, recovery: replay }, "");
+  console.log("Sanitized consumed-read scheduling baseline:", { ...readBaseline, retainedDrafts: 0, faultRoutesInstalled: 0 });
+  const body = "Keep this fictional authorized draft in memory after its finite retry budget is exhausted."; await enterDraft(student.page, body);
+  let phase = "exhaustion";
+  const attempts: { phase: string; syncPages: number; lastPageMore: boolean | null; afterMs: number }[] = []; const started = performance.now();
+  const attempt = (request: BrowserRequest) => { if (new URL(request.url()).pathname === "/api/messaging/draft-access") attempts.push({ phase, syncPages: replay.pages.length, lastPageMore: replay.pages.at(-1)?.response.hasMore ?? null, afterMs: Number((performance.now() - started).toFixed(3)) }); };
+  student.page.on("request", attempt);
   const failures = await temporaryDraftFailures(student.page, { status: 503, failures: 4, holdSuccess: true });
   await withBrowserCleanup(async () => {
     await notifyAccess(environment); await until(() => failures.failed() === 4, "The expected finite draft retry budget did not exhaust.");
+    phase = "ordinary";
     const summaries = student.statistics.summaryRequests;
     for (let index = 0; index < 9; index++) {
       const incoming = `Ordinary authorized recovery checkpoint ${index + 1}.`; await environment.send(tutor.context, incoming, selected); await historyList(student.page).getByText(incoming, { exact: true }).waitFor({ state: "attached" });
       assert.equal(failures.starts.length, 4, "Exhausted draft retries continued without a recovery trigger.");
     }
     assert(student.statistics.summaryRequests > summaries, "Exhausted draft work blocked independent selected reconciliation."); await draftAbsent(student.page, [body]); assert(await student.page.getByRole("button", { name: "Send reply", exact: true }).isDisabled());
+    await settleDisplayedRead(environment, student.page, selected);
+    assert.equal(failures.starts.length, 4, "Settling actual visible read acknowledgements introduced an unsolicited draft retry.");
+    phase = "manual"; await until(() => replay.active() === 0 && replay.parsing() === 0, "An earlier recovery request did not settle before the explicit finite-budget retry."); const beforeRecovery = replay.statistics.requests;
     await student.page.getByRole("button", { name: "Refresh messages", exact: true }).click(); await failures.waitHeld(); failures.release(); await authorizedDraft(student.page, body);
-    assert.equal(failures.starts.length, 5); assert.equal(student.statistics.sendRequests, 0); await orderedHistory(student.page);
-  }, [{ name: "exhausted draft failure route", run: () => failures.dispose() }]);
+    await recoveryReady({ recovery: replay }, { afterRequest: beforeRecovery }); await authorizedDraft(student.page, body);
+    assert.equal(failures.starts.length, 6, "Manual recovery must perform its immediate access retry and one fresh post-boundary snapshot check, without an empty-tail retry."); assert.equal(student.statistics.sendRequests, 0); await orderedHistory(student.page);
+  }, [
+    { name: "exhausted draft aggregate evidence", run: async () => { const pages = replay.pages.map((page) => ({ request: page.requestNumber, full: page.response.requiresFullSync, more: page.response.hasMore, changes: page.response.changes.length })); console.log("Sanitized finite draft retry phases:", { attempts, pages }); await writeFile(resolve(root, "dist/messaging-live-browser/finite-draft-retries.json"), `${JSON.stringify({ attempts, pages, syncRequests: replay.statistics.requests, maximumSyncActive: replay.statistics.maximumActive }, null, 2)}\n`); } },
+    { name: "exhausted draft failure route", run: () => failures.dispose() },
+    { name: "exhausted draft request listener", run: () => student.page.off("request", attempt) },
+  ]);
 });
 
 test("real live messaging across authenticated tabs, devices, notifications and recovery", { timeout: 600_000 }, async (t) => {
   const environment = await fixture(t);
   const student = await environment.signIn("student");
+  const recovery = observeRecoveryRequests(student.page); const browseStarted = performance.now(); let browsePhase = "live";
+  const browseResponses: { phase: string; category: string; status: number; afterMs: number; retryAfter: string | null }[] = [];
+  const browseResponse = (response: import("playwright-core").Response) => {
+    const path = new URL(response.url()).pathname;
+    if (response.request().method() !== "GET" || !/^\/api\/messaging\/conversations(?:\/|$)/.test(path)) return;
+    const category = path === "/api/messaging/conversations" ? "list" : path.endsWith("/summary") ? "summary" : path.endsWith("/messages") ? "history" : "detail";
+    browseResponses.push({ phase: browsePhase, category, status: response.status(), afterMs: Number((performance.now() - browseStarted).toFixed(3)), retryAfter: response.headers()["retry-after"] ?? null });
+  };
+  student.page.on("response", browseResponse);
+  t.after(() => cleanupBrowserFixture([
+    { name: "live browse aggregate evidence", run: async () => { const failures = browseResponses.filter((response) => response.status >= 400); console.log("Sanitized live browse failure categories:", failures); await writeFile(resolve(root, "dist/messaging-live-browser/browse-response-phases.json"), `${JSON.stringify({ responses: browseResponses, syncRequests: recovery.statistics.requests }, null, 2)}\n`); } },
+    { name: "live browse response listener", run: () => student.page.off("response", browseResponse) },
+    { name: "live recovery observer", run: () => recovery.dispose() },
+  ]));
   const tutor = await environment.signIn("tutor");
   const device = await environment.signIn("student");
   const second = await environment.newPage(student.context); await second.page.goto(`${environment.web.origin}/dashboard`);
@@ -1016,12 +713,16 @@ test("real live messaging across authenticated tabs, devices, notifications and 
   });
 
   await t.test("reconnecting an open conversation catches up missing history once while preserving its draft", async () => {
+    let originalEditor: import("playwright-core").ElementHandle<HTMLElement | SVGElement> | null = null;
     await withBrowserCleanup(async () => {
     let stage = "selecting";
     try {
     await choose(student.page, liveId, liveSubject); await choose(peer.page, liveId, liveSubject);
+    await prepareWorkspaceSnapshot({ ...student, recovery });
     const reconnectDraft = "Reconnect must keep this working draft and caret selection.";
     const keepDraft = await draftSelection(student.page, reconnectDraft);
+    originalEditor = await student.page.getByRole("textbox", { name: "Write a reply", exact: true }).elementHandle(); assert(originalEditor);
+    const beforeReconnect = recovery.statistics.requests;
     stage = "transport-stopped";
     await environment.stopRealtime();
     const first = "An open-thread reply committed while realtime is restarting."; const last = "A second missed reply recovered by authoritative incremental HTTP.";
@@ -1031,11 +732,14 @@ test("real live messaging across authenticated tabs, devices, notifications and 
     await until(() => environment.service().connections.getUserConnectionCount(environment.members.student.userId) === 3 && environment.service().connections.getUserConnectionCount(environment.members.tutor.userId) === 1 && environment.service().connections.getUserConnectionCount(environment.members.unrelated.userId) === 1 && environment.service().io.sockets.sockets.size === 5, "All five open-thread sessions did not reconnect before the continuity snapshot.");
     for (const page of [student.page, peer.page]) { await historyList(page).getByText(last, { exact: true }).waitFor({ state: "attached" }); await orderedHistory(page, await persisted(liveId)); }
     stage = "transport-caret";
+    await recoveryReady({ recovery }, { afterRequest: beforeReconnect });
     await authorizedDraft(student.page, reconnectDraft);
+    assert(await student.page.getByRole("textbox", { name: "Write a reply", exact: true }).evaluate((node, original) => node === original, originalEditor), "Recovery replaced the captured reply editor.");
     await keepDraft();
     const service = environment.service(); const sockets = [...service.io.sockets.sockets.keys()].sort();
     stage = "listener-stopped";
     const listenerMissed = "An open-thread reply recovered after LISTEN alone reconnects.";
+    const beforeListener = recovery.statistics.requests;
     await withBrowserCleanup(async () => {
       await service.notifications.listener.stop();
       await trustedSend(liveId, listenerMissed); assert.deepEqual([...service.io.sockets.sockets.keys()].sort(), sockets, "An established socket changed while only the listener was stopped.");
@@ -1043,6 +747,7 @@ test("real live messaging across authenticated tabs, devices, notifications and 
     for (const page of [student.page, peer.page]) { await historyList(page).getByText(listenerMissed, { exact: true }).waitFor({ state: "attached" }); await orderedHistory(page, await persisted(liveId)); }
     stage = "listener-caret";
     assert.deepEqual([...service.io.sockets.sockets.keys()].sort(), sockets);
+    await recoveryReady({ recovery }, { afterRequest: beforeListener });
     await authorizedDraft(student.page, reconnectDraft); await keepDraft();
     } catch (error) {
       const editor = student.page.getByRole("textbox", { name: "Write a reply", exact: true });
@@ -1050,7 +755,7 @@ test("real live messaging across authenticated tabs, devices, notifications and 
       console.log("Private-free reconnect diagnostics:", JSON.stringify({ stage, selection, studentSockets: environment.service().connections.getUserConnectionCount(environment.members.student.userId), socketCount: environment.service().io.sockets.sockets.size, draftRequests: student.statistics.draftRequests, draftActive: student.statistics.draftActive, statuses: student.statistics.statuses }));
       throw error;
     }
-    }, [{ name: "open-thread realtime service", run: () => environment.startRealtime() }]);
+    }, [{ name: "open-thread realtime service", run: () => environment.startRealtime() }, { name: "original reconnect editor handle", run: () => originalEditor?.dispose() }]);
   });
 
   await t.test("supervised live replies reach the verified guardian and minor then disappear on guardian revocation", async () => {
@@ -1143,8 +848,7 @@ test("real live messaging across authenticated tabs, devices, notifications and 
     await historyList(student.page).getByText(current.body, { exact: true }).waitFor({ state: "attached" });
     const draft = `Private ${filter} draft that must never return after confirmed access loss.`;
     await student.page.getByRole("textbox", { name: "Write a reply", exact: true }).fill(draft);
-    const old = await holdResponses(student.page, `**/api/messaging/conversations/${current.id}`, 200, (request) => request.method() === "GET");
-    const denied = await holdResponses(student.page, `**/api/messaging/conversations/${current.id}/summary`, 404, emptySearch);
+    const { old, denied } = await holdMessagingAuthority(student.page, `**/api/messaging/conversations/${current.id}/summary`);
     let stage = "before-refresh"; let draftDenied = false; const started = performance.now(); const authorityOrder: { kind: string; status: number; afterMs: number }[] = [];
     const observed = (kind: string, status: number, at = performance.now()) => { if (authorityOrder.length < 40) authorityOrder.push({ kind, status, afterMs: Number((at - started).toFixed(3)) }); };
     const authorityResponse = (response: import("playwright-core").Response) => {
@@ -1157,7 +861,7 @@ test("real live messaging across authenticated tabs, devices, notifications and 
     const competing = await observeDraftResponses(student.page, { holdDeniedConversationId: current.id, onResult: (result) => { if (result.items.some((item) => item.conversationId === current.id && !item.canRead)) observed("competing-draft-denial-held", 200); } });
     await withBrowserCleanup(async () => {
     try {
-      await student.page.getByRole("button", { name: "Refresh conversation", exact: true }).click(); await old.wait(); stage = "old-detail-held"; observed(stage, 200);
+      await student.page.getByRole("button", { name: "Refresh conversation", exact: true }).click(); await old.wait(); stage = "old-summary-held"; observed(stage, 200);
       await environment.pool.query("UPDATE conversation SET status='restricted' WHERE id=$1", [current.id]); stage = "restriction-committed"; observed(stage, 0); await denied.wait(); stage = "denied-summary-held"; observed(stage, 404);
       await changeFilter(student.page, filter, "private race search");
       denied.release(); await absentConversation(student.page, current.id, current.subject, current.body, draft);
@@ -1190,15 +894,20 @@ test("real live messaging across authenticated tabs, devices, notifications and 
 
   await t.test("a transient selected-summary failure retries without revoking readable history or its draft", async () => {
     await inboxReady(student.page); const current = await scenario("temporary selected network failure"); await choose(student.page, current.id, current.subject);
-    const keepDraft = await draftSelection(student.page, "Preserve this authorized working draft across a temporary request failure.");
+    await prepareWorkspaceSnapshot({ ...student, recovery }, "");
+    const workingDraft = "Preserve this authorized working draft across a temporary request failure."; const keepDraft = await draftSelection(student.page, workingDraft);
     const pattern = `**/api/messaging/conversations/${current.id}/summary`; let interrupted = false;
+    let verified = false; const authoritative = (response: import("playwright-core").Response) => { if (new URL(response.url()).pathname === `/api/messaging/conversations/${current.id}/summary` && response.status() === 200) verified = true; }; student.page.on("response", authoritative);
     await student.page.route(pattern, async (route) => { if (!interrupted) { interrupted = true; await route.abort("connectionreset"); } else await route.continue(); });
     await withBrowserCleanup(async () => {
       const body = "The selected conversation recovers after one interrupted summary request."; await trustedSend(current.id, body);
       await historyList(student.page).getByText(body, { exact: true }).waitFor({ state: "attached" }); assert(interrupted);
+      await until(() => verified, "The temporary summary failure did not finish a real successful authoritative retry.");
+      await recoveryReady({ recovery }); await authorizedDraft(student.page, workingDraft);
       await keepDraft(); assert.equal(new URL(student.page.url()).searchParams.get("conversation"), current.id); await orderedHistory(student.page, await persisted(current.id));
     }, [
       { name: "temporary selected summary route", run: () => student.page.unroute(pattern) },
+      { name: "temporary selected summary authority listener", run: () => student.page.off("response", authoritative) },
     ]);
   });
 
@@ -1297,7 +1006,20 @@ test("real live messaging across authenticated tabs, devices, notifications and 
   });
 
   await t.test("330 tied-timestamp conversations remain reachable forwards and backwards through a bounded live window", async () => {
-    for (const page of [student.page, peer.page, tutor.page]) { await page.locator("header").getByRole("link", { name: "Dashboard", exact: true }).click(); await page.waitForURL(`${environment.web.origin}/dashboard`); }
+    browsePhase = "paging-fixture";
+    const inactive = [...new Set([...studentPages, peer.page, tutor.page])].map((page) => ({ page, recovery: observeRecoveryRequests(page), mounted: new URL(page.url()).pathname === "/messages" }));
+    await withBrowserCleanup(async () => {
+      for (const entry of inactive) {
+        if (new URL(entry.page.url()).pathname !== "/dashboard") { await entry.page.locator("header").getByRole("link", { name: "Dashboard", exact: true }).click(); await entry.page.waitForURL(`${environment.web.origin}/dashboard`); }
+        if (entry.mounted) await until(() => { const last = entry.recovery.pages.at(-1)?.response; return entry.recovery.statistics.requests > 0 && entry.recovery.active() === 0 && entry.recovery.parsing() === 0 && !!last && !last.requiresFullSync && !last.hasMore && last.changes.length === 0; }, "An inactive inbox did not settle its actual unregister recovery before the paging fixture.");
+      }
+    }, inactive.map((entry, index) => ({ name: `inactive inbox recovery observer ${index + 1}`, run: () => entry.recovery.dispose() })));
+    const quota = async () => (await environment.pool.query<{ used: number; remainingSeconds: number; expired: boolean }>(`SELECT "requestCount" AS used,GREATEST(0,ceil(extract(epoch FROM ("windowExpiresAt"-clock_timestamp()))))::int AS "remainingSeconds","windowExpiresAt"<=clock_timestamp() AS expired FROM messaging_api_rate_limit WHERE "userId"=$1 AND action='browse'`, [environment.members.student.userId])).rows[0];
+    const beforeQuota = await quota();
+    if (beforeQuota && !beforeQuota.expired) await until(async () => (await quota())?.expired === true, "The prior browser scenarios' real browse quota window did not expire before the isolated paging phase.", 65_000);
+    const afterQuota = await quota();
+    const quotaEvidence = { beforeUsed: beforeQuota?.used ?? 0, beforeRemainingSeconds: beforeQuota?.remainingSeconds ?? 0, naturallyExpired: !afterQuota || afterQuota.expired, inactiveMessageWorkspaces: inactive.length };
+    console.log("Sanitized isolated paging quota readiness:", quotaEvidence);
     const receivedBefore = environment.createdEvents.get(environment.members.tutor.userId) ?? 0;
     const ids: string[] = [];
     for (let index = 1; index <= 330; index++) {
@@ -1317,6 +1039,12 @@ test("real live messaging across authenticated tabs, devices, notifications and 
     const rows = () => student.page.getByRole("list", { name: "Conversations", exact: true }).locator("button[data-conversation-id]");
     const displayed = () => rows().evaluateAll((nodes) => nodes.map((node) => (node as HTMLElement).dataset.conversationId!));
     await until(async () => { const visible = await displayed(); return visible.length > 0 && visible.every((id) => expectedSet.has(id)); }, "The large-inbox search did not load its first authorized page.");
+    browsePhase = "paging-bootstrap";
+    await until(() => recovery.active() === 0 && recovery.parsing() === 0, "The previous recovery request did not settle before the explicit paging snapshot.");
+    const beforeSnapshot = recovery.statistics.requests;
+    await student.page.getByRole("button", { name: "Refresh messages", exact: true }).click();
+    await recoveryReady({ recovery }, { afterRequest: beforeSnapshot });
+    browsePhase = "paging-walk";
     let maximumRows = 0;
     const record = async (seen: Set<string>) => {
       const visible = await displayed(); assert(visible.length > 0 && visible.length <= 300); maximumRows = Math.max(maximumRows, visible.length);
@@ -1336,6 +1064,7 @@ test("real live messaging across authenticated tabs, devices, notifications and 
     const backwards = new Set<string>(); await walk("newer", backwards); assert.deepEqual([...backwards].sort(), [...expected].sort());
     await walk("older", new Set());
     const selected = expected[190]; const subject = (await environment.pool.query<{ subject: string }>('SELECT subject FROM conversation WHERE id=$1', [selected])).rows[0].subject;
+    browsePhase = "paging-selection";
     await choose(student.page, selected, subject); const keepDraft = await draftSelection(student.page, "Keep this older-page conversation selected while a live reply moves its row.");
     const selectedUrl = student.page.url(); const list = student.page.getByTestId("conversation-scroll");
     await list.evaluate((node) => { node.scrollTop = Math.max(0, node.scrollTop - 180); }); await frames(student.page);
@@ -1356,7 +1085,7 @@ test("real live messaging across authenticated tabs, devices, notifications and 
     }, [
       { name: "obsolete paging-search route", run: () => stale.dispose() },
     ]);
-    await writeFile(resolve(root, "dist/messaging-live-browser/corrective-pagination.json"), `${JSON.stringify({ fictional: true, conversations: 330, forwardsReached: forwards.size, backwardsReached: backwards.size, afterLiveReached: afterLive.size, maximumRenderedRows: maximumRows, duplicateRows: 0, contiguous: true, anchorDriftPixels: Number(Math.abs(anchorOffset - anchor.offset).toFixed(3)) }, null, 2)}\n`);
+    await writeFile(resolve(root, "dist/messaging-live-browser/corrective-pagination.json"), `${JSON.stringify({ fictional: true, conversations: 330, forwardsReached: forwards.size, backwardsReached: backwards.size, afterLiveReached: afterLive.size, maximumRenderedRows: maximumRows, duplicateRows: 0, contiguous: true, anchorDriftPixels: Number(Math.abs(anchorOffset - anchor.offset).toFixed(3)), quotaReadiness: quotaEvidence }, null, 2)}\n`);
     assert(environment.privacy.cookieFree && environment.privacy.minimalEvents);
     assert(statistics.every((item) => item.errors === 0 && item.maxActive <= 1), "Corrective flows produced an unhandled page error or overlapping unread request.");
   });
@@ -1364,7 +1093,17 @@ test("real live messaging across authenticated tabs, devices, notifications and 
 });
 
 test("a draft outside the 300-row inbox window remains authorized then is erased after unselected read loss", { timeout: 120_000 }, async (t) => {
-    const environment = await fixture(t); const student = await environment.signIn("student"); await environment.signIn("tutor");
+    const environment = await fixture(t); const student = await environment.signIn("student");
+    const replay = observeRecoveryRequests(student.page); let phase = "fixture"; const started = performance.now();
+    const ordering: { phase: string; afterMs: number; syncPages: number; lastPageChanges: number; lastPageMore: boolean; syncActive: number }[] = [];
+    const draftRequest = (request: BrowserRequest) => { if (new URL(request.url()).pathname === "/api/messaging/draft-access" && ordering.length < 40) { const last = replay.pages.at(-1)?.response; ordering.push({ phase, afterMs: Number((performance.now() - started).toFixed(3)), syncPages: replay.pages.length, lastPageChanges: last?.changes.length ?? 0, lastPageMore: last?.hasMore ?? false, syncActive: replay.active() }); } };
+    student.page.on("request", draftRequest);
+    t.after(() => cleanupBrowserFixture([
+      { name: "off-window bootstrap aggregate evidence", run: async () => { const evidence = { phase, syncRequests: replay.statistics.requests, pages: replay.pages.map((page) => ({ changes: page.response.changes.length, more: page.response.hasMore, full: page.response.requiresFullSync })), draftRequests: student.statistics.draftRequests, ordering }; console.log("Sanitized off-window replay phase evidence:", evidence); await writeFile(resolve(root, "dist/messaging-live-browser/offwindow-bootstrap.json"), `${JSON.stringify(evidence, null, 2)}\n`); } },
+      { name: "off-window bootstrap request listener", run: () => student.page.off("request", draftRequest) },
+      { name: "off-window bootstrap sync observer", run: () => replay.dispose() },
+    ]));
+    await environment.signIn("tutor");
     const repository = createMessagingRepository(environment.pool); const studentActor = await environment.actor(student.context);
     t.after(() => { console.log("Sanitized off-window-draft HTTP status counts:", student.statistics.statuses); });
     await until(() => environment.service().connections.getUserConnectionCount(environment.members.student.userId) === 1 && environment.service().connections.getUserConnectionCount(environment.members.tutor.userId) === 1, "The off-window-draft sessions did not connect.");
@@ -1376,7 +1115,7 @@ test("a draft outside the 300-row inbox window remains authorized then is erased
     await environment.pool.query(`WITH fixture AS (SELECT id,(ordinal-1)/3 AS bucket FROM unnest($1::uuid[]) WITH ORDINALITY AS input(id,ordinal)), moment AS MATERIALIZED (SELECT clock_timestamp() AS at)
       UPDATE conversation c SET "lastMessageAt"=moment.at-fixture.bucket*interval '1 second' FROM fixture,moment WHERE c.id=fixture.id`, [pagingDraftIds]);
     await until(() => { const diagnostics = environment.service().notifications.dispatcher.getDiagnostics(); return (environment.createdEvents.get(environment.members.tutor.userId) ?? 0) >= receivedBefore + 330 && diagnostics.pending === 0 && diagnostics.active === 0; }, "Off-window fixture notifications did not finish before retaining drafts.");
-    await workspace(student.page);
+    phase = "workspace"; await workspace(student.page);
     const searched = student.page.waitForResponse((response) => response.request().method() === "GET" && new URL(response.url()).pathname === "/api/messaging/conversations" && response.request().headers()["x-messaging-search"] === encodeURIComponent("Paging regression"));
     await student.page.getByRole("searchbox", { name: "Search messages", exact: true }).fill("Paging regression"); assert.equal((await searched).status(), 200);
     const first = pagingDraftIds[0]; const second = pagingDraftIds[3];
@@ -1398,12 +1137,23 @@ test("a draft outside the 300-row inbox window remains authorized then is erased
       }
       assert.fail("Draft-window pagination did not reach its finite boundary.");
     };
+    phase = "bootstrap-settling";
+    await until(() => replay.active() === 0 && replay.parsing() === 0, "The previous recovery request did not settle before the explicit off-window snapshot.");
+    const beforeBootstrap = replay.statistics.requests;
+    await student.page.getByRole("button", { name: "Refresh messages", exact: true }).click();
+    await until(() => replay.statistics.requests > beforeBootstrap, "The setup refresh did not start a fresh durable recovery cycle.");
+    await recoveryReady({ recovery: replay }, { afterRequest: beforeBootstrap });
+    await until(() => student.statistics.draftActive === 0, "Setup draft revalidation did not settle before ordinary pagination.");
+    await authorizedDraft(student.page, secondDraft);
     const checksBeforePaging = student.statistics.draftRequests;
+    phase = "paging";
     await walk("Load more conversations"); assert.equal(await conversationRow(student.page, first).count(), 0);
     await walk("Load newer conversations"); await choose(student.page, first, firstSubject); await authorizedDraft(student.page, firstDraft);
     await choose(student.page, second, secondSubject); await walk("Load more conversations");
     assert.equal(await conversationRow(student.page, first).count(), 0);
-    assert.equal(student.statistics.draftRequests, checksBeforePaging, "Ordinary inbox pagination triggered draft permission requests.");
+    try { assert.equal(student.statistics.draftRequests, checksBeforePaging, "Ordinary inbox pagination triggered draft permission requests."); }
+    catch (error) { console.log("Sanitized off-window bootstrap ordering:", { syncRequests: replay.statistics.requests, pages: replay.pages.map((page) => ({ changes: page.response.changes.length, more: page.response.hasMore, full: page.response.requiresFullSync })), draftRequests: student.statistics.draftRequests, baselineDraftRequests: checksBeforePaging, ordering }); throw error; }
+    phase = "revocation";
     const keepSecond = await retainDraftState(student.page, secondDraft); const selectedUrl = student.page.url();
     let denied = false;
     const probe = await observeDraftResponses(student.page, { onResult: (result) => { denied ||= result.items.some((item) => item.conversationId === first && !item.canRead); } });

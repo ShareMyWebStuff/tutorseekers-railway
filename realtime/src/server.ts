@@ -11,6 +11,7 @@ import type { AuthenticationStore } from "./auth/store";
 import { createSocketAuthenticator } from "./auth/authenticate-socket";
 import { createSessionMonitor } from "./auth/session-monitor";
 import { createTicketCleanup } from "./auth/ticket-cleanup";
+import { createMessagingSyncCleanup } from "./auth/messaging-sync-cleanup";
 import { createReadinessCheck } from "./readiness";
 import type { ServerToClientEvents } from "../../shared/realtime";
 import type { EventContract } from "./connections/types";
@@ -39,6 +40,7 @@ export function createRealtimeServer<Events extends EventContract<Events> = Serv
   const authenticator = createSocketAuthenticator<Events>(store, { authTimeoutMs: config.authTimeoutMs, isShuttingDown: () => shuttingDown, logger });
   const monitor = createSessionMonitor(store, { intervalMs: config.sessionCheckIntervalSeconds * 1_000, logger });
   const cleanup = createTicketCleanup(store, { logger });
+  const syncCleanup = createMessagingSyncCleanup(store, { logger });
   const isReady = createReadinessCheck(store, () => started && !shuttingDown && listener.isListening());
   const httpServer = createServer({ requestTimeout: 15_000, headersTimeout: 10_000, keepAliveTimeout: 5_000 }, (request, response) => {
     if (request.method === "GET" && request.url?.split("?", 1)[0] === "/ready") {
@@ -88,7 +90,7 @@ export function createRealtimeServer<Events extends EventContract<Events> = Serv
     // query, but cannot enqueue a second query after shutdown has begun.
     const monitorStopped = monitor.stop();
     connectionManager.stop();
-    const stopped = Promise.allSettled([listenerStopped, dispatcherStopped, authenticator.stop(), monitorStopped, cleanup.stop(), store.close()]);
+    const stopped = Promise.allSettled([listenerStopped, dispatcherStopped, authenticator.stop(), monitorStopped, cleanup.stop(), syncCleanup.stop(), store.close()]);
     shutdown = (async () => {
       await startup?.catch(() => undefined);
       await closeRealtimeResources(httpServer, io, connections, shutdownTimeoutMs, logger, async () => {
@@ -118,7 +120,7 @@ export function createRealtimeServer<Events extends EventContract<Events> = Serv
         const onListening = () => {
           httpServer.off("error", onError);
           started = true;
-          if (!shuttingDown) { cleanup.start(); listener.start(); }
+          if (!shuttingDown) { cleanup.start(); syncCleanup.start(); listener.start(); }
           const address = httpServer.address();
           logger.info("service_listening", { host: "0.0.0.0", port: typeof address === "object" && address ? address.port : config.port });
           resolve();

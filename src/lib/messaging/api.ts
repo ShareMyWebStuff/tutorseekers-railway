@@ -5,11 +5,14 @@ import { createMessagingViews, messagingRateLimits, type MessagingRateAction } f
 import { MessagingError } from "./types";
 import { validateUuid } from "./validation";
 import { messagingExpectedSessionHeader, messagingExpectedUserHeader, type MessagingApiErrorCode, type MessagingApiErrorResponse, type MessagingCreateInput, type MessagingFolder } from "../../../shared/messaging";
+import { messagingSyncCursorHeader } from "../../../shared/messaging-sync";
+import type { createMessagingRecovery } from "./recovery";
 
 export type MessagingApiService = Readonly<{
   actor: TrustedMessagingActor;
   repository: ReturnType<typeof createMessagingRepository>;
   views: ReturnType<typeof createMessagingViews>;
+  recovery?: ReturnType<typeof createMessagingRecovery>;
 }>;
 type Dependencies = Readonly<{
   getService(headers: Headers): Promise<MessagingApiService>;
@@ -150,6 +153,16 @@ export function createMessagingApi(dependencies: Dependencies) {
   };
 
   return Object.freeze({
+    sync: run("GET", async (request) => {
+      const parameters = query(request, ["limit"]);
+      const cursor = request.headers.get(messagingSyncCursorHeader);
+      if (cursor !== null && (cursor.length === 0 || cursor.length > 2048)) return invalid();
+      const pageSize = limit(parameters, 100, 200);
+      const service = await authenticated(request);
+      await rate(service, "sync");
+      if (!service.recovery) throw new MessagingError("UNAVAILABLE");
+      return json(await service.recovery.read(service.actor, { limit: pageSize, ...(cursor === null ? {} : { cursor }) }));
+    }),
     draftAccess: run("POST", async (request) => {
       mutation(request); query(request, []);
       const service = await authenticated(request);

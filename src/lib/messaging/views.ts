@@ -11,8 +11,8 @@ import { conversationAccessSql } from "./access-sql";
 import { MessagingError, type ConversationCursor, type MessagingActorIdentity } from "./types";
 import { validateConversationCursor, validateSequence, validateUserId, validateUuid } from "./validation";
 
-export type MessagingRateAction = "browse" | "recipients" | "create" | "send" | "read" | "archive" | "unread" | "draft-access";
-export const messagingRateLimits: Readonly<Record<MessagingRateAction, number>> = Object.freeze({ browse: 180, recipients: 60, create: 10, send: 30, read: 120, archive: 60, unread: 600, "draft-access": 180 });
+export type MessagingRateAction = "browse" | "recipients" | "create" | "send" | "read" | "archive" | "unread" | "draft-access" | "sync";
+export const messagingRateLimits: Readonly<Record<MessagingRateAction, number>> = Object.freeze({ browse: 180, recipients: 60, create: 10, send: 30, read: 120, archive: 60, unread: 600, "draft-access": 180, sync: 120 });
 type RateResult = Readonly<{ allowed: boolean; retryAfter: number }>;
 type LinkedMember = Readonly<{ userId: string; name: string }>;
 type SummaryRow = {

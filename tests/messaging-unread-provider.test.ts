@@ -31,7 +31,7 @@ async function fixture(t: TestContext) {
     start: noop, stop: noop, setAuthentication: noop, reconnect: noop, suspendForSignOut: noop, recoverAfterSignOutFailure: async () => undefined,
     getSnapshot: () => state, getServerSnapshot: () => connectionState("idle"), subscribe: (callback) => { listeners.add(callback); return () => { listeners.delete(callback); }; },
     getScope: () => 0, subscribeScope: () => noop,
-    subscribeEvent: (_name, callback) => { const listener = callback as (payload: UnreadCountChanged) => void; events.add(listener); return () => { events.delete(listener); }; },
+    subscribeEvent: (name, callback) => { if (name !== "message:unread-count-changed") return noop; const listener = callback as (payload: UnreadCountChanged) => void; events.add(listener); return () => { events.delete(listener); }; },
   };
   const calls: { identity: MessagingClientIdentity; signal: AbortSignal }[] = [];
   let owner: MessagingClientIdentity | null = null;
@@ -40,6 +40,7 @@ async function fixture(t: TestContext) {
   let confirm: (signal: AbortSignal) => Promise<MessagingClientIdentity | null> = async () => owner;
   const requestCounts = (identity: MessagingClientIdentity, signal: AbortSignal) => { calls.push({ identity, signal }); return load(identity, signal); };
   const confirmSession = (signal: AbortSignal) => { confirmations++; return confirm(signal); };
+  const sync = async (_identity: MessagingClientIdentity, cursor: string | undefined) => ({ version: 1 as const, nextCursor: "fixture-current", hasMore: false, requiresFullSync: cursor === undefined, changes: [] });
   function Consumer({ name }: { name: string }) {
     const value = useUnreadMessageCount();
     return createElement("div", null, createElement("a", { href: "/messages", "aria-label": unreadBadge(value.unreadMessages).label, "data-consumer": name }, value.unreadMessages ?? "unknown"), createElement("button", { onClick: value.refresh }, "Local read"));
@@ -47,7 +48,7 @@ async function fixture(t: TestContext) {
   const render = async (identity: MessagingClientIdentity | null, route = "dashboard", strict = false) => {
     owner = identity;
     const children = createElement("main", null, createElement(Consumer, { name: "navbar" }), createElement(Consumer, { name: "dashboard" }), createElement("textarea", { "aria-label": "Persistent form", defaultValue: "" }), createElement("p", null, route));
-    const boundary = createElement(UnreadCountBoundary, { identity, load: requestCounts, confirmSession }, children);
+    const boundary = createElement(UnreadCountBoundary, { identity, load: requestCounts, confirmSession, sync }, children);
     const tree = createElement(RealtimeControllerProvider, { controller: realtime, authentication: identity ? { status: "authenticated", ...identity, expiresAt: 9_000_000 } : { status: "unauthenticated" } }, boundary);
     await act(async () => { root.render(strict ? createElement(StrictMode, null, tree) : tree); await flush(); });
   };

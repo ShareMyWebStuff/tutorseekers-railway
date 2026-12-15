@@ -1,5 +1,7 @@
 # Session monitor benchmark
 
+The separate [TS-RT-008 recovery benchmark](messaging-recovery-benchmark.md) measures durable journal paging, current authorization, large inbox/history recovery, write/storage overhead and bounded retention cleanup. Its local workload and measurements do not change the session-monitor scope or capacity limits below.
+
 TS-RT-003 replaces the TS-RT-002 scheduler's repeated full socket scans with an indexed minimum heap. This opt-in benchmark compares the historical scheduler from commit `a2c5e5864cc6f7719c50dc11b265738ec3d6d540` with the compiled current production implementation.
 
 The historical source is preserved under `benchmarks/fixtures/` solely for reproducibility. Only its import paths were relocated. It is not part of the realtime production build and must not be used by the service.

@@ -80,7 +80,7 @@ npm run setup:local
 npm run dev:all
 ```
 
-Setup creates `.env` only when missing, preserves existing values, starts local PostgreSQL and applies pending migrations without resetting data. Existing installations need all pending migrations through 011: `npm run db:up` followed by `npm run db:migrate`, plus the narrow messaging grants for restricted realtime principals. Migration 011 needs no additional realtime SELECT grants. Never replace a working `.env` or reset an existing database to install this ticket.
+Setup creates `.env` only when missing, preserves existing values, starts local PostgreSQL and applies pending migrations without resetting data. Existing installations need all pending migrations through 012: `npm run db:up` followed by `npm run db:migrate`, plus the narrow messaging and recovery-maintenance grants for restricted realtime principals. Never replace a working `.env` or reset an existing database to install this ticket.
 
 | Command | Behavior |
 | --- | --- |
@@ -431,7 +431,7 @@ After initial subscription and every recovery, the service requests a fresh boun
 
 To add an approved future event, extend the internal discriminated union and exact-key validator, add a typed trusted handler, retrieve current authorized business state, and use `emitToUser`/`emitToSession` with an approved shared browser event contract. The browser can then use `useRealtimeEvent`. Never forward the internal envelope or accept its strings as room names/browser event names. The server construction API accepts explicit trusted handler/listener injection for tests; no environment flag or HTTP endpoint bypasses authentication.
 
-Live navbar totals and conversation state use minimal invalidations and authorized HTTP refetching; events never increment counts or insert untrusted bodies. The mounted workspace coalesces summary refreshes and incremental selected-history reads, preserving drafts and older-history anchors. TS-RT-007A keeps selected-summary ownership independent from obsolete inbox filters, so an unrelated search/folder cannot cancel an authoritative permission check or lose its pending history work. Confirmed loss clears private data and the selected URL; reply-only denial preserves readable history and never retries a forbidden draft. Notifications may be missed during outages or overload, so recovery retrieves current state without claiming durable delivery. General missed-business-event synchronization remains TS-RT-008; no outbox, event-history table or message broker is introduced.
+Live navbar totals and conversation state use minimal invalidations and authorized HTTP refetching; events never increment counts or insert untrusted bodies. The mounted workspace coalesces summary refreshes and incremental selected-history reads, preserving drafts and older-history anchors. TS-RT-007A keeps selected-summary ownership independent from obsolete inbox filters, so an unrelated search/folder cannot cancel an authoritative permission check or lose its pending history work. Confirmed loss clears private data and the selected URL; reply-only denial preserves readable history and never retries a forbidden draft. Notifications may be missed during outages or overload. TS-RT-008 adds a content-free durable recipient journal and bounded HTTP reconciliation of current state, without claiming public delivery receipts or adding a broker.
 
 ## Database permissions
 
@@ -461,9 +461,17 @@ GRANT SELECT ("guardianIdentityId", "studentIdentityId", "status", "verifiedAt",
   ON TABLE public.guardian_student TO realtime_service;
 GRANT SELECT ("blockerIdentityId", "blockedIdentityId")
   ON TABLE public.user_block TO realtime_service;
+-- Migration 012: content-free recovery retention on the existing pool.
+GRANT SELECT ON TABLE public.messaging_sync_state, public.messaging_sync_change
+  TO realtime_service;
+GRANT UPDATE ("retainedThrough") ON TABLE public.messaging_sync_state
+  TO realtime_service;
+GRANT DELETE ON TABLE public.messaging_sync_change TO realtime_service;
+GRANT EXECUTE ON FUNCTION public.messaging_cleanup_sync_changes(text, integer)
+  TO realtime_service;
 ```
 
-No message body, conversation subject, member name/email, session token, full account access or messaging writes are needed by realtime. Only the listed eligibility enums and protected membership/ownership columns are selected. Authentication ticket deletion remains separate from messaging reads. Readiness probes all required messaging columns without returning records or modifying data; apply these grants to an existing restricted realtime principal before deployment. Review inherited/public privileges as well as explicit grants, and never use the database owner as the restricted service. Real PostgreSQL tests verify narrow grants and deny sensitive reads/writes. See [PostgreSQL GRANT](https://www.postgresql.org/docs/17/sql-grant.html) for column privileges.
+No message body, conversation subject, member name/email, session token, full account access or business messaging writes are needed by realtime. Only the listed eligibility enums and protected membership/ownership columns are selected. Recovery cleanup can delete journal metadata and advance its retention floor; it cannot change the version counter or insert journal records. Authentication ticket deletion remains separate from messaging reads. Readiness probes all required messaging columns without returning records or modifying data; apply these grants to an existing restricted realtime principal before deployment. Review inherited/public privileges as well as explicit grants, and never use the database owner as the restricted service. Real PostgreSQL tests verify narrow grants and deny sensitive reads/writes. See [PostgreSQL GRANT](https://www.postgresql.org/docs/17/sql-grant.html) for column privileges.
 
 The listener can reuse this restricted principal. A separate listener-only principal needs database `CONNECT` and permission for the ordinary `LISTEN`/liveness commands; it needs no table read/write privileges. PostgreSQL channels do not provide per-member authorization and notifications can be observed by other database users, so channel access is never trusted as an authorization boundary. Keep payloads minimal and validate every signal against application data. [PostgreSQL NOTIFY](https://www.postgresql.org/docs/17/sql-notify.html)
 
@@ -471,12 +479,20 @@ Web retains its existing authentication/business data permissions and ability to
 
 ## Health, readiness, logging and shutdown
 
+Migration 012 records durable content-free messaging changes in each business transaction. PostgreSQL `NOTIFY` and Socket.IO remain the fast invalidation path; neither is the recovery acknowledgement. The authenticated web API replays recipient journal positions using per-session encrypted cursors and current read authorization. No broker, additional replica, socket, service or public event is added. See [messaging recovery](messaging.md#live-conversation-updates) and the [TS-RT-008 handover](ts-rt-008-handover.md).
+
+The existing realtime process shares its authentication pool with a finite journal-retention job. Every 15 seconds it runs at most eight sequential batches of at most 1,000 deletions, yielding between batches and stopping early when a batch removes zero records. A short nonzero batch can mean the SQL 20-head fairness limit was reached; it does not prove no backlog remains. The SQL function locks up to 20 recipient heads in deterministic order with `SKIP LOCKED` before touching journal rows, deletes a contiguous prefix and advances the floor atomically. A seven-day age target and transactional 10,000-position per-member cap keep replay bounded; an older client must obtain authoritative bounded snapshots. Cleanup never deletes business messages, archives, read positions, participants or access generations.
+
+The arithmetic ceiling is 32,000 expired metadata rows per minute before query/scheduling overhead, not measured deployment capacity. Busy locked heads can delay age cleanup; the per-member cap still applies on every append. `messaging_sync_cleanup_completed` reports deletion totals, batch count, elapsed milliseconds and budget exhaustion; `messaging_sync_cleanup_failed` reports aggregate progress without error text or private identifiers. Alert on repeated failures or sustained budget exhaustion and use the documented benchmark before changing a cleanup budget. Shutdown cancels the next timer and admits no further batch after the in-flight bounded query; the existing global shutdown deadline still applies.
+
+Apply012 using the ordinary migration runner before updated binaries. Existing writer binaries are covered by the new SQL triggers without any socket payload change. A restricted web writer needs SELECT/INSERT/UPDATE on `messaging_sync_state`, SELECT/INSERT/DELETE on `messaging_sync_change`, and EXECUTE on `messaging_append_sync_change(text,text[],uuid)` and `messaging_record_sync_change()`; functions run with caller privileges. Journal UPDATE and direct state DELETE are unnecessary for normal web operations. Existing business-table permissions are still required. The normal owner-based web migration principal already has those rights. Give realtime only the narrow grants above. Keep012 and its grants on a binary rollback: old realtime omits age maintenance, while the append cap still bounds active users until a compatible cleanup process resumes. Do not rewrite previous migrations or delete journal tables as an incident response.
+
 ```sh
 curl http://localhost:3001/health
 curl http://localhost:3001/ready
 ```
 
-`GET /health` remains a lightweight process check returning HTTP 200 and operational JSON (`status`, `service`, `uptime`, `timestamp`), independent of PostgreSQL. `GET /ready` returns 200 only after startup, outside shutdown, when required authentication/messaging columns, narrow permissions, enabled migration 005/009/010/011 access and ownership triggers and the dedicated `LISTEN` subscription are available; otherwise it returns 503 with a generic body. Readiness probes remain coalesced and cached for two seconds, while current listener/shutdown state is checked outside that cache. Listener loss cannot leave stale cached HTTP 200 readiness. Unknown routes return 404. Shutdown marks both endpoints unavailable where a request can still be served.
+`GET /health` remains a lightweight process check returning HTTP 200 and operational JSON (`status`, `service`, `uptime`, `timestamp`), independent of PostgreSQL. `GET /ready` returns 200 only after startup, outside shutdown, when required authentication/messaging columns, narrow permissions, enabled migration 005/009/010/011/012 access, ownership and recovery triggers and the dedicated `LISTEN` subscription are available; otherwise it returns 503 with a generic body. Recovery readiness also checks journal SELECT, floor UPDATE, journal DELETE and cleanup EXECUTE privileges. Readiness probes remain coalesced and cached for two seconds, while current listener/shutdown state is checked outside that cache. Listener loss cannot leave stale cached HTTP 200 readiness. Unknown routes return 404. Shutdown marks both endpoints unavailable where a request can still be served.
 
 Logs contain structured operational events, not cookies, raw tickets, complete hashes, credentials, headers, query strings, payloads or user records. Connection/authentication diagnostics use debug level; infrastructure failures are generic. No database exception text is returned to clients.
 
@@ -488,7 +504,7 @@ SIGINT/SIGTERM stop new authentication and event admission, mark readiness unava
 
 Both services use repository root `/`, the existing npm lockfile and Node.js 24. Keep web build `npm run build`, start `npm start`, existing variables, and Pre-deploy Command `npm run db:migrate`. Deployment order is:
 
-1. Apply all pending migrations through 011 and the existing narrow messaging SELECT grants for the realtime principal; do not reset data or edit previous migrations.
+1. Apply all pending migrations through 012 and the narrow messaging/recovery-maintenance grants for the realtime principal; do not reset data or edit previous migrations.
 2. Deploy the updated existing realtime service.
 3. Verify `listener_subscribed` and HTTP 200 from `/ready`.
 4. Deploy updated web code if required, retaining the existing auth/public realtime URL configuration.
@@ -590,7 +606,7 @@ In DevTools Network, filter by `realtime/ticket` and `socket.io`. Verify a no-bo
 | Ticket endpoint 403 | Exact `BETTER_AUTH_URL` Origin, same-origin request, active ban or unsupported role. |
 | Ticket endpoint 429 | Respect `Retry-After`; tabs share one session allowance. |
 | `AUTH_INVALID` | Obtain a fresh ticket; it may have expired or a previous attempt consumed it. |
-| `AUTH_UNAVAILABLE` / readiness 503 | Database reachability, migrations through 011, enabled access/generation/ownership triggers, required authentication/messaging column grants and bounded pool capacity. |
+| `AUTH_UNAVAILABLE` / readiness 503 | Database reachability, migrations through 012, enabled access/generation/ownership/recovery triggers, required authentication/messaging/recovery grants and bounded pool capacity. |
 | Health 200 but readiness 503 | Check authentication readiness and `listener_subscribed`; the process can remain healthy during a listener/database interruption. |
 | Listener repeatedly reconnects | Verify its private URL reaches the same database through a direct/session-preserving connection, database connection budget, firewall and TLS requirements. |
 | Committed invalidation appears delayed | Verify migration 005 triggers are enabled, listener is subscribed, dispatcher is not saturated and the relevant authoritative validation can complete; periodic checks remain the fallback. |
@@ -603,6 +619,6 @@ In DevTools Network, filter by `realtime/ticket` and `socket.io`. Verify a no-bo
 
 ## Next tickets and scaling
 
-TS-RT-003 supplies protected rooms, TS-RT-004 the persistent provider/hooks, TS-RT-005 transactional notifications, TS-RT-006 live aggregate unread counts and TS-RT-007 live incoming conversation updates with basic current-state recovery. TS-RT-008 will address broader missed-business-state recovery. PostgreSQL remains authoritative and `LISTEN/NOTIFY` remains a transient change signal.
+TS-RT-003 supplies protected rooms, TS-RT-004 the persistent provider/hooks, TS-RT-005 transactional notifications, TS-RT-006 live aggregate unread counts and TS-RT-007 live incoming conversation updates. TS-RT-008 adds durable missed-change detection and bounded current-state recovery. PostgreSQL remains authoritative and `LISTEN/NOTIFY` remains a transient change signal.
 
 Keep one realtime replica initially. Multiple instances need a compatible Socket.IO adapter and careful transport routing; an adapter alone does not provide HTTP polling session affinity. Railway's current [scaling documentation](https://docs.railway.com/deployments/scaling) says sticky sessions are unsupported. Resolve that constraint before adding replicas with polling. Future work may add admission/rate controls, while privileged business operations must always authorize their own current data.

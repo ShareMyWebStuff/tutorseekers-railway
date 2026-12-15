@@ -12,8 +12,11 @@ import type { useConversation } from "./use-conversation";
 import type { useMessageDrafts } from "./use-message-drafts";
 import { createDraftAccessRevalidation } from "../../lib/messaging/client/draft-access-revalidation";
 import { createSelectedDraftAccessGate } from "../../lib/messaging/client/selected-draft-access-gate";
+import { useMessagingRecovery } from "../../components/messaging/recovery-bindings";
+import type { RecoveryWork } from "../../lib/messaging/client/messaging-recovery-controller";
+import { compareSequence } from "../../lib/messaging/client/formatting";
 
-type Props = { api: MessagingClient; selectedId: string | null; inbox: ReturnType<typeof useConversations>; history: ReturnType<typeof useConversation>; drafts?: ReturnType<typeof useMessageDrafts>; onBeforeDraftCheck?(ids: readonly string[]): void; onDraftDiscarded?(id: string): void; onError(error: unknown): void; onLostAccess?(id: string): void };
+type Props = { api: MessagingClient; selectedId: string | null; inbox: ReturnType<typeof useConversations>; history: ReturnType<typeof useConversation>; drafts?: ReturnType<typeof useMessageDrafts>; onBeforeDraftCheck?(ids: readonly string[]): void; onDraftDiscarded?(id: string): void; onError(error: unknown): void; onLostAccess?(id: string): void; onUnavailable?(): void; onRecovered?(): void };
 type SelectionScope = { controller: AbortController };
 type PermissionRefresh = { id: string; api: MessagingClient; signal: AbortSignal; pending: boolean; promise: Promise<void> };
 function useOwnedCoordinator(conversation: Parameters<typeof createMessagingRealtimeController>[0]["conversation"], workspace: Parameters<typeof createMessagingRealtimeController>[0]["workspace"], selectedId: () => string | null, draftAccess: (signal: AbortSignal) => Promise<void>) {
@@ -38,6 +41,10 @@ async function ownedRequest<Result>(signals: readonly AbortSignal[], operation: 
 }
 
 export function useMessagingRealtime(props: Props) {
+  const recovery = useMessagingRecovery();
+  const registerRecoveryWorkspace = recovery.registerWorkspace;
+  const recoveryBoundary = useRef(recovery.waitForBoundary);
+  useLayoutEffect(() => { recoveryBoundary.current = recovery.waitForBoundary; }, [recovery.waitForBoundary]);
   const latest = useRef(props);
   const selectedScope = useRef<SelectionScope | null>(null);
   const inboxScope = useRef<AbortController | null>(null);
@@ -50,7 +57,10 @@ export function useMessagingRealtime(props: Props) {
     const owner = latest.current;
     if (!owner.drafts || !owner.selectedId || id && id !== owner.selectedId) return;
     if (!draftGate.isPending(owner.api, owner.selectedId)) owner.onBeforeDraftCheck?.([owner.selectedId]);
-    draftGate.mark(owner.api, owner.selectedId, ++selectedReadRevision.current);
+    const revision = ++selectedReadRevision.current;
+    const scope = selectedScope.current;
+    if (scope) { scope.controller.abort(); scope.controller = new AbortController(); }
+    draftGate.mark(owner.api, owner.selectedId, revision);
   }, [draftGate]);
   const releaseSelectedRead = useCallback((id: string, api: MessagingClient, revision: number) => {
     draftGate.release(api, id, revision);
@@ -69,13 +79,13 @@ export function useMessagingRealtime(props: Props) {
   useLayoutEffect(() => { const scope = new AbortController(); inboxScope.current = scope; return () => scope.abort(); }, [props.api, props.inbox.key]);
   const filteredConversation = useCallback(async (id: string, signal: AbortSignal) => {
     const owner = latest.current; const scope = inboxScope.current!;
-    try { await ownedRequest([signal, scope.signal], (ownedSignal) => owner.inbox.reconcileConversation(id, ownedSignal)); }
+    try { await ownedRequest([signal, scope.signal], async (ownedSignal) => { await recoveryBoundary.current(ownedSignal); return owner.inbox.reconcileConversation(id, ownedSignal); }); }
     catch (error) {
       if (!signal.aborted && !scope.signal.aborted && latest.current.api === owner.api && unavailableError(error)) latest.current.onLostAccess?.(id);
       throw error;
     }
   }, []);
-  const selectedConversation = useCallback(async (id: string, work: { sequence?: string; history: boolean }, signal: AbortSignal, permissionsOnly = false) => {
+  const selectedConversation = useCallback(async (id: string, work: { sequence?: string; history: boolean; recovery?: boolean }, signal: AbortSignal, permissionsOnly = false) => {
     const owner = latest.current;
     if (owner.selectedId !== id) { await filteredConversation(id, signal); return false; }
     if (owner.history.unavailable) return false;
@@ -86,12 +96,12 @@ export function useMessagingRealtime(props: Props) {
     const projectionVersion = owner.inbox.getProjectionVersion();
     const current = () => !signal.aborted && !selectedSignal.aborted && latest.current.api === owner.api && latest.current.selectedId === id && selectedScope.current === scope && scope.controller.signal === selectedSignal && latest.current.history.getAccessVersion() === accessVersion && selectedReadRevision.current === readRevision;
     try {
-      const result = await ownedRequest([signal, selectedSignal], (ownedSignal) => owner.api.summary(id, { search: owner.inbox.search, signal: ownedSignal })).catch((error: unknown) => { if (current()) latest.current.onError(error); throw error; });
+      const result = await ownedRequest([signal, selectedSignal], async (ownedSignal) => { await recoveryBoundary.current(ownedSignal); return owner.api.summary(id, { search: owner.inbox.search, signal: ownedSignal }); }).catch((error: unknown) => { if (current()) latest.current.onError(error); throw error; });
       if (!current()) throw new DOMException("Request cancelled", "AbortError");
       latest.current.history.applyConversation(result.conversation, result.latestSequence);
       releaseSelectedRead(id, owner.api, readRevision);
       latest.current.inbox.applySummary(result, owner.inbox.key, projectionVersion);
-      const continuation = work.history ? await ownedRequest([signal, selectedSignal], (ownedSignal) => latest.current.history.reconcile(result.latestSequence, ownedSignal)) : false;
+      const continuation = work.history ? await ownedRequest([signal, selectedSignal], (ownedSignal) => work.recovery ? latest.current.history.reconcileRecovery(result.latestSequence, ownedSignal) : latest.current.history.reconcile(result.latestSequence, ownedSignal)) : false;
       if (!current()) throw new DOMException("Request cancelled", "AbortError");
       // A changed inbox filter needs its own projection. It does not own or
       // cancel the selected summary, permission result, or history catch-up.
@@ -106,12 +116,12 @@ export function useMessagingRealtime(props: Props) {
       throw error;
     }
   }, [draftGate, filteredConversation, releaseSelectedRead]);
-  const conversation = useCallback(async (id: string, work: { sequence?: string; history: boolean }, signal: AbortSignal) => {
+  const conversation = useCallback(async (id: string, work: { sequence?: string; history: boolean; recovery?: boolean }, signal: AbortSignal) => {
     const owner = latest.current; const scope = selectedScope.current; const originalSignal = scope?.controller.signal;
     const joinPermissionRefresh = async (refresh: PermissionRefresh) => {
       await ownedRequest([signal, refresh.signal], () => refresh.promise);
       if (signal.aborted || refresh.signal.aborted || latest.current.api !== owner.api || latest.current.selectedId !== id || selectedScope.current !== scope) throw new DOMException("Request cancelled", "AbortError");
-      return work.history && !latest.current.history.unavailable ? latest.current.history.reconcile(undefined, signal) : false;
+      return work.history && !latest.current.history.unavailable ? work.recovery ? latest.current.history.reconcileRecovery(undefined, signal) : latest.current.history.reconcile(undefined, signal) : false;
     };
     const pending = permissionRefresh.current;
     if (pending?.pending && pending.id === id && pending.api === owner.api && owner.selectedId === id) return joinPermissionRefresh(pending);
@@ -148,11 +158,41 @@ export function useMessagingRealtime(props: Props) {
   const controller = useOwnedCoordinator(conversation, workspace, selected, draftAccess);
   useLayoutEffect(() => { draftValidation.start(); controller.start(); return () => { controller.stop(); draftValidation.stop(); }; }, [controller, draftValidation, props.api]);
   const revalidateDrafts = useCallback((ids?: readonly string[]) => { if (draftValidation.invalidate(ids)) controller.invalidateDraftAccess(); }, [controller, draftValidation]);
-  useRealtimeEvent("message:created", (payload) => { if (isMessageCreatedEvent(payload)) controller.invalidateConversation(payload.conversationId, payload.sequence, true); });
+  const checkRecoveryAccess = useCallback((full = false) => { markSelectedReadPending(); revalidateDrafts(); const owner = latest.current; if (full) owner.inbox.refresh(); if (owner.selectedId) controller.invalidateConversation(owner.selectedId, undefined, false); }, [controller, markSelectedReadPending, revalidateDrafts]);
+  const applyRecovery = useCallback(async (work: RecoveryWork, signal: AbortSignal) => {
+    const owner = latest.current;
+    const ids = [...new Set(work.changes.flatMap((change) => change.conversationId ? [change.conversationId] : []))];
+    const full = work.full || work.changes.some((change) => change.conversationId === null) || ids.length > 20;
+    if (signal.aborted || latest.current.api !== owner.api) throw new DOMException("Recovery cancelled", "AbortError");
+    if (full || owner.selectedId && ids.includes(owner.selectedId)) markSelectedReadPending();
+    const drafts = draftValidation.invalidate(full ? undefined : ids);
+    const selectedIds = full ? latest.current.selectedId ? [latest.current.selectedId] : [] : ids;
+    const list = full ? (work.initial ? latest.current.inbox.ensureSnapshot(signal) : latest.current.inbox.reconcileWindow(signal)).catch((error: unknown) => { if (!unavailableError(error)) throw error; }) : Promise.resolve();
+    const snapshot = full ? latest.current.history.ensureSnapshot(signal).catch((error: unknown) => { if (!unavailableError(error)) throw error; }) : Promise.resolve();
+    // Snapshot/list ownership never serializes an eligible selected access check.
+    await Promise.all([list, snapshot, controller.reconcileAndWait({ conversationIds: selectedIds, drafts }, signal)]);
+    if (full && !signal.aborted && latest.current.api === owner.api && latest.current.inbox.hasAvailableSnapshot()) latest.current.onRecovered?.();
+  }, [controller, draftValidation, markSelectedReadPending]);
+  useLayoutEffect(() => {
+    const scope = new AbortController();
+    const unregister = registerRecoveryWorkspace({ apply: (work, signal) => ownedRequest([signal, scope.signal], (ownedSignal) => applyRecovery(work, ownedSignal)), checkAccess: checkRecoveryAccess, unavailable: () => latest.current.onUnavailable?.(), needsSnapshot: () => !!latest.current.inbox.error || !!latest.current.history.error });
+    return () => { scope.abort(); unregister(); };
+  }, [applyRecovery, checkRecoveryAccess, props.api, registerRecoveryWorkspace]);
+  const eventBoundary = useRef<{ id: string | null; sequence: string }>({ id: null, sequence: "0" });
+  useRealtimeEvent("message:created", (payload) => {
+    if (!isMessageCreatedEvent(payload)) return;
+    const owner = latest.current;
+    if (owner.selectedId === payload.conversationId && owner.history.conversation && !owner.history.hasNewer) {
+      const previous = eventBoundary.current.id === owner.selectedId && compareSequence(eventBoundary.current.sequence, owner.history.boundary) > 0 ? eventBoundary.current.sequence : owner.history.boundary;
+      if (BigInt(payload.sequence) > BigInt(previous) + BigInt(1)) recovery.refresh({ reason: "sequence-gap" });
+      if (compareSequence(payload.sequence, previous) > 0) eventBoundary.current = { id: owner.selectedId, sequence: payload.sequence };
+    }
+    controller.invalidateConversation(payload.conversationId, payload.sequence, true);
+  });
   useRealtimeEvent("conversation:read-position-changed", (payload) => { if (isConversationReadPositionChangedEvent(payload)) controller.invalidateConversation(payload.conversationId, undefined, false); });
   useRealtimeEvent("conversation:changed", (payload) => { if (isConversationChangedEvent(payload)) { markSelectedReadPending(payload.conversationId ?? undefined); revalidateDrafts(payload.conversationId === null ? undefined : [payload.conversationId]); if (payload.conversationId === null) controller.reconcile(); else controller.invalidateConversation(payload.conversationId, undefined, false); } });
   const realtime = useRealtimeStatus();
   const wasConnected = useRef(false);
-  useEffect(() => { if (realtime.isConnected || wasConnected.current) { markSelectedReadPending(); revalidateDrafts(); controller.reconcile(); } wasConnected.current = realtime.isConnected; }, [controller, realtime.isConnected, realtime.connectedAt, markSelectedReadPending, revalidateDrafts]);
+  useEffect(() => { if (realtime.isConnected || wasConnected.current) { markSelectedReadPending(); revalidateDrafts(); if (recovery.available) { const id = latest.current.selectedId; if (id) controller.invalidateConversation(id, undefined, false); } else controller.reconcile(); } wasConnected.current = realtime.isConnected; }, [controller, realtime.isConnected, realtime.connectedAt, markSelectedReadPending, revalidateDrafts, recovery.available]);
   return useMemo(() => ({ pendingDraftAccess: pendingSelectedDraftAccess, historyAccessMasked, invalidateConversation: (id: string) => controller.invalidateConversation(id), reconcile: () => { markSelectedReadPending(); revalidateDrafts(); controller.reconcile(); }, revalidateDrafts, refreshConversationPermissions }), [controller, historyAccessMasked, pendingSelectedDraftAccess, markSelectedReadPending, refreshConversationPermissions, revalidateDrafts]);
 }

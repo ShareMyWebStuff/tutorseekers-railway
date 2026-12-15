@@ -5,7 +5,7 @@ import { once } from "node:events";
 import { mkdir, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { test, type TestContext } from "node:test";
-import { chromium, type Browser, type BrowserContext, type Locator, type Page } from "playwright-core";
+import { chromium, type Browser, type BrowserContext, type ElementHandle, type Locator, type Page } from "playwright-core";
 import { messagingFixture } from "../messaging-test-helpers.js";
 import { seedLocalMessagingFixture, type LocalMessagingAccountKey } from "../../scripts/lib/local-messaging-fixture.js";
 import { cleanupBrowserFixture, withBrowserCleanup } from "./browser-test-cleanup.js";
@@ -30,6 +30,22 @@ async function waitUntil(condition: () => boolean | Promise<boolean>, descriptio
     assert(Date.now() < deadline, description);
     await new Promise((resolveDelay) => setTimeout(resolveDelay, 30));
   }
+}
+
+async function editableComposerState(composer: Locator, expected?: string, original: ElementHandle<HTMLElement | SVGElement> | null = null) {
+  let snapshot: { value: string; editable: boolean; checking: boolean; focused: boolean; sameEditor: boolean } | null = null;
+  await waitUntil(async () => {
+    const current = await composer.evaluate((node, arguments_) => {
+      const input = node as HTMLTextAreaElement;
+      const checking = [...document.querySelectorAll('[role="status"]')].some((status) => status.getClientRects().length > 0 && status.textContent?.includes("Checking conversation access"));
+      return { value: input.value, editable: !input.readOnly && !input.disabled, checking, focused: node === document.activeElement, sameEditor: arguments_.original === null || node === arguments_.original };
+    }, { original }).catch(() => null);
+    // Readiness never waits for focus or identity to become correct.
+    if (!current?.editable || current.checking || expected !== undefined && current.value !== expected) return false;
+    snapshot = current; return true;
+  }, "The reply did not finish its exact editable authorized state before the continuity check.");
+  assert(snapshot);
+  return snapshot as { value: string; editable: boolean; checking: boolean; focused: boolean; sameEditor: boolean };
 }
 async function stopProcess(child: ChildProcess | undefined) {
   if (!child || child.exitCode !== null || child.signalCode !== null) return;
@@ -753,6 +769,7 @@ test("real messaging browser workflows, privacy, read state and responsive acces
     const row = student.page.getByRole("button", { name: new RegExp(subject) });
     const held = await holdSuccessfulRead(student.page, createdConversationId);
     const draft = "Keep this unsent algebra question and my keyboard focus while the unread row disappears.";
+    let originalEditor: ElementHandle<HTMLElement | SVGElement> | null = null;
     await withBrowserCleanup(async () => {
       await student.page.getByRole("button", { name: "Unread", exact: true }).click();
       await row.waitFor();
@@ -765,26 +782,30 @@ test("real messaging browser workflows, privacy, read state and responsive acces
       await held.wait("The displayed incoming messages did not produce a successful read response.");
       const composer = student.page.getByRole("textbox", { name: "Write a reply", exact: true });
       await composer.fill(draft);
+      originalEditor = await composer.elementHandle(); assert(originalEditor);
       assert(await composer.evaluate((node) => node === document.activeElement));
       const unreadRequests = student.unreadRequests();
       held.release();
       await waitUntil(() => held.delivered(), "The real read response was not delivered.");
       await waitUntil(async () => await row.count() === 0, "A fully read conversation remains in Unread without manual refresh.");
+      const continuity = await editableComposerState(composer, draft, originalEditor);
       assert.equal(held.outcome()?.unreadCount, "0");
       assert.equal(student.page.url(), selectedURL);
       await student.page.getByRole("heading", { name: subject, exact: true }).waitFor();
       assert(await history.isVisible());
-      assert(await composer.isEditable());
-      assert.equal(await composer.inputValue(), draft);
-      assert(await composer.evaluate((node) => node === document.activeElement), "Removing the Unread row moved keyboard focus.");
+      assert(continuity.editable);
+      assert.equal(continuity.value, draft);
+      assert(continuity.focused, "Removing the Unread row moved keyboard focus.");
+      assert(continuity.sameEditor, "Removing the Unread row replaced the reply editor.");
       await waitUntil(() => student.unreadRequests() > unreadRequests, "A successful local read did not refresh the global unread total while realtime is unavailable.");
       await authoritativeBadge(student.page, student.context);
       await student.page.getByRole("button", { name: "All", exact: true }).click();
       await row.waitFor();
       assert.equal(await row.getByLabel(/unread messages$/).count(), 0);
       await selectSubject(student.page, subject);
-      assert.equal(await composer.inputValue(), draft);
-    }, [{ name: "unread-acknowledgement-interception", run: () => held.close() }]);
+      const afterFilter = await editableComposerState(composer, draft, originalEditor);
+      assert.equal(afterFilter.value, draft); assert(afterFilter.sameEditor);
+    }, [{ name: "unread-acknowledgement-interception", run: () => held.close() }, { name: "original unread reply editor", run: () => originalEditor?.dispose() }]);
   });
 
   await scenario("a read acknowledgement received after switching to All updates its real stale inbox snapshot", async () => {
@@ -804,6 +825,7 @@ test("real messaging browser workflows, privacy, read state and responsive acces
     const held = await holdSuccessfulRead(student.page, createdConversationId);
     const listPattern = "**/api/messaging/conversations?*";
     let allRequests = 0;
+    let originalEditor: ElementHandle<HTMLElement | SVGElement> | null = null;
     await withBrowserCleanup(async () => {
       await student.page.bringToFront();
       await student.page.getByRole("button", { name: "Unread", exact: true }).click();
@@ -814,7 +836,9 @@ test("real messaging browser workflows, privacy, read state and responsive acces
       await displayMessageHistory(student.page);
       await held.wait("The pending cross-filter read acknowledgement was not intercepted.");
       const selectedUrl = student.page.url();
-      const draft = await student.page.getByRole("textbox", { name: "Write a reply", exact: true }).inputValue();
+      const composer = student.page.getByRole("textbox", { name: "Write a reply", exact: true });
+      originalEditor = await composer.elementHandle(); assert(originalEditor);
+      const draft = (await editableComposerState(composer, undefined, originalEditor)).value;
       await student.page.route(listPattern, async (route) => {
         if (route.request().method() !== "GET" || new URL(route.request().url()).searchParams.get("folder") !== "all") return route.continue();
         allRequests++;
@@ -833,11 +857,13 @@ test("real messaging browser workflows, privacy, read state and responsive acces
       assert.equal(await row.count(), 1, "The fully read conversation was removed from All.");
       assert.equal(allRequests, 1, "Updating the authoritative read result unnecessarily fetched All again.");
       assert.equal(await student.page.getByRole("button", { name: "All", exact: true }).getAttribute("aria-pressed"), "true");
-      assert.equal(await student.page.getByRole("textbox", { name: "Write a reply", exact: true }).inputValue(), draft);
+      const continuity = await editableComposerState(composer, draft, originalEditor);
+      assert.equal(continuity.value, draft); assert(continuity.sameEditor);
     }, [
       { name: "cross-filter-read-interception", run: () => held.close() },
       { name: "cross-filter-list-interception", run: () => student.page.unroute(listPattern) },
       { name: "cross-filter-response", run: () => snapshot.dispose() },
+      { name: "original cross-filter reply editor", run: () => originalEditor?.dispose() },
       { name: "cross-filter-navigation", run: async () => { await student.page.goto(`${environment.web.origin}/messages?conversation=${createdConversationId}`); await student.page.getByRole("heading", { name: subject, exact: true }).waitFor(); } },
     ]);
   });
@@ -852,6 +878,7 @@ test("real messaging browser workflows, privacy, read state and responsive acces
     const row = student.page.getByRole("button", { name: new RegExp(subject) });
     const held = await holdSuccessfulRead(student.page, createdConversationId);
     const draft = "This mobile draft must remain while its conversation leaves the unread inbox.";
+    let originalEditor: ElementHandle<HTMLElement | SVGElement> | null = null;
     await withBrowserCleanup(async () => {
       await student.page.bringToFront();
       await student.page.setViewportSize({ width: 390, height: 844 });
@@ -869,17 +896,19 @@ test("real messaging browser workflows, privacy, read state and responsive acces
       await held.wait("The mobile incoming message did not produce a successful read response.");
       const composer = student.page.getByRole("textbox", { name: "Write a reply", exact: true });
       await composer.fill(draft);
+      originalEditor = await composer.elementHandle(); assert(originalEditor);
       held.release();
       await waitUntil(() => held.delivered(), "The mobile read response was not delivered.");
       // Inspect hidden mobile inbox state too: the update must complete before
       // Back exposes that panel, without navigating away from the conversation.
       await waitUntil(async () => await student.page.getByRole("button", { name: new RegExp(subject), includeHidden: true }).count() === 0, "The hidden mobile Unread inbox retains a fully read row.");
+      const continuity = await editableComposerState(composer, draft, originalEditor);
       assert.equal(student.page.url(), selectedURL);
       await student.page.getByRole("heading", { name: subject, exact: true }).waitFor();
       assert(await history.isVisible());
-      assert(await composer.isEditable());
-      assert.equal(await composer.inputValue(), draft);
-      assert(await composer.evaluate((node) => node === document.activeElement));
+      assert(continuity.editable);
+      assert.equal(continuity.value, draft);
+      assert(continuity.focused); assert(continuity.sameEditor);
       await noHorizontalOverflow(student.page);
       await student.page.getByRole("button", { name: "Back to messages", exact: true }).click();
       assert.equal(await student.page.getByRole("button", { name: "Unread", exact: true }).getAttribute("aria-pressed"), "true");
@@ -889,6 +918,7 @@ test("real messaging browser workflows, privacy, read state and responsive acces
       assert.equal(await row.getByLabel(/unread messages$/).count(), 0);
     }, [
       { name: "mobile-read-interception", run: () => held.close() },
+      { name: "original mobile reply editor", run: () => originalEditor?.dispose() },
       { name: "mobile-read-viewport", run: () => student.page.setViewportSize({ width: 1440, height: 1000 }) },
       { name: "mobile-read-navigation", run: async () => { await student.page.goto(`${environment.web.origin}/messages`); await student.page.getByRole("button", { name: new RegExp(subject) }).waitFor(); } },
     ]);
@@ -907,9 +937,10 @@ test("real messaging browser workflows, privacy, read state and responsive acces
     let historySettled = false;
     let signOutHeld = false;
     let signOutResponse: ReturnType<Page["waitForResponse"]> | undefined;
-    const historyRoute = `**/api/messaging/conversations/${createdConversationId}/messages?*`;
+    const historyRoute = `**/api/messaging/conversations/${createdConversationId}/summary`;
     await student.page.route(historyRoute, async (route) => {
       const response = await route.fetch();
+      assert.equal(response.status(), 200, "The held private summary was not actually authorised before sign-out.");
       historyHeld = true;
       await historyGate;
       await route.fulfill({ response }).catch(() => undefined);
@@ -942,7 +973,7 @@ test("real messaging browser workflows, privacy, read state and responsive acces
       assert.equal(environment.duplicateKeyWarnings(), 0);
     }, [
       { name: "signout-held-responses", run: () => { releaseHistory(); releaseSignOut(); } },
-      { name: "signout-history-interception", run: () => student.page.unroute(historyRoute) },
+      { name: "signout-private-summary-interception", run: () => student.page.unroute(historyRoute) },
       { name: "signout-auth-interception", run: () => student.page.unroute("**/api/auth/sign-out") },
       { name: "signout-response", run: async () => { if (signOutResponse) assert.equal((await signOutResponse).status(), 200); } },
     ]);

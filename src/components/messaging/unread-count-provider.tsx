@@ -3,6 +3,11 @@
 import { useCallback, useMemo, type ReactNode } from "react";
 import { authClient } from "../../lib/auth-client";
 import { UnreadCountBoundary } from "./unread-count-bindings";
+import type { RecoveryDiagnostic } from "../../lib/messaging/client/messaging-recovery-controller";
+
+function recoveryDiagnostic(event: RecoveryDiagnostic) {
+  if (process.env.NODE_ENV === "development") console.debug("[messaging-recovery]", event);
+}
 
 export function UnreadMessageCountProvider({ children }: { children: ReactNode }) {
   const session = authClient.useSession();
@@ -20,5 +25,5 @@ export function UnreadMessageCountProvider({ children }: { children: ReactNode }
     if (signal.aborted) throw new DOMException("Authentication check cancelled", "AbortError");
     return response.data && !response.error ? { userId: response.data.user.id, sessionId: response.data.session.id } : null;
   }, [refetch, userId, sessionId]);
-  return <UnreadCountBoundary identity={identity} confirmSession={confirmSession}>{children}</UnreadCountBoundary>;
+  return <UnreadCountBoundary identity={identity} confirmSession={confirmSession} diagnostic={recoveryDiagnostic}>{children}</UnreadCountBoundary>;
 }

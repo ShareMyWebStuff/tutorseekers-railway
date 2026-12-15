@@ -50,6 +50,7 @@ test("every messaging operation requires server-established authentication and r
     () => api.archive(request(`conversations/${conversationId}/archive`, "PATCH", { archived: true }), conversationId),
     () => api.unread(request("unread-count")),
     () => api.draftAccess(request("draft-access", "POST", { conversationIds: [conversationId] })),
+    () => api.sync(request("sync")),
   ];
   for (const operation of operations) await assertError(await operation(), 401, "AUTHENTICATION_REQUIRED");
 });
