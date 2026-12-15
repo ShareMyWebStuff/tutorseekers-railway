@@ -2,12 +2,14 @@ import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { once } from "node:events";
-import { mkdir } from "node:fs/promises";
+import { mkdir, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { test, type TestContext } from "node:test";
 import { chromium, type Browser, type BrowserContext, type Locator, type Page } from "playwright-core";
 import { messagingFixture } from "../messaging-test-helpers.js";
 import { seedLocalMessagingFixture, type LocalMessagingAccountKey } from "../../scripts/lib/local-messaging-fixture.js";
+import { cleanupBrowserFixture, withBrowserCleanup } from "./browser-test-cleanup.js";
+import { waitForAccountPageReady } from "./account-page-readiness.js";
 
 const root = resolve(__dirname, "../..");
 const screenshotDirectory = resolve(root, "dist/messaging-browser/screenshots");
@@ -30,18 +32,36 @@ async function waitUntil(condition: () => boolean | Promise<boolean>, descriptio
   }
 }
 async function stopProcess(child: ChildProcess | undefined) {
-  if (!child || child.exitCode !== null) return;
-  const exited = once(child, "exit");
+  if (!child || child.exitCode !== null || child.signalCode !== null) return;
+  const waitForExit = async () => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 5_000);
+    try { await once(child, "exit", { signal: controller.signal }); }
+    finally { clearTimeout(timer); }
+  };
+  const exited = waitForExit();
   child.kill();
-  await exited;
+  try { await exited; }
+  catch (error) {
+    if (child.exitCode === null && child.signalCode === null) {
+      const forced = waitForExit(); child.kill("SIGKILL");
+      try { await forced; }
+      catch (forcedError) { throw new AggregateError([error, forcedError], "The owned messaging web process did not terminate after both cleanup attempts."); }
+    }
+    throw error;
+  }
 }
 
 async function fixture(t: TestContext) {
-  const environment = await messagingFixture(undefined, { maxConnections: 10 });
   const web = webOrigin();
+  const environment = await messagingFixture(undefined, { maxConnections: 10 });
   const password = randomBytes(24).toString("base64url");
   const resources: { browser?: Browser; webProcess?: ChildProcess } = {};
-  t.after(async () => { await resources.browser?.close(); await stopProcess(resources.webProcess); await environment.close(); });
+  t.after(() => cleanupBrowserFixture([
+    { name: "messaging-browser", run: () => resources.browser?.close() },
+    { name: "messaging-web-process", run: () => stopProcess(resources.webProcess) },
+    { name: "messaging-database-fixture", run: () => environment.close() },
+  ]));
   const seeded = await seedLocalMessagingFixture({ pool: environment.pool, password, baseURL: web.origin });
   const webProcess = resources.webProcess = spawn(process.execPath, ["node_modules/next/dist/bin/next", "start", "--hostname", "127.0.0.1", "--port", web.port], {
     cwd: root,
@@ -58,19 +78,20 @@ async function fixture(t: TestContext) {
     catch { return false; }
   }, "The production messaging browser web process did not start.");
   const browser = resources.browser = await chromium.launch({ executablePath: process.env.MESSAGING_BROWSER_EXECUTABLE ?? "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe", headless: true });
+  console.log("Messaging browser runtime:", JSON.stringify({ engine: "chromium", version: browser.version(), webOrigin: web.origin, realtimeListenerExpected: false }));
   await mkdir(screenshotDirectory, { recursive: true });
   const contexts: BrowserContext[] = [];
   let pageErrors = 0;
   let duplicateKeyWarnings = 0;
   const authenticate = async (page: Page, key: LocalMessagingAccountKey) => {
-    await page.goto(`${web.origin}/account`);
-    await page.getByLabel("Email", { exact: true }).fill(seeded.members[key].email);
-    await page.getByLabel("Password", { exact: true }).fill(password);
+    const form = await waitForAccountPageReady(page, web);
+    await form.email.fill(seeded.members[key].email);
+    await form.password.fill(password);
     // Respect the unchanged Better Auth sensitive-endpoint limit. The suite
     // deliberately signs into more than three profiles, all from loopback.
     for (let attempt = 0; attempt < 3; attempt++) {
       const response = page.waitForResponse((response) => response.url().endsWith("/api/auth/sign-in/email") && response.request().method() === "POST");
-      await page.getByRole("button", { name: "Sign in with email", exact: true }).click();
+      await form.submit.click();
       const result = await response;
       if (result.status() === 200) break;
       assert.equal(result.status(), 429, "The disposable account could not sign in.");
@@ -85,6 +106,8 @@ async function fixture(t: TestContext) {
   const signIn = async (key: LocalMessagingAccountKey, width = 1440, height = 1000) => {
     const context = await browser.newContext({ viewport: { width, height } });
     contexts.push(context);
+    let authenticated = false;
+    return withBrowserCleanup(async () => {
     const page = await context.newPage();
     let unreadRequests = 0;
     page.on("request", (request) => { if (new URL(request.url()).pathname === "/api/messaging/unread-count") unreadRequests++; });
@@ -97,9 +120,75 @@ async function fixture(t: TestContext) {
       if (["warning", "error"].includes(entry.type()) && /same key|unique ["']key["'] prop/i.test(entry.text())) duplicateKeyWarnings++;
     });
     await authenticate(page, key);
+    authenticated = true;
     return { context, page, unreadRequests: () => unreadRequests };
+    }, [{ name: "failed-signin-context", run: () => authenticated ? undefined : context.close() }]);
   };
-  return { ...environment, ...seeded, browser, web, signIn, authenticate, pageErrors: () => pageErrors, duplicateKeyWarnings: () => duplicateKeyWarnings, contexts };
+  const requireAvailable = () => {
+    assert(browser.isConnected(), "Messaging scenario prerequisite failed: its owned browser is unavailable.");
+    assert.equal(webProcess.exitCode, null, "Messaging scenario prerequisite failed: its production web process exited.");
+  };
+  return { ...environment, ...seeded, browser, web, signIn, authenticate, pageErrors: () => pageErrors, duplicateKeyWarnings: () => duplicateKeyWarnings, contexts, requireAvailable,
+    async requireReady(page: Page) {
+      requireAvailable();
+      assert(!page.isClosed(), "Messaging scenario prerequisite failed: its owned page is unavailable.");
+      assert.equal(new URL(page.url()).origin, web.origin, "Messaging scenario prerequisite failed: its application origin changed.");
+      await page.locator("header").getByRole("button", { name: "Sign Out", exact: true }).waitFor();
+      await page.getByRole("heading", { name: "Messages", exact: true }).waitFor();
+    },
+  };
+}
+
+type MessageLayoutTarget = { conversationId: string; subject: string; width: number; height: number };
+async function readMessageLayout(page: Page, expected: MessageLayoutTarget, fontsReady: boolean) {
+  // Browser callbacks stay inline: esbuild keepNames helpers must not leak into
+  // Playwright's isolated serialized page function.
+  return page.evaluate(({ expected, fontsReady }) => {
+      const region = document.querySelector('section[aria-label="Selected conversation"]');
+      const header = region?.querySelector("header") ?? null;
+      const heading = header?.querySelector("h2") ?? null;
+      const history = region?.querySelector<HTMLElement>('[aria-label="Message history"]') ?? null;
+      const composer = region?.querySelector<HTMLFormElement>('form[aria-label="Reply"]') ?? null;
+      const input = composer?.querySelector("textarea") ?? null;
+      const send = composer?.querySelector<HTMLButtonElement>('button[type="submit"]') ?? null;
+      const inputStyle = input ? getComputedStyle(input) : null;
+      const defaultHeight = inputStyle && input ? Math.max(parseFloat(inputStyle.minHeight), input.rows * parseFloat(inputStyle.lineHeight) + parseFloat(inputStyle.paddingTop) + parseFloat(inputStyle.paddingBottom) + parseFloat(inputStyle.borderTopWidth) + parseFloat(inputStyle.borderBottomWidth)) : null;
+      const [headerBox, subjectBox, historyBox, composerBox, inputBox, sendBox] = [header, heading, history, composer, input, send].map((element) => element ? { x: element.getBoundingClientRect().x, y: element.getBoundingClientRect().y, width: element.getBoundingClientRect().width, height: element.getBoundingClientRect().height, bottom: element.getBoundingClientRect().bottom, right: element.getBoundingClientRect().right } : null);
+      const visual = window.visualViewport;
+      return {
+        viewport: { width: innerWidth, height: innerHeight, visualWidth: visual?.width ?? innerWidth, visualHeight: visual?.height ?? innerHeight, visualTop: visual?.offsetTop ?? 0, visualLeft: visual?.offsetLeft ?? 0, scrollX, scrollY },
+        fonts: { ready: fontsReady, status: document.fonts.status },
+        state: { documentReady: document.readyState === "complete", visible: document.visibilityState === "visible", correctConversation: new URL(location.href).searchParams.get("conversation") === expected.conversationId, fullSubject: heading?.textContent === expected.subject, subjectCodePoints: [...(heading?.textContent ?? "")].length, subjectFocusable: heading?.getAttribute("tabindex") === "0", dialogOpen: !!document.querySelector('[role="dialog"]'), historyMessages: history?.querySelectorAll("article").length ?? 0, composerPresent: !!composer, editable: !!input && !input.disabled && !input.readOnly, emptyComposer: input?.value === "", sending: composer?.getAttribute("aria-busy") === "true", sendDisabled: send?.disabled ?? null, composerAtRest: !!inputBox && defaultHeight !== null && inputBox.height <= defaultHeight + 2 },
+        rects: { header: headerBox, subject: subjectBox, history: historyBox, composer: composerBox, input: inputBox, send: sendBox },
+        scrolling: { subjectTop: heading?.scrollTop ?? 0, historyTop: history?.scrollTop ?? 0, historyHeight: history?.scrollHeight ?? 0, historyClientHeight: history?.clientHeight ?? 0, visibleHistoryHeight: historyBox ? Math.max(0, Math.min(historyBox.bottom, (visual?.offsetTop ?? 0) + (visual?.height ?? innerHeight)) - Math.max(historyBox.y, visual?.offsetTop ?? 0)) : 0 },
+        overflow: { scrollWidth: document.documentElement.scrollWidth, viewportWidth: innerWidth, horizontal: document.documentElement.scrollWidth > innerWidth + 1 },
+      };
+  }, { expected, fontsReady });
+}
+async function waitForStableMessageLayout(page: Page, expected: MessageLayoutTarget) {
+  await page.bringToFront();
+  const started = performance.now(); const deadline = started + 15_000;
+  let fontTimer: ReturnType<typeof setTimeout> | undefined;
+  const fontsReady = await Promise.race([
+    page.evaluate(async () => { await document.fonts.ready; return true; }),
+    new Promise<boolean>((resolveDeadline) => { fontTimer = setTimeout(() => resolveDeadline(false), 15_000); }),
+  ]).finally(() => clearTimeout(fontTimer));
+  let previous = ""; let stableFrames = 0; let frames = 0; let last = await readMessageLayout(page, expected, fontsReady);
+  while (performance.now() < deadline) {
+    let frameTimer: ReturnType<typeof setTimeout> | undefined;
+    const painted = await Promise.race([
+      page.evaluate(() => new Promise<boolean>((resolveFrame) => requestAnimationFrame(() => resolveFrame(true)))),
+      new Promise<boolean>((resolveDeadline) => { frameTimer = setTimeout(() => resolveDeadline(false), Math.max(0, deadline - performance.now())); }),
+    ]).finally(() => clearTimeout(frameTimer));
+    if (!painted) break;
+    last = await readMessageLayout(page, expected, fontsReady); frames++;
+    const ready = last.viewport.width === expected.width && last.viewport.height === expected.height && last.fonts.ready && last.fonts.status === "loaded" && last.state.documentReady && last.state.visible && last.state.correctConversation && last.state.fullSubject && !last.state.dialogOpen && last.state.historyMessages === 2 && last.state.editable && last.state.emptyComposer && !last.state.sending && last.state.composerAtRest;
+    const key = JSON.stringify(last);
+    stableFrames = ready ? key === previous ? stableFrames + 1 : 1 : 0;
+    previous = key;
+    if (stableFrames >= 3) return { stable: true, frames, stableFrames, elapsedMs: performance.now() - started, layout: last };
+  }
+  return { stable: false, frames, stableFrames, elapsedMs: performance.now() - started, layout: last };
 }
 
 async function noHorizontalOverflow(page: Page) {
@@ -194,6 +283,12 @@ test("real messaging browser workflows, privacy, read state and responsive acces
   const reply = "Yes. We can factor the expression as (x + 2)² and work through a few examples.";
   const archiveReply = "A fresh algebra practice reply should return this archived enquiry to your active inbox.";
   let createdConversationId = "";
+  const scenario = (name: string, operation: () => Promise<void>, requiresCreated = true, requiresStudent = true) => t.test(name, async () => {
+    if (requiresCreated) assert.match(createdConversationId, /^[a-f0-9-]{36}$/, "Scenario prerequisite failed: the earlier persisted enquiry was not created.");
+    environment.requireAvailable();
+    if (requiresStudent) await environment.requireReady(student.page);
+    await operation();
+  });
 
   await t.test("the inbox uses actual stored conversations and the tutor has a reply-only new-message state", async () => {
     await student.page.getByRole("button", { name: /GCSE Mathematics tuition/ }).waitFor();
@@ -250,7 +345,7 @@ test("real messaging browser workflows, privacy, read state and responsive acces
     await student.page.getByRole("list", { name: "Conversation messages", exact: true }).getByText(initial, { exact: true }).waitFor();
   });
 
-  await t.test("the tutor manually refreshes and replies; the student retrieves chronological authoritative history", async () => {
+  await scenario("the tutor manually refreshes and replies; the student retrieves chronological authoritative history", async () => {
     await tutor.page.bringToFront();
     await tutor.page.getByRole("button", { name: "Refresh messages", exact: true }).click();
     await selectSubject(tutor.page, subject);
@@ -271,7 +366,7 @@ test("real messaging browser workflows, privacy, read state and responsive acces
     await student.page.screenshot({ path: resolve(screenshotDirectory, "desktop-conversation.png"), fullPage: true });
   });
 
-  await t.test("visible contiguous messages advance only the current member's persistent read cursor", async () => {
+  await scenario("visible contiguous messages advance only the current member's persistent read cursor", async () => {
     await student.page.bringToFront();
     await student.page.getByRole("list", { name: "Conversation messages", exact: true }).getByRole("article", { name: "Message from Rowan Ellis", exact: true }).last().scrollIntoViewIfNeeded();
     await student.page.locator('[aria-label="Message history"]').evaluate((node) => { node.scrollTop = node.scrollHeight; });
@@ -282,7 +377,7 @@ test("real messaging browser workflows, privacy, read state and responsive acces
     assert.equal(own.rows[0].sequence, "2");
   });
 
-  await t.test("conversation drafts stay separate and a lost reply acknowledgement retries with one client key", async () => {
+  await scenario("conversation drafts stay separate and a lost reply acknowledgement retries with one client key", async () => {
     await student.page.bringToFront();
     const composer = student.page.getByRole("textbox", { name: "Write a reply", exact: true });
     const pending = "Please keep this algebra question while I check another conversation.";
@@ -315,7 +410,7 @@ test("real messaging browser workflows, privacy, read state and responsive acces
       assert.equal(persisted.status(), 201);
       await route.fulfill({ status: 503, contentType: "application/json", body: '{"error":"Messaging is temporarily unavailable."}' });
     });
-    try {
+    await withBrowserCleanup(async () => {
       await composer.press("Control+Enter");
       await student.page.getByRole("alert").filter({ hasText: /try again|unavailable|could not|unable/i }).first().waitFor();
       assert.equal(await composer.inputValue(), pending);
@@ -328,10 +423,10 @@ test("real messaging browser workflows, privacy, read state and responsive acces
       assert.equal(await composer.inputValue(), other);
       await selectSubject(student.page, subject);
       assert.equal(await composer.inputValue(), "");
-    } finally { await student.page.unroute(replyRoute); }
+    }, [{ name: "reply-acknowledgement-interception", run: () => student.page.unroute(replyRoute) }]);
   });
 
-  await t.test("latest-page visibility cannot consume an unloaded unread gap and first-unread history can be read in order", async () => {
+  await scenario("latest-page visibility cannot consume an unloaded unread gap and first-unread history can be read in order", async () => {
     await student.page.goto(`${environment.web.origin}/messages?conversation=${environment.conversations.history}`);
     await student.page.getByRole("heading", { name: "Exam practice and revision notes", exact: true }).waitFor();
     const history = student.page.locator('[aria-label="Message history"]');
@@ -367,9 +462,9 @@ test("real messaging browser workflows, privacy, read state and responsive acces
     await student.page.getByRole("heading", { name: subject, exact: true }).waitFor();
   });
 
-  await t.test("search and archived filters apply to server records and restoring preserves messages", async () => {
+  await scenario("search and archived filters apply to server records and restoring preserves messages", async () => {
     const search = student.page.getByLabel("Search messages", { exact: true });
-    try {
+    await withBrowserCleanup(async () => {
       await search.fill("A-level Physics");
       await student.page.getByRole("button", { name: "Archived", exact: true }).click();
       await selectSubject(student.page, "A-level Physics planning");
@@ -388,15 +483,18 @@ test("real messaging browser workflows, privacy, read state and responsive acces
       await student.page.getByRole("button", { name: "All", exact: true }).click();
       await selectSubject(student.page, "A-level Physics planning");
       assert.equal((await environment.pool.query<{ count: number }>('SELECT count(*)::int AS count FROM message WHERE "conversationId"=$1', [environment.conversations.archived])).rows[0].count, 2);
-    } finally { await search.fill(""); }
+    }, [
+      { name: "archive-search", run: () => search.fill("") },
+      { name: "archive-filter", run: () => student.page.getByRole("button", { name: "All", exact: true }).click() },
+    ]);
   });
 
-  await t.test("newly denied access clears the displayed history, inbox preview and unsent draft", async () => {
+  await scenario("newly denied access clears the displayed history, inbox preview and unsent draft", async () => {
     await selectSubject(student.page, "GCSE Mathematics tuition");
     const deniedDraft = "This fictional mathematics draft must be cleared when access is lost.";
     await student.page.getByRole("textbox", { name: "Write a reply", exact: true }).fill(deniedDraft);
-    await environment.pool.query("UPDATE conversation SET status='restricted' WHERE id=$1", [environment.conversations.maths]);
-    try {
+    await withBrowserCleanup(async () => {
+      await environment.pool.query("UPDATE conversation SET status='restricted' WHERE id=$1", [environment.conversations.maths]);
       await student.page.getByRole("button", { name: "Refresh conversation", exact: true }).click();
       await student.page.getByRole("status").filter({ hasText: /conversation.*no longer available/i }).waitFor();
       assert.notEqual(new URL(student.page.url()).searchParams.get("conversation"), environment.conversations.maths);
@@ -404,15 +502,14 @@ test("real messaging browser workflows, privacy, read state and responsive acces
       assert.equal(await student.page.getByRole("textbox", { name: "Write a reply", exact: true }).count(), 0);
       await absentPrivateNodes(student.page.getByText("Hello Rowan, could we discuss support with algebra and exam technique?", { exact: true }), "Access loss retained a private message in the DOM.");
       await noDraftInDOM(student.page, deniedDraft);
-    } finally {
-      await environment.pool.query("UPDATE conversation SET status='active' WHERE id=$1", [environment.conversations.maths]);
-      await student.page.goto(`${environment.web.origin}/messages?conversation=${environment.conversations.maths}`);
-      await student.page.getByRole("heading", { name: "GCSE Mathematics tuition", exact: true }).waitFor();
-    }
+    }, [
+      { name: "restriction-fixture", run: () => environment.pool.query("UPDATE conversation SET status='active' WHERE id=$1", [environment.conversations.maths]) },
+      { name: "restriction-navigation", run: async () => { await student.page.goto(`${environment.web.origin}/messages?conversation=${environment.conversations.maths}`); await student.page.getByRole("heading", { name: "GCSE Mathematics tuition", exact: true }).waitFor(); } },
+    ]);
     assert.equal(await student.page.getByRole("textbox", { name: "Write a reply", exact: true }).inputValue(), "");
   });
 
-  await t.test("browser Back and Forward retain one workspace and leaving Messages erases all private DOM and drafts", async () => {
+  await scenario("browser Back and Forward retain one workspace and leaving Messages erases all private DOM and drafts", async () => {
     const firstDraft = "An algebra draft kept only while the messages workspace is open.";
     const secondDraft = "A different mathematics draft that must clear on Dashboard navigation.";
     const composer = student.page.getByRole("textbox", { name: "Write a reply", exact: true });
@@ -440,8 +537,11 @@ test("real messaging browser workflows, privacy, read state and responsive acces
     assert.equal(await composer.inputValue(), "");
   });
 
-  await t.test("a guardian creates supervised contact and unrelated members cannot retrieve private history", async () => {
+  await scenario("a guardian creates supervised contact and unrelated members cannot retrieve private history", async () => {
+    await environment.requireReady(tutor.page);
     const guardian = await environment.signIn("guardian");
+    const ownedContexts = [guardian.context];
+    await withBrowserCleanup(async () => {
     await guardian.page.getByRole("button", { name: "New message", exact: true }).click();
     const dialog = guardian.page.getByRole("dialog", { name: "New message" });
     await dialog.getByLabel("This enquiry is for", { exact: true }).selectOption(environment.members.minor.userId);
@@ -459,6 +559,7 @@ test("real messaging browser workflows, privacy, read state and responsive acces
     const supervisedId = new URL(guardian.page.url()).searchParams.get("conversation");
     assert(supervisedId);
     const minor = await environment.signIn("minor");
+    ownedContexts.push(minor.context);
     await selectSubject(minor.page, supervisedSubject);
     await minor.page.getByRole("list", { name: "Conversation messages", exact: true }).getByText(supervisedBody, { exact: true }).waitFor();
     await tutor.page.getByRole("button", { name: "Refresh messages", exact: true }).click();
@@ -472,27 +573,32 @@ test("real messaging browser workflows, privacy, read state and responsive acces
     assert.equal((await environment.pool.query<{ count: number }>('SELECT count(*)::int AS count FROM conversation_participant WHERE "conversationId"=$1', [supervisedId])).rows[0].count, 3);
     await minor.page.screenshot({ path: resolve(screenshotDirectory, "desktop-supervised-conversation.png"), fullPage: true });
     const unrelated = await environment.signIn("unrelated");
+    ownedContexts.push(unrelated.context);
     await unrelated.page.goto(`${environment.web.origin}/messages?conversation=${supervisedId}`);
     await unrelated.page.getByRole("status").filter({ hasText: /conversation.*no longer available/i }).waitFor();
     assert.notEqual(new URL(unrelated.page.url()).searchParams.get("conversation"), supervisedId);
     assert.equal(await unrelated.page.getByText(supervisedBody, { exact: true }).count(), 0);
     assert.equal(await unrelated.page.getByText(supervisedReply, { exact: true }).count(), 0);
-    await unrelated.context.close();
-    await minor.context.close();
-    await guardian.context.close();
-  });
+    }, [{ name: "supervised-scenario-contexts", run: () => cleanupBrowserFixture(ownedContexts.map((context, index) => ({ name: `supervised-context-${index}`, run: () => context.close() }))) }]);
+  }, false, false);
 
-  await t.test("a restricted account cannot initiate contact through the browser", async () => {
+  await scenario("a restricted account cannot initiate contact through the browser", async () => {
     const restricted = await environment.signIn("restricted");
+    await withBrowserCleanup(async () => {
     const start = restricted.page.getByRole("button", { name: "New message", exact: true });
     await waitUntil(async () => await start.count() > 0, "The restricted account's initiation state did not load.");
     assert(await start.isDisabled());
     await restricted.page.getByText("Messaging is not yet available for this account.", { exact: true }).waitFor();
     assert.equal(await restricted.page.getByRole("textbox", { name: "Write a reply", exact: true }).count(), 0);
-    await restricted.context.close();
-  });
+    }, [{ name: "restricted-scenario-context", run: () => restricted.context.close() }]);
+  }, false, false);
 
-  await t.test("a valid 150-character subject and 10,000-character Unicode reply persist and wrap on mobile", async () => {
+  await scenario("a valid 150-character subject and 10,000-character Unicode reply persist and wrap on mobile", async () => {
+    let phase = "compose";
+    let target: MessageLayoutTarget | null = null;
+    let measured: Awaited<ReturnType<typeof waitForStableMessageLayout>> | null = null;
+    await withBrowserCleanup(async () => {
+    try {
     await student.page.bringToFront();
     const suffix = " 🧮 Mathematics x² + y²";
     const longSubject = "W".repeat(150 - [...suffix].length) + suffix;
@@ -516,28 +622,58 @@ test("real messaging browser workflows, privacy, read state and responsive acces
     const saved = (await environment.pool.query<{ subjectLength: number; bodyLength: number; count: number }>(`SELECT char_length(c.subject) AS "subjectLength",max(char_length(m.body)) AS "bodyLength",count(*)::int AS count FROM conversation c JOIN message m ON m."conversationId"=c.id WHERE c.id=$1 GROUP BY c.subject`, [id])).rows[0];
     assert.deepEqual(saved, { subjectLength: 150, bodyLength: 10_000, count: 2 });
     assert.equal(await student.page.getByRole("list", { name: "Conversation messages", exact: true }).locator("article").count(), 2);
+    target = { conversationId: id, subject: longSubject, width: 390, height: 844 };
+    phase = "resize-and-settle";
     await student.page.setViewportSize({ width: 390, height: 844 });
+    measured = await waitForStableMessageLayout(student.page, target);
+    assert(measured.stable, "The correct mobile conversation did not reach a nonpending, nonsending layout with three stable animation-frame samples.");
     await noHorizontalOverflow(student.page);
     const subjectHeading = student.page.getByRole("heading", { name: longSubject, exact: true });
-    const heading = await subjectHeading.boundingBox();
+    const heading = measured.layout.rects.subject;
     assert(heading && heading.width < 390 && heading.height > 30 && heading.height <= 97, "A valid long subject must wrap within a bounded conversation header.");
+    assert(measured.layout.state.fullSubject && measured.layout.state.subjectCodePoints === 150, "The complete valid subject must remain available to keyboard users.");
     assert.equal(await subjectHeading.getAttribute("tabindex"), "0");
+    phase = "keyboard-subject-scroll";
     await subjectHeading.focus();
     await subjectHeading.press("End");
     await waitUntil(async () => await subjectHeading.evaluate((node) => node.scrollTop > 0), "The bounded long subject could not be scrolled with the keyboard.");
+    measured = await waitForStableMessageLayout(student.page, target);
+    assert(measured.stable, "The keyboard-accessible mobile conversation did not retain stable dimensions.");
+    phase = "stable-layout-assertions";
     const history = student.page.locator('[aria-label="Message history"]');
-    const historyBounds = await history.boundingBox();
+    const historyBounds = measured.layout.rects.history;
     assert(historyBounds && historyBounds.height >= 120, "A valid long subject leaves too little visible message history.");
-    const sendBounds = await student.page.getByRole("button", { name: "Send reply", exact: true }).boundingBox();
+    assert(measured.layout.scrolling.visibleHistoryHeight >= 120, "The stable mobile history has fewer than120 pixels intersecting the visible viewport.");
+    const sendBounds = measured.layout.rects.send;
     assert(sendBounds && sendBounds.y >= 0 && sendBounds.y + sendBounds.height <= 845, "A valid long subject clips the mobile send action.");
+    assert(measured.layout.state.editable && measured.layout.state.emptyComposer && !measured.layout.state.sending, "The settled reply composer must remain usable after the acknowledged send.");
+    assert(!measured.layout.overflow.horizontal, "The stable mobile conversation introduced horizontal page overflow.");
     await history.evaluate((node) => { node.scrollTop = node.scrollHeight; });
     await student.page.screenshot({ path: resolve(screenshotDirectory, "mobile-long-text-390.png"), fullPage: true });
-    await student.page.setViewportSize({ width: 1440, height: 1000 });
-    await student.page.goto(`${environment.web.origin}/messages?conversation=${createdConversationId}`);
-    await student.page.getByRole("heading", { name: subject, exact: true }).waitFor();
+    await writeFile(resolve(root, "dist/messaging-browser/mobile-layout.json"), `${JSON.stringify({ fictional: true, browser: { engine: "chromium", version: environment.browser.version() }, expected: { width: 390, height: 844, subjectCodePoints: 150, messageCodePoints: 10_000 }, ...measured }, null, 2)}\n`);
+    console.log("Messaging mobile layout:", JSON.stringify({ stableFrames: measured.stableFrames, headerHeight: measured.layout.rects.header?.height, subjectHeight: heading.height, historyHeight: historyBounds.height, visibleHistoryHeight: measured.layout.scrolling.visibleHistoryHeight, composerHeight: measured.layout.rects.composer?.height, sendBottom: sendBounds.bottom, fonts: measured.layout.fonts.status }));
+    } catch (error) {
+      try {
+        await cleanupBrowserFixture([
+          { name: "mobile-layout-failure-diagnostics", run: async () => {
+            const layout = target ? await readMessageLayout(student.page, target, measured?.layout.fonts.ready ?? false) : null;
+            const diagnostics = { fictional: true, phase, browser: { engine: "chromium", version: environment.browser.version() }, expected: { width: 390, height: 844, subjectCodePoints: 150, messageCodePoints: 10_000 }, settled: measured?.stable ?? false, stableFrames: measured?.stableFrames ?? 0, layout };
+            console.error("Sanitized mobile layout failure:", JSON.stringify(diagnostics));
+            await writeFile(resolve(root, "dist/messaging-browser/mobile-layout-failure.json"), `${JSON.stringify(diagnostics, null, 2)}\n`);
+          } },
+          { name: "mobile-layout-failure-screenshot", run: () => student.page.screenshot({ path: resolve(screenshotDirectory, "mobile-long-text-390-failure.png"), fullPage: true }) },
+        ]);
+      } catch (diagnosticFailure) { throw new AggregateError([error, diagnosticFailure], "Mobile layout validation and diagnostic capture both failed."); }
+      throw error;
+    }
+    }, [
+      { name: "mobile-layout-viewport", run: () => student.page.setViewportSize({ width: 1440, height: 1000 }) },
+      { name: "mobile-layout-conversation", run: async () => { await student.page.goto(`${environment.web.origin}/messages?conversation=${createdConversationId}`); await student.page.getByRole("heading", { name: subject, exact: true }).waitFor(); } },
+    ]);
   });
 
-  await t.test("desktop, tablet and mobile widths remain usable with accessible Back navigation", async () => {
+  await scenario("desktop, tablet and mobile widths remain usable with accessible Back navigation", async () => {
+    await withBrowserCleanup(async () => {
     await student.page.goto(`${environment.web.origin}/messages?conversation=${createdConversationId}`);
     await student.page.getByRole("heading", { name: subject, exact: true }).waitFor();
     for (const width of [360, 390, 768, 1024, 1440]) {
@@ -565,15 +701,19 @@ test("real messaging browser workflows, privacy, read state and responsive acces
     await student.page.screenshot({ path: resolve(screenshotDirectory, "mobile-dialog-390.png"), fullPage: true });
     await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
     assert(await student.page.getByRole("button", { name: "New message", exact: true }).evaluate((node) => node === document.activeElement));
+    }, [
+      { name: "responsive-viewport", run: () => student.page.setViewportSize({ width: 1440, height: 1000 }) },
+      { name: "responsive-workspace", run: async () => { await student.page.goto(`${environment.web.origin}/messages?conversation=${createdConversationId}`); await student.page.getByRole("heading", { name: subject, exact: true }).waitFor(); } },
+    ]);
   });
 
-  await t.test("messaging works without a realtime listener and private requests produce no unhandled errors", async () => {
+  await scenario("messaging works without a realtime listener and private requests produce no unhandled errors", async () => {
     assert.equal(environment.pageErrors(), 0);
     assert(!student.page.url().includes(encodeURIComponent(initial)));
     await noHorizontalOverflow(student.page);
   });
 
-  await t.test("a genuinely new tutor reply restores personal archives with an unread latest preview after manual refresh", async () => {
+  await scenario("a genuinely new tutor reply restores personal archives with an unread latest preview after manual refresh", async () => {
     await student.page.setViewportSize({ width: 1440, height: 1000 });
     const row = (page: Page) => page.getByRole("button", { name: new RegExp(subject) });
     for (const member of [student, tutor]) {
@@ -608,12 +748,12 @@ test("real messaging browser workflows, privacy, read state and responsive acces
     assert(membership.rows.every((member) => !member.archived));
   });
 
-  await t.test("Unread removes a fully read row without changing the selected history, URL, draft or keyboard focus", async () => {
+  await scenario("Unread removes a fully read row without changing the selected history, URL, draft or keyboard focus", async () => {
     await student.page.bringToFront();
     const row = student.page.getByRole("button", { name: new RegExp(subject) });
     const held = await holdSuccessfulRead(student.page, createdConversationId);
     const draft = "Keep this unsent algebra question and my keyboard focus while the unread row disappears.";
-    try {
+    await withBrowserCleanup(async () => {
       await student.page.getByRole("button", { name: "Unread", exact: true }).click();
       await row.waitFor();
       assert.equal(await row.getByLabel(/^[1-9][0-9]* unread messages$/).count(), 1);
@@ -644,10 +784,10 @@ test("real messaging browser workflows, privacy, read state and responsive acces
       assert.equal(await row.getByLabel(/unread messages$/).count(), 0);
       await selectSubject(student.page, subject);
       assert.equal(await composer.inputValue(), draft);
-    } finally { await held.close(); }
+    }, [{ name: "unread-acknowledgement-interception", run: () => held.close() }]);
   });
 
-  await t.test("a read acknowledgement received after switching to All updates its real stale inbox snapshot", async () => {
+  await scenario("a read acknowledgement received after switching to All updates its real stale inbox snapshot", async () => {
     await tutor.page.bringToFront();
     const incoming = "This fresh reply exercises a read acknowledgement crossing an explicit inbox filter change.";
     await tutor.page.getByRole("textbox", { name: "Write a reply", exact: true }).fill(incoming);
@@ -664,7 +804,7 @@ test("real messaging browser workflows, privacy, read state and responsive acces
     const held = await holdSuccessfulRead(student.page, createdConversationId);
     const listPattern = "**/api/messaging/conversations?*";
     let allRequests = 0;
-    try {
+    await withBrowserCleanup(async () => {
       await student.page.bringToFront();
       await student.page.getByRole("button", { name: "Unread", exact: true }).click();
       await student.page.getByRole("button", { name: "Refresh messages", exact: true }).click();
@@ -694,14 +834,15 @@ test("real messaging browser workflows, privacy, read state and responsive acces
       assert.equal(allRequests, 1, "Updating the authoritative read result unnecessarily fetched All again.");
       assert.equal(await student.page.getByRole("button", { name: "All", exact: true }).getAttribute("aria-pressed"), "true");
       assert.equal(await student.page.getByRole("textbox", { name: "Write a reply", exact: true }).inputValue(), draft);
-    } finally {
-      await held.close(); await student.page.unroute(listPattern); await snapshot.dispose();
-      await student.page.goto(`${environment.web.origin}/messages?conversation=${createdConversationId}`);
-      await student.page.getByRole("heading", { name: subject, exact: true }).waitFor();
-    }
+    }, [
+      { name: "cross-filter-read-interception", run: () => held.close() },
+      { name: "cross-filter-list-interception", run: () => student.page.unroute(listPattern) },
+      { name: "cross-filter-response", run: () => snapshot.dispose() },
+      { name: "cross-filter-navigation", run: async () => { await student.page.goto(`${environment.web.origin}/messages?conversation=${createdConversationId}`); await student.page.getByRole("heading", { name: subject, exact: true }).waitFor(); } },
+    ]);
   });
 
-  await t.test("mobile reading keeps the selected conversation open and Back shows the updated Unread list", async () => {
+  await scenario("mobile reading keeps the selected conversation open and Back shows the updated Unread list", async () => {
     await tutor.page.bringToFront();
     const incoming = "Here is one more fresh practice question for the mobile unread check.";
     await tutor.page.getByRole("textbox", { name: "Write a reply", exact: true }).fill(incoming);
@@ -711,7 +852,7 @@ test("real messaging browser workflows, privacy, read state and responsive acces
     const row = student.page.getByRole("button", { name: new RegExp(subject) });
     const held = await holdSuccessfulRead(student.page, createdConversationId);
     const draft = "This mobile draft must remain while its conversation leaves the unread inbox.";
-    try {
+    await withBrowserCleanup(async () => {
       await student.page.bringToFront();
       await student.page.setViewportSize({ width: 390, height: 844 });
       await student.page.getByRole("button", { name: "Back to messages", exact: true }).click();
@@ -746,14 +887,14 @@ test("real messaging browser workflows, privacy, read state and responsive acces
       await student.page.getByRole("button", { name: "All", exact: true }).click();
       await row.waitFor();
       assert.equal(await row.getByLabel(/unread messages$/).count(), 0);
-    } finally {
-      await held.close(); await student.page.setViewportSize({ width: 1440, height: 1000 });
-      await student.page.goto(`${environment.web.origin}/messages`);
-      await student.page.getByRole("button", { name: new RegExp(subject) }).waitFor();
-    }
+    }, [
+      { name: "mobile-read-interception", run: () => held.close() },
+      { name: "mobile-read-viewport", run: () => student.page.setViewportSize({ width: 1440, height: 1000 }) },
+      { name: "mobile-read-navigation", run: async () => { await student.page.goto(`${environment.web.origin}/messages`); await student.page.getByRole("button", { name: new RegExp(subject) }).waitFor(); } },
+    ]);
   });
 
-  await t.test("sign out clears private DOM and drafts while the HTTP sign-out and an old private response are held", async () => {
+  await scenario("sign out clears private DOM and drafts while the HTTP sign-out and an old private response are held", async () => {
     await student.page.setViewportSize({ width: 1440, height: 1000 });
     await selectSubject(student.page, subject);
     const privateDraft = "This fictional unsent question must disappear immediately when signing out.";
@@ -763,18 +904,22 @@ test("real messaging browser workflows, privacy, read state and responsive acces
     const historyGate = new Promise<void>((resolveGate) => { releaseHistory = resolveGate; });
     const signOutGate = new Promise<void>((resolveGate) => { releaseSignOut = resolveGate; });
     let historyHeld = false;
+    let historySettled = false;
     let signOutHeld = false;
+    let signOutResponse: ReturnType<Page["waitForResponse"]> | undefined;
     const historyRoute = `**/api/messaging/conversations/${createdConversationId}/messages?*`;
     await student.page.route(historyRoute, async (route) => {
       const response = await route.fetch();
       historyHeld = true;
       await historyGate;
       await route.fulfill({ response }).catch(() => undefined);
+      historySettled = true;
     });
     await student.page.route("**/api/auth/sign-out", async (route) => { signOutHeld = true; await signOutGate; await route.continue().catch(() => undefined); });
-    try {
+    await withBrowserCleanup(async () => {
       await student.page.getByRole("button", { name: "Refresh conversation", exact: true }).click();
       await waitUntil(() => historyHeld, "The private fixture response was not intercepted.");
+      signOutResponse = student.page.waitForResponse((response) => response.request().method() === "POST" && new URL(response.url()).pathname === "/api/auth/sign-out");
       await student.page.getByRole("button", { name: "Sign Out", exact: true }).click();
       await waitUntil(() => signOutHeld, "The sign-out fixture request was not intercepted.");
       await waitUntil(async () => await student.page.getByRole("textbox", { name: "Write a reply", exact: true }).count() === 0, "Private messaging did not clear before sign-out settled.");
@@ -782,9 +927,11 @@ test("real messaging browser workflows, privacy, read state and responsive acces
       assert.equal(await student.page.getByText(subject, { exact: true }).count(), 0);
       await noDraftInDOM(student.page, privateDraft);
       releaseHistory();
-      await student.page.waitForTimeout(150);
+      await waitUntil(() => historySettled, "The obsolete private response did not settle after its intentional release.");
+      await student.page.evaluate(() => new Promise<void>((resolveFrame) => requestAnimationFrame(() => requestAnimationFrame(() => resolveFrame()))));
       assert.equal(await student.page.getByText(initial, { exact: true }).count(), 0, "A stale private response repopulated signed-out content.");
       releaseSignOut();
+      assert.equal((await signOutResponse).status(), 200);
       await student.page.waitForURL(`${environment.web.origin}/account`);
       await environment.authenticate(student.page, "guardian");
       assert.equal(await student.page.getByText(subject, { exact: true }).count(), 0);
@@ -793,10 +940,11 @@ test("real messaging browser workflows, privacy, read state and responsive acces
       assert.equal(await student.page.getByRole("textbox", { name: "Write a reply", exact: true }).inputValue(), "", "The previous account's unsent draft survived an account switch.");
       assert.equal(environment.pageErrors(), 0);
       assert.equal(environment.duplicateKeyWarnings(), 0);
-    } finally {
-      releaseHistory(); releaseSignOut();
-      await student.page.unroute(historyRoute);
-      await student.page.unroute("**/api/auth/sign-out");
-    }
+    }, [
+      { name: "signout-held-responses", run: () => { releaseHistory(); releaseSignOut(); } },
+      { name: "signout-history-interception", run: () => student.page.unroute(historyRoute) },
+      { name: "signout-auth-interception", run: () => student.page.unroute("**/api/auth/sign-out") },
+      { name: "signout-response", run: async () => { if (signOutResponse) assert.equal((await signOutResponse).status(), 200); } },
+    ]);
   });
 });

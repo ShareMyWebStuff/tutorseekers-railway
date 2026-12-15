@@ -6,6 +6,7 @@ import type { TestContext } from "node:test";
 import { Pool } from "pg";
 import type { AccountRole } from "../shared/account-roles.js";
 import { createMessagingActorResolver } from "../src/lib/messaging/actor.js";
+import { cleanupBrowserFixture, withBrowserCleanup } from "./browser/browser-test-cleanup.js";
 
 export function messagingTestDatabaseURL(environment: Readonly<Record<string, string | undefined>> = process.env): string {
   const configured = environment.MESSAGING_TEST_DATABASE_URL;
@@ -31,15 +32,15 @@ export async function messagingFixture(t: Pick<TestContext, "after"> | undefined
   scoped.searchParams.set("options", `-c search_path=${schema}`);
   const statementTimeoutMs = options.statementTimeoutMs ?? 10_000;
   const pool = new Pool({ connectionString: scoped.toString(), max: options.maxConnections ?? 20, connectionTimeoutMillis: 2_000, statement_timeout: statementTimeoutMs, query_timeout: statementTimeoutMs + 1_000 });
-  let closed = false;
-  const close = async () => {
-    if (closed) return;
-    closed = true;
-    await pool.end();
-    assert.match(schema, /^messaging_test_[a-f0-9]{32}$/);
-    try { await admin.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`); }
-    finally { await admin.end(); }
-  };
+  let closing: Promise<void> | undefined;
+  const close = () => closing ??= cleanupBrowserFixture([
+    { name: "messaging-pool", run: () => pool.end() },
+    { name: "messaging-schema", run: async () => {
+      assert.match(schema, /^messaging_test_[a-f0-9]{32}$/);
+      await admin.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`);
+    } },
+    { name: "messaging-admin-pool", run: () => admin.end() },
+  ]);
   t?.after(close);
   const applyMigration = async (name: string) => {
     assert.match(name, /^\d{3}_[a-z_]+\.sql$/);
@@ -61,7 +62,7 @@ export async function messagingFixture(t: Pick<TestContext, "after"> | undefined
       for (const name of (await readdir(resolve(__dirname, "../db/migrations"))).filter((name) => /^\d{3}_[a-z_]+\.sql$/.test(name) && name > "006_messaging_foundations.sql").sort()) await applyMigration(name);
     }
     return { pool, schema, connectionString: scoped.toString(), close, applyMessagingMigration };
-  } catch (error) { await close(); throw error; }
+  } catch (error) { return withBrowserCleanup(async () => { throw error; }, [{ name: "messaging-fixture", run: close }]); }
 }
 
 export type MessagingMemberFixture = Readonly<{ userId: string; sessionId: string; identityId: string }>;
