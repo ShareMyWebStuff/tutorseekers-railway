@@ -43,6 +43,7 @@ test("every messaging operation requires server-established authentication and r
     () => api.conversations(request("conversations")),
     () => api.createConversation(request("conversations", "POST", validCreate)),
     () => api.conversation(request(`conversations/${conversationId}`), conversationId),
+    () => api.summary(request(`conversations/${conversationId}/summary`), conversationId),
     () => api.messages(request(`conversations/${conversationId}/messages`), conversationId),
     () => api.sendMessage(request(`conversations/${conversationId}/messages`, "POST", { body: "Reply", clientMessageId: randomUUID() }), conversationId),
     () => api.read(request(`conversations/${conversationId}/read`, "PATCH", { sequence: "1" }), conversationId),

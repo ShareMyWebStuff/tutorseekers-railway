@@ -158,7 +158,8 @@ export function createMessagingRepository(pool: Pick<Pool, "connect">) {
       if (input.archived !== undefined && typeof input.archived !== "boolean") throw new MessagingError("INVALID_INPUT");
       return withMessagingTransaction(pool, actor, async (client, identity) => {
         const context = await authorizeConversation(client, identity, conversationId, "archive");
-        await setParticipantArchive(client, conversationId, currentParticipant(context).identityId, input.archived ?? true);
+        const changed = await setParticipantArchive(client, conversationId, currentParticipant(context).identityId, input.archived ?? true);
+        if (changed) await publishRealtimeEvent(client, { type: "conversation.archive_changed", conversationId, userId: identity.userId });
       });
     },
 

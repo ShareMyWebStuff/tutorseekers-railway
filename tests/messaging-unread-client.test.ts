@@ -11,7 +11,10 @@ import { ConversationList } from "../src/components/messaging/conversation-list.
 
 const capabilities: MessagingCapabilities = { canStart: true, mode: "adult", guardians: [], linkedStudents: [], message: null };
 const noop = () => undefined;
-const summary = (unreadCount = "2", archived = false): MessagingConversationSummary => ({ id: randomUUID(), subject: "Fictional tutoring enquiry", conversationType: "direct", status: "active", participants: [{ userId: "tutor", name: "Fictional Tutor", role: "tutor", isCurrentUser: false }], preview: null, lastMessageAt: "2026-12-14T12:00:00Z", unreadCount, archived });
+let fixtureIdentity = BigInt("281474976710655");
+// Equal timestamps use the repository's UUID-descending tie-break. Deterministic
+// descending fixture IDs keep the read-state assertions independent of chance.
+const summary = (unreadCount = "2", archived = false): MessagingConversationSummary => ({ id: `00000000-0000-4000-8000-${(fixtureIdentity--).toString(16).padStart(12, "0")}`, subject: "Fictional tutoring enquiry", conversationType: "direct", status: "active", participants: [{ userId: "tutor", name: "Fictional Tutor", role: "tutor", isCurrentUser: false }], preview: null, lastMessageAt: "2026-12-14T12:00:00Z", unreadCount, archived });
 const page = (items: readonly MessagingConversationSummary[], nextCursor: string | null = null): MessagingConversationsResponse => ({ items: [...items], nextCursor, capabilities });
 function deferred<Value>() {
   let resolve: (value: Value) => void = noop;

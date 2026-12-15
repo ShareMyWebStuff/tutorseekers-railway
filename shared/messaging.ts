@@ -30,6 +30,7 @@ export type MessagingConversation = MessagingConversationSummary & Readonly<{
   canReply: boolean;
   lastReadSequence: string;
 }>;
+export type MessagingConversationSummaryResponse = Readonly<{ conversation: MessagingConversation; matchesSearch: boolean; latestSequence: string }>;
 export type MessagingMessage = Readonly<{
   id: string;
   conversationId: string;

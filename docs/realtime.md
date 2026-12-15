@@ -1,6 +1,6 @@
 # Realtime service
 
-TS-RT-001 introduced the independent Socket.IO process. TS-RT-002 authenticates connections with short-lived, single-use Better Auth tickets. TS-RT-003 adds protected user/session rooms and monitored sessions. TS-RT-004 adds the persistent browser provider and typed hooks. TS-RT-005 adds transactional PostgreSQL notifications and authoritative access invalidation. TS-RT-006 delivers minimal unread-count invalidations to eligible user rooms; the shared browser provider retrieves current totals through HTTP. Only authenticated connections can use `system:ping`.
+TS-RT-001 introduced the independent Socket.IO process. TS-RT-002 authenticates connections with short-lived, single-use Better Auth tickets. TS-RT-003 adds protected user/session rooms and monitored sessions. TS-RT-004 adds the persistent browser provider and typed hooks. TS-RT-005 adds transactional PostgreSQL notifications and authoritative access invalidation. TS-RT-006 delivers live unread totals. TS-RT-007 adds incoming conversation history and personal metadata synchronization through minimal signals followed by authorized HTTP reads. Only authenticated connections can use `system:ping`.
 
 ## Architecture
 
@@ -11,7 +11,7 @@ TS-RT-001 introduced the independent Socket.IO process. TS-RT-002 authenticates 
 
 Both processes use one root npm package and the same PostgreSQL database, but start and build independently. Realtime uses `node:http` and `pg`; it does not import Next.js or Better Auth and does not require `BETTER_AUTH_SECRET`, OAuth credentials or browser cookies. The web process works without realtime. Different Railway domains are supported because the browser sends a ticket rather than sharing authentication cookies with realtime.
 
-The protected `/messages` workspace uses authenticated HTTP APIs; `/lessons` remains a placeholder. The global badge displays authoritative unread messages across tabs/devices without opening Messages. Existing eligibility and permissions remain unchanged. PostgreSQL notifications carry minimal access and messaging signals. Live incoming history/previews/ordering, presence and conversation/lesson rooms remain unimplemented. Migration 008 extends the existing API rate-action check and 009 adds focused access notifications; neither adds a cached count table, dependency or Railway resource.
+The protected `/messages` workspace uses authenticated HTTP APIs; `/lessons` remains a placeholder. The global badge displays authoritative unread messages across tabs/devices without opening Messages. Existing eligibility and permissions remain unchanged. PostgreSQL notifications carry minimal access and messaging signals; open history, previews and ordering update through HTTP reconciliation. Presence and conversation/lesson rooms remain unimplemented. Migration 008 extends the existing API rate-action check and 009 adds focused access notifications; neither adds a cached count table, dependency or Railway resource. TS-RT-007 requires no additional migration, grant, dependency or environment variable.
 
 ```mermaid
 sequenceDiagram
@@ -243,7 +243,16 @@ The typed public hooks are:
 
 Use these hooks only beneath `RealtimeProvider`. `reconnect()` requests recovery; it does not bypass an active rate-limit deadline. The controller stays outside React rendering, while `useSyncExternalStore` gives consumers consistent snapshots. Components using `useRealtime()` only observe the connected flag, rather than rerendering for every retry-state change. React context never exposes a mutable raw Socket.IO client or handshake data.
 
-`ServerToClientEvents` allows the single typed `message:unread-count-changed` invalidation, consumed through `useRealtimeEvent`. Its fixed server payload is `{version:1}`. Test-only event maps remain separate; no unrestricted event names or browser-controlled notification route are introduced.
+`ServerToClientEvents` permits four typed messaging notifications consumed through `useRealtimeEvent`:
+
+| Event | Fixed payload fields | Audience |
+| --- | --- | --- |
+| `message:unread-count-changed` | `{version:1}` | Eligible incoming recipients, or the member whose own read/access state changed |
+| `message:created` | `{version:1,conversationId,messageId,sequence}` | Current authorized conversation members, including the sender's other sessions |
+| `conversation:read-position-changed` | `{version:1,conversationId,sequence}` | The reader's own authenticated sessions only |
+| `conversation:changed` | `{version:1,conversationId}` | The personal archive owner's sessions; `conversationId:null` for bounded exceptional access/recovery reconciliation |
+
+Conversation/message identifiers are UUIDs and sequences are exact positive signed-int64 decimal strings. Exact runtime validators for the three new conversation/message events reject unknown versions, extra fields and malformed identifiers before consumers act. The existing unread producer emits the fixed `{version:1}` literal and its consumer checks the version. These notifications contain no body, subject, name, email, auth material, unread count or another participant's read position. Test-only event maps remain separate; no unrestricted event name, browser-controlled room, generic emit hook or new socket is introduced.
 
 Each connection attempt posts to the same-origin `/api/realtime/ticket` with `credentials: "same-origin"`, `cache: "no-store"`, an abort signal and no request body. The ticket remains only in transient memory and is passed in `auth: {ticket}` to a new connection; automatic Socket.IO reconnection is disabled. The client rechecks the authoritative Better Auth session before accepting an attempt, closes stale generations and clears handshake auth after use. Plaintext tickets never enter React state/context, URL parameters, logs, local/session storage, IndexedDB or persistence caches.
 
@@ -253,7 +262,7 @@ Offline transitions cancel pending connection work. Online, visibility and page 
 
 Both existing sign-out controls suspend their realtime connection before calling Better Auth, abort in-flight work and notify sibling tabs with a nonsensitive invalidation signal. No credentials or tickets are shared between tabs. Successful sign-out leaves the old connection closed; failed sign-out retains the existing error message and only reconnects after authoritative revalidation confirms a still-valid session. Sign-in and Google connection flows retain their existing behavior. Better Auth's session synchronization and fresh session checks also cover changes made in another tab; separate browser profiles/devices keep their independent sessions.
 
-Realtime delivery is ephemeral. Reconnect obtains a fresh ticket and the unread provider refetches current totals; it does not replay missed conversation history. General missed-message/notification recovery remains TS-RT-008. PostgreSQL remains the source of truth.
+Realtime delivery is ephemeral. Reconnect obtains a fresh ticket; the count provider and mounted messaging workspace refetch authoritative totals, summaries and selected incremental history. This is basic current-state recovery, with no durable event replay. General missed-message/notification recovery remains TS-RT-008. PostgreSQL remains the source of truth.
 
 ## Live unread counts
 
@@ -263,7 +272,7 @@ Routine authentication signals reuse Better Auth's existing session lifecycle wi
 
 The flow is: an authorized message/read transaction commits → PostgreSQL delivers `message.created`/`message.read` → the existing listener/dispatcher validates the envelope → a minimal-column query validates current records and access → eligible user rooms receive `message:unread-count-changed` → each affected tab refetches its authoritative total. The browser signal contains no count, subject, body, sender name, recipient address, room identifier or read cursor.
 
-For `message.created`, one set-based query verifies the actual message belongs to the referenced conversation, then resolves protected identities to Better Auth user IDs. It reuses central conversation-access SQL, excludes the sender and inaccessible/removed/restricted/deleted accounts, and includes an eligible supervising guardian. For `message.read`, the current participant and committed cursor must validate the advancement; only the reader's own user room is invalidated, including their other authenticated sessions. Delayed events safely refetch current state without exposing read progress to other members.
+For `message.created`, one set-based query verifies the actual message belongs to the referenced conversation, then resolves protected identities to Better Auth user IDs. It reuses central conversation-access SQL, excludes inaccessible/removed/restricted/deleted accounts and includes an eligible supervising guardian. Unread-count invalidation excludes the sender; live `message:created` includes eligible sender connections. For `message.read`, the current participant and committed cursor must validate the advancement; only the reader's own user room is invalidated, including their other authenticated sessions. Delayed events safely refetch current state without exposing read progress to other members.
 
 The controller coalesces invalidations for 200 ms with a 1,000 ms maximum wait and minimum 1,000 ms request interval. It allows one active request and a dirty trailing refresh, not an unbounded event queue or browser arithmetic. Counts can rise or fall and remain exact decimal strings. Authentication, connection/reconnection, online/appropriate visibility recovery and successful local reads trigger reconciliation. Local reads use this same refresh path without realtime. Sign-out and identity changes cancel requests/timers, clear private state and reject old responses.
 
@@ -273,9 +282,9 @@ All valid tabs/devices receive the same targeted signal but each tab owns its ow
 
 Migration 009 adds focused transactional access-change notifications for messaging eligibility, membership and supervision changes using the existing `user.access_changed` signal. Affected application user IDs are resolved from protected identities; valid authenticated sessions reconcile counts without gaining access or requiring sign-out. No eligibility policies, new event types or cached counts are introduced. Existing role/ban/session invalidation stays in place. Apply all pending migrations before serving the updated application.
 
-After successful listener subscription/recovery and authoritative session reconciliation, the server invalidates each unique trusted connected user in yielding batches of 100. This exceptional bounded recovery repairs unknown missed changes even when sockets stayed connected; normal messages target only affected users. Service restart and online recovery also refetch totals without page reload. These operations recover the current aggregate, not missed history. Live history/previews/reordering remain TS-RT-007 and general replay remains TS-RT-008.
+After successful listener subscription/recovery and authoritative session reconciliation, the server invalidates each unique trusted connected user in yielding batches of 100. This exceptional bounded recovery repairs unknown missed changes even when sockets stayed connected; normal messages target only affected users. It now also sends `conversation:changed` with a null conversation so mounted workspaces reconcile current summaries and selected history. Service restart and online recovery use the same current-state principle without page reload. General replay remains TS-RT-008.
 
-For local verification, create the fictional accounts using the guarded setup in [messaging.md](messaging.md#explicit-local-demonstration-accounts). Keep Alex on Dashboard in one browser profile and Rowan in another; a Rowan reply updates Alex's badge without refreshing Dashboard. Reading in one Alex tab updates the other valid tabs/devices. Stop/restart realtime to verify aggregate reconciliation; the HTTP workspace and local read refresh continue working during the outage. Conversation history still needs its explicit refresh action.
+For local verification, create the fictional accounts using the guarded setup in [messaging.md](messaging.md#explicit-local-demonstration-accounts). Keep Alex on Dashboard in one browser profile and Rowan in another; a Rowan reply updates Alex's badge without refreshing Dashboard. Open the conversation in both profiles and exchange replies without refresh. Reading/archiving in one Alex tab updates the other valid tabs/devices. Scroll older before a reply to verify the stable position and New messages control. Stop/restart realtime to verify current-state reconciliation; HTTP sending/manual refresh and local read refresh continue working during the outage.
 
 The automated live harness reserves both loopback ports and starts the actual services itself. Run browser commands sequentially, using a separate approved disposable database rather than normal `DATABASE_URL`:
 
@@ -289,7 +298,7 @@ npm run messaging:test:browser # HTTP/local-read fallback, without realtime
 npm run messaging:test:live    # Actual Socket.IO + PostgreSQL + Next.js
 ```
 
-The live harness creates/drops only its random test schema, uses independent supported logins, retains only aggregate operational counters, and saves fictional navbar screenshots under ignored `dist/messaging-live-browser/screenshots/`. It covers two tabs and independent sessions, bursts, reads, full service interruption, listener-only interruption with unchanged sockets, online recovery and account switching. No passwords, cookies, tickets, private network traces or response-body artifacts are captured. Its large-count fixture uses the authenticated server repository without relaxing public HTTP limits.
+The live harness creates/drops only its random test schema, uses independent supported logins, retains only aggregate operational counters, and saves fictional navbar/workspace screenshots under ignored `dist/messaging-live-browser/screenshots/`. It preserves the badge/auth/outage checks and adds bidirectional/new conversations, HTTP/socket ordering, previews/search/order, multiline drafts/carets, older anchors, personal read/archive sync, guardian revocation and five widths. Synthetic 10/25-message and multi-conversation bursts record request counts, elapsed convergence, sequence ordering and duplicate checks under `dist/messaging-live-browser/performance.json`, without brittle timing assertions. No passwords, cookies, tickets, private network traces or response-body artifacts are captured. Large/burst fixtures use the authenticated server repository without relaxing public HTTP limits. See [live conversation behavior](messaging.md#live-conversation-updates) and the [TS-RT-007 handover](ts-rt-007-handover.md).
 
 ## Authentication errors and browser responses
 
@@ -347,7 +356,7 @@ sequenceDiagram
 
 PostgreSQL registers `LISTEN` for a database session and removes that registration when the session ends. The service completes `LISTEN` before inspecting current authenticated state, following PostgreSQL's documented subscription/reconciliation order. [PostgreSQL LISTEN](https://www.postgresql.org/docs/17/sql-listen.html)
 
-The internal database contract is separate from `ServerToClientEvents`. Version 1 permits exactly four shapes:
+The internal database contract is separate from `ServerToClientEvents`. Version 1 permits exactly five shapes:
 
 ```ts
 type DatabaseRealtimeEvent =
@@ -359,7 +368,9 @@ type DatabaseRealtimeEvent =
       occurredAt: string; conversationId: string; messageId: string }
   | { version: 1; eventId: string; type: "message.read";
       occurredAt: string; conversationId: string; userId: string;
-      sequence: string };
+      sequence: string }
+  | { version: 1; eventId: string; type: "conversation.archive_changed";
+      occurredAt: string; conversationId: string; userId: string };
 ```
 
 Runtime validation requires a UUID event ID, canonical UTC ISO timestamp with millisecond precision, a supported type/version, exact permitted keys and opaque internal identifiers of at most 512 characters without whitespace/control characters. Messaging conversation/message IDs must be UUIDs; a read sequence is an exact nonnegative decimal string within the signed-int64 range, never a JavaScript number. The publisher and parser both enforce a 2,048-byte UTF-8 envelope limit. Arrays, extra fields, tokens, subjects, message bodies, arbitrary room/event names, unsupported versions/types and malformed payloads are rejected. Invalid input never selects executable code or reaches a browser. Only sanitized rejection categories and bounded operational counters are retained; raw payloads and identifiers are not logged.
@@ -394,7 +405,7 @@ Choose the import path appropriate to the server module; this utility must not b
 
 Migration `005_realtime_notifications.sql` adds `AFTER DELETE` session invalidation and an `AFTER UPDATE` user trigger guarded by `IS DISTINCT FROM` on `role`, `banned` and `banExpires`. It preserves existing data and applied migrations. User deletion already cascades session deletion, so each affected session signals its own invalidation without a second redundant user-level event. Names, images, session metadata and ordinary renewal do not emit access events. The trigger functions use invoker privileges, a fixed `pg_catalog` search path and qualified built-ins, with no `SECURITY DEFINER`. A defensive byte guard prevents oversized legacy identifiers from blocking existing authentication mutations; connections with invalid/oversized identifiers cannot become trusted application connections.
 
-The dispatcher exhaustively selects the four allowlisted event types. Access handlers revalidate affected local sessions against current PostgreSQL state; a fabricated or delayed revocation never disconnects a valid identity. Targeted/recovery sweeps share bounded work and generation checks. Messaging handlers perform current-state recipient/reader checks before sending the minimal unread invalidation described above. The web repository publishes message signals inside the authorized transaction, so rollback or an idempotent creation retry produces no duplicate logical message signal.
+The dispatcher exhaustively selects the five allowlisted event types. Access handlers revalidate affected local sessions against current PostgreSQL state; a fabricated or delayed revocation never disconnects a valid identity. Targeted/recovery sweeps share bounded work and generation checks. Messaging handlers validate the saved message/current reader/authorized archive owner before sending the typed signals above. Created-message delivery includes authorized senders, while incoming unread invalidation excludes them. Read positions and archive changes are sent only to the affected member's user room. Summary HTTP responses supply the current archive flag, so a delayed event cannot apply an old boolean. The web repository publishes these signals inside the authorized transaction; rollback and idempotent/no-change retries produce no duplicate logical signal.
 
 Event processing has configurable bounded concurrency and a bounded waiting queue. Pending work for the same target coalesces; a new invalidation during running work schedules a fresh follow-up. Saturation or a handler failure produces a rate-limited generic warning and requests a coalesced authoritative reconciliation. Reconciliation failure is contained and does not recursively start an immediate retry loop; periodic validation remains the fallback. No unbounded processed-event-ID history is retained. This is best-effort invalidation, not a claim of guaranteed per-event delivery.
 
@@ -404,7 +415,7 @@ After initial subscription and every recovery, the service requests a fresh boun
 
 To add an approved future event, extend the internal discriminated union and exact-key validator, add a typed trusted handler, retrieve current authorized business state, and use `emitToUser`/`emitToSession` with an approved shared browser event contract. The browser can then use `useRealtimeEvent`. Never forward the internal envelope or accept its strings as room names/browser event names. The server construction API accepts explicit trusted handler/listener injection for tests; no environment flag or HTTP endpoint bypasses authentication.
 
-Live navbar totals are implemented through minimal invalidations and HTTP refetching; the event never increments or decrements state directly. Live incoming conversation rendering remains TS-RT-007. Notifications may be missed during outages or overload, so recovery refetches current totals without claiming durable delivery. General missed-business-event synchronization remains TS-RT-008; no outbox, event-history table or message broker is introduced.
+Live navbar totals and conversation state use minimal invalidations and authorized HTTP refetching; events never increment counts or insert untrusted bodies. The mounted workspace coalesces summary refreshes and incremental selected-history reads, preserving drafts and older-history anchors. Notifications may be missed during outages or overload, so recovery retrieves current state without claiming durable delivery. General missed-business-event synchronization remains TS-RT-008; no outbox, event-history table or message broker is introduced.
 
 ## Database permissions
 
@@ -574,6 +585,6 @@ In DevTools Network, filter by `realtime/ticket` and `socket.io`. Verify a no-bo
 
 ## Next tickets and scaling
 
-TS-RT-003 supplies protected rooms, TS-RT-004 the persistent provider/hooks, TS-RT-005 transactional notifications and TS-RT-006 live aggregate unread counts with current-total recovery. TS-RT-007 will add authorized live incoming conversation updates; TS-RT-008 will address durable missed-business-state recovery. PostgreSQL remains authoritative and `LISTEN/NOTIFY` remains a transient change signal.
+TS-RT-003 supplies protected rooms, TS-RT-004 the persistent provider/hooks, TS-RT-005 transactional notifications, TS-RT-006 live aggregate unread counts and TS-RT-007 live incoming conversation updates with basic current-state recovery. TS-RT-008 will address broader missed-business-state recovery. PostgreSQL remains authoritative and `LISTEN/NOTIFY` remains a transient change signal.
 
 Keep one realtime replica initially. Multiple instances need a compatible Socket.IO adapter and careful transport routing; an adapter alone does not provide HTTP polling session affinity. Railway's current [scaling documentation](https://docs.railway.com/deployments/scaling) says sticky sessions are unsupported. Resolve that constraint before adding replicas with polling. Future work may add admission/rate controls, while privileged business operations must always authorize their own current data.

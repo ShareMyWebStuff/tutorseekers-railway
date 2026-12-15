@@ -369,25 +369,26 @@ test("real messaging browser workflows, privacy, read state and responsive acces
 
   await t.test("search and archived filters apply to server records and restoring preserves messages", async () => {
     const search = student.page.getByLabel("Search messages", { exact: true });
-    await search.fill("A-level Physics");
-    await student.page.getByRole("button", { name: "Archived", exact: true }).click();
-    await selectSubject(student.page, "A-level Physics planning");
-    await student.page.getByRole("button", { name: "Conversation options", exact: true }).click();
-    await student.page.getByRole("menuitem", { name: "Restore conversation", exact: true }).click();
-    await student.page.getByRole("button", { name: "All", exact: true }).click();
-    await selectSubject(student.page, "A-level Physics planning");
-    await student.page.getByRole("button", { name: "Conversation options", exact: true }).click();
-    await student.page.getByRole("menuitem", { name: "Archive conversation", exact: true }).click();
-    await waitUntil(async () => !new URL(student.page.url()).searchParams.has("conversation"), "Archiving did not return to the inbox.");
-    assert.equal(await student.page.getByRole("button", { name: /A-level Physics planning/ }).count(), 0);
-    await student.page.getByRole("button", { name: "Archived", exact: true }).click();
-    await selectSubject(student.page, "A-level Physics planning");
-    await student.page.getByRole("button", { name: "Conversation options", exact: true }).click();
-    await student.page.getByRole("menuitem", { name: "Restore conversation", exact: true }).click();
-    await student.page.getByRole("button", { name: "All", exact: true }).click();
-    await selectSubject(student.page, "A-level Physics planning");
-    assert.equal((await environment.pool.query<{ count: number }>('SELECT count(*)::int AS count FROM message WHERE "conversationId"=$1', [environment.conversations.archived])).rows[0].count, 2);
-    await search.fill("");
+    try {
+      await search.fill("A-level Physics");
+      await student.page.getByRole("button", { name: "Archived", exact: true }).click();
+      await selectSubject(student.page, "A-level Physics planning");
+      await student.page.getByRole("button", { name: "Conversation options", exact: true }).click();
+      await student.page.getByRole("menuitem", { name: "Restore conversation", exact: true }).click();
+      await student.page.getByRole("button", { name: "All", exact: true }).click();
+      await selectSubject(student.page, "A-level Physics planning");
+      await student.page.getByRole("button", { name: "Conversation options", exact: true }).click();
+      await student.page.getByRole("menuitem", { name: "Archive conversation", exact: true }).click();
+      await waitUntil(async () => !new URL(student.page.url()).searchParams.has("conversation"), "Archiving did not return to the inbox.");
+      assert.equal(await student.page.getByRole("button", { name: /A-level Physics planning/ }).count(), 0);
+      await student.page.getByRole("button", { name: "Archived", exact: true }).click();
+      await selectSubject(student.page, "A-level Physics planning");
+      await student.page.getByRole("button", { name: "Conversation options", exact: true }).click();
+      await student.page.getByRole("menuitem", { name: "Restore conversation", exact: true }).click();
+      await student.page.getByRole("button", { name: "All", exact: true }).click();
+      await selectSubject(student.page, "A-level Physics planning");
+      assert.equal((await environment.pool.query<{ count: number }>('SELECT count(*)::int AS count FROM message WHERE "conversationId"=$1', [environment.conversations.archived])).rows[0].count, 2);
+    } finally { await search.fill(""); }
   });
 
   await t.test("newly denied access clears the displayed history, inbox preview and unsent draft", async () => {

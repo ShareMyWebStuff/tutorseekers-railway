@@ -184,6 +184,12 @@ export function createMessagingApi(dependencies: Dependencies) {
       const service = await authenticated(incoming); await rate(service, "browse");
       return json({ conversation: await service.views.getConversation(service.actor, id) });
     })(request),
+    summary: (request: Request, id: string) => run("GET", async (incoming) => {
+      query(incoming, []); validateUuid(id);
+      const term = search(incoming);
+      const service = await authenticated(incoming); await rate(service, "browse");
+      return json(await service.views.getConversationSummary(service.actor, id, term));
+    })(request),
     messages: (request: Request, id: string) => run("GET", async (incoming) => {
       const parameters = query(incoming, ["beforeSequence", "afterSequence", "limit"]); validateUuid(id);
       const service = await authenticated(incoming); await rate(service, "browse");

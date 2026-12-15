@@ -4,6 +4,8 @@ import { MessagingClientError } from "./errors";
 import { parseRetryAfterMs } from "../../realtime/retry";
 import { isUnreadResponse } from "./unread-count";
 import type { MessagingUnreadResponse } from "../../../../shared/messaging";
+import type { MessagingConversationSummaryResponse } from "../../../../shared/messaging";
+import { isUnreadCount } from "./unread-count";
 
 export type MessagingClientIdentity = Readonly<{ userId: string; sessionId: string }>;
 const object = (value: unknown): value is Record<string, unknown> => !!value && typeof value === "object" && !Array.isArray(value);
@@ -15,7 +17,7 @@ const participant = (value: unknown): value is MessagingParticipant => object(va
 const capabilities = (value: unknown): value is MessagingCapabilities => object(value) && typeof value.canStart === "boolean" && ["adult", "guardian", "minor", "reply-only", "unavailable"].includes(String(value.mode)) && Array.isArray(value.linkedStudents) && value.linkedStudents.every((item) => object(item) && text(item.userId) && text(item.name)) && Array.isArray(value.guardians) && value.guardians.every((item) => object(item) && text(item.userId) && text(item.name)) && nullableText(value.message);
 const summary = (value: unknown): boolean => object(value) && text(value.id) && text(value.subject) && ["direct", "supervised"].includes(String(value.conversationType)) && ["active", "closed", "restricted"].includes(String(value.status)) && Array.isArray(value.participants) && value.participants.every(participant) && (value.preview === null || object(value.preview) && text(value.preview.body) && typeof value.preview.isOwn === "boolean" && timestamp(value.preview.createdAt)) && (value.lastMessageAt === null || timestamp(value.lastMessageAt)) && decimal(value.unreadCount) && typeof value.archived === "boolean";
 const conversation = (value: unknown): value is MessagingConversation => summary(value) && object(value) && typeof value.canReply === "boolean" && decimal(value.lastReadSequence);
-const message = (value: unknown): value is MessagingMessage => object(value) && text(value.id) && text(value.conversationId) && decimal(value.sequence) && text(value.body) && timestamp(value.createdAt) && participant(value.sender);
+const message = (value: unknown): value is MessagingMessage => object(value) && text(value.id) && text(value.conversationId) && isUnreadCount(value.sequence) && value.sequence !== "0" && text(value.body) && timestamp(value.createdAt) && participant(value.sender);
 const page = (value: unknown, validator: (item: unknown) => boolean): boolean => object(value) && Array.isArray(value.items) && value.items.length <= 101 && value.items.every(validator) && nullableText(value.nextCursor);
 
 function retryAfter(value: string | null): number {
@@ -65,9 +67,10 @@ export function createMessagingClient(identity: MessagingClientIdentity) {
       return request<MessagingConversationsResponse>(`conversations?${query}`, (value) => page(value, summary) && object(value) && capabilities(value.capabilities), { signal: options.signal, search: options.search });
     },
     conversation: (id: string, signal?: AbortSignal) => request<{ conversation: MessagingConversation }>(`conversations/${encodeURIComponent(id)}`, (value) => object(value) && conversation(value.conversation), { signal }),
+    summary: (id: string, options: { search: string; signal?: AbortSignal }) => request<MessagingConversationSummaryResponse>(`conversations/${encodeURIComponent(id)}/summary`, (value) => object(value) && conversation(value.conversation) && value.conversation.id === id && typeof value.matchesSearch === "boolean" && isUnreadCount(value.latestSequence), { signal: options.signal, search: options.search }),
     messages: (id: string, options: { beforeSequence?: string; afterSequence?: string; signal?: AbortSignal } = {}) => {
       const query = new URLSearchParams({ limit: "50", ...(options.beforeSequence ? { beforeSequence: options.beforeSequence } : {}), ...(options.afterSequence === undefined ? {} : { afterSequence: options.afterSequence }) });
-      return request<MessagingPage<MessagingMessage>>(`conversations/${encodeURIComponent(id)}/messages?${query}`, (value) => page(value, message), { signal: options.signal });
+      return request<MessagingPage<MessagingMessage>>(`conversations/${encodeURIComponent(id)}/messages?${query}`, (value) => page(value, message) && object(value) && Array.isArray(value.items) && value.items.every((item) => message(item) && item.conversationId === id), { signal: options.signal });
     },
     recipients: (options: { search: string; studentUserId?: string; guardianUserId?: string; cursor?: string; signal?: AbortSignal }) => {
       const query = new URLSearchParams({ limit: "10", ...(options.studentUserId ? { studentUserId: options.studentUserId } : {}), ...(options.guardianUserId ? { guardianUserId: options.guardianUserId } : {}), ...(options.cursor ? { cursor: options.cursor } : {}) });

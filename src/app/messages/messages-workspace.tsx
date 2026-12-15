@@ -18,6 +18,7 @@ import { useMessageDrafts } from "../../hooks/messaging/use-message-drafts";
 import { useRequestScope } from "../../hooks/messaging/use-request-scope";
 import { useCooldown } from "../../hooks/messaging/use-cooldown";
 import { useUnreadMessageCount } from "../../hooks/messaging/use-unread-count";
+import { useMessagingRealtime } from "../../hooks/messaging/use-messaging-realtime";
 import { ConversationList } from "../../components/messaging/conversation-list";
 import { MessageHistory } from "../../components/messaging/message-history";
 import { NewMessageDialog } from "../../components/messaging/new-message-dialog";
@@ -35,9 +36,11 @@ export default function MessagesWorkspace() {
   const generation = useRef(0);
   const mounted = useRef(false);
   const resumeRequired = useRef(false);
+  const suspendedNow = useRef(false);
+  const observedSession = useRef(authentication.data);
   const retrySession = useRef<() => void>(() => undefined);
   const refetch = useRef(authentication.refetch);
-  useLayoutEffect(() => { refetch.current = authentication.refetch; }, [authentication.refetch]);
+  useLayoutEffect(() => { refetch.current = authentication.refetch; observedSession.current = authentication.data; }, [authentication.data, authentication.refetch]);
   useLayoutEffect(() => {
     const ownerGeneration = generation;
     mounted.current = true;
@@ -46,20 +49,23 @@ export default function MessagesWorkspace() {
       void authClient.getSession({ query: { disableCookieCache: true } }).then(async (response) => {
         if (!mounted.current || generation.current !== expected) return;
         if (response.error || !response.data) { setSuspended(true); if (!response.error || response.error.status === 401 || response.error.status === 403) router.replace("/account"); else setResumeError(true); return; }
-        await refetch.current({ query: { disableCookieCache: true } });
-        if (mounted.current && generation.current === expected) { resumeRequired.current = false; setResumeError(false); setSuspended(false); }
+        if (response.data.user.id !== observedSession.current?.user.id || response.data.session.id !== observedSession.current?.session.id) await refetch.current({ query: { disableCookieCache: true } });
+        if (mounted.current && generation.current === expected) { resumeRequired.current = false; suspendedNow.current = false; setResumeError(false); setSuspended(false); }
       }).catch(() => { if (mounted.current && generation.current === expected) setResumeError(true); });
     };
     retrySession.current = revalidate;
     const dispose = subscribeLocalAuthInvalidation((action) => {
-      if (action === "suspend") { generation.current++; flushSync(() => setSuspended(true)); return; }
-      revalidate();
+      if (action === "suspend") { generation.current++; suspendedNow.current = true; flushSync(() => setSuspended(true)); return; }
+      // The existing application provider owns routine session synchronization.
+      // Only recovery of private workspace state needs another confirmation.
+      if (suspendedNow.current) revalidate();
     });
     if (resumeRequired.current) revalidate();
     return () => { mounted.current = false; ownerGeneration.current++; resumeRequired.current = true; retrySession.current = () => undefined; setSuspended(true); dispose(); };
   }, [router]);
   const authenticationLost = useCallback(() => {
     generation.current++;
+    suspendedNow.current = true;
     flushSync(() => setSuspended(true));
     void refetch.current({ query: { disableCookieCache: true } }).catch(() => undefined);
     router.replace("/account");
@@ -86,6 +92,7 @@ export function WorkspaceSession({ session, onAuthenticationLost }: { session: M
   const [workspaceDenied, setWorkspaceDenied] = useState(false);
   const [sendError, setSendError] = useState<{ id: string; text: string } | null>(null);
   const [sendingId, setSendingId] = useState<string | null>(null);
+  const [ownSentMessage, setOwnSentMessage] = useState<{ conversationId: string; messageId: string } | null>(null);
   const [archiving, setArchiving] = useState(false);
   const sending = useRef(false);
   const archivingNow = useRef(false);
@@ -102,6 +109,7 @@ export function WorkspaceSession({ session, onAuthenticationLost }: { session: M
   const removeConversation = inbox.remove;
   const lostAccess = useCallback((id: string) => { clearDraft(id); removeConversation(id); revokeCurrent.current(id); }, [clearDraft, removeConversation]);
   const history = useConversation(api, selectedId, errorHandler, lostAccess);
+  const messagingRealtime = useMessagingRealtime({ selectedId, inbox, history, onLostAccess: lostAccess });
   useLayoutEffect(() => { revokeCurrent.current = history.revoke; }, [history.revoke]);
   useLayoutEffect(() => { if (history.conversation?.id === focusCreated.current && !history.loading) { heading.current?.focus({ preventScroll: true }); focusCreated.current = null; } }, [history.conversation?.id, history.loading]);
   const navigate = useCallback((id: string | null) => {
@@ -109,7 +117,7 @@ export function WorkspaceSession({ session, onAuthenticationLost }: { session: M
     if (`${window.location.pathname}${window.location.search}` !== path) window.history.pushState(null, "", path);
   }, []);
   const refresh = () => { inbox.refresh(); if (selectedId) history.refresh(); setAnnouncement("Messages refreshed."); };
-  const onCreated = (result: MessagingCreateResponse) => { focusCreated.current = result.conversation.id; inbox.refresh(); navigate(result.conversation.id); setAnnouncement("Message sent. Your new conversation is ready."); };
+  const onCreated = (result: MessagingCreateResponse) => { focusCreated.current = result.conversation.id; messagingRealtime.invalidateConversation(result.conversation.id); navigate(result.conversation.id); setAnnouncement("Message sent. Your new conversation is ready."); };
   const send = async () => {
     if (!selectedId || sending.current || cooldown.blocked) return;
     const id = selectedId;
@@ -119,8 +127,8 @@ export function WorkspaceSession({ session, onAuthenticationLost }: { session: M
     try {
       const response = await request("reply", (signal) => api.send(id, submission, signal));
       clearDraft(id);
-      if (selected.current === id) history.append(response.message);
-      inbox.refresh(); setAnnouncement("Reply sent.");
+      if (selected.current === id) { history.append(response.message); setOwnSentMessage({ conversationId: id, messageId: response.message.id }); }
+      messagingRealtime.invalidateConversation(id); setAnnouncement("Reply sent.");
     } catch (error) {
       if (!isAbort(error)) { errorHandler(error); if (unavailableError(error)) { lostAccess(id); } else { setSendError({ id, text: safeErrorMessage(error) }); if (error instanceof MessagingClientError && error.status === 429) cooldown.begin(error.retryAfterMs); } }
     } finally { sending.current = false; setSendingId(null); }
@@ -131,9 +139,10 @@ export function WorkspaceSession({ session, onAuthenticationLost }: { session: M
     const archived = !history.conversation.archived;
     archivingNow.current = true; setArchiving(true);
     try {
-      await request("archive", (signal) => api.archive(id, archived, signal));
-      inbox.remove(id); inbox.refresh(); if (selected.current === id) navigate(null);
-      setAnnouncement(archived ? "Conversation archived." : "Conversation restored.");
+      const result = await request("archive", (signal) => api.archive(id, archived, signal));
+      if ((folder === "archived") !== result.archived) inbox.remove(id);
+      messagingRealtime.invalidateConversation(id); if (selected.current === id) navigate(null);
+      setAnnouncement(result.archived ? "Conversation archived." : "Conversation restored.");
     } catch (error) { if (!isAbort(error)) { errorHandler(error); if (unavailableError(error)) { lostAccess(id); } else setSendError({ id, text: safeErrorMessage(error) }); } }
     finally { archivingNow.current = false; setArchiving(false); }
   };
@@ -166,7 +175,7 @@ export function WorkspaceSession({ session, onAuthenticationLost }: { session: M
           {history.loading && !conversation ? <MessagingSkeleton history /> : history.unavailable ? <EmptyState title="Conversation unavailable">This conversation is no longer available. Return to your messages to choose another conversation.</EmptyState> : history.error && !conversation ? <div className="flex flex-1 flex-col items-center justify-center gap-4 p-6 text-center" role="alert"><p className="text-sm">{history.error}</p><Button type="button" variant="outline" className="min-h-11 px-4" onClick={history.refresh}>Retry conversation</Button></div> : conversation ? <>
             <header className="flex shrink-0 items-start gap-3 border-b border-border px-4 py-4 sm:px-6"><MemberAvatar name={name} /><div className="min-w-0 flex-1"><h2 ref={heading} tabIndex={0} className="max-h-24 overflow-y-auto overscroll-contain rounded-sm break-words pr-1 text-base font-semibold leading-snug outline-none [overflow-wrap:anywhere] focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 sm:text-lg">{conversation.subject}</h2><p className="mt-1 break-words text-xs text-muted-foreground">{conversation.participants.map((participant) => `${participant.isCurrentUser ? "You" : participant.name} (${roleLabel(participant.role)})`).join(" · ")}</p>{conversation.conversationType === "supervised" && <p className="mt-2 inline-flex items-center gap-1.5 rounded-full bg-ink-navy/6 px-2 py-1 text-[10px] font-semibold"><ShieldCheck aria-hidden="true" className="size-3" />Supervised conversation</p>}</div><Button type="button" variant="ghost" onClick={() => { history.refresh(); inbox.refresh(); }} disabled={history.loading} aria-label="Refresh conversation" className="size-11 shrink-0"><RefreshCw aria-hidden="true" className={`size-4 ${history.loading ? "animate-spin motion-reduce:animate-none" : ""}`} /></Button><DropdownMenu.Root><DropdownMenu.Trigger asChild><Button type="button" variant="ghost" aria-label="Conversation options" className="size-11 shrink-0" disabled={archiving}><MoreHorizontal aria-hidden="true" className="size-5" /></Button></DropdownMenu.Trigger><DropdownMenu.Portal><DropdownMenu.Content sideOffset={5} align="end" className="z-40 min-w-48 rounded-lg border border-border bg-white p-1.5 shadow-lg"><DropdownMenu.Item onSelect={() => void archive()} className="flex min-h-11 cursor-pointer items-center gap-2 rounded-md px-3 text-sm outline-none focus:bg-muted">{conversation.archived ? <RotateCcw aria-hidden="true" className="size-4" /> : <Archive aria-hidden="true" className="size-4" />}{conversation.archived ? "Restore conversation" : "Archive conversation"}</DropdownMenu.Item></DropdownMenu.Content></DropdownMenu.Portal></DropdownMenu.Root></header>
             {history.error && <p role="alert" className="border-b border-border bg-warm-ivory px-4 py-2 text-sm">{history.error}</p>}
-            <MessageHistory key={`history:${conversation.id}`} conversation={conversation} messages={history.messages} nextCursor={history.nextCursor} direction={history.direction} readReady={history.readReady} loadingPage={history.loadingPage} pageError={history.pageError} onLoadPage={(firstUnread) => void history.loadPage(firstUnread)} onRefresh={history.refresh} onRead={read} />
+            <MessageHistory key={`history:${conversation.id}`} conversation={conversation} messages={history.messages} nextCursor={history.nextCursor} direction={history.direction} readReady={history.readReady} loadingPage={history.loadingPage} pageError={history.pageError} onLoadPage={(firstUnread) => void history.loadPage(firstUnread)} onRefresh={history.refresh} onRead={read} hasNewer={history.hasNewer} onJumpToLatest={history.jumpToLatest} onFollowingLatestChanged={history.setFollowingLatest} ownSentMessageId={ownSentMessage?.conversationId === conversation.id ? ownSentMessage.messageId : null} />
             {conversation.canReply ? <ReplyComposer key={`reply:${conversation.id}`} body={drafts.get(conversation.id)} onChange={(body) => drafts.set(conversation.id, body)} onSend={send} sending={!!sendingId} error={sendError?.id === conversation.id ? sendError.text : null} cooldown={cooldown.blocked} /> : <p className="shrink-0 border-t border-border bg-white px-5 py-4 text-sm text-muted-foreground">Replies are not available in this conversation.</p>}
           </> : null}
         </>}

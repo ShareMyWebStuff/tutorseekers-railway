@@ -7,6 +7,7 @@ export const databaseEventFields = Object.freeze({
   "user.access_changed": ["userId"],
   "message.created": ["conversationId", "messageId"],
   "message.read": ["conversationId", "userId", "sequence"],
+  "conversation.archive_changed": ["conversationId", "userId"],
 } as const);
 
 const envelopeKeys = ["version", "eventId", "occurredAt", "type"];
@@ -53,6 +54,8 @@ export function validateDatabaseRealtimeEvent(value: unknown): DatabaseRealtimeE
     case "message.read": return typeof value.conversationId === "string" && uuid.test(value.conversationId) && isIdentifier(value.userId) &&
       typeof value.sequence === "string" && /^(0|[1-9][0-9]{0,18})$/.test(value.sequence) && BigInt(value.sequence) <= BigInt("9223372036854775807")
       ? Object.freeze({ ...envelope, type: "message.read", conversationId: value.conversationId, userId: value.userId, sequence: value.sequence }) : null;
+    case "conversation.archive_changed": return typeof value.conversationId === "string" && uuid.test(value.conversationId) && isIdentifier(value.userId)
+      ? Object.freeze({ ...envelope, type: "conversation.archive_changed", conversationId: value.conversationId, userId: value.userId }) : null;
     default: return null;
   }
 }

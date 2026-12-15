@@ -13,12 +13,12 @@ import type { Queryable } from "../realtime/src/auth/store.js";
 import { TestAuthenticationStore } from "./realtime-helpers.js";
 import { connectClient, protocolBarrier, startConnectionHarness, waitFor } from "./realtime-connections-helpers.js";
 
-const noRecipients: MessagingNotificationStore = { messageCreatedRecipients: async () => [], messageReadRecipient: async () => null };
+const noRecipients: MessagingNotificationStore = { messageCreatedRecipients: async () => [], messageReadRecipient: async () => null, messageCreatedState: async () => null, messageReadState: async () => null, archiveRecipient: async () => null };
 
 test("created messages invalidate only resolved application users across tabs and never expose the database envelope", async (t) => {
   const conversationId = randomUUID(), messageId = randomUUID();
   const lookups: string[][] = [];
-  const store = Object.assign(new TestAuthenticationStore(), { messaging: { ...noRecipients, messageCreatedRecipients: async (conversation: string, message: string) => { lookups.push([conversation, message]); return ["student", "guardian", "offline"]; } } });
+  const store = Object.assign(new TestAuthenticationStore(), { messaging: { ...noRecipients, messageCreatedState: async (conversation: string, message: string) => { lookups.push([conversation, message]); return { conversationId: conversation, messageId: message, sequence: "1", senderUserId: "sender", participantUserIds: ["sender", "student", "guardian", "offline"] }; } } });
   const { service, client } = await startConnectionHarness(t, { store });
   await waitFor(() => service.notifications.dispatcher.getDiagnostics().reconciliations > 0, "Initial reconciliation did not finish.");
   const browsers = [client({ userId: "student", sessionId: "student-tab" }), client({ userId: "student", sessionId: "student-device" }), client({ userId: "guardian", sessionId: "guardian-tab" }), client({ userId: "sender", sessionId: "sender-tab" }), client({ userId: "unrelated", sessionId: "unrelated-tab" })];
@@ -49,7 +49,7 @@ test("missing or mismatched authoritative records cannot route created/read inva
 
 test("delayed and duplicate read signals refresh only the reader's sessions using the current database decision", async (t) => {
   const lookups: string[][] = [];
-  const store = Object.assign(new TestAuthenticationStore(), { messaging: { ...noRecipients, messageReadRecipient: async (conversation: string, user: string, sequence: string) => { lookups.push([conversation, user, sequence]); return user === "reader" && BigInt(sequence) <= BigInt(10) ? "reader" : null; } } });
+  const store = Object.assign(new TestAuthenticationStore(), { messaging: { ...noRecipients, messageReadState: async (conversation: string, user: string, sequence: string) => { lookups.push([conversation, user, sequence]); return user === "reader" && BigInt(sequence) <= BigInt(10) ? { conversationId: conversation, userId: "reader", sequence: "10" } : null; } } });
   const { service, client } = await startConnectionHarness(t, { store });
   const browsers = [client({ userId: "reader", sessionId: "reader-one" }), client({ userId: "reader", sessionId: "reader-two" }), client({ userId: "tutor", sessionId: "tutor-one" })];
   await Promise.all(browsers.map(connectClient));
@@ -105,7 +105,7 @@ test("recovery yields after a bounded user batch and stops before sending any la
   const deliveries: string[] = [];
   const connections: Pick<ConnectionManager, "emitToUser" | "getConnectedUserIds"> = {
     getConnectedUserIds: () => { snapshots++; return Array.from({ length: 251 }, (_, index) => `member-${index}`); },
-    emitToUser: (userId, event, ...args) => { assert.equal(event, "message:unread-count-changed"); assert.deepEqual(args, [{ version: 1 }]); deliveries.push(userId); return 1; },
+    emitToUser: (userId, event, ...args) => { if (event === "message:unread-count-changed") { assert.deepEqual(args, [{ version: 1 }]); deliveries.push(userId); } else { assert.equal(event, "conversation:changed"); assert.deepEqual(args, [{ version: 1, conversationId: null }]); } return 1; },
   };
   const recovering = invalidateConnectedUnreadCounts(connections, () => stopping);
   assert.equal(deliveries.length, 100, "The first batch must yield before processing further users.");

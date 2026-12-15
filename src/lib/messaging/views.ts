@@ -1,6 +1,6 @@
 import type { Pool, PoolClient } from "pg";
 import { Buffer } from "node:buffer";
-import type { MessagingCapabilities, MessagingConversation, MessagingConversationSummary, MessagingFolder, MessagingMessage, MessagingPage, MessagingParticipant, MessagingRecipient } from "../../../shared/messaging";
+import type { MessagingCapabilities, MessagingConversation, MessagingConversationSummary, MessagingConversationSummaryResponse, MessagingFolder, MessagingMessage, MessagingPage, MessagingParticipant, MessagingRecipient } from "../../../shared/messaging";
 import { isAccountRole } from "../../../shared/account-roles";
 import type { TrustedMessagingActor } from "./actor";
 import { withMessagingTransaction } from "./transactions";
@@ -99,13 +99,17 @@ const summaryColumns = `c.id,c.subject,c."conversationType",c.status,${utc('c."l
     FROM conversation_participant p JOIN messaging_identity i ON i.id=p."identityId" LEFT JOIN "user" u ON u.id=i."userId" WHERE p."conversationId"=c.id) AS participants,
   (SELECT jsonb_build_object('body',left(m.body,180),'isOwn',m."senderIdentityId"=viewer.id,'createdAt',${utc('m."createdAt"')}) FROM message m WHERE m."conversationId"=c.id ORDER BY m.sequence DESC LIMIT 1) AS preview`;
 const summaryFrom = `FROM messaging_identity viewer JOIN conversation_participant own ON own."identityId"=viewer.id JOIN conversation c ON c.id=own."conversationId"`;
+const searchPredicate = `($3='' OR c.subject ILIKE $4 OR EXISTS(SELECT 1 FROM conversation_participant p JOIN messaging_identity i ON i.id=p."identityId" JOIN "user" participant ON participant.id=i."userId" WHERE p."conversationId"=c.id AND participant.name ILIKE $4))`;
 
-async function conversation(client: PoolClient, identity: MessagingActorIdentity, id: string): Promise<MessagingConversation> {
+async function conversationSummary(client: PoolClient, identity: MessagingActorIdentity, id: string, search: string): Promise<MessagingConversationSummaryResponse> {
   const context = await authorizeConversation(client, identity, id, "read");
-  const result = await client.query<SummaryRow>(`SELECT ${summaryColumns} ${summaryFrom} WHERE viewer."userId"=$1 AND c.id=$2 AND ${conversationAccessSql("$1")}`, [identity.userId, id]);
+  const result = await client.query<SummaryRow & { matchesSearch: boolean; latestSequence: string }>(`SELECT ${summaryColumns},
+    ${searchPredicate} AS "matchesSearch",
+    COALESCE((SELECT m.sequence::text FROM message m WHERE m."conversationId"=c.id ORDER BY m.sequence DESC LIMIT 1),'0') AS "latestSequence"
+    ${summaryFrom} WHERE viewer."userId"=$1 AND c.id=$2 AND ${conversationAccessSql("$1")}`, [identity.userId, id, search, pattern(search)]);
   const row = result.rows[0];
   if (!row) throw new MessagingError("NOT_AUTHORIZED", "NOT_A_PARTICIPANT");
-  return Object.freeze({ ...summary(row), canReply: canSendMessage(context).allowed, lastReadSequence: row.lastReadSequence });
+  return Object.freeze({ conversation: Object.freeze({ ...summary(row), canReply: canSendMessage(context).allowed, lastReadSequence: row.lastReadSequence }), matchesSearch: row.matchesSearch, latestSequence: row.latestSequence });
 }
 
 const messageColumns = `m.id,m."conversationId",m.sequence::text,m.body,${utc('m."createdAt"')} AS "createdAt",u.id AS "userId",left(coalesce(nullif(trim(u.name),''),'Unavailable member'),120) AS name,u.role`;
@@ -136,7 +140,7 @@ export function createMessagingViews(pool: Pick<Pool, "connect">) {
           WHERE viewer."userId"=$1 AND ${conversationAccessSql("$1")}
             AND (($2='archived' AND own."archivedAt" IS NOT NULL) OR ($2 IN ('all','unread') AND own."archivedAt" IS NULL))
             AND ($2<>'unread' OR EXISTS(SELECT 1 FROM message unread WHERE unread."conversationId"=c.id AND unread.sequence>own."lastReadSequence" AND unread."senderIdentityId"<>viewer.id))
-            AND ($3='' OR c.subject ILIKE $4 OR EXISTS(SELECT 1 FROM conversation_participant p JOIN messaging_identity i ON i.id=p."identityId" JOIN "user" participant ON participant.id=i."userId" WHERE p."conversationId"=c.id AND participant.name ILIKE $4))
+            AND ${searchPredicate}
             AND ($5::timestamptz IS NULL OR (c."lastMessageAt",c.id)<($5::timestamptz,$6::uuid))
           ORDER BY c."lastMessageAt" DESC,c.id DESC LIMIT $7`, [identity.userId, input.folder, input.search, pattern(input.search), cursor?.lastMessageAt ?? null, cursor?.id ?? null, input.limit + 1]);
         const rows = result.rows.slice(0, input.limit);
@@ -145,7 +149,8 @@ export function createMessagingViews(pool: Pick<Pool, "connect">) {
           capabilities: await capabilities(client, identity) };
       });
     },
-    getConversation: (actor: TrustedMessagingActor, id: string) => withMessagingTransaction(pool, actor, (client, identity) => conversation(client, identity, validateUuid(id))),
+    getConversation: (actor: TrustedMessagingActor, id: string): Promise<MessagingConversation> => withMessagingTransaction(pool, actor, async (client, identity) => (await conversationSummary(client, identity, validateUuid(id), "")).conversation),
+    getConversationSummary: (actor: TrustedMessagingActor, id: string, search: string) => withMessagingTransaction(pool, actor, (client, identity) => conversationSummary(client, identity, validateUuid(id), search)),
     listMessages(actor: TrustedMessagingActor, id: string, input: { limit: number; beforeSequence?: string; afterSequence?: string }): Promise<MessagingPage<MessagingMessage>> {
       const conversationId = validateUuid(id);
       const before = input.beforeSequence === undefined ? undefined : validateSequence(input.beforeSequence, false);

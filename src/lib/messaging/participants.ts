@@ -14,11 +14,13 @@ export async function advanceParticipantRead(client: QueryClient, conversationId
   return result.rows[0]?.lastReadSequence ?? null;
 }
 
-export async function setParticipantArchive(client: QueryClient, conversationId: string, identityId: string, archived: boolean): Promise<void> {
-  await client.query(`
+export async function setParticipantArchive(client: QueryClient, conversationId: string, identityId: string, archived: boolean): Promise<boolean> {
+  const result = await client.query(`
     UPDATE conversation_participant SET "archivedAt"=CASE WHEN $3::boolean THEN COALESCE("archivedAt",clock_timestamp()) ELSE NULL END
     WHERE "conversationId"=$1 AND "identityId"=$2
+      AND ("archivedAt" IS NOT NULL) IS DISTINCT FROM $3::boolean
   `, [conversationId, identityId, archived]);
+  return result.rowCount === 1;
 }
 
 // The caller has authorized and locked these current conversation participants.
