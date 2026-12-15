@@ -87,6 +87,9 @@ async function fixture(t: TestContext) {
     await migration.query("BEGIN");
     await migration.query(await readFile(resolve(__dirname, "../../db/migrations/005_realtime_notifications.sql"), "utf8"));
     await migration.query(await readFile(resolve(__dirname, "../../db/migrations/006_messaging_foundations.sql"), "utf8"));
+    for (const name of ["007_messaging_api_limits.sql", "008_unread_refresh_rate_limit.sql", "009_messaging_unread_access_notifications.sql"]) {
+      await migration.query(await readFile(resolve(__dirname, "../../db/migrations", name), "utf8"));
+    }
     await migration.query("COMMIT");
   } catch (error) { await migration.query("ROLLBACK"); throw error; }
   finally { migration.release(); }

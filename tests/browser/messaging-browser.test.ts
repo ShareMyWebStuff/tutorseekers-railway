@@ -86,6 +86,8 @@ async function fixture(t: TestContext) {
     const context = await browser.newContext({ viewport: { width, height } });
     contexts.push(context);
     const page = await context.newPage();
+    let unreadRequests = 0;
+    page.on("request", (request) => { if (new URL(request.url()).pathname === "/api/messaging/unread-count") unreadRequests++; });
     page.setDefaultTimeout(15_000);
     page.setDefaultNavigationTimeout(20_000);
     page.on("pageerror", () => { pageErrors++; });
@@ -95,13 +97,22 @@ async function fixture(t: TestContext) {
       if (["warning", "error"].includes(entry.type()) && /same key|unique ["']key["'] prop/i.test(entry.text())) duplicateKeyWarnings++;
     });
     await authenticate(page, key);
-    return { context, page };
+    return { context, page, unreadRequests: () => unreadRequests };
   };
   return { ...environment, ...seeded, browser, web, signIn, authenticate, pageErrors: () => pageErrors, duplicateKeyWarnings: () => duplicateKeyWarnings, contexts };
 }
 
 async function noHorizontalOverflow(page: Page) {
   assert(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1), "The messaging page has horizontal overflow.");
+}
+async function authoritativeBadge(page: Page, context: BrowserContext) {
+  const response = await context.request.get(`${new URL(page.url()).origin}/api/messaging/unread-count`);
+  assert.equal(response.status(), 200);
+  const body: unknown = await response.json();
+  assert(body && typeof body === "object" && "unreadMessages" in body && typeof body.unreadMessages === "string" && /^(0|[1-9][0-9]*)$/.test(body.unreadMessages));
+  const count = body.unreadMessages;
+  const expected = count === "0" ? "Messages, no unread messages" : `Messages, ${count} unread message${count === "1" ? "" : "s"}`;
+  await page.locator("header").getByRole("link", { name: expected, exact: true }).waitFor();
 }
 async function absentPrivateNodes(locator: Locator, description: string) {
   try { await waitUntil(async () => await locator.count() === 0, description, 3_000); }
@@ -192,7 +203,7 @@ test("real messaging browser workflows, privacy, read state and responsive acces
     const newTutorMessage = tutor.page.getByRole("button", { name: "New message", exact: true });
     await tutor.page.getByText("You can reply to your existing conversations.", { exact: true }).waitFor();
     assert(await newTutorMessage.count() === 0 || await newTutorMessage.isDisabled(), "A reply-only tutor must not have an enabled initiation action.");
-    assert.equal(await student.page.locator("header").getByRole("link", { name: /Messages, 0 outstanding/ }).count(), 1, "The global navigation badge remains unchanged.");
+    await authoritativeBadge(student.page, student.context);
   });
 
   await t.test("a student selects an eligible tutor and sends a persisted initial message through the accessible dialog", async () => {
@@ -612,6 +623,7 @@ test("real messaging browser workflows, privacy, read state and responsive acces
       const composer = student.page.getByRole("textbox", { name: "Write a reply", exact: true });
       await composer.fill(draft);
       assert(await composer.evaluate((node) => node === document.activeElement));
+      const unreadRequests = student.unreadRequests();
       held.release();
       await waitUntil(() => held.delivered(), "The real read response was not delivered.");
       await waitUntil(async () => await row.count() === 0, "A fully read conversation remains in Unread without manual refresh.");
@@ -622,6 +634,8 @@ test("real messaging browser workflows, privacy, read state and responsive acces
       assert(await composer.isEditable());
       assert.equal(await composer.inputValue(), draft);
       assert(await composer.evaluate((node) => node === document.activeElement), "Removing the Unread row moved keyboard focus.");
+      await waitUntil(() => student.unreadRequests() > unreadRequests, "A successful local read did not refresh the global unread total while realtime is unavailable.");
+      await authoritativeBadge(student.page, student.context);
       await student.page.getByRole("button", { name: "All", exact: true }).click();
       await row.waitFor();
       assert.equal(await row.getByLabel(/unread messages$/).count(), 0);

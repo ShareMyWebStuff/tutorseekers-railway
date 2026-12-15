@@ -213,7 +213,7 @@ export function createMessagingApi(dependencies: Dependencies) {
       return json({ archived: (await service.views.getConversation(service.actor, id)).archived });
     })(request),
     unread: run("GET", async (request) => {
-      query(request, []); const service = await authenticated(request); await rate(service, "browse");
+      query(request, []); const service = await authenticated(request); await rate(service, "unread");
       return json(await service.repository.getUnreadCounts(service.actor));
     }),
   });

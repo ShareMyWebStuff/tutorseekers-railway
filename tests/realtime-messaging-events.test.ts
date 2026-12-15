@@ -27,7 +27,7 @@ test("messaging signals have strict content-free identifiers and exact bigint re
   }
 });
 
-test("accepted messaging notifications do not emit a browser event or alter authenticated connections", async (t) => {
+test("messaging notifications without an authoritative messaging store cannot route browser events", async (t) => {
   const { service, client } = await startConnectionHarness(t);
   const browser = client();
   await connectClient(browser);

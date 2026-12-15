@@ -1,11 +1,13 @@
 import type { QueryResult, QueryResultRow } from "pg";
 import type { SocketData } from "../../../shared/realtime";
+import type { MessagingNotificationStore } from "../notifications/messaging-store";
 
 export interface Queryable {
   query<Row extends QueryResultRow = QueryResultRow>(text: string, values?: unknown[]): Promise<QueryResult<Row>>;
 }
 
 export interface AuthenticationStore {
+  readonly messaging?: MessagingNotificationStore;
   consumeTicket(ticketHash: string): Promise<SocketData | null>;
   validateSessions(sessionIds: readonly string[]): Promise<ReadonlyMap<string, SocketData>>;
   cleanupExpiredTickets(batchSize: number): Promise<void>;

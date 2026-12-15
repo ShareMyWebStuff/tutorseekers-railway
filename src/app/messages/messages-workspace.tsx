@@ -17,6 +17,7 @@ import { useConversation } from "../../hooks/messaging/use-conversation";
 import { useMessageDrafts } from "../../hooks/messaging/use-message-drafts";
 import { useRequestScope } from "../../hooks/messaging/use-request-scope";
 import { useCooldown } from "../../hooks/messaging/use-cooldown";
+import { useUnreadMessageCount } from "../../hooks/messaging/use-unread-count";
 import { ConversationList } from "../../components/messaging/conversation-list";
 import { MessageHistory } from "../../components/messaging/message-history";
 import { NewMessageDialog } from "../../components/messaging/new-message-dialog";
@@ -69,6 +70,7 @@ export default function MessagesWorkspace() {
 }
 
 export function WorkspaceSession({ session, onAuthenticationLost }: { session: MemberSession; onAuthenticationLost(): void }) {
+  const { refresh: refreshUnreadCount } = useUnreadMessageCount();
   const searchParams = useSearchParams();
   const selectedId = searchParams.get("conversation");
   const selected = useRef(selectedId);
@@ -142,12 +144,13 @@ export function WorkspaceSession({ session, onAuthenticationLost }: { session: M
     const id = selectedId;
     try {
       const response = await request("read", (signal) => api.read(id, sequence, signal));
+      refreshUnreadCount();
       updateInboxRead(id, response.unreadCount, response.lastReadSequence);
       if (selected.current !== id) return null;
       updateHistoryRead(response);
       return response;
     } catch (error) { if (!isAbort(error)) { errorHandler(error); if (unavailableError(error)) { lostAccess(id); } } return null; }
-  }, [api, errorHandler, lostAccess, request, selectedId, updateHistoryRead, updateInboxRead]);
+  }, [api, errorHandler, lostAccess, refreshUnreadCount, request, selectedId, updateHistoryRead, updateInboxRead]);
   const conversation = history.conversation;
   const name = conversation ? participantNames(conversation.participants) : "";
   const capabilities = inbox.capabilities;

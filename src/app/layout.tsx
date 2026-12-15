@@ -2,6 +2,7 @@ import type { Metadata } from "next";
 import { Geist, Geist_Mono } from "next/font/google";
 import { SiteHeader, SiteFooter } from "@/components/site-chrome";
 import { RealtimeProvider } from "@/components/realtime/realtime-provider";
+import { UnreadMessageCountProvider } from "@/components/messaging/unread-count-provider";
 import "./globals.css";
 
 const geistSans = Geist({
@@ -27,14 +28,16 @@ export default function RootLayout({ children }: LayoutProps<"/">) {
     >
       <body className="flex min-h-dvh flex-col">
         <RealtimeProvider>
-          <a href="#main-content" className="sr-only z-50 rounded-md bg-background px-4 py-3 text-foreground focus:not-sr-only focus:fixed focus:top-4 focus:left-4">
-            Skip to content
-          </a>
-          <SiteHeader />
-          <main id="main-content" tabIndex={-1} className="flex flex-1 flex-col focus:outline-none">
-            {children}
-          </main>
-          <SiteFooter />
+          <UnreadMessageCountProvider>
+            <a href="#main-content" className="sr-only z-50 rounded-md bg-background px-4 py-3 text-foreground focus:not-sr-only focus:fixed focus:top-4 focus:left-4">
+              Skip to content
+            </a>
+            <SiteHeader />
+            <main id="main-content" tabIndex={-1} className="flex flex-1 flex-col focus:outline-none">
+              {children}
+            </main>
+            <SiteFooter />
+          </UnreadMessageCountProvider>
         </RealtimeProvider>
       </body>
     </html>

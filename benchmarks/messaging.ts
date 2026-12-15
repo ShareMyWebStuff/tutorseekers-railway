@@ -7,6 +7,7 @@ import type { Pool } from "pg";
 import { createMessagingRepository } from "../src/lib/messaging/repository.js";
 import { createMessagingViews } from "../src/lib/messaging/views.js";
 import { conversationAccessSql } from "../src/lib/messaging/access-sql.js";
+import { createMessagingNotificationStore } from "../realtime/src/notifications/messaging-store.js";
 import { messagingActorFor, messagingFixture } from "../tests/messaging-test-helpers.js";
 
 type SyntheticMember = { userId: string; identityId: string; role: "student" | "tutor" | "parent_guardian"; age: "adult" | "under_18" };
@@ -121,11 +122,30 @@ async function main() {
     plans.push(await explain(environment.pool, "conversation unread messages", `SELECT count(*)::text FROM message m WHERE m."conversationId"=$1 AND m.sequence>0 AND m."senderIdentityId"<>$2::uuid`, [fixtures.conversation.id, fixtures.member.identityId]));
     plans.push(await explain(environment.pool, "blocking in either direction", `SELECT 1 FROM user_block WHERE ("blockerIdentityId"=$1 AND "blockedIdentityId"=$2) OR ("blockerIdentityId"=$2 AND "blockedIdentityId"=$1) LIMIT 1`, [fixtures.guardian.identityId, fixtures.conversation.tutor.identityId]));
     plans.push(await explain(environment.pool, "verified guardian relationship", `SELECT 1 FROM guardian_student WHERE "guardianIdentityId"=$1 AND "studentIdentityId"=$2 AND status='verified' AND "verifiedAt" IS NOT NULL AND "revokedAt" IS NULL LIMIT 1`, [fixtures.guardian.identityId, fixtures.child.identityId]));
-    const report = { generatedAt: new Date().toISOString(), runtime: process.version, counts, seededAndMeasuredMs: performance.now() - started, repositoryFirstPageMs: timings, uiFirstPageMs, uiFilteredSearchMs, plans, notes: "Synthetic local fixture only; no production throughput/capacity guarantee. UI projection samples use the actual approved-name/preview/unread/capability query. Plans omit conditions, parameters, identifiers and private content. All triggers/constraints stayed enabled; data exists only in a random disposable test schema." };
+    const latest = (await environment.pool.query<{ id: string }>('SELECT id FROM message WHERE "conversationId"=$1 AND sequence=10', [fixtures.conversation.id])).rows[0];
+    // Reading the member's own first message preserves the fixture's unread
+    // totals while permitting a real committed read-notification lookup.
+    await repository.advanceReadPosition(actor, { conversationId: fixtures.conversation.id, sequence: "1" });
+    const notificationQueries = new Map<string, { sql: string; values: unknown[] }>();
+    let lookup = "";
+    const notifications = createMessagingNotificationStore({ query: (sql, values) => { notificationQueries.set(lookup, { sql, values: values ?? [] }); return environment.pool.query(sql, values); } });
+    const notificationRecipientMs: number[] = [], notificationReadMs: number[] = [];
+    for (let iteration = 0; iteration < 3; iteration++) {
+      lookup = "message notification recipients";
+      let before = performance.now();
+      assert.deepEqual(await notifications.messageCreatedRecipients(fixtures.conversation.id, latest.id), [fixtures.member.userId]);
+      notificationRecipientMs.push(performance.now() - before);
+      lookup = "read notification recipient";
+      before = performance.now();
+      assert.equal(await notifications.messageReadRecipient(fixtures.conversation.id, fixtures.member.userId, "1"), fixtures.member.userId);
+      notificationReadMs.push(performance.now() - before);
+    }
+    for (const [name, query] of notificationQueries) plans.push(await explain(environment.pool, name, query.sql, query.values));
+    const report = { generatedAt: new Date().toISOString(), runtime: process.version, counts, seededAndMeasuredMs: performance.now() - started, repositoryFirstPageMs: timings, uiFirstPageMs, uiFilteredSearchMs, notificationRecipientMs, notificationReadMs, plans, notes: "Synthetic local fixture only; no production throughput/capacity guarantee. UI and notification samples use the actual production queries and policy. Plans omit conditions, parameters, identifiers and private content. All triggers/constraints stayed enabled; data exists only in a random disposable test schema." };
     const output = resolve(__dirname, "../dist/messaging-benchmark/results.json");
     await mkdir(resolve(__dirname, "../dist/messaging-benchmark"), { recursive: true });
     await writeFile(output, `${JSON.stringify(report, null, 2)}\n`, "utf8");
-    console.log(JSON.stringify({ counts, repositoryFirstPageMs: timings, uiFirstPageMs, uiFilteredSearchMs, output: "dist/messaging-benchmark/results.json" }));
+    console.log(JSON.stringify({ counts, repositoryFirstPageMs: timings, uiFirstPageMs, uiFilteredSearchMs, notificationRecipientMs, notificationReadMs, output: "dist/messaging-benchmark/results.json" }));
   } finally { await environment.close(); }
 }
 

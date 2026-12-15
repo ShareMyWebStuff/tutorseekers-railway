@@ -44,6 +44,7 @@ export function createConnectionManager<Events extends EventContract<Events> = S
     register: lifecycle.register,
     activate: lifecycle.activate,
     isReady: lifecycle.isReady,
+    getConnectedUserIds: monitor.getConnectedUserIds,
     remove: lifecycle.remove,
     hasUserConnections: (userId: string) => countUser(userId) > 0,
     hasSessionConnections: (sessionId: string) => countSession(sessionId) > 0,

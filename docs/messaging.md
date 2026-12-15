@@ -1,8 +1,8 @@
 # Messaging database foundations
 
-TS-MSG-001 supplies persistent messaging records, current-state authorization and internal transactional repositories. TS-MSG-003 completes the missing TS-MSG-002 authenticated HTTP API and adds the inbox, recipient selection, conversation history and reply interface. TS-RT-001 through TS-RT-005 are present, but messaging remains usable without a running realtime service. Live incoming delivery, global badge updates and email notifications remain unimplemented.
+TS-MSG-001 supplies persistent records and authorization; TS-MSG-003 completes the authenticated HTTP API/workspace and TS-MSG-004 corrects archives and Unread filtering. TS-RT-006 adds live global unread totals through the existing realtime architecture. Messaging, initial counts and local read refresh remain usable without realtime. Live incoming conversation rendering and email notifications remain unimplemented.
 
-Migration `006_messaging_foundations.sql` adds seven tables and integrity triggers without changing earlier migrations or existing authentication data. Migration 007 adds bounded per-member HTTP rate-limit state. Existing members receive no eligibility profile or automatic verification. `/messages` now provides the workspace; the global navbar badge remains unchanged.
+Migration `006_messaging_foundations.sql` adds seven tables and integrity triggers without changing earlier migrations or existing authentication data. Migration 007 adds bounded HTTP rate-limit state, 008 separates the unread-refresh allowance, and 009 publishes focused messaging access invalidations using the existing event contract. Existing members receive no eligibility profile or automatic verification. `/messages` provides the workspace and the navbar displays authoritative unread messages.
 
 ## Data model
 
@@ -98,7 +98,7 @@ The optional client UUID is unique for the authenticated sender's protected iden
 
 Each participant has one durable `lastReadSequence`. Explicit updates use a monotonic database update and can only target an existing permitted message sequence in that conversation. One member cannot supply another member as the read-cursor owner. Two devices sharing an account share that participant cursor: if one advances to 12 and a stale device later submits 8, the cursor remains 12. Reading does not move anyone else's cursor, and sending does not implicitly read earlier incoming messages.
 
-Unread messages are counted in SQL when their sequence is greater than the current participant's read cursor and the sender is another participant, after current access checks. The repository provides per-conversation unread messages, total unread messages and a separate count of conversations with unread messages. For example, three unread messages in one conversation and two in another produce five unread messages and two unread conversations. A supervising guardian has an independent cursor. No denormalized unread counter or per-message receipt table is added; the future navbar badge should use unread **messages**.
+Unread messages are counted in SQL when their sequence is greater than the current participant's read cursor and the sender is another participant, after current access checks. The repository provides per-conversation unread messages, total unread messages and a separate count of conversations with unread messages. For example, three unread messages in one conversation and two in another produce five unread messages and two unread conversations. A supervising guardian has an independent cursor. No denormalized unread counter or per-message receipt table is added; the live navbar badge uses unread **messages**.
 
 ## Transactions and concurrency
 
@@ -168,7 +168,7 @@ npm run db:migrate
 npm run dev:all
 ```
 
-The existing migration runner applies 006 additively after 005; do not run `db:reset` to install messaging. On Railway, retain the existing web pre-deploy `npm run db:migrate`, apply migration 006 before a release that uses its repositories, and keep database credentials private. No new hosted service, production environment variable or dependency is required. The realtime service continues using its existing grants and does not need private message-table access for this ticket.
+The existing runner applies all pending migrations through 009 additively; do not run `db:reset` to install messaging or unread counts. Retain the web pre-deploy `npm run db:migrate` and keep credentials private. No new hosted service, production environment variable or dependency is required. Realtime now requires the narrow [identifier/membership/policy column grants](realtime.md#database-permissions) before readiness can succeed. It never needs message bodies, conversation subjects, emails or messaging write permissions.
 
 ```sh
 npm run messaging:typecheck
@@ -197,7 +197,7 @@ Do not put real credentials, message content or private network/database capture
 
 The benchmark seeds 1,000 synthetic members, 10,000 conversations and 100,000 messages, with every constraint and trigger enabled. It checks the real repository first page/unread results and measures three samples of the actual inbox projection, including approved participant names, preview, unread and capability assertions, plus a filtered unread search. It also captures `EXPLAIN ANALYZE` plans for conversation pages, recent/older messages, total/per-conversation unread, blocking and guardian lookup. It records only aggregate times and plan node/index names, omitting raw conditions, identifiers and content, under ignored `dist/messaging-benchmark/results.json`. Normal tests have no machine-specific elapsed-time assertions. These local measurements do not establish production capacity.
 
-On the local Node.js 24.10 / PostgreSQL 17 disposable fixture on 14 December 2026, the full dataset and assertions passed. The measured SQL execution times below exclude planning and network/repository transaction overhead:
+The earlier messaging-foundation run on the local Node.js 24.10 / PostgreSQL 17 disposable fixture on 14 December 2026 passed the full dataset and assertions. Its SQL execution times below exclude planning and network/repository transaction overhead:
 
 | Query | Local `EXPLAIN ANALYZE` execution |
 | --- | ---: |
@@ -210,6 +210,8 @@ On the local Node.js 24.10 / PostgreSQL 17 disposable fixture on 14 December 202
 | Verified guardian relationship | 0.032 ms |
 
 The actual repository first-page samples were 43.57, 24.43 and 21.29 ms. The complete inbox projection, including approved names, previews, unread counts and capabilities, measured 25.61, 28.91 and 23.02 ms; its filtered unread search measured 25.50 ms. The large message and membership queries used their intended indexes rather than scanning all messages. PostgreSQL chose a sequential scan for the small 100-row guardian table; at this fixture size that was a cheap plan, not evidence that the relationship index was missing. Unexecuted branches of the shared direct/supervised policy can appear in a plan with zero loops. Review fresh plans when membership distributions, participant counts or message volumes change; do not turn these timings into production service-level promises.
+
+The TS-RT-006 run on the same 100,000-message synthetic dataset additionally measured validated notification recipient SQL at 0.428 ms, read-event lookup SQL at 0.402 ms and aggregate unread SQL at 2.424 ms. The recipient store's end-to-end samples were 10.97/10.10/10.07 ms, and the reader store's were 9.58/9.16/9.37 ms. Those queries used the intended indexes without executed sequential scans. These isolated local measurements are evidence for the query shape, not production capacity or latency guarantees.
 
 ## Authenticated HTTP API
 
@@ -225,13 +227,13 @@ Route handlers use the existing Better Auth service boundary, transaction-safe r
 | `POST /api/messaging/conversations/[id]/messages` | `{body,clientMessageId}`; returns the persisted message and `idempotent`. |
 | `PATCH /api/messaging/conversations/[id]/read` | `{sequence}`; returns authoritative `{lastReadSequence,unreadCount}` for this member. |
 | `PATCH /api/messaging/conversations/[id]/archive` | `{archived:boolean}`; returns `{archived}`. |
-| `GET /api/messaging/unread-count` | Returns aggregate `{unreadMessages,unreadConversations}` as decimal strings. The navbar does not consume this yet. |
+| `GET /api/messaging/unread-count` | Returns aggregate `{unreadMessages,unreadConversations}` as decimal strings for the shared authenticated navbar provider. |
 
 Search text is sent as `X-Messaging-Search: encodeURIComponent(text)`, not in URLs or private message body searches. Subject/name filtering, folder selection, unread filtering and access decisions happen in PostgreSQL before keyset pagination. Unknown query/body fields are rejected. Mutations require an exact trusted origin, same-site fetch metadata, JSON content type, bounded UTF-8 input and current identity. Optional expected-user/session headers detect stale account/cookie mismatches; they never authenticate a request.
 
-Per-member limits apply over 60-second windows: browsing 180, recipient search 60, conversation creation 10, replies 30, read updates 120 and archive changes 60. HTTP 429 includes `Retry-After`; the interface preserves drafts and respects the wait. Better Auth's existing authentication limits remain separate. Mutation bodies are capped at 64 KiB, while subject/message limits remain 150/10,000 Unicode characters.
+Per-member limits apply over 60-second windows: browsing 180, recipient search 60, conversation creation 10, replies 30, read updates 120, archive changes 60 and unread-total refresh 600. The separate unread allowance preserves ordinary inbox/history capacity across multiple tabs. Migration 008 extends the existing rate-action check to seven fixed actions; it creates no table or cached count. Apply it before serving the updated web API. HTTP 429 includes `Retry-After`; clients coalesce refreshes and respect the wait. Better Auth's existing authentication limits remain separate. Mutation bodies are capped at 64 KiB, while subject/message limits remain 150/10,000 Unicode characters.
 
-Creation/reply retries reuse a UUID for the same logical submission and return the saved result only after current authorization. Changed content receives a fresh key. Message persistence and explicit `message.created`/`message.read` PostgreSQL publication share one transaction; events contain minimal identifiers/cursors, never body or subject content. Rollback publishes nothing, and idempotent retries do not publish another creation signal. There are no database message-notification triggers.
+Creation/reply retries reuse a UUID for the same logical submission and return the saved result only after current authorization. Changed content receives a fresh key. Message persistence and explicit `message.created`/`message.read` PostgreSQL publication share one transaction; events contain minimal identifiers/cursors, never body or subject content. Rollback publishes nothing, and idempotent retries do not publish another creation signal. Those message events remain repository-published; migration 009 triggers emit only the existing access-change signal for relevant permission changes.
 
 ## Inbox, navigation and reading
 
@@ -304,4 +306,8 @@ npm run messaging:test:browser
 
 The guarded harness applies migrations in its own random schema, seeds the supported fictional accounts, starts the production web application, uses independent browser contexts and removes its schema/processes afterward. It deliberately does not start realtime, proving the HTTP workspace remains usable during a realtime outage. Screenshots contain only these fictional fixture records and are saved under ignored `dist/messaging-browser/screenshots/`; no cookie, password, private response or network trace is captured.
 
-The database listener accepts the new allowlisted minimal messaging signals, but this ticket does not deliver incoming browser events. Live navbar counts belong to TS-RT-006; live incoming messages belong to TS-RT-007. Durable missed-event recovery remains TS-RT-008. No competing socket, per-component socket, typing indicator, online state or automatic periodic refresh is added.
+The shared unread provider obtains the authenticated HTTP total initially and after successful local reads even without realtime. With realtime available, validated `message.created` signals target eligible recipients, and `message.read` signals target only the reader's own sessions. The browser event is exactly `message:unread-count-changed` with `{version:1}`. It contains no count, message metadata or read receipt; one shared provider per tab coalesces invalidations and refetches PostgreSQL totals. Counts remain decimal strings, zero differs from unknown, totals above 99 display 99+ with the exact accessible label, and sign-out/account switching cancel and clear old private state. See [live unread counts](realtime.md#live-unread-counts) for retry, recovery and database permissions.
+
+`npm run messaging:test:live` additionally requires `MESSAGING_BROWSER_REALTIME_URL=http://127.0.0.1:3001` and the same guarded messaging test database. Compile `NEXT_PUBLIC_REALTIME_URL` to that realtime origin, stop other servers on the reserved ports, then run the command. It starts the actual realtime service and production Next.js application in its own isolated schema; independent authenticated contexts test Dashboard delivery, bursts, real reads, two tabs/two sessions, service restart, listener-only recovery, offline recovery and account switching. Header screenshots for zero, positive and 99+ counts at 360/390/768/1024/1440 px are saved under ignored `dist/messaging-live-browser/screenshots/`. The high-count fixture uses the authenticated server repository without changing public HTTP limits. Screenshots contain only fictional data; no network traces or response bodies are retained.
+
+Live incoming history, preview updates and conversation reordering remain TS-RT-007. Navbar reconciliation after reconnect/listener recovery refetches current totals, not missed message history; durable business replay remains TS-RT-008. No competing socket, typing indicator, online state or continuous count polling is added.

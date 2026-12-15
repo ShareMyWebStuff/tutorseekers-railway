@@ -5,11 +5,11 @@ import { io, type Socket } from "socket.io-client";
 import { createRealtimeServer } from "../realtime/src/server.js";
 import type { RealtimeConfig } from "../realtime/src/config.js";
 import type { Logger } from "../realtime/src/logger.js";
-import type { ClientToServerEvents, SocketData } from "../shared/realtime/index.js";
+import type { ClientToServerEvents, ServerToClientEvents, SocketData } from "../shared/realtime/index.js";
 import { allowedOrigin, loadTestRealtimeConfig, TestAuthenticationStore } from "./realtime-helpers.js";
 
-// No production business event is introduced to exercise private delivery.
-export interface PrivateTestEvents {
+// Test-only delivery supplements the closed production event contract.
+export interface PrivateTestEvents extends ServerToClientEvents {
   "test:private": (payload: { value: string }) => void;
 }
 export type PrivateClient = Socket<PrivateTestEvents, ClientToServerEvents>;

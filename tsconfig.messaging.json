@@ -12,7 +12,8 @@
     "benchmarks/messaging.ts",
     "scripts/seed-local-messaging.ts",
     "scripts/lib/local-messaging-fixture.ts",
-    "tests/browser/messaging-browser.test.ts"
+    "tests/browser/messaging-browser.test.ts",
+    "tests/browser/messaging-live-browser.test.ts"
   ],
   "exclude": [
     "node_modules",

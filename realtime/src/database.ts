@@ -5,6 +5,7 @@ import type { AuthenticationStore } from "./auth/store";
 import { consumeTicket } from "./auth/consume-ticket";
 import { validateSessions } from "./auth/session-validator";
 import { cleanupExpiredTickets } from "./auth/ticket-cleanup";
+import { createMessagingNotificationStore } from "./notifications/messaging-store";
 
 // The probe checks actual query access and delete privileges without modifying
 // data. Column grants suffice; credentials need no user/account write access.
@@ -13,11 +14,25 @@ const readinessQuery = `
     has_table_privilege(current_user, 'realtime_auth_ticket', 'DELETE') AND
     has_table_privilege(current_user, 'realtime_ticket_rate_limit', 'DELETE') AND
     EXISTS (SELECT 1 FROM pg_catalog.pg_trigger WHERE tgrelid = 'session'::regclass AND tgname = 'realtime_session_revoked' AND tgenabled IN ('O', 'A')) AND
-    EXISTS (SELECT 1 FROM pg_catalog.pg_trigger WHERE tgrelid = '"user"'::regclass AND tgname = 'realtime_user_access_changed' AND tgenabled IN ('O', 'A')) AS permitted,
+    EXISTS (SELECT 1 FROM pg_catalog.pg_trigger WHERE tgrelid = '"user"'::regclass AND tgname = 'realtime_user_access_changed' AND tgenabled IN ('O', 'A')) AND
+    EXISTS (SELECT 1 FROM pg_catalog.pg_trigger WHERE tgrelid = 'messaging_profile'::regclass AND tgname = 'messaging_profile_unread_access_changed' AND tgenabled IN ('O', 'A')) AND
+    EXISTS (SELECT 1 FROM pg_catalog.pg_trigger WHERE tgrelid = 'guardian_student'::regclass AND tgname = 'messaging_guardian_unread_access_changed' AND tgenabled IN ('O', 'A')) AND
+    EXISTS (SELECT 1 FROM pg_catalog.pg_trigger WHERE tgrelid = 'conversation_participant'::regclass AND tgname = 'messaging_participant_unread_access_changed' AND tgenabled IN ('O', 'A')) AND
+    EXISTS (SELECT 1 FROM pg_catalog.pg_trigger WHERE tgrelid = 'user_block'::regclass AND tgname = 'messaging_block_unread_access_changed' AND tgenabled IN ('O', 'A')) AND
+    EXISTS (SELECT 1 FROM pg_catalog.pg_trigger WHERE tgrelid = 'conversation'::regclass AND tgname = 'messaging_conversation_unread_access_changed' AND tgenabled IN ('O', 'A')) AND
+    EXISTS (SELECT 1 FROM pg_catalog.pg_trigger WHERE tgrelid = '"user"'::regclass AND tgname = 'messaging_user_unread_access_changed' AND tgenabled IN ('O', 'A')) AND
+    EXISTS (SELECT 1 FROM pg_catalog.pg_trigger WHERE tgrelid = '"user"'::regclass AND tgname = 'messaging_user_unread_before_delete' AND tgenabled IN ('O', 'A')) AS permitted,
     EXISTS (SELECT 1 FROM realtime_auth_ticket WHERE false AND "ticketHash" = '' AND "sessionId" = '' AND "expiresAt" > now()) AS ticket_probe,
     EXISTS (SELECT 1 FROM realtime_ticket_rate_limit WHERE false AND "sessionId" = '' AND "windowExpiresAt" > now()) AS rate_probe,
     EXISTS (SELECT 1 FROM "session" WHERE false AND "id" = '' AND "userId" = '' AND "expiresAt" > now()) AS session_probe,
-    EXISTS (SELECT 1 FROM "user" WHERE false AND "id" = '' AND "role" = '' AND "banned" IS TRUE AND "banExpires" > now()) AS user_probe
+    EXISTS (SELECT 1 FROM "user" WHERE false AND "id" = '' AND "role" = '' AND "banned" IS TRUE AND "banExpires" > now()) AS user_probe,
+    EXISTS (SELECT 1 FROM message WHERE false AND id IS NOT NULL AND "conversationId" IS NOT NULL AND "senderIdentityId" IS NOT NULL AND sequence>0) AS message_probe,
+    EXISTS (SELECT 1 FROM conversation WHERE false AND id IS NOT NULL AND status='' AND "conversationType"='' AND "createdByIdentityId" IS NOT NULL) AS conversation_probe,
+    EXISTS (SELECT 1 FROM conversation_participant WHERE false AND "conversationId" IS NOT NULL AND "identityId" IS NOT NULL AND "participantType"='' AND status='' AND "leftAt" IS NULL AND "lastReadSequence">=0) AS participant_probe,
+    EXISTS (SELECT 1 FROM messaging_identity WHERE false AND id IS NOT NULL AND "userId"='') AS identity_probe,
+    EXISTS (SELECT 1 FROM messaging_profile WHERE false AND "userId"='' AND "ageCategory"='' AND "tutorVerificationStatus"='' AND "messagingStatus"='') AS profile_probe,
+    EXISTS (SELECT 1 FROM guardian_student WHERE false AND "guardianIdentityId" IS NOT NULL AND "studentIdentityId" IS NOT NULL AND status='' AND "verifiedAt" IS NOT NULL AND "revokedAt" IS NULL) AS guardian_probe,
+    EXISTS (SELECT 1 FROM user_block WHERE false AND "blockerIdentityId" IS NOT NULL AND "blockedIdentityId" IS NOT NULL) AS block_probe
 `;
 
 export function createAuthenticationStore(config: RealtimeConfig, logger: Logger): AuthenticationStore {
@@ -51,6 +66,7 @@ export function createAuthenticationStore(config: RealtimeConfig, logger: Logger
   pool.on("error", () => logger.error("database_pool_error"));
   let closing: Promise<void> | undefined;
   return {
+    messaging: createMessagingNotificationStore(pool),
     consumeTicket: (ticketHash) => consumeTicket(pool, ticketHash),
     validateSessions: (sessionIds) => validateSessions(pool, sessionIds),
     cleanupExpiredTickets: (batchSize) => cleanupExpiredTickets(pool, batchSize),

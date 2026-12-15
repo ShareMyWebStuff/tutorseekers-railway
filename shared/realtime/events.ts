@@ -4,6 +4,9 @@ export interface ClientToServerEvents {
   "system:ping": (acknowledge: (response: PingAcknowledgement) => void) => void;
 }
 
-// Deliberately empty: the infrastructure exposes no application broadcasts.
-export type ServerToClientEvents = Record<string, never>;
+export type UnreadCountChanged = Readonly<{ version: 1 }>;
+
+export interface ServerToClientEvents {
+  "message:unread-count-changed": (payload: UnreadCountChanged) => void;
+}
 export type InterServerEvents = Record<string, never>;

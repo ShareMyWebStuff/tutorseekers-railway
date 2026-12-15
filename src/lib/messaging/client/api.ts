@@ -2,6 +2,8 @@ import type { MessagingCapabilities, MessagingConversation, MessagingConversatio
 import { messagingExpectedSessionHeader, messagingExpectedUserHeader } from "../../../../shared/messaging";
 import { MessagingClientError } from "./errors";
 import { parseRetryAfterMs } from "../../realtime/retry";
+import { isUnreadResponse } from "./unread-count";
+import type { MessagingUnreadResponse } from "../../../../shared/messaging";
 
 export type MessagingClientIdentity = Readonly<{ userId: string; sessionId: string }>;
 const object = (value: unknown): value is Record<string, unknown> => !!value && typeof value === "object" && !Array.isArray(value);
@@ -20,11 +22,11 @@ function retryAfter(value: string | null): number {
   return parseRetryAfterMs(value);
 }
 export function createMessagingClient(identity: MessagingClientIdentity) {
-  type Action = "browse" | "recipients" | "create" | "send" | "read" | "archive";
+  type Action = "browse" | "unread" | "recipients" | "create" | "send" | "read" | "archive";
   const retryDeadlines = new Map<Action, number>();
   async function request<Result>(path: string, validate: (value: unknown) => boolean, options: { signal?: AbortSignal; method?: "GET" | "POST" | "PATCH"; body?: unknown; search?: string } = {}): Promise<Result> {
     if (options.signal?.aborted) throw new DOMException("Request cancelled", "AbortError");
-    const action: Action = path.startsWith("recipients?") ? "recipients" : options.method === "POST" ? path === "conversations" ? "create" : "send" : options.method === "PATCH" ? path.endsWith("/read") ? "read" : "archive" : "browse";
+    const action: Action = path === "unread-count" ? "unread" : path.startsWith("recipients?") ? "recipients" : options.method === "POST" ? path === "conversations" ? "create" : "send" : options.method === "PATCH" ? path.endsWith("/read") ? "read" : "archive" : "browse";
     const remaining = (retryDeadlines.get(action) ?? 0) - Date.now();
     if (remaining > 0) throw new MessagingClientError(429, remaining);
     retryDeadlines.delete(action);
@@ -57,6 +59,7 @@ export function createMessagingClient(identity: MessagingClientIdentity) {
     finally { clearTimeout(timer); options.signal?.removeEventListener("abort", abort); }
   }
   return {
+    getUnreadCounts: (signal?: AbortSignal) => request<MessagingUnreadResponse>("unread-count", isUnreadResponse, { signal }),
     conversations: (options: { folder: MessagingFolder; search: string; cursor?: string; signal?: AbortSignal }) => {
       const query = new URLSearchParams({ folder: options.folder, limit: "30", ...(options.cursor ? { cursor: options.cursor } : {}) });
       return request<MessagingConversationsResponse>(`conversations?${query}`, (value) => page(value, summary) && object(value) && capabilities(value.capabilities), { signal: options.signal, search: options.search });

@@ -241,6 +241,7 @@ export function createSessionMonitor(store: AuthenticationStore, options: { inte
     remove,
     batch: mutate,
     isCurrent,
+    getConnectedUserIds: (): readonly string[] => [...users.keys()],
     validateNow,
     reconcile: () => requestValidation(undefined, true),
     revalidateSession: (sessionId: string) => requestValidation([sessionId], true),

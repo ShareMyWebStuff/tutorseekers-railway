@@ -9,6 +9,7 @@ import { connectionState, type RealtimeConnectionState } from "../src/lib/realti
 import type { RealtimeAuthentication } from "../src/lib/realtime/connection-controller";
 import type { RealtimeEventMap } from "../src/lib/realtime/client";
 import type { ServerToClientEvents } from "../shared/realtime";
+import { UnreadCountBoundary } from "../src/components/messaging/unread-count-bindings";
 
 type Events = { "test:updated": (payload: { value: number }) => void };
 const bindings = createRealtimeBindings<Events>();
@@ -286,7 +287,7 @@ test("navbar and account sign-out paths suspend before the API settles and prese
     [createElement(AccountActions, { googleEnabled: false, googleConnected: false }), "Sign-out failed. Please try again."],
   ] as const) {
     const controller = new Controller<ServerToClientEvents>();
-    await fixtureDOM.render(createElement(RealtimeControllerProvider, { controller, authentication: authenticated }, component));
+    await fixtureDOM.render(createElement(RealtimeControllerProvider, { controller, authentication: authenticated }, createElement(UnreadCountBoundary, { identity: null, confirmSession: async () => null }, component)));
     await act(async () => { await new Promise((resolve) => setTimeout(resolve, 30)); });
     const button = [...fixtureDOM.container.querySelectorAll("button")].find((element) => /sign out/i.test(element.textContent ?? ""));
     assert(button, "sign-out button should be available");

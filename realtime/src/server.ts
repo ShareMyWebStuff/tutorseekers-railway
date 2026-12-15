@@ -18,7 +18,7 @@ import type { ConnectionManager } from "./connections/connection-manager";
 import { createNotificationListener } from "./notifications/listener";
 import type { NotificationListener, NotificationListenerOptions } from "./notifications/types";
 import { createEventDispatcher } from "./notifications/dispatcher";
-import { createDatabaseEventHandlers, type DatabaseEventHandlers } from "./notifications/handlers";
+import { createDatabaseEventHandlers, invalidateConnectedUnreadCounts, type DatabaseEventHandlers } from "./notifications/handlers";
 
 export function createRealtimeServer<Events extends EventContract<Events> = ServerToClientEvents>(config: RealtimeConfig, logger: Logger = createLogger(config.logLevel), options: {
   shutdownTimeoutMs?: number;
@@ -58,10 +58,13 @@ export function createRealtimeServer<Events extends EventContract<Events> = Serv
   httpServer.on("error", (error) => logger.error("server_error", { code: operationalErrorCode(error) }));
   const { io, connections: connectionManager } = createSocketServer<Events>(httpServer, config, logger, () => shuttingDown, authenticator, monitor, store);
   const dispatcher = createEventDispatcher({
-    handlers: { ...createDatabaseEventHandlers(connectionManager), ...options.notificationHandlers?.(connectionManager) },
+    handlers: { ...createDatabaseEventHandlers(connectionManager, store.messaging), ...options.notificationHandlers?.(connectionManager) },
     concurrency: config.eventConcurrency,
     queueMax: config.eventQueueMax,
-    reconcile: () => monitor.reconcile(),
+    reconcile: async () => {
+      await monitor.reconcile();
+      if (store.messaging && !shuttingDown) await invalidateConnectedUnreadCounts(connectionManager, () => shuttingDown);
+    },
     logger,
   });
   const listener = (options.notificationListenerFactory ?? createNotificationListener)({

@@ -10,8 +10,8 @@ import { conversationAccessSql } from "./access-sql";
 import { MessagingError, type ConversationCursor, type MessagingActorIdentity } from "./types";
 import { validateConversationCursor, validateSequence, validateUserId, validateUuid } from "./validation";
 
-export type MessagingRateAction = "browse" | "recipients" | "create" | "send" | "read" | "archive";
-export const messagingRateLimits: Readonly<Record<MessagingRateAction, number>> = Object.freeze({ browse: 180, recipients: 60, create: 10, send: 30, read: 120, archive: 60 });
+export type MessagingRateAction = "browse" | "recipients" | "create" | "send" | "read" | "archive" | "unread";
+export const messagingRateLimits: Readonly<Record<MessagingRateAction, number>> = Object.freeze({ browse: 180, recipients: 60, create: 10, send: 30, read: 120, archive: 60, unread: 600 });
 type RateResult = Readonly<{ allowed: boolean; retryAfter: number }>;
 type LinkedMember = Readonly<{ userId: string; name: string }>;
 type SummaryRow = {

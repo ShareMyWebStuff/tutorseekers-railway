@@ -5,11 +5,13 @@ import Link from "next/link";
 import { authClient } from "@/lib/auth-client";
 import { Button } from "@/components/ui/button";
 import { useRealtimeAuthLifecycle } from "@/hooks/use-realtime-auth-lifecycle";
-
-const outstandingMessages = 0;
+import { useUnreadMessageCount } from "@/hooks/messaging/use-unread-count";
+import { unreadBadge } from "@/lib/messaging/client/unread-count";
+import { UnreadMessageBadge } from "@/components/messaging/unread-message-badge";
 
 export function NavbarAuthButton() {
   const realtime = useRealtimeAuthLifecycle();
+  const { unreadMessages } = useUnreadMessageCount();
   const { data: session, isPending } = authClient.useSession();
   const [signingOut, setSigningOut] = useState(false);
   const [error, setError] = useState("");
@@ -39,11 +41,9 @@ export function NavbarAuthButton() {
             <Link href="/dashboard">Dashboard</Link>
           </Button>
           <Button asChild variant="ghost" size="lg">
-            <Link href="/messages" aria-label={`Messages, ${outstandingMessages} outstanding`}>
+            <Link href="/messages" aria-label={unreadBadge(unreadMessages).label}>
               Messages
-              <span aria-hidden="true" className="inline-flex min-w-5 items-center justify-center rounded-full bg-ink-navy px-1.5 py-0.5 text-xs font-semibold leading-none text-white">
-                {outstandingMessages}
-              </span>
+              <UnreadMessageBadge count={unreadMessages} />
             </Link>
           </Button>
           <Button asChild variant="ghost" size="lg">

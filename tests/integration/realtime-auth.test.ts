@@ -21,6 +21,8 @@ import type { AuthenticationStore } from "../../realtime/src/auth/store.js";
 import { createRealtimeServer } from "../../realtime/src/server.js";
 import type { ClientToServerEvents } from "../../shared/realtime/index.js";
 import { getSessionRoom, getUserRoom } from "../../realtime/src/connections/rooms.js";
+import { createMessagingRepository } from "../../src/lib/messaging/repository.js";
+import { messagingActorFor, seedMessagingMember } from "../messaging-test-helpers.js";
 
 const webOrigin = "http://localhost:3000";
 const issuanceConfig = { ttlSeconds: 60, rateLimitPerMinute: 30 };
@@ -66,7 +68,7 @@ async function fixture(t: TestContext) {
   try {
     await migrationClient.query("BEGIN");
     try {
-      for (const name of ["004_realtime_auth_tickets.sql", "005_realtime_notifications.sql", "006_messaging_foundations.sql"]) {
+      for (const name of ["004_realtime_auth_tickets.sql", "005_realtime_notifications.sql", "006_messaging_foundations.sql", "007_messaging_api_limits.sql", "008_unread_refresh_rate_limit.sql", "009_messaging_unread_access_notifications.sql"]) {
         await migrationClient.query(await readFile(resolve(__dirname, "../../db/migrations", name), "utf8"));
       }
       await migrationClient.query("COMMIT");
@@ -340,11 +342,27 @@ test("real PostgreSQL realtime authentication, concurrency and integrity", { tim
     await pool.query(`GRANT SELECT ("id", "userId", "expiresAt") ON "session" TO "${role}"`);
     await pool.query(`GRANT SELECT ("ticketHash", "sessionId", "expiresAt"), DELETE ON "realtime_auth_ticket" TO "${role}"`);
     await pool.query(`GRANT SELECT ("sessionId", "windowExpiresAt"), DELETE ON "realtime_ticket_rate_limit" TO "${role}"`);
+    await pool.query(`GRANT SELECT (id,"conversationId","senderIdentityId",sequence) ON message TO "${role}"`);
+    await pool.query(`GRANT SELECT (id,status,"conversationType","createdByIdentityId") ON conversation TO "${role}"`);
+    await pool.query(`GRANT SELECT ("conversationId","identityId","participantType",status,"leftAt","lastReadSequence") ON conversation_participant TO "${role}"`);
+    await pool.query(`GRANT SELECT (id,"userId") ON messaging_identity TO "${role}"`);
+    await pool.query(`GRANT SELECT ("userId","ageCategory","tutorVerificationStatus","messagingStatus") ON messaging_profile TO "${role}"`);
+    await pool.query(`GRANT SELECT ("guardianIdentityId","studentIdentityId",status,"verifiedAt","revokedAt") ON guardian_student TO "${role}"`);
+    await pool.query(`GRANT SELECT ("blockerIdentityId","blockedIdentityId") ON user_block TO "${role}"`);
     const url = new URL(dedicatedDatabaseURL());
     url.searchParams.set("options", `-c search_path=${schema},public -c role=${role}`);
     const store = resources.store = createAuthenticationStore(loadRealtimeConfig({ DATABASE_URL: url.toString() }), quietLogger);
     const restrictedPool = resources.restrictedPool = new Pool({ connectionString: url.toString(), max: 1, connectionTimeoutMillis: 2_000 });
     assert.equal(await store.readiness(), true);
+    const messagingStudent = await seedMessagingMember(pool);
+    const messagingTutor = await seedMessagingMember(pool, { role: "tutor", tutorVerificationStatus: "verified" });
+    const messagingRepository = createMessagingRepository(pool);
+    const messagingStudentActor = await messagingActorFor(messagingStudent);
+    const messagingTutorActor = await messagingActorFor(messagingTutor);
+    const enquiry = await messagingRepository.createConversation(messagingStudentActor, { tutorUserId: messagingTutor.userId, subject: "Restricted read-grant fixture", initialMessage: "A fictional message whose contents the realtime role cannot read" });
+    assert.deepEqual(await store.messaging?.messageCreatedRecipients(enquiry.conversation.id, enquiry.message.id), [messagingTutor.userId]);
+    await messagingRepository.advanceReadPosition(messagingTutorActor, { conversationId: enquiry.conversation.id, sequence: enquiry.message.sequence });
+    assert.equal(await store.messaging?.messageReadRecipient(enquiry.conversation.id, messagingTutor.userId, enquiry.message.sequence), messagingTutor.userId);
     const member = await seedMember(pool);
     const issued = await issueRealtimeTicket(pool, member, issuanceConfig);
     assert.equal(issued.kind, "issued");
@@ -354,10 +372,16 @@ test("real PostgreSQL realtime authentication, concurrency and integrity", { tim
     await store.cleanupExpiredTickets(10);
     await assert.rejects(restrictedPool.query(`SELECT email FROM "user" LIMIT 1`), { code: "42501" });
     await assert.rejects(restrictedPool.query(`SELECT token FROM session LIMIT 1`), { code: "42501" });
+    await assert.rejects(restrictedPool.query(`SELECT body FROM message LIMIT 1`), { code: "42501" });
+    await assert.rejects(restrictedPool.query(`SELECT subject FROM conversation LIMIT 1`), { code: "42501" });
+    await assert.rejects(restrictedPool.query(`DELETE FROM message WHERE false`), { code: "42501" });
     await assert.rejects(restrictedPool.query(`UPDATE "user" SET role='admin' WHERE id=$1`, [member.userId]), { code: "42501" });
     await pool.query(`REVOKE SELECT ("role") ON "user" FROM "${role}"`);
     assert.equal(await store.readiness(), false);
     await pool.query(`GRANT SELECT ("role") ON "user" TO "${role}"`);
+    await pool.query(`REVOKE SELECT ("lastReadSequence") ON conversation_participant FROM "${role}"`);
+    assert.equal(await store.readiness(), false);
+    await pool.query(`GRANT SELECT ("lastReadSequence") ON conversation_participant TO "${role}"`);
   });
 
   await t.test("real Better Auth sign-in session issues a private no-store ticket through the HTTP handler", async () => {

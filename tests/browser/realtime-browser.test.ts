@@ -85,7 +85,7 @@ async function fixture(t: TestContext) {
 
   await admin.query(`CREATE SCHEMA "${schema}"`);
   await admin.query("CREATE EXTENSION IF NOT EXISTS postgis WITH SCHEMA public");
-  for (const name of ["001_auth.sql", "002_account_onboarding.sql", "003_default_tutor_accounts.sql", "004_realtime_auth_tickets.sql", "005_realtime_notifications.sql", "006_messaging_foundations.sql", "007_messaging_api_limits.sql"]) {
+  for (const name of ["001_auth.sql", "002_account_onboarding.sql", "003_default_tutor_accounts.sql", "004_realtime_auth_tickets.sql", "005_realtime_notifications.sql", "006_messaging_foundations.sql", "007_messaging_api_limits.sql", "008_unread_refresh_rate_limit.sql", "009_messaging_unread_access_notifications.sql"]) {
     await pool.query(await readFile(resolve(repositoryRoot, "db/migrations", name), "utf8"));
   }
   const startRealtime = async () => {
@@ -156,10 +156,13 @@ type NetworkStatistics = {
   uncachedTicketResponses: boolean;
   ticketsAbsentFromURLs: boolean;
   pageErrors: number;
+  ticketStatuses: Record<string, number>;
+  unreadStatuses: Record<string, number>;
+  sessionStatuses: Record<string, number>;
 };
 
 function observe(context: BrowserContext, realtime: URL): NetworkStatistics {
-  const statistics: NetworkStatistics = { sessionRequests: 0, ticketRequests: 0, pollingRequests: 0, websocketConnections: 0, emptyTicketBodies: true, uncachedTicketResponses: true, ticketsAbsentFromURLs: true, pageErrors: 0 };
+  const statistics: NetworkStatistics = { sessionRequests: 0, ticketRequests: 0, pollingRequests: 0, websocketConnections: 0, emptyTicketBodies: true, uncachedTicketResponses: true, ticketsAbsentFromURLs: true, pageErrors: 0, ticketStatuses: {}, unreadStatuses: {}, sessionStatuses: {} };
   context.on("request", (request) => {
     const url = new URL(request.url());
     if (url.pathname === "/api/auth/get-session") statistics.sessionRequests++;
@@ -173,7 +176,10 @@ function observe(context: BrowserContext, realtime: URL): NetworkStatistics {
     }
   });
   context.on("response", (response) => {
+    if (new URL(response.url()).pathname === "/api/auth/get-session") { const status = String(response.status()); statistics.sessionStatuses[status] = (statistics.sessionStatuses[status] ?? 0) + 1; }
+    if (new URL(response.url()).pathname === "/api/messaging/unread-count") { const status = String(response.status()); statistics.unreadStatuses[status] = (statistics.unreadStatuses[status] ?? 0) + 1; }
     if (new URL(response.url()).pathname === "/api/realtime/ticket") {
+      const status = String(response.status()); statistics.ticketStatuses[status] = (statistics.ticketStatuses[status] ?? 0) + 1;
       statistics.uncachedTicketResponses &&= response.headers()["cache-control"]?.includes("no-store") === true;
     }
   });
@@ -346,19 +352,25 @@ test("real browser authenticated realtime lifecycle", { timeout: 150_000 }, asyn
     assert.equal(environment.service().connections.getUserConnectionCount(account.userId), 1);
   });
 
-  await t.test("HTTP polling remains usable when WebSocket upgrades are unavailable", async () => {
+  await t.test("HTTP polling remains usable when WebSocket upgrades are unavailable", async (pollingTest) => {
     const polling = await environment.browser.newContext();
+    pollingTest.after(() => polling.close());
     const statistics = observe(polling, environment.realtime);
+    const disconnectReasons: string[] = [];
+    const onConnection = (socket: { on(event: "disconnect", callback: (reason: string) => void): unknown }) => { socket.on("disconnect", (reason) => { if (disconnectReasons.length < 16) disconnectReasons.push(reason); }); };
+    environment.service().io.on("connection", onConnection);
+    pollingTest.after(() => { environment.service().io.off("connection", onConnection); });
     await polling.routeWebSocket("**/socket.io/**", (route) => route.close());
     const pollingPage = await polling.newPage();
     const email = `${randomUUID()}@example.test`;
     await register(pollingPage, environment.web, email, randomBytes(24).toString("base64url"));
     const userId = (await environment.pool.query<{ id: string }>('SELECT id FROM "user" WHERE email=$1', [email])).rows[0].id;
-    await waitUntil(() => environment.service().connections.getUserConnectionCount(userId) === 1, "The authenticated polling-only browser did not connect.");
+    try { await waitUntil(() => environment.service().connections.getUserConnectionCount(userId) === 1, "The authenticated polling-only browser did not connect."); }
+    catch { assert.fail(`Polling fallback failed; safe ticket statuses: ${JSON.stringify(statistics.ticketStatuses)}, unread statuses: ${JSON.stringify(statistics.unreadStatuses)}, session statuses: ${JSON.stringify(statistics.sessionStatuses)}, disconnect categories: ${JSON.stringify(disconnectReasons)}, polling requests: ${statistics.pollingRequests}, ticket requests: ${statistics.ticketRequests}, session requests: ${statistics.sessionRequests}`); }
     const socket = [...environment.service().io.sockets.sockets.values()].find((candidate) => candidate.data.userId === userId);
     assert(socket);
     assert.equal(socket.conn.transport.name, "polling");
-    assert.equal(statistics.ticketRequests, 1);
+    assert.equal(statistics.ticketRequests, 1, `Polling fallback requested multiple tickets; safe ticket statuses: ${JSON.stringify(statistics.ticketStatuses)}, session statuses: ${JSON.stringify(statistics.sessionStatuses)}, unread statuses: ${JSON.stringify(statistics.unreadStatuses)}, disconnect categories: ${JSON.stringify(disconnectReasons)}`);
     assert(statistics.pollingRequests > 0);
     await polling.close();
     await waitUntil(() => environment.service().connections.getUserConnectionCount(userId) === 0, "Closing the polling-only browser did not release its connection.");
