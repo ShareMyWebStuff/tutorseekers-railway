@@ -44,7 +44,7 @@ async function historyFixture(t: TestContext, sequences: readonly string[] = ["1
   const container = dom.window.document.getElementById("root")!;
   const root = createRoot(container);
   const id = randomUUID();
-  const conversation: MessagingConversation = { id, subject: "Fictional history geometry", conversationType: "direct", status: "active", participants: [], preview: null, lastMessageAt: "2026-12-14T12:00:00.000000Z", unreadCount: String(sequences.length), archived: false, canReply: true, lastReadSequence: "0" };
+  const conversation: MessagingConversation = { id, subject: "Fictional history geometry", conversationType: "direct", status: "active", participants: [], preview: null, lastMessageAt: "2026-12-14T12:00:00.000000Z", unreadCount: String(sequences.length), archived: false, canReply: true, lastReadSequence: "0", readAccessGeneration: "0" };
   const messages: MessagingMessage[] = sequences.map((sequence) => ({ id: randomUUID(), conversationId: id, sequence, body: "A fictional incoming message", createdAt: "2026-12-14T12:00:00.000000Z", sender: { userId: "fictional-tutor", name: "Fictional Tutor", role: "tutor", isCurrentUser: false } }));
   const reads: string[] = [];
   const noop = () => undefined;

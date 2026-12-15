@@ -71,7 +71,7 @@ async function fixture(t: TestContext, initial: readonly MessagingConversationSu
     older: async () => { await act(async () => { await inbox.loadMore(); await flush(); }); },
     newer: async () => { await act(async () => { await inbox.loadNewer(); await flush(); }); },
     refresh: async () => { await act(async () => { inbox.refresh(); await flush(); }); },
-    apply: async (item: MessagingConversationSummary, matchesSearch = true) => { await act(async () => { inbox.applySummary({ conversation: { ...item, canReply: true, lastReadSequence: "0" }, latestSequence: "2", matchesSearch }, inbox.key); }); },
+    apply: async (item: MessagingConversationSummary, matchesSearch = true) => { await act(async () => { inbox.applySummary({ conversation: { ...item, canReply: true, readAccessGeneration: "0", lastReadSequence: "0" }, latestSequence: "2", matchesSearch }, inbox.key); }); },
   };
 }
 
@@ -222,20 +222,20 @@ test("marker eviction fences a selected summary whose newer read marker is no lo
   const version = view.inbox.getProjectionVersion(); const key = view.inbox.key;
   await act(async () => { for (let index = 0; index <= 301; index++) view.inbox.updateRead(all[index].id, "0", "1"); });
   let accepted = true;
-  await act(async () => { accepted = view.inbox.applySummary({ conversation: { ...all[0], canReply: true, lastReadSequence: "0" }, matchesSearch: true, latestSequence: "1" }, key, version); });
+  await act(async () => { accepted = view.inbox.applySummary({ conversation: { ...all[0], canReply: true, readAccessGeneration: "0", lastReadSequence: "0" }, matchesSearch: true, latestSequence: "1" }, key, version); });
   assert.equal(accepted, false); assert(!view.inbox.items.some((item) => item.id === all[0].id));
 });
 
 test("access removal discards cached private summary DTOs while preserving read fences and fresh authorized restoration", async (t) => {
   const all = rows(30); const view = await fixture(t, all);
   let revoked = false;
-  const privateConversation = { ...all[0], canReply: true, get lastReadSequence() { assert.equal(revoked, false, "A revoked private summary was retained and reused."); return "0"; } };
+  const privateConversation = { ...all[0], canReply: true, readAccessGeneration: "0", get lastReadSequence() { assert.equal(revoked, false, "A revoked private summary was retained and reused."); return "0"; } };
   await act(async () => { view.inbox.applySummary({ conversation: privateConversation, matchesSearch: true, latestSequence: "2" }, view.inbox.key); view.inbox.remove(all[0].id); });
   revoked = true;
   await act(async () => view.inbox.updateRead(all[0].id, "0", "2"));
   assert(!view.inbox.items.some((item) => item.id === all[0].id));
   let accepted = false;
-  await act(async () => { accepted = view.inbox.applySummary({ conversation: { ...all[0], subject: "Fresh authorized summary", canReply: true, lastReadSequence: "0" }, matchesSearch: true, latestSequence: "2" }, view.inbox.key); });
+  await act(async () => { accepted = view.inbox.applySummary({ conversation: { ...all[0], subject: "Fresh authorized summary", canReply: true, readAccessGeneration: "0", lastReadSequence: "0" }, matchesSearch: true, latestSequence: "2" }, view.inbox.key); });
   assert.equal(accepted, true);
   assert.equal(view.inbox.items.find((item) => item.id === all[0].id)?.subject, "Fresh authorized summary");
   assert.equal(view.inbox.items.find((item) => item.id === all[0].id)?.unreadCount, "0");
@@ -246,6 +246,6 @@ test("explicit inbox invalidation fences independent summaries started before ca
   const version = view.inbox.getProjectionVersion(); const key = view.inbox.key;
   await act(async () => view.inbox.invalidate());
   let accepted = true;
-  await act(async () => { accepted = view.inbox.applySummary({ conversation: { ...all[0], canReply: true, lastReadSequence: "0" }, matchesSearch: true, latestSequence: "1" }, key, version); });
+  await act(async () => { accepted = view.inbox.applySummary({ conversation: { ...all[0], canReply: true, readAccessGeneration: "0", lastReadSequence: "0" }, matchesSearch: true, latestSequence: "1" }, key, version); });
   assert.equal(accepted, false); assert.equal(view.inbox.items.length, 0);
 });

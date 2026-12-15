@@ -23,7 +23,17 @@ const readinessQuery = `
     EXISTS (SELECT 1 FROM pg_catalog.pg_trigger WHERE tgrelid = '"user"'::regclass AND tgname = 'messaging_user_unread_access_changed' AND tgenabled IN ('O', 'A')) AND
     EXISTS (SELECT 1 FROM pg_catalog.pg_trigger WHERE tgrelid = '"user"'::regclass AND tgname = 'messaging_user_unread_before_delete' AND tgenabled IN ('O', 'A')) AND
     EXISTS (SELECT 1 FROM pg_catalog.pg_trigger WHERE tgrelid = 'user_block'::regclass AND tgname = 'messaging_block_reply_permission_changed' AND tgenabled IN ('O', 'A')) AND
-    EXISTS (SELECT 1 FROM pg_catalog.pg_trigger WHERE tgrelid = 'conversation'::regclass AND tgname = 'messaging_conversation_reply_permission_changed' AND tgenabled IN ('O', 'A')) AS permitted,
+    EXISTS (SELECT 1 FROM pg_catalog.pg_trigger WHERE tgrelid = 'conversation'::regclass AND tgname = 'messaging_conversation_reply_permission_changed' AND tgenabled IN ('O', 'A')) AND
+    EXISTS (SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid='conversation_participant'::regclass AND attname='readAccessGeneration' AND atttypid='bigint'::regtype AND attnotnull AND NOT attisdropped) AND
+    EXISTS (SELECT 1 FROM pg_catalog.pg_trigger WHERE tgrelid='messaging_profile'::regclass AND tgname='messaging_profile_access_owner_guard' AND tgenabled IN ('O','A')) AND
+    EXISTS (SELECT 1 FROM pg_catalog.pg_trigger WHERE tgrelid='user_block'::regclass AND tgname='messaging_block_access_owner_guard' AND tgenabled IN ('O','A')) AND
+    EXISTS (SELECT 1 FROM pg_catalog.pg_trigger WHERE tgrelid='messaging_profile'::regclass AND tgname='messaging_profile_read_generation' AND tgenabled IN ('O','A')) AND
+    EXISTS (SELECT 1 FROM pg_catalog.pg_trigger WHERE tgrelid='"user"'::regclass AND tgname='messaging_user_read_generation' AND tgenabled IN ('O','A')) AND
+    EXISTS (SELECT 1 FROM pg_catalog.pg_trigger WHERE tgrelid='messaging_identity'::regclass AND tgname='messaging_identity_read_generation' AND tgenabled IN ('O','A')) AND
+    EXISTS (SELECT 1 FROM pg_catalog.pg_trigger WHERE tgrelid='conversation_participant'::regclass AND tgname='messaging_participant_read_generation' AND tgenabled IN ('O','A')) AND
+    EXISTS (SELECT 1 FROM pg_catalog.pg_trigger WHERE tgrelid='guardian_student'::regclass AND tgname='messaging_guardian_read_generation' AND tgenabled IN ('O','A')) AND
+    EXISTS (SELECT 1 FROM pg_catalog.pg_trigger WHERE tgrelid='user_block'::regclass AND tgname='messaging_block_read_generation' AND tgenabled IN ('O','A')) AND
+    EXISTS (SELECT 1 FROM pg_catalog.pg_trigger WHERE tgrelid='conversation'::regclass AND tgname='messaging_conversation_read_generation' AND tgenabled IN ('O','A')) AS permitted,
     EXISTS (SELECT 1 FROM realtime_auth_ticket WHERE false AND "ticketHash" = '' AND "sessionId" = '' AND "expiresAt" > now()) AS ticket_probe,
     EXISTS (SELECT 1 FROM realtime_ticket_rate_limit WHERE false AND "sessionId" = '' AND "windowExpiresAt" > now()) AS rate_probe,
     EXISTS (SELECT 1 FROM "session" WHERE false AND "id" = '' AND "userId" = '' AND "expiresAt" > now()) AS session_probe,

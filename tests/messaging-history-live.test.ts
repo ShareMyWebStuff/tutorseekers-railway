@@ -11,7 +11,7 @@ const conversationId = "739ad970-23d9-414b-8d0a-5ae30a917e0f";
 const participant = { userId: "fixture-tutor", name: "Fictional tutor", role: "tutor" as const, isCurrentUser: false };
 const message = (sequence: number, own = false): MessagingMessage => ({ id: `00000000-0000-4000-8000-${String(sequence).padStart(12, "0")}`, conversationId, sequence: String(sequence), body: `Fictional message ${sequence}`, createdAt: "2026-12-15T10:00:00.000Z", sender: { ...participant, isCurrentUser: own } });
 const range = (start: number, end: number) => Array.from({ length: end - start + 1 }, (_, index) => message(start + index));
-const conversation: MessagingConversation = { id: conversationId, subject: "Fictional history", conversationType: "direct", status: "active", participants: [participant], preview: null, lastMessageAt: "2026-12-15T10:00:00.000Z", unreadCount: "0", archived: false, lastReadSequence: "20", canReply: true };
+const conversation: MessagingConversation = { id: conversationId, subject: "Fictional history", conversationType: "direct", status: "active", participants: [participant], preview: null, lastMessageAt: "2026-12-15T10:00:00.000Z", unreadCount: "0", archived: false, lastReadSequence: "20", readAccessGeneration: "0", canReply: true };
 const rectangle = (top: number, height: number): DOMRect => ({ top, bottom: top + height, left: 0, right: 600, width: 600, height, x: 0, y: top, toJSON: () => ({}) });
 
 test("pagination anchors the message body when date and sender labels move to an earlier page", () => {

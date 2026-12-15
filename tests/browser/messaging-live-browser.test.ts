@@ -15,6 +15,8 @@ import { createMessagingRepository } from "../../src/lib/messaging/repository.js
 import { createRealtimeServer } from "../../realtime/src/server.js";
 import { loadRealtimeConfig } from "../../realtime/src/config.js";
 import type { Logger } from "../../realtime/src/logger.js";
+import type { MessagingDraftAccessResponse } from "../../shared/messaging.js";
+import { publishRealtimeEvent } from "../../shared/server/realtime-event-publisher.js";
 
 const root = resolve(__dirname, "../..");
 const screenshots = resolve(root, "dist/messaging-live-browser/screenshots");
@@ -52,11 +54,12 @@ async function count(context: BrowserContext, origin: string) {
   assert(value && typeof value === "object" && "unreadMessages" in value && typeof value.unreadMessages === "string" && /^(0|[1-9][0-9]*)$/.test(value.unreadMessages));
   return value.unreadMessages;
 }
-type Statistics = { unreadRequests: number; active: number; maxActive: number; errors: number; webSockets: number; failures: number; historyRequests: number; summaryRequests: number; listRequests: number; readRequests: number; sendRequests: number; historyActive: number; maxHistoryActive: number; statuses: Record<string, number> };
+type Statistics = { unreadRequests: number; active: number; maxActive: number; errors: number; webSockets: number; failures: number; historyRequests: number; summaryRequests: number; listRequests: number; readRequests: number; sendRequests: number; historyActive: number; maxHistoryActive: number; draftRequests: number; draftActive: number; maxDraftActive: number; maximumDraftBatch: number; draftRequestsMinimal: boolean; statuses: Record<string, number> };
 function observe(page: Page) {
-  const statistics: Statistics = { unreadRequests: 0, active: 0, maxActive: 0, errors: 0, webSockets: 0, failures: 0, historyRequests: 0, summaryRequests: 0, listRequests: 0, readRequests: 0, sendRequests: 0, historyActive: 0, maxHistoryActive: 0, statuses: {} };
+  const statistics: Statistics = { unreadRequests: 0, active: 0, maxActive: 0, errors: 0, webSockets: 0, failures: 0, historyRequests: 0, summaryRequests: 0, listRequests: 0, readRequests: 0, sendRequests: 0, historyActive: 0, maxHistoryActive: 0, draftRequests: 0, draftActive: 0, maxDraftActive: 0, maximumDraftBatch: 0, draftRequestsMinimal: true, statuses: {} };
   const pending = new Set<unknown>();
   const histories = new Set<unknown>();
+  const drafts = new Set<unknown>();
   page.on("request", (request) => {
     const url = new URL(request.url());
     if (request.method() === "GET" && /\/api\/messaging\/conversations\/[^/]+\/messages$/.test(url.pathname)) { statistics.historyRequests++; histories.add(request); statistics.historyActive++; statistics.maxHistoryActive = Math.max(statistics.maxHistoryActive, statistics.historyActive); }
@@ -64,10 +67,19 @@ function observe(page: Page) {
     if (request.method() === "GET" && url.pathname === "/api/messaging/conversations") statistics.listRequests++;
     if (request.method() === "PATCH" && url.pathname.endsWith("/read")) statistics.readRequests++;
     if (request.method() === "POST" && /\/api\/messaging\/conversations\/[^/]+\/messages$/.test(url.pathname)) statistics.sendRequests++;
+    if (url.pathname === "/api/messaging/draft-access") {
+      statistics.draftRequests++; drafts.add(request); statistics.draftActive++; statistics.maxDraftActive = Math.max(statistics.maxDraftActive, statistics.draftActive);
+      try {
+        const body: unknown = request.postDataJSON();
+        const valid = !!body && typeof body === "object" && !Array.isArray(body) && Object.keys(body).join(",") === "conversationIds" && "conversationIds" in body && Array.isArray(body.conversationIds) && body.conversationIds.length <= 20 && new Set(body.conversationIds).size === body.conversationIds.length && body.conversationIds.every((id: unknown) => typeof id === "string" && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(id));
+        statistics.draftRequestsMinimal &&= valid;
+        if (valid && body && typeof body === "object" && "conversationIds" in body && Array.isArray(body.conversationIds)) statistics.maximumDraftBatch = Math.max(statistics.maximumDraftBatch, body.conversationIds.length);
+      } catch { statistics.draftRequestsMinimal = false; }
+    }
     if (url.pathname !== "/api/messaging/unread-count") return;
     statistics.unreadRequests++; pending.add(request); statistics.active++; statistics.maxActive = Math.max(statistics.maxActive, statistics.active);
   });
-  const finished = (request: BrowserRequest) => { if (pending.delete(request)) statistics.active--; if (histories.delete(request)) statistics.historyActive--; };
+  const finished = (request: BrowserRequest) => { if (pending.delete(request)) statistics.active--; if (histories.delete(request)) statistics.historyActive--; if (drafts.delete(request)) statistics.draftActive--; };
   page.on("requestfinished", finished); page.on("requestfailed", finished);
   page.on("response", (response) => { const path = new URL(response.url()).pathname; if (path.startsWith("/api/messaging/")) statistics.statuses[response.status()] = (statistics.statuses[response.status()] ?? 0) + 1; if (path === "/api/messaging/unread-count" && response.status() >= 400) statistics.failures++; });
   page.on("pageerror", () => { statistics.errors++; });
@@ -213,7 +225,7 @@ async function draftSelection(page: Page, value: string) {
   await composer.fill(value); await composer.focus();
   await composer.evaluate((node) => (node as HTMLTextAreaElement).setSelectionRange(7, 22));
   return async () => {
-    assert.equal(await composer.inputValue(), value);
+    assert(await composer.inputValue() === value, "The authorized draft body changed.");
     assert.deepEqual(await composer.evaluate((node) => ({ focused: node === document.activeElement, start: (node as HTMLTextAreaElement).selectionStart, end: (node as HTMLTextAreaElement).selectionEnd })), { focused: true, start: 7, end: 22 });
   };
 }
@@ -254,6 +266,67 @@ async function holdResponses(page: Page, pattern: string, status: number, accept
 }
 async function absentConversation(page: Page, id: string, subject: string, body: string, draft: string) {
   await until(async () => new URL(page.url()).searchParams.get("conversation") !== id && await page.getByText(body, { exact: true }).count() === 0 && await page.getByRole("heading", { name: subject, exact: true, includeHidden: true }).count() === 0 && await page.locator("textarea").evaluateAll((nodes, value) => nodes.every((node) => (node as HTMLTextAreaElement).value !== value), draft), "Confirmed access loss retained a URL, private history, heading or draft, including hidden route DOM.");
+}
+async function enterDraft(page: Page, body: string) {
+  const editor = page.getByRole("textbox", { name: "Write a reply", exact: true });
+  await editor.waitFor();
+  try { await editor.fill(body); } catch { throw new Error("The reply editor could not accept the fictional draft fixture."); }
+  return editor;
+}
+async function retainDraftState(page: Page, body: string) {
+  const editor = await enterDraft(page, body); await editor.focus();
+  await editor.evaluate((node) => (node as HTMLTextAreaElement).setSelectionRange(7, 22));
+  return async () => {
+    assert(await editor.inputValue() === body, "An unrelated authorized draft changed.");
+    assert.deepEqual(await editor.evaluate((node) => ({ focused: node === document.activeElement, start: (node as HTMLTextAreaElement).selectionStart, end: (node as HTMLTextAreaElement).selectionEnd })), { focused: true, start: 7, end: 22 });
+  };
+}
+function draftAccessResponse(value: unknown): MessagingDraftAccessResponse {
+  assert(value && typeof value === "object" && !Array.isArray(value) && Object.keys(value).join(",") === "items" && "items" in value && Array.isArray(value.items), "Draft access returned an invalid response envelope.");
+  assert(value.items.length <= 20, "Draft access returned an unbounded batch.");
+  const items = value.items.map((item: unknown) => {
+    assert(item && typeof item === "object" && !Array.isArray(item) && Object.keys(item).sort().join(",") === "canRead,conversationId,readAccessGeneration", "Draft access returned unnecessary or private fields.");
+    assert("conversationId" in item && typeof item.conversationId === "string" && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(item.conversationId), "Draft access returned an invalid identifier.");
+    assert("canRead" in item && typeof item.canRead === "boolean" && "readAccessGeneration" in item, "Draft access returned an invalid permission decision.");
+    const generation = item.readAccessGeneration;
+    assert(generation === null || typeof generation === "string" && /^(0|[1-9][0-9]{0,18})$/.test(generation) && BigInt(generation) <= BigInt("9223372036854775807"), "Draft access returned an invalid generation.");
+    assert(item.canRead ? generation !== null : generation === null, "An inaccessible conversation exposed a generation.");
+    return { conversationId: item.conversationId, canRead: item.canRead, readAccessGeneration: generation };
+  });
+  assert(new Set(items.map((item) => item.conversationId)).size === items.length, "Draft access duplicated a conversation decision.");
+  return { items };
+}
+async function authoritativeDraftAccess(context: BrowserContext, origin: string, conversationIds: readonly string[]) {
+  const response = await context.request.post(`${origin}/api/messaging/draft-access`, { headers: { Origin: origin, "Sec-Fetch-Site": "same-origin" }, data: { conversationIds } });
+  assert.equal(response.status(), 200); assert(response.headers()["cache-control"]?.includes("no-store"));
+  return draftAccessResponse(await response.json());
+}
+async function authorizedDraft(page: Page, expected: string) {
+  const editor = page.getByRole("textbox", { name: "Write a reply", exact: true });
+  await until(async () => editor.evaluate((node, body) => { const input = node as HTMLTextAreaElement; return !input.readOnly && !input.disabled && input.value === body; }, expected).catch(() => false), "The draft did not recover its exact authorized local state after permission verification.");
+  assert(await editor.inputValue() === expected, "The authorized draft did not retain its expected local state.");
+}
+async function draftAbsent(page: Page, values: readonly string[]) {
+  assert(await page.locator("textarea").evaluateAll((nodes, forbidden) => nodes.every((node) => !forbidden.includes((node as HTMLTextAreaElement).value)), values), "A quarantined or discarded draft is still exposed in a textarea.");
+}
+async function observeDraftResponses(page: Page, options: { holdFirst?: boolean; holdBeforeFetch?: boolean; failFirst?: boolean; onResult?(result: MessagingDraftAccessResponse): void } = {}) {
+  const pattern = "**/api/messaging/draft-access";
+  let release!: () => void; let requested = 0; let held = false; let delivered = 0; let failures = 0;
+  const gate = new Promise<void>((resolveGate) => { release = resolveGate; });
+  const handler = async (route: Route) => {
+    if (route.request().method() !== "POST") return route.continue();
+    const ordinal = ++requested;
+    if (options.failFirst && ordinal === 1) { failures++; await route.abort("connectionreset"); return; }
+    if (options.holdBeforeFetch) { held = true; await gate; }
+    const actual = await route.fetch({ timeout: 10_000 }); assert.equal(actual.status(), 200);
+    let value: unknown;
+    try { value = await bounded(actual.json(), "The actual draft access response did not complete."); } catch { throw new Error("The actual draft access response could not be validated."); }
+    const result = draftAccessResponse(value); options.onResult?.(result);
+    if (options.holdFirst && ordinal === (options.failFirst ? 2 : 1)) { held = true; await gate; }
+    await route.fulfill({ response: actual }).catch(() => undefined); delivered++;
+  };
+  await page.route(pattern, handler);
+  return { release, requested: () => requested, failures: () => failures, delivered: () => delivered, wait: () => until(() => held, "The real draft permission response was not held."), async dispose() { release(); await bounded(page.unroute(pattern, handler), "The draft permission interception did not clean up."); } };
 }
 
 test("real live messaging across authenticated tabs, devices, notifications and recovery", { timeout: 600_000 }, async (t) => {
@@ -607,22 +680,38 @@ test("real live messaging across authenticated tabs, devices, notifications and 
   });
 
   await t.test("reconnecting an open conversation catches up missing history once while preserving its draft", async () => {
+    let stage = "selecting";
+    try {
     await choose(student.page, liveId, liveSubject); await choose(peer.page, liveId, liveSubject);
-    const keepDraft = await draftSelection(student.page, "Reconnect must keep this working draft and caret selection.");
+    const reconnectDraft = "Reconnect must keep this working draft and caret selection.";
+    const keepDraft = await draftSelection(student.page, reconnectDraft);
+    stage = "transport-stopped";
     await environment.stopRealtime();
     const first = "An open-thread reply committed while realtime is restarting."; const last = "A second missed reply recovered by authoritative incremental HTTP.";
     await environment.send(tutor.context, first, liveId); await environment.send(tutor.context, last, liveId);
     await environment.startRealtime();
+    stage = "transport-rejoining";
     await until(() => environment.service().connections.getUserConnectionCount(environment.members.student.userId) === 3 && environment.service().connections.getUserConnectionCount(environment.members.tutor.userId) === 1 && environment.service().connections.getUserConnectionCount(environment.members.unrelated.userId) === 1 && environment.service().io.sockets.sockets.size === 5, "All five open-thread sessions did not reconnect before the continuity snapshot.");
     for (const page of [student.page, peer.page]) { await historyList(page).getByText(last, { exact: true }).waitFor({ state: "attached" }); await orderedHistory(page, await persisted(liveId)); }
+    stage = "transport-caret";
+    await authorizedDraft(student.page, reconnectDraft);
     await keepDraft();
     const service = environment.service(); const sockets = [...service.io.sockets.sockets.keys()].sort();
+    stage = "listener-stopped";
     await service.notifications.listener.stop();
     const listenerMissed = "An open-thread reply recovered after LISTEN alone reconnects.";
     try { await trustedSend(liveId, listenerMissed); assert.deepEqual([...service.io.sockets.sockets.keys()].sort(), sockets, "An established socket changed while only the listener was stopped."); }
     finally { service.notifications.listener.start(); await until(() => service.notifications.listener.isListening(), "The open-thread listener did not recover."); }
     for (const page of [student.page, peer.page]) { await historyList(page).getByText(listenerMissed, { exact: true }).waitFor({ state: "attached" }); await orderedHistory(page, await persisted(liveId)); }
-    assert.deepEqual([...service.io.sockets.sockets.keys()].sort(), sockets); await keepDraft();
+    stage = "listener-caret";
+    assert.deepEqual([...service.io.sockets.sockets.keys()].sort(), sockets);
+    await authorizedDraft(student.page, reconnectDraft); await keepDraft();
+    } catch (error) {
+      const editor = student.page.getByRole("textbox", { name: "Write a reply", exact: true });
+      const selection = await editor.evaluate((node) => ({ focused: node === document.activeElement, start: (node as HTMLTextAreaElement).selectionStart, end: (node as HTMLTextAreaElement).selectionEnd, readOnly: (node as HTMLTextAreaElement).readOnly, empty: (node as HTMLTextAreaElement).value.length === 0 })).catch(() => null);
+      console.log("Private-free reconnect diagnostics:", JSON.stringify({ stage, selection, studentSockets: environment.service().connections.getUserConnectionCount(environment.members.student.userId), socketCount: environment.service().io.sockets.sockets.size, draftRequests: student.statistics.draftRequests, draftActive: student.statistics.draftActive, statuses: student.statistics.statuses }));
+      throw error;
+    }
   });
 
   await t.test("supervised live replies reach the verified guardian and minor then disappear on guardian revocation", async () => {
@@ -722,6 +811,7 @@ test("real live messaging across authenticated tabs, devices, notifications and 
       const rejected = await student.context.request.post(`${environment.web.origin}/api/messaging/conversations/${current.id}/messages`, { headers: { Origin: environment.web.origin, "Sec-Fetch-Site": "same-origin" }, data: { body: "This restricted attempt must not persist.", clientMessageId: randomUUID() } }); assert([403, 404].includes(rejected.status()));
       assert.equal((await persisted(current.id)).length, 1);
       await environment.pool.query("UPDATE conversation SET status='active' WHERE id=$1", [current.id]); await inboxReady(student.page); await choose(student.page, current.id, current.subject);
+      await authorizedDraft(student.page, "");
       assert.equal(await student.page.getByRole("textbox", { name: "Write a reply", exact: true }).inputValue(), "", "Restored read access revived a draft erased by complete access loss.");
     } finally {
       await old.dispose(); await denied.dispose(); await environment.pool.query("UPDATE conversation SET status='active' WHERE id=$1", [current.id]); await inboxReady(student.page);
@@ -756,8 +846,10 @@ test("real live messaging across authenticated tabs, devices, notifications and 
       await peer.context.setOffline(true); await until(() => environment.service().connections.getUserConnectionCount(environment.members.student.userId) === 2, "The independent permission-test device did not disconnect.");
       await repository.unblockUser(tutorActor, environment.members.student.userId);
       for (const page of [student.page, tutor.page]) await page.getByRole("textbox", { name: "Write a reply", exact: true }).waitFor();
+      await authorizedDraft(tutor.page, "");
       await peer.context.setOffline(false); await peer.page.getByRole("textbox", { name: "Write a reply", exact: true }).waitFor();
       await until(() => environment.service().connections.getUserConnectionCount(environment.members.student.userId) === 3, "The independent device did not reconnect with current reply permissions.");
+      await authorizedDraft(student.page, drafts[0]); await authorizedDraft(peer.page, drafts[1]);
       assert.equal(await student.page.getByRole("textbox", { name: "Write a reply", exact: true }).inputValue(), drafts[0]); assert.equal(await peer.page.getByRole("textbox", { name: "Write a reply", exact: true }).inputValue(), drafts[1]);
       await frames(student.page); assert.equal((await persisted(current.id)).length, 1, "Restoring reply permission automatically submitted a draft.");
     } finally { await peer.context.setOffline(false); await repository.unblockUser(tutorActor, environment.members.student.userId); await peer.page.locator("header").getByRole("link", { name: "Dashboard", exact: true }).click(); await peer.page.waitForURL(`${environment.web.origin}/dashboard`); }
@@ -768,9 +860,11 @@ test("real live messaging across authenticated tabs, devices, notifications and 
     const draft = "This already entered draft must remain unsent after a server-forbidden reply."; await student.page.getByRole("textbox", { name: "Write a reply", exact: true }).fill(draft);
     const held = await holdResponses(student.page, `**/api/messaging/conversations/${current.id}/summary`, 200, emptySearch);
     const sendPattern = `**/api/messaging/conversations/${current.id}/messages`;
-    let validatedError = false;
+    let validatedError = false; let sendHeld = false; let releaseSend!: () => void;
+    const sendGate = new Promise<void>((resolveGate) => { releaseSend = resolveGate; });
     const passThrough = async (route: Route) => {
       if (route.request().method() !== "POST") return route.continue();
+      sendHeld = true; await sendGate;
       const actual = await route.fetch({ timeout: 10_000 }); assert.equal(actual.status(), 404);
       const error: unknown = await bounded(actual.json(), "The actual denied-send JSON did not complete.");
       assert(error && typeof error === "object" && "error" in error && error.error && typeof error.error === "object" && "code" in error.error && error.error.code === "NOT_AVAILABLE");
@@ -780,16 +874,17 @@ test("real live messaging across authenticated tabs, devices, notifications and 
     const stage = (value: string) => console.log("Corrective denied-send stage:", value);
     const sends = student.statistics.sendRequests;
     try {
-      await repository.blockUser(tutorActor, environment.members.student.userId); await held.wait(); stage("blocked-summary-held");
       const response = student.page.waitForResponse((reply) => new URL(reply.url()).pathname === `/api/messaging/conversations/${current.id}/messages` && reply.request().method() === "POST");
       await student.page.getByRole("button", { name: "Send reply", exact: true }).click(); stage("clicked");
+      await until(() => sendHeld, "The legitimate outgoing request was not held before actual server authorization.");
+      await repository.blockUser(tutorActor, environment.members.student.userId); await held.wait(); stage("blocked-summary-held"); releaseSend();
       const rejected = await response; assert.equal(rejected.status(), 404); assert(validatedError); stage("actual-error-validated");
       held.release(); await until(async () => await student.page.getByRole("textbox", { name: "Write a reply", exact: true }).count() === 0, "The forbidden send did not reconcile current reply permission.");
       assert.equal(await historyList(student.page).getByText(current.body, { exact: true }).count(), 1); assert.equal(new URL(student.page.url()).searchParams.get("conversation"), current.id); stage("readable-history-retained");
-      await repository.unblockUser(tutorActor, environment.members.student.userId); stage("unblocked"); await student.page.getByRole("textbox", { name: "Write a reply", exact: true }).waitFor(); stage("editor-restored");
-      assert.equal(await student.page.getByRole("textbox", { name: "Write a reply", exact: true }).inputValue(), draft); await frames(student.page);
+      await repository.unblockUser(tutorActor, environment.members.student.userId); stage("unblocked"); await authorizedDraft(student.page, draft); stage("editor-restored");
+      assert(await student.page.getByRole("textbox", { name: "Write a reply", exact: true }).inputValue() === draft, "Reply restoration changed the retained authorized draft."); await frames(student.page);
       assert.equal(student.statistics.sendRequests - sends, 1); assert.equal((await persisted(current.id)).length, 1);
-    } finally { await bounded(held.dispose(), "The summary interception did not release during cleanup."); await student.page.unroute(sendPattern, passThrough); await repository.unblockUser(tutorActor, environment.members.student.userId); stage("cleaned"); }
+    } finally { releaseSend(); await bounded(held.dispose(), "The summary interception did not release during cleanup."); await student.page.unroute(sendPattern, passThrough); await repository.unblockUser(tutorActor, environment.members.student.userId); stage("cleaned"); }
   });
 
   await t.test("closing and reopening a readable direct conversation updates reply permissions on every device", async () => {
@@ -804,7 +899,7 @@ test("real live messaging across authenticated tabs, devices, notifications and 
       assert.equal(await student.page.getByRole("button", { name: "Send reply", exact: true }).count(), 0);
       await student.page.screenshot({ path: resolve(screenshots, "corrective-read-only-390.png") }); await student.page.setViewportSize({ width: 1440, height: 1000 });
       await environment.pool.query("UPDATE conversation SET status='active' WHERE id=$1", [current.id]);
-      for (const page of [student.page, peer.page, tutor.page]) { await page.getByRole("textbox", { name: "Write a reply", exact: true }).waitFor(); assert.equal(await page.getByRole("textbox", { name: "Write a reply", exact: true }).inputValue(), "Preserve this draft without automatically sending it after reopening."); }
+      for (const page of [student.page, peer.page, tutor.page]) { await authorizedDraft(page, "Preserve this draft without automatically sending it after reopening."); assert.equal(await page.getByRole("textbox", { name: "Write a reply", exact: true }).inputValue(), "Preserve this draft without automatically sending it after reopening."); }
       await frames(student.page); assert.equal((await persisted(current.id)).length, 1);
     } finally { await environment.pool.query("UPDATE conversation SET status='active' WHERE id=$1", [current.id]); }
   });
@@ -871,4 +966,335 @@ test("real live messaging across authenticated tabs, devices, notifications and 
     assert(environment.privacy.cookieFree && environment.privacy.minimalEvents);
     assert(statistics.every((item) => item.errors === 0 && item.maxActive <= 1), "Corrective flows produced an unhandled page error or overlapping unread request.");
   });
+
+});
+
+test("a draft outside the 300-row inbox window remains authorized then is erased after unselected read loss", { timeout: 120_000 }, async (t) => {
+    const environment = await fixture(t); const student = await environment.signIn("student"); await environment.signIn("tutor");
+    const repository = createMessagingRepository(environment.pool); const studentActor = await environment.actor(student.context);
+    t.after(() => { console.log("Sanitized off-window-draft HTTP status counts:", student.statistics.statuses); });
+    await until(() => environment.service().connections.getUserConnectionCount(environment.members.student.userId) === 1 && environment.service().connections.getUserConnectionCount(environment.members.tutor.userId) === 1, "The off-window-draft sessions did not connect.");
+    const receivedBefore = environment.createdEvents.get(environment.members.tutor.userId) ?? 0;
+    const pagingDraftIds: string[] = [];
+    for (let index = 1; index <= 330; index++) {
+      const result = await repository.createConversation(studentActor, { tutorUserId: environment.members.tutor.userId, subject: `Paging regression ${String(index).padStart(3, "0")}`, initialMessage: "A fictional off-window retained-draft enquiry.", clientMessageId: randomUUID() }); pagingDraftIds.push(result.conversation.id);
+    }
+    await environment.pool.query(`WITH fixture AS (SELECT id,(ordinal-1)/3 AS bucket FROM unnest($1::uuid[]) WITH ORDINALITY AS input(id,ordinal)), moment AS MATERIALIZED (SELECT clock_timestamp() AS at)
+      UPDATE conversation c SET "lastMessageAt"=moment.at-fixture.bucket*interval '1 second' FROM fixture,moment WHERE c.id=fixture.id`, [pagingDraftIds]);
+    await until(() => { const diagnostics = environment.service().notifications.dispatcher.getDiagnostics(); return (environment.createdEvents.get(environment.members.tutor.userId) ?? 0) >= receivedBefore + 330 && diagnostics.pending === 0 && diagnostics.active === 0; }, "Off-window fixture notifications did not finish before retaining drafts.");
+    await workspace(student.page);
+    const searched = student.page.waitForResponse((response) => response.request().method() === "GET" && new URL(response.url()).pathname === "/api/messaging/conversations" && response.request().headers()["x-messaging-search"] === encodeURIComponent("Paging regression"));
+    await student.page.getByRole("searchbox", { name: "Search messages", exact: true }).fill("Paging regression"); assert.equal((await searched).status(), 200);
+    const first = pagingDraftIds[0]; const second = pagingDraftIds[3];
+    const subject = async (id: string) => (await environment.pool.query<{ subject: string }>("SELECT subject FROM conversation WHERE id=$1", [id])).rows[0].subject;
+    const firstSubject = await subject(first); const secondSubject = await subject(second);
+    const firstDraft = "Retain this older-window draft only while its read access remains valid.";
+    const secondDraft = "Keep the selected authorized paging draft and its caret.";
+    await choose(student.page, first, firstSubject); await enterDraft(student.page, firstDraft);
+    await choose(student.page, second, secondSubject); await enterDraft(student.page, secondDraft);
+    const rows = () => student.page.getByRole("list", { name: "Conversations", exact: true }).locator("button[data-conversation-id]");
+    const walk = async (name: string) => {
+      for (let step = 0; step < 30; step++) {
+        const control = student.page.getByRole("button", { name, exact: true });
+        if (!await control.isVisible()) return;
+        const before = await rows().evaluateAll((nodes) => nodes.map((node) => (node as HTMLElement).dataset.conversationId).join(","));
+        await control.click(); await until(async () => await rows().evaluateAll((nodes) => nodes.map((node) => (node as HTMLElement).dataset.conversationId).join(",")) !== before, "Draft-window pagination did not advance.");
+        const ids = await rows().evaluateAll((nodes) => nodes.map((node) => (node as HTMLElement).dataset.conversationId));
+        assert(ids.length <= 300 && new Set(ids).size === ids.length);
+      }
+      assert.fail("Draft-window pagination did not reach its finite boundary.");
+    };
+    const checksBeforePaging = student.statistics.draftRequests;
+    await walk("Load more conversations"); assert.equal(await conversationRow(student.page, first).count(), 0);
+    await walk("Load newer conversations"); await choose(student.page, first, firstSubject); await authorizedDraft(student.page, firstDraft);
+    await choose(student.page, second, secondSubject); await walk("Load more conversations");
+    assert.equal(await conversationRow(student.page, first).count(), 0);
+    assert.equal(student.statistics.draftRequests, checksBeforePaging, "Ordinary inbox pagination triggered draft permission requests.");
+    const keepSecond = await retainDraftState(student.page, secondDraft); const selectedUrl = student.page.url();
+    let denied = false;
+    const probe = await observeDraftResponses(student.page, { onResult: (result) => { denied ||= result.items.some((item) => item.conversationId === first && !item.canRead); } });
+    try {
+      await environment.pool.query("UPDATE conversation SET status='restricted' WHERE id=$1", [first]);
+      await until(() => denied && probe.delivered() > 0, "An off-window retained draft was not checked after access loss.");
+      assert.equal(student.page.url(), selectedUrl); await authorizedDraft(student.page, secondDraft); await keepSecond();
+      assert.equal(await student.page.getByRole("searchbox", { name: "Search messages", exact: true }).inputValue(), "Paging regression");
+      const beforeRestore = probe.delivered(); await environment.pool.query("UPDATE conversation SET status='active' WHERE id=$1", [first]);
+      await until(() => probe.delivered() > beforeRestore, "The access-restoration invalidation did not complete a fresh retained-draft batch.");
+      await authorizedDraft(student.page, secondDraft);
+      await keepSecond(); await walk("Load newer conversations"); await choose(student.page, first, firstSubject); await authorizedDraft(student.page, "");
+      await choose(student.page, second, secondSubject); await authorizedDraft(student.page, secondDraft);
+    } finally { await probe.dispose(); await environment.pool.query("UPDATE conversation SET status='active' WHERE id=$1", [first]); }
+});
+
+test("An unselected conversation permanently loses its retained draft after complete read-access revocation", { timeout: 90_000 }, async (t) => {
+  const environment = await fixture(t);
+  const student = await environment.signIn("student"); const tutor = await environment.signIn("tutor");
+  await until(() => environment.service().connections.getUserConnectionCount(environment.members.student.userId) === 1 && environment.service().connections.getUserConnectionCount(environment.members.tutor.userId) === 1, "Both authenticated fixture members did not connect.");
+  const first = environment.conversations.maths; const second = environment.conversations.history;
+  const draftA = "unsent private draft\nA unique fictional draft must be discarded permanently.";
+  const draftB = "An unrelated authorized draft remains unchanged.\nKeep its working, focus and selected text.";
+  const messageCount = async () => (await environment.pool.query<{ count: number }>('SELECT count(*)::int AS count FROM message WHERE "conversationId"=ANY($1::uuid[])', [[first, second]])).rows[0].count;
+  const before = await messageCount();
+  await choose(student.page, first, "GCSE Mathematics tuition"); await enterDraft(student.page, draftA);
+  await choose(student.page, second, "Exam practice and revision notes"); const keepSecond = await retainDraftState(student.page, draftB); const selectedUrl = student.page.url();
+  try {
+    await environment.pool.query("UPDATE conversation SET status='restricted' WHERE id=$1", [first]);
+    await until(async () => await conversationRow(student.page, first).count() === 0, "The revoked unselected conversation remained in the inbox.");
+    const denied = await student.context.request.get(`${environment.web.origin}/api/messaging/conversations/${first}/summary`); assert.equal(denied.status(), 404);
+    assert.equal(student.page.url(), selectedUrl); await authorizedDraft(student.page, draftB); await keepSecond();
+    assert(await historyList(student.page).isVisible(), "Revoking another conversation removed authorized selected history.");
+    await environment.pool.query("UPDATE conversation SET status='active' WHERE id=$1", [first]);
+    await conversationRow(student.page, first).waitFor(); assert.equal(student.page.url(), selectedUrl); await authorizedDraft(student.page, draftB); await keepSecond();
+    await choose(student.page, first, "GCSE Mathematics tuition");
+    await authorizedDraft(student.page, "");
+    assert(await student.page.getByRole("textbox", { name: "Write a reply", exact: true }).inputValue() === "", "An unselected revoked conversation restored its discarded draft after access returned.");
+    await choose(student.page, second, "Exam practice and revision notes");
+    await authorizedDraft(student.page, draftB);
+    assert(await student.page.getByRole("textbox", { name: "Write a reply", exact: true }).inputValue() === draftB, "Discarding the revoked draft changed the unrelated authorized draft.");
+    assert.equal(await messageCount(), before); assert.equal(student.statistics.sendRequests, 0); assert.equal(tutor.statistics.sendRequests, 0);
+  } finally { await environment.pool.query("UPDATE conversation SET status='active' WHERE id=$1", [first]); }
+});
+
+test("retained drafts follow authoritative read access independently of inbox and selected conversation", { timeout: 480_000 }, async (t) => {
+  const environment = await fixture(t);
+  const student = await environment.signIn("student"); const tutor = await environment.signIn("tutor");
+  const repository = createMessagingRepository(environment.pool);
+  t.after(() => { console.log("Sanitized retained-draft HTTP status counts:", student.statistics.statuses); });
+  let studentActor = await environment.actor(student.context); const tutorActor = await environment.actor(tutor.context);
+  await until(() => environment.service().connections.getUserConnectionCount(environment.members.student.userId) === 1 && environment.service().connections.getUserConnectionCount(environment.members.tutor.userId) === 1, "The draft regression sessions did not connect.");
+  const reset = async (page: Page) => {
+    await page.setViewportSize({ width: 1440, height: 1000 }); await workspace(page);
+    await page.getByRole("searchbox", { name: "Search messages", exact: true }).fill("");
+    await page.getByRole("button", { name: "All", exact: true }).click();
+  };
+  const make = async (name: string, tutorKey: "tutor" | "tutor2" = "tutor") => {
+    const subject = `Draft access ${name}`;
+    const result = await repository.createConversation(studentActor, { tutorUserId: environment.members[tutorKey].userId, subject, initialMessage: "A fictional draft access regression enquiry.", clientMessageId: randomUUID() });
+    await repository.advanceReadPosition(studentActor, { conversationId: result.conversation.id, sequence: "1" });
+    return { id: result.conversation.id, subject };
+  };
+  const invalidate = async (userId = environment.members.student.userId) => {
+    const client = await environment.pool.connect();
+    try { await client.query("BEGIN"); await publishRealtimeEvent(client, { type: "user.access_changed", userId }); await client.query("COMMIT"); }
+    catch (error) { await client.query("ROLLBACK"); throw error; } finally { client.release(); }
+  };
+  const generation = async (context: BrowserContext, id: string) => {
+    const item = (await authoritativeDraftAccess(context, environment.web.origin, [id])).items[0];
+    assert(item.canRead && item.readAccessGeneration !== null); return item.readAccessGeneration;
+  };
+  const rowCount = async (id: string) => (await environment.pool.query<{ count: number }>('SELECT count(*)::int AS count FROM message WHERE "conversationId"=$1', [id])).rows[0].count;
+
+  await t.test("a guardian's unselected supervised draft is discarded while an unrelated enquiry stays intact", async () => {
+    const guardian = await environment.signIn("guardian"); await reset(guardian.page);
+    const first = environment.conversations.supervised; const second = environment.conversations.enquiry;
+    const draftA = "A fictional supervised draft must not return after guardian access is revoked.";
+    const draftB = "Keep this unrelated guardian enquiry and its caret selection.";
+    await choose(guardian.page, first, "Supervised GCSE mathematics"); await enterDraft(guardian.page, draftA);
+    await choose(guardian.page, second, "Science tuition availability"); const keepSecond = await retainDraftState(guardian.page, draftB); const selectedUrl = guardian.page.url();
+    let denied = false;
+    const probe = await observeDraftResponses(guardian.page, { onResult: (result) => { denied ||= result.items.some((item) => item.conversationId === first && !item.canRead); } });
+    const restore = async () => environment.pool.query(`INSERT INTO guardian_student (id,"guardianIdentityId","studentIdentityId",status,"verifiedAt")
+      SELECT $1,g.id,s.id,'verified',clock_timestamp() FROM messaging_identity g,messaging_identity s WHERE g."userId"=$2 AND s."userId"=$3
+      AND NOT EXISTS (SELECT 1 FROM guardian_student x WHERE x."guardianIdentityId"=g.id AND x."studentIdentityId"=s.id AND x.status='verified' AND x."revokedAt" IS NULL)`, [randomUUID(), environment.members.guardian.userId, environment.members.minor.userId]);
+    try {
+      await environment.pool.query(`UPDATE guardian_student SET status='revoked',"revokedAt"=clock_timestamp() WHERE "guardianIdentityId"=(SELECT id FROM messaging_identity WHERE "userId"=$1) AND "studentIdentityId"=(SELECT id FROM messaging_identity WHERE "userId"=$2) AND status='verified'`, [environment.members.guardian.userId, environment.members.minor.userId]);
+      await until(() => denied && probe.delivered() > 0, "The unselected supervised draft did not receive authoritative access denial.");
+      assert.equal(guardian.page.url(), selectedUrl); await authorizedDraft(guardian.page, draftB); await keepSecond(); await draftAbsent(guardian.page, [draftA]);
+      await restore(); await conversationRow(guardian.page, first).waitFor(); await authorizedDraft(guardian.page, draftB); await keepSecond();
+      await choose(guardian.page, first, "Supervised GCSE mathematics"); await authorizedDraft(guardian.page, "");
+      await choose(guardian.page, second, "Science tuition availability"); await authorizedDraft(guardian.page, draftB);
+      assert.equal(guardian.statistics.sendRequests, 0);
+    } finally { await probe.dispose(); await restore(); await guardian.context.close(); }
+  });
+
+  await t.test("unselected direct blocking and closure preserve readable drafts and never submit them on restoration", async () => {
+    await reset(student.page); const first = await make("reply-only A"); const second = await make("unaffected B", "tutor2");
+    const draftA = "Preserve this readable reply-only draft without sending it automatically.";
+    const draftB = "The other tutor enquiry remains editable and focused.";
+    await choose(student.page, first.id, first.subject); await enterDraft(student.page, draftA);
+    await choose(student.page, second.id, second.subject); await enterDraft(student.page, draftB);
+    const originalGeneration = await generation(student.context, first.id); const sends = student.statistics.sendRequests;
+    try {
+      await repository.blockUser(tutorActor, environment.members.student.userId);
+      await until(async () => (await authoritativeDraftAccess(student.context, environment.web.origin, [first.id])).items[0].canRead, "Blocking incorrectly removed readable historical access.");
+      await choose(student.page, first.id, first.subject);
+      await until(async () => await student.page.getByRole("textbox", { name: "Write a reply", exact: true }).count() === 0, "A blocked direct conversation retained an editable composer.");
+      assert(await historyList(student.page).isVisible());
+      await choose(student.page, second.id, second.subject); await authorizedDraft(student.page, draftB);
+      await repository.unblockUser(tutorActor, environment.members.student.userId);
+      await choose(student.page, first.id, first.subject); await authorizedDraft(student.page, draftA);
+      await choose(student.page, second.id, second.subject); await authorizedDraft(student.page, draftB);
+      await environment.pool.query("UPDATE conversation SET status='closed' WHERE id=$1", [first.id]);
+      await choose(student.page, first.id, first.subject);
+      await until(async () => await student.page.getByRole("textbox", { name: "Write a reply", exact: true }).count() === 0, "A closed readable conversation retained an editable composer.");
+      await choose(student.page, second.id, second.subject); await authorizedDraft(student.page, draftB);
+      await environment.pool.query("UPDATE conversation SET status='active' WHERE id=$1", [first.id]);
+      await choose(student.page, first.id, first.subject); await authorizedDraft(student.page, draftA);
+      assert.equal(await generation(student.context, first.id), originalGeneration);
+      assert.equal(await rowCount(first.id), 1); assert.equal(student.statistics.sendRequests, sends);
+    } finally { await repository.unblockUser(tutorActor, environment.members.student.userId); await environment.pool.query("UPDATE conversation SET status='active' WHERE id=$1", [first.id]); }
+  });
+
+  await t.test("archived and search-hidden read loss erases only its draft and discarded submission identifier", async () => {
+    await reset(student.page); const first = await make("archived A"); const second = await make("retained B", "tutor2"); const third = await make("retained C", "tutor2");
+    const drafts = ["An archived fictional draft with a discarded submission fingerprint.", "Keep the unaffected B draft and selected working.", "Keep the unaffected C draft independently."];
+    await choose(student.page, first.id, first.subject); await enterDraft(student.page, drafts[0]);
+    let oldKey: string | undefined; let newKey: string | undefined;
+    const sendPattern = `**/api/messaging/conversations/${first.id}/messages`;
+    const failedSend = async (route: Route) => { if (route.request().method() !== "POST") return route.continue(); const body: unknown = route.request().postDataJSON(); assert(body && typeof body === "object" && "clientMessageId" in body && typeof body.clientMessageId === "string"); oldKey = body.clientMessageId; await route.abort("connectionreset"); };
+    await student.page.route(sendPattern, failedSend);
+    try { await student.page.getByRole("button", { name: "Send reply", exact: true }).click(); await until(() => !!oldKey, "The failed legitimate submission did not create a local identifier."); await until(async () => await student.page.getByRole("button", { name: "Send reply", exact: true }).isEnabled(), "The failed submission did not settle."); }
+    finally { await student.page.unroute(sendPattern, failedSend); }
+    await student.page.getByRole("button", { name: "Conversation options", exact: true }).click(); await student.page.getByRole("menuitem", { name: "Archive conversation", exact: true }).click();
+    await choose(student.page, second.id, second.subject); await enterDraft(student.page, drafts[1]);
+    await choose(student.page, third.id, third.subject); await enterDraft(student.page, drafts[2]);
+    await student.page.getByRole("button", { name: "Archived", exact: true }).click(); await choose(student.page, first.id, first.subject); await authorizedDraft(student.page, drafts[0]);
+    await student.page.getByRole("button", { name: "All", exact: true }).click(); await choose(student.page, second.id, second.subject);
+    await student.page.getByRole("button", { name: "Unread", exact: true }).click(); await authorizedDraft(student.page, drafts[1]);
+    await student.page.getByRole("button", { name: "All", exact: true }).click();
+    await student.page.getByRole("searchbox", { name: "Search messages", exact: true }).fill(second.subject); await conversationRow(student.page, second.id).waitFor();
+    const keepSecond = await retainDraftState(student.page, drafts[1]); const selectedUrl = student.page.url(); let denied = false;
+    const probe = await observeDraftResponses(student.page, { onResult: (result) => { denied ||= result.items.some((item) => item.conversationId === first.id && !item.canRead); } });
+    const captureKey = (request: BrowserRequest) => { if (request.method() === "POST" && new URL(request.url()).pathname === `/api/messaging/conversations/${first.id}/messages`) { const body: unknown = request.postDataJSON(); if (body && typeof body === "object" && "clientMessageId" in body && typeof body.clientMessageId === "string") newKey = body.clientMessageId; } };
+    try {
+      await environment.pool.query("UPDATE conversation SET status='restricted' WHERE id=$1", [first.id]);
+      await until(() => denied && probe.delivered() > 0, "The archived search-hidden draft was not checked.");
+      assert.equal(student.page.url(), selectedUrl); await authorizedDraft(student.page, drafts[1]); await keepSecond();
+      assert.equal(await student.page.getByRole("searchbox", { name: "Search messages", exact: true }).inputValue(), second.subject);
+      await environment.pool.query("UPDATE conversation SET status='active' WHERE id=$1", [first.id]);
+      await student.page.getByRole("searchbox", { name: "Search messages", exact: true }).fill(""); await student.page.getByRole("button", { name: "Archived", exact: true }).click();
+      await choose(student.page, first.id, first.subject); await authorizedDraft(student.page, "");
+      await enterDraft(student.page, drafts[0]); student.page.on("request", captureKey);
+      const sent = student.page.waitForResponse((response) => response.request().method() === "POST" && new URL(response.url()).pathname === `/api/messaging/conversations/${first.id}/messages`);
+      await student.page.getByRole("button", { name: "Send reply", exact: true }).click(); assert.equal((await sent).status(), 201);
+      assert(!!oldKey && !!newKey && oldKey !== newKey, "A discarded draft reused its previous submission identifier.");
+      assert.equal(await rowCount(first.id), 2);
+      await reset(student.page); await choose(student.page, second.id, second.subject); await authorizedDraft(student.page, drafts[1]);
+      await choose(student.page, third.id, third.subject); await authorizedDraft(student.page, drafts[2]);
+    } finally { student.page.off("request", captureKey); await probe.dispose(); await environment.pool.query("UPDATE conversation SET status='active' WHERE id=$1", [first.id]); }
+  });
+
+  await t.test("a temporary batch failure hides and disables a pending draft then restores its authorized caret", async () => {
+    await reset(student.page); const current = await make("temporary batch recovery"); await choose(student.page, current.id, current.subject);
+    const body = "Keep this private draft in memory through a temporary permission request failure."; const keepDraft = await retainDraftState(student.page, body);
+    const summary = await holdResponses(student.page, `**/api/messaging/conversations/${current.id}/summary`, 200);
+    const probe = await observeDraftResponses(student.page, { failFirst: true, holdFirst: true }); const sends = student.statistics.sendRequests; const firstUnread = student.statistics.unreadRequests;
+    try {
+      await invalidate(); await probe.wait(); assert.equal(probe.failures(), 1);
+      await student.page.getByRole("status").filter({ hasText: "Checking draft access…" }).waitFor();
+      const editor = student.page.getByRole("textbox", { name: "Write a reply", exact: true });
+      assert(await editor.isVisible() && !await editor.isEditable()); await draftAbsent(student.page, [body]);
+      assert(await student.page.getByRole("button", { name: "Send reply", exact: true }).isDisabled());
+      await student.page.screenshot({ path: resolve(screenshots, "draft-access-pending-desktop.png") });
+      probe.release(); await until(() => probe.delivered() > 0, "The first authorized batch did not finish while the selected summary remained held."); await summary.wait();
+      await until(() => student.statistics.unreadRequests > firstUnread && student.statistics.active === 0, "The first actual generic access signal did not finish its independent unread reconciliation.");
+      assert(!await editor.isEditable()); await draftAbsent(student.page, [body]);
+      const secondUnread = student.statistics.unreadRequests; await invalidate();
+      await until(() => student.statistics.unreadRequests > secondUnread, "The second actual generic access signal did not reach the browser while its selected summary remained held.");
+      summary.release(); await authorizedDraft(student.page, body); await keepDraft();
+      await until(() => probe.requested() >= 3 && student.statistics.draftActive === 0, "The newer access invalidation lost its trailing authoritative draft batch.");
+      assert.equal(student.statistics.sendRequests, sends); assert(probe.requested() <= 4, "A temporary batch failure created unbounded retries.");
+    } finally { await probe.dispose(); await summary.dispose(); }
+  });
+
+  await t.test("independent devices discard only their own revoked draft and sign-out fences every retained body", async () => {
+    await reset(student.page); const peer = await environment.signIn("student"); await reset(peer.page);
+    const first = await make("independent A"); const second = await make("independent B", "tutor2");
+    const values = ["Primary A private fictional draft.", "Other device A private fictional draft.", "Primary B stays local and unchanged.", "Other device B stays local and unchanged."];
+    for (const [index, entry] of [student, peer].entries()) { await choose(entry.page, first.id, first.subject); await enterDraft(entry.page, values[index]); await choose(entry.page, second.id, second.subject); await enterDraft(entry.page, values[index + 2]); }
+    const denied = [false, false];
+    const probes = await Promise.all([student, peer].map((entry, index) => observeDraftResponses(entry.page, { onResult: (result) => { denied[index] ||= result.items.some((item) => item.conversationId === first.id && !item.canRead); } })));
+    try {
+      await environment.pool.query("UPDATE conversation SET status='restricted' WHERE id=$1", [first.id]);
+      await until(() => denied.every(Boolean) && probes.every((probe) => probe.delivered() > 0), "Not every independent device validated its local drafts.");
+      await environment.pool.query("UPDATE conversation SET status='active' WHERE id=$1", [first.id]);
+      for (const [index, entry] of [student, peer].entries()) { await conversationRow(entry.page, first.id).waitFor(); await choose(entry.page, first.id, first.subject); await authorizedDraft(entry.page, ""); await choose(entry.page, second.id, second.subject); await authorizedDraft(entry.page, values[index + 2]); }
+      const held = await holdResponses(student.page, "**/api/auth/sign-out", 200);
+      try {
+        await student.page.locator("header").getByRole("button", { name: "Sign Out", exact: true }).click(); await held.wait(); await draftAbsent(student.page, values);
+        held.release(); await student.page.waitForURL(`${environment.web.origin}/account`); await environment.authenticate(student.page, "unrelated"); await workspace(student.page); await draftAbsent(student.page, values);
+        assert((await authoritativeDraftAccess(student.context, environment.web.origin, [first.id, second.id])).items.every((item) => !item.canRead && item.readAccessGeneration === null));
+        await student.page.locator("header").getByRole("button", { name: "Sign Out", exact: true }).click(); await student.page.waitForURL(`${environment.web.origin}/account`); await environment.authenticate(student.page, "student"); studentActor = await environment.actor(student.context);
+      } finally { await held.dispose(); }
+    } finally { await Promise.all(probes.map((probe) => probe.dispose())); await peer.context.close(); await environment.pool.query("UPDATE conversation SET status='active' WHERE id=$1", [first.id]); }
+  });
+
+  await t.test("a delayed authorized batch cannot revive a draft erased by a newer confirmed denial", async () => {
+    await reset(student.page); const first = await make("stale success A"); const second = await make("stale success B", "tutor2");
+    const body = "This discarded private draft must not return with an obsolete authorized batch.";
+    const other = "Keep the separate authorized draft after a delayed response.";
+    await choose(student.page, first.id, first.subject); await enterDraft(student.page, body); await choose(student.page, second.id, second.subject); await enterDraft(student.page, other);
+    const probe = await observeDraftResponses(student.page, { holdFirst: true });
+    try {
+      await invalidate(); await probe.wait(); await environment.pool.query("UPDATE conversation SET status='restricted' WHERE id=$1", [first.id]);
+      await student.page.goBack();
+      await until(async () => new URL(student.page.url()).searchParams.get("conversation") !== first.id && await student.page.getByText("This conversation is no longer available.", { exact: true }).isVisible(), "The fresh selected request did not confirm the newer read denial.");
+      probe.release(); await until(() => probe.delivered() > 0, "The delayed actual authorized response did not complete."); await draftAbsent(student.page, [body]);
+      await environment.pool.query("UPDATE conversation SET status='active' WHERE id=$1", [first.id]);
+      await conversationRow(student.page, first.id).waitFor(); await choose(student.page, first.id, first.subject); await authorizedDraft(student.page, "");
+      await choose(student.page, second.id, second.subject); await authorizedDraft(student.page, other);
+    } finally { await probe.dispose(); await environment.pool.query("UPDATE conversation SET status='active' WHERE id=$1", [first.id]); }
+  });
+
+  await t.test("durable access generations discard drafts across rapid restoration and a fully offline gap", async () => {
+    await reset(student.page); const first = await make("generation A"); const second = await make("generation B", "tutor2");
+    const body = "Discard this fictional draft even when current access is restored before validation."; const other = "This unrelated authorized draft survives both recovery paths.";
+    await choose(student.page, first.id, first.subject); await enterDraft(student.page, body); await choose(student.page, second.id, second.subject); const keepSecond = await retainDraftState(student.page, other);
+    const before = await generation(student.context, first.id); let restoredGeneration: string | null = null;
+    const probe = await observeDraftResponses(student.page, { holdBeforeFetch: true, onResult: (result) => { const item = result.items.find((entry) => entry.conversationId === first.id); if (item?.canRead) restoredGeneration = item.readAccessGeneration; } });
+    try {
+      await environment.pool.query("UPDATE conversation SET status='restricted' WHERE id=$1", [first.id]); await probe.wait();
+      await environment.pool.query("UPDATE conversation SET status='active' WHERE id=$1", [first.id]); probe.release();
+      await until(() => restoredGeneration !== null && BigInt(restoredGeneration) > BigInt(before) && probe.delivered() > 0, "The restored current-state permission result did not carry the durable revocation generation.");
+      await authorizedDraft(student.page, other); await keepSecond(); await conversationRow(student.page, first.id).waitFor(); await choose(student.page, first.id, first.subject); await authorizedDraft(student.page, "");
+      await enterDraft(student.page, body); await choose(student.page, second.id, second.subject); const keepOfflineSecond = await retainDraftState(student.page, other);
+      const beforeOffline = await generation(student.context, first.id);
+      await student.context.setOffline(true); await until(() => environment.service().connections.getUserConnectionCount(environment.members.student.userId) === 0, "The draft-test session did not go fully offline.");
+      await environment.pool.query("UPDATE conversation SET status='restricted' WHERE id=$1", [first.id]); await environment.pool.query("UPDATE conversation SET status='active' WHERE id=$1", [first.id]);
+      const afterOffline = await generation(student.context, first.id); assert(BigInt(afterOffline) > BigInt(beforeOffline));
+      await student.context.setOffline(false); await until(() => environment.service().connections.getUserConnectionCount(environment.members.student.userId) === 1, "The draft-test session did not reconnect.");
+      await authorizedDraft(student.page, other); await keepOfflineSecond(); await choose(student.page, first.id, first.subject); await authorizedDraft(student.page, "");
+      assert.equal(await rowCount(first.id), 1);
+    } finally { await student.context.setOffline(false); await probe.dispose(); await environment.pool.query("UPDATE conversation SET status='active' WHERE id=$1", [first.id]); }
+  });
+
+});
+
+test("twenty retained drafts use a minimal bounded batch without ordinary-message or search validation churn", { timeout: 120_000 }, async (t) => {
+    const environment = await fixture(t); const student = await environment.signIn("student"); const tutor = await environment.signIn("tutor");
+    const repository = createMessagingRepository(environment.pool); const studentActor = await environment.actor(student.context); const tutorActor = await environment.actor(tutor.context);
+    t.after(() => { console.log("Sanitized bounded-draft HTTP status counts:", student.statistics.statuses); });
+    await until(() => environment.service().connections.getUserConnectionCount(environment.members.student.userId) === 1 && environment.service().connections.getUserConnectionCount(environment.members.tutor.userId) === 1, "The bounded-draft sessions did not connect.");
+    const receivedBefore = environment.createdEvents.get(environment.members.tutor.userId) ?? 0;
+    const make = async (name: string) => {
+      const subject = `Draft access ${name}`;
+      const result = await repository.createConversation(studentActor, { tutorUserId: environment.members.tutor.userId, subject, initialMessage: "A fictional bounded draft enquiry.", clientMessageId: randomUUID() });
+      await repository.advanceReadPosition(studentActor, { conversationId: result.conversation.id, sequence: "1" }); return { id: result.conversation.id, subject };
+    };
+    const invalidate = async () => {
+      const client = await environment.pool.connect();
+      try { await client.query("BEGIN"); await publishRealtimeEvent(client, { type: "user.access_changed", userId: environment.members.student.userId }); await client.query("COMMIT"); }
+      catch (error) { await client.query("ROLLBACK"); throw error; } finally { client.release(); }
+    };
+    const conversations = [];
+    for (let index = 0; index < 20; index++) conversations.push(await make(`bounded ${String(index).padStart(2, "0")}`));
+    await until(() => { const diagnostics = environment.service().notifications.dispatcher.getDiagnostics(); return (environment.createdEvents.get(environment.members.tutor.userId) ?? 0) >= receivedBefore + 20 && diagnostics.pending === 0 && diagnostics.active === 0; }, "Fixture creation signals did not finish before retaining the20 measured drafts.");
+    await workspace(student.page);
+    for (const [index, current] of conversations.entries()) { await choose(student.page, current.id, current.subject); await enterDraft(student.page, `A fictional bounded draft ${index} remains local.`); }
+    const probe = await observeDraftResponses(student.page); const before = student.statistics.draftRequests;
+    try {
+      await invalidate(); await until(() => probe.delivered() > 0 && student.statistics.draftActive === 0, "The bounded retained-draft permission batch did not complete.");
+      assert.equal(student.statistics.maximumDraftBatch, 20); assert(student.statistics.draftRequests - before <= 2); assert(student.statistics.maxDraftActive <= 1 && student.statistics.draftRequestsMinimal);
+      const current = conversations.at(-1)!; await authorizedDraft(student.page, "A fictional bounded draft 19 remains local.");
+      const stable = student.statistics.draftRequests;
+      const searched = student.page.waitForResponse((response) => response.request().method() === "GET" && new URL(response.url()).pathname === "/api/messaging/conversations" && response.request().headers()["x-messaging-search"] === encodeURIComponent("Draft access bounded"));
+      await student.page.getByRole("searchbox", { name: "Search messages", exact: true }).fill("Draft access bounded"); assert.equal((await searched).status(), 200); await conversationRow(student.page, current.id).waitFor();
+      const body = "An ordinary incoming message does not validate every retained draft.";
+      await repository.sendMessage(tutorActor, { conversationId: current.id, body, clientMessageId: randomUUID() }); await historyList(student.page).getByText(body, { exact: true }).waitFor({ state: "attached" });
+      await historyRegion(student.page).evaluate((node) => { node.scrollTop = 0; }); await frames(student.page);
+      assert.equal(student.statistics.draftRequests, stable, "Ordinary messages, searches or scrolling triggered retained-draft permission checks.");
+      assert(await student.page.evaluate(() => [localStorage, sessionStorage].every((storage) => Array.from({ length: storage.length }, (_, index) => storage.getItem(storage.key(index)!)).every((value) => !value?.includes("A fictional bounded draft")))), "A local draft was persisted in browser storage.");
+      assert(environment.privacy.cookieFree && environment.privacy.minimalEvents);
+      await writeFile(resolve(root, "dist/messaging-live-browser/draft-access.json"), `${JSON.stringify({ fictional: true, retainedDraftLimit: 20, maximumBatch: student.statistics.maximumDraftBatch, maximumConcurrentChecks: student.statistics.maxDraftActive, accessEventRequests: student.statistics.draftRequests - before, ordinaryActivityRequests: student.statistics.draftRequests - stable, minimalRequestsAndResponses: student.statistics.draftRequestsMinimal, privateDraftPayloadFields: false }, null, 2)}\n`);
+    } finally { await probe.dispose(); }
 });

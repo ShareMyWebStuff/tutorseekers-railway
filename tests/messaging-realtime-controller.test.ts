@@ -96,7 +96,7 @@ test("repeated local cancellations exhaust the finite retry budget until fresh e
 });
 
 test("summary fetches carry encoded private search and reject malformed ownership and sequence DTOs", async (t) => {
-  const id = randomUUID(); const item: MessagingConversation = { id, subject: "Fictional enquiry", conversationType: "direct", status: "active", participants: [], preview: null, lastMessageAt: null, unreadCount: "0", archived: false, canReply: true, lastReadSequence: "0" };
+  const id = randomUUID(); const item: MessagingConversation = { id, subject: "Fictional enquiry", conversationType: "direct", status: "active", participants: [], preview: null, lastMessageAt: null, unreadCount: "0", archived: false, canReply: true, readAccessGeneration: "0", lastReadSequence: "0" };
   const search = "π × maths";
   t.mock.method(globalThis, "fetch", async (url: unknown, options: RequestInit) => { assert.equal(url, `/api/messaging/conversations/${id}/summary`); assert.equal(new Headers(options.headers).get("X-Messaging-Search"), encodeURIComponent(search)); assert.equal(options.cache, "no-store"); assert.equal(options.credentials, "same-origin"); return Response.json({ conversation: item, matchesSearch: false, latestSequence: "9223372036854775807" }); });
   const api = createMessagingClient({ userId: "member", sessionId: "session" }); assert.equal((await api.summary(id, { search })).matchesSearch, false);
@@ -106,4 +106,33 @@ test("summary fetches carry encoded private search and reject malformed ownershi
 test("incremental responses cannot return another conversation or invalid64-bit message sequences", async (t) => {
   const id = randomUUID(); const valid = { id: randomUUID(), conversationId: id, sequence: "1", body: "Fictional message", createdAt: "2026-12-15T12:00:00Z", sender: { userId: "member", name: "Fictional member", role: "student", isCurrentUser: true } };
   for (const invalid of [{ ...valid, conversationId: randomUUID() }, { ...valid, sequence: "0" }, { ...valid, sequence: "9223372036854775808" }]) { t.mock.method(globalThis, "fetch", async () => Response.json({ items: [invalid], nextCursor: null })); await assert.rejects(createMessagingClient({ userId: "member", sessionId: "session" }).messages(id, { afterSequence: "0" }), (error: unknown) => error instanceof MessagingClientError && error.status === 503); }
+});
+
+test("draft permission bursts coalesce in the existing queue before workspace reconciliation", async () => {
+  const time = clock(); const observed: string[] = [];
+  const controller = createMessagingRealtimeController({ clock: time.value, draftAccess: async () => { observed.push("drafts"); }, conversation: async () => { observed.push("conversation"); }, workspace: async () => { observed.push("workspace"); } });
+  controller.start();
+  for (let index = 0; index < 1000; index++) controller.invalidateDraftAccess();
+  controller.reconcile(); await time.tick(150);
+  assert.deepEqual(observed, ["drafts", "workspace"]);
+  controller.invalidateConversation(randomUUID()); await time.tick(1000);
+  assert.deepEqual(observed, ["drafts", "workspace", "conversation"]);
+  assert.equal(time.timers.size, 0); controller.stop();
+});
+
+test("draft checks retain newer work through retry exhaustion and honor Retry-After without polling", async () => {
+  const time = clock(); const held = deferred<void>(); let calls = 0;
+  const controller = createMessagingRealtimeController({ clock: time.value, draftAccess: async () => { calls++; if (calls <= 3) throw new MessagingClientError(503); if (calls === 4) { await held.promise; throw new MessagingClientError(429, 10_000); } }, conversation: noop, workspace: noop });
+  controller.start(); controller.invalidateDraftAccess(); await time.tick(7150); assert.equal(calls, 4);
+  controller.invalidateDraftAccess(); held.resolve(); await flush(); await time.tick(9999); assert.equal(calls, 4);
+  await time.tick(1); assert.equal(calls, 5); await time.tick(60_000); assert.equal(calls, 5); assert.equal(time.timers.size, 0); controller.stop();
+});
+
+test("draft permission requests share the coordinator's one active owner and stop on account disposal", async () => {
+  const time = clock(); const held = deferred<void>(); let signal!: AbortSignal; const observed: string[] = [];
+  const controller = createMessagingRealtimeController({ clock: time.value, draftAccess: async (owned) => { signal = owned; observed.push("drafts"); await held.promise; }, conversation: async () => { observed.push("conversation"); }, workspace: noop });
+  controller.start(); controller.invalidateDraftAccess(); await time.tick(150);
+  controller.invalidateConversation(randomUUID()); controller.invalidateDraftAccess(); await time.tick(5000); assert.deepEqual(observed, ["drafts"]);
+  controller.stop(); assert.equal(signal.aborted, true); held.resolve(); await flush(); await time.tick(60_000);
+  assert.deepEqual(observed, ["drafts"]); assert.equal(time.timers.size, 0);
 });

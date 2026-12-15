@@ -4,7 +4,7 @@ import { MessagingClientError } from "./errors";
 import { parseRetryAfterMs } from "../../realtime/retry";
 import { isUnreadResponse } from "./unread-count";
 import type { MessagingUnreadResponse } from "../../../../shared/messaging";
-import type { MessagingConversationSummaryResponse } from "../../../../shared/messaging";
+import type { MessagingConversationSummaryResponse, MessagingDraftAccessResponse } from "../../../../shared/messaging";
 import { isUnreadCount } from "./unread-count";
 
 export type MessagingClientIdentity = Readonly<{ userId: string; sessionId: string }>;
@@ -16,7 +16,7 @@ const timestamp = (value: unknown) => text(value) && Number.isFinite(Date.parse(
 const participant = (value: unknown): value is MessagingParticipant => object(value) && nullableText(value.userId) && text(value.name) && (value.role === null || ["student", "tutor", "parent_guardian", "admin"].includes(String(value.role))) && typeof value.isCurrentUser === "boolean";
 const capabilities = (value: unknown): value is MessagingCapabilities => object(value) && typeof value.canStart === "boolean" && ["adult", "guardian", "minor", "reply-only", "unavailable"].includes(String(value.mode)) && Array.isArray(value.linkedStudents) && value.linkedStudents.every((item) => object(item) && text(item.userId) && text(item.name)) && Array.isArray(value.guardians) && value.guardians.every((item) => object(item) && text(item.userId) && text(item.name)) && nullableText(value.message);
 const summary = (value: unknown): boolean => object(value) && text(value.id) && text(value.subject) && ["direct", "supervised"].includes(String(value.conversationType)) && ["active", "closed", "restricted"].includes(String(value.status)) && Array.isArray(value.participants) && value.participants.every(participant) && (value.preview === null || object(value.preview) && text(value.preview.body) && typeof value.preview.isOwn === "boolean" && timestamp(value.preview.createdAt)) && (value.lastMessageAt === null || timestamp(value.lastMessageAt)) && decimal(value.unreadCount) && typeof value.archived === "boolean";
-const conversation = (value: unknown): value is MessagingConversation => summary(value) && object(value) && typeof value.canReply === "boolean" && decimal(value.lastReadSequence);
+const conversation = (value: unknown): value is MessagingConversation => summary(value) && object(value) && typeof value.canReply === "boolean" && decimal(value.lastReadSequence) && isUnreadCount(value.readAccessGeneration);
 const message = (value: unknown): value is MessagingMessage => object(value) && text(value.id) && text(value.conversationId) && isUnreadCount(value.sequence) && value.sequence !== "0" && text(value.body) && timestamp(value.createdAt) && participant(value.sender);
 const page = (value: unknown, validator: (item: unknown) => boolean): boolean => object(value) && Array.isArray(value.items) && value.items.length <= 101 && value.items.every(validator) && nullableText(value.nextCursor);
 
@@ -24,11 +24,11 @@ function retryAfter(value: string | null): number {
   return parseRetryAfterMs(value);
 }
 export function createMessagingClient(identity: MessagingClientIdentity) {
-  type Action = "browse" | "unread" | "recipients" | "create" | "send" | "read" | "archive";
+  type Action = "browse" | "unread" | "recipients" | "create" | "send" | "read" | "archive" | "draft-access";
   const retryDeadlines = new Map<Action, number>();
   async function request<Result>(path: string, validate: (value: unknown) => boolean, options: { signal?: AbortSignal; method?: "GET" | "POST" | "PATCH"; body?: unknown; search?: string } = {}): Promise<Result> {
     if (options.signal?.aborted) throw new DOMException("Request cancelled", "AbortError");
-    const action: Action = path === "unread-count" ? "unread" : path.startsWith("recipients?") ? "recipients" : options.method === "POST" ? path === "conversations" ? "create" : "send" : options.method === "PATCH" ? path.endsWith("/read") ? "read" : "archive" : "browse";
+    const action: Action = path === "draft-access" ? "draft-access" : path === "unread-count" ? "unread" : path.startsWith("recipients?") ? "recipients" : options.method === "POST" ? path === "conversations" ? "create" : "send" : options.method === "PATCH" ? path.endsWith("/read") ? "read" : "archive" : "browse";
     const remaining = (retryDeadlines.get(action) ?? 0) - Date.now();
     if (remaining > 0) throw new MessagingClientError(429, remaining);
     retryDeadlines.delete(action);
@@ -61,6 +61,19 @@ export function createMessagingClient(identity: MessagingClientIdentity) {
     finally { clearTimeout(timer); options.signal?.removeEventListener("abort", abort); }
   }
   return {
+    draftAccess: (conversationIds: readonly string[], signal?: AbortSignal) => {
+      if (!Array.isArray(conversationIds) || conversationIds.length > 20 || conversationIds.some((id) => typeof id !== "string")) return Promise.reject(new MessagingClientError(400));
+      const ids = [...new Set(conversationIds.map((id) => id.toLowerCase()))];
+      if (ids.some((id) => !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(id))) return Promise.reject(new MessagingClientError(400));
+      return request<MessagingDraftAccessResponse>("draft-access", (value) => {
+        if (!object(value) || Object.keys(value).length !== 1 || !Array.isArray(value.items) || value.items.length !== ids.length) return false;
+        const seen = new Set<string>();
+        return value.items.every((item) => {
+          if (!object(item) || Object.keys(item).length !== 3 || typeof item.conversationId !== "string" || !ids.includes(item.conversationId) || seen.has(item.conversationId) || typeof item.canRead !== "boolean" || (item.canRead ? !isUnreadCount(item.readAccessGeneration) : item.readAccessGeneration !== null)) return false;
+          seen.add(item.conversationId); return true;
+        });
+      }, { method: "POST", body: { conversationIds: ids }, signal });
+    },
     getUnreadCounts: (signal?: AbortSignal) => request<MessagingUnreadResponse>("unread-count", isUnreadResponse, { signal }),
     conversations: (options: { folder: MessagingFolder; search: string; cursor?: string; direction?: "older" | "newer"; inclusive?: boolean; limit?: number; signal?: AbortSignal }) => {
       const query = new URLSearchParams({ folder: options.folder, limit: String(options.limit ?? 30), ...(options.cursor ? { cursor: options.cursor } : {}), ...(options.direction === "newer" ? { direction: "newer" } : {}), ...(options.inclusive ? { inclusive: "true" } : {}) });

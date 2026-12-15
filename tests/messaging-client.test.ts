@@ -22,7 +22,7 @@ function deferred<Value>() {
 }
 function conversation(id = randomUUID(), subject = "A tutoring enquiry"): MessagingConversation {
   return { id, subject, conversationType: "direct", status: "active", participants: [{ userId: "tutor", name: "Fictional Tutor", role: "tutor", isCurrentUser: false }],
-    preview: null, lastMessageAt: "2026-12-14T12:00:00.000000Z", unreadCount: "2", archived: false, canReply: true, lastReadSequence: "0" };
+    preview: null, lastMessageAt: "2026-12-14T12:00:00.000000Z", unreadCount: "2", archived: false, canReply: true, readAccessGeneration: "0", lastReadSequence: "0" };
 }
 function message(conversationId: string, sequence = "1"): MessagingMessage {
   return { id: randomUUID(), conversationId, sequence, body: "A fictional tutoring reply", createdAt: "2026-12-14T12:00:00.000000Z", sender: { userId: "member", name: "Fictional Member", role: "student", isCurrentUser: true } };

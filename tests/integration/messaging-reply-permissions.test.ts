@@ -189,6 +189,7 @@ test("migration010 upgrades populated009 databases without changing persisted me
   catch (error) { await client.query("ROLLBACK"); throw error; }
   finally { client.release(); }
   assert.deepEqual(await snapshot(), before);
+  await pool.query(await readFile(resolve(__dirname, "../../db/migrations/011_messaging_read_access_generations.sql"), "utf8"));
   assert.equal(await store.readiness(), true);
   for (const [table, trigger] of [["user_block", "messaging_block_reply_permission_changed"], ["conversation", "messaging_conversation_reply_permission_changed"]]) {
     await pool.query(`ALTER TABLE ${table} DISABLE TRIGGER ${trigger}`); assert.equal(await store.readiness(), false);

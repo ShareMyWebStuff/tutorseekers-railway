@@ -62,7 +62,7 @@ export function useConversation(api: MessagingClient, id: string | null, onError
       confirmLocals(loaded);
       commit((value) => {
         const previous = value.id === id ? value.conversation : null;
-        const metadata = previous && metadataVersion.current > metadataAtStart ? previous : detail.conversation;
+        const metadata = previous && (metadataVersion.current > metadataAtStart || compareSequence(previous.readAccessGeneration, detail.conversation.readAccessGeneration) > 0) ? previous : detail.conversation;
         const read = previous && compareSequence(previous.lastReadSequence, detail.conversation.lastReadSequence) > 0 ? previous : compareSequence(detail.conversation.lastReadSequence, metadata.lastReadSequence) > 0 ? detail.conversation : metadata;
         const conversation = { ...metadata, lastReadSequence: read.lastReadSequence, unreadCount: read.unreadCount };
         return { ...empty(id), conversation, messages: mergeMessages(loaded, [...locals.current.values()]).slice(-historyWindowLimit), nextCursor: history.nextCursor, loading: false, boundary, latestKnown: greater(boundary, value.id === id ? value.latestKnown : "0"), hasNewer: compareSequence(value.id === id ? value.latestKnown : "0", boundary) > 0, windowVersion: value.windowVersion + 1 };
@@ -142,6 +142,7 @@ export function useConversation(api: MessagingClient, id: string | null, onError
       if (latestSequence && compareSequence(latestSequence, value.latestKnown) < 0) return value;
       metadataVersion.current++;
       const previous = value.conversation;
+      if (previous && compareSequence(conversation.readAccessGeneration, previous.readAccessGeneration) < 0) return value;
       const metadata = previous && compareSequence(previous.lastReadSequence, conversation.lastReadSequence) > 0 ? { ...conversation, lastReadSequence: previous.lastReadSequence, unreadCount: previous.unreadCount } : conversation;
       return { ...value, conversation: metadata, latestKnown: latestSequence ? greater(value.latestKnown, latestSequence) : value.latestKnown, hasNewer: value.hasNewer || !!latestSequence && compareSequence(latestSequence, value.boundary) > 0 };
     });
@@ -157,9 +158,17 @@ export function useConversation(api: MessagingClient, id: string | null, onError
   }, [commit]);
   const revoke = useCallback((expected: string) => { if (currentId.current !== expected) return; generation.current++; accessVersion.current++; cancelHistory(); busy.current = null; releaseIdle(); locals.current.clear(); commit(() => ({ ...empty(expected), loading: false, unavailable: true })); }, [cancelHistory, commit, releaseIdle]);
   const getAccessVersion = useCallback(() => accessVersion.current, []);
+  const updateReadAccessGeneration = useCallback((expectedId: string, readAccessGeneration: string) => {
+    if (currentId.current !== expectedId) return;
+    commit((value) => {
+      if (!value.conversation || value.id !== expectedId || value.unavailable || compareSequence(readAccessGeneration, value.conversation.readAccessGeneration) <= 0) return value;
+      metadataVersion.current++;
+      return { ...value, conversation: { ...value.conversation, readAccessGeneration } };
+    });
+  }, [commit]);
   const setFollowingLatest = useCallback((value: boolean) => { followingLatest.current = value; }, []);
   const effective = state.id === id ? state : empty(id);
   const first = effective.messages[0];
   const readReady = effective.anchoredUnread || effective.direction === "older" && (!effective.nextCursor || !!first && compareSequence(first.sequence, String(BigInt(effective.conversation?.lastReadSequence ?? "0") + BigInt(1))) <= 0);
-  return { ...effective, refresh, jumpToLatest, reconcile, applyConversation, setFollowingLatest, loadPage, updateRead, append, revoke, getAccessVersion, readReady };
+  return { ...effective, refresh, jumpToLatest, reconcile, applyConversation, setFollowingLatest, loadPage, updateRead, append, revoke, getAccessVersion, updateReadAccessGeneration, readReady };
 }

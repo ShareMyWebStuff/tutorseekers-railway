@@ -1,7 +1,7 @@
 import type { Pool, PoolClient } from "pg";
 import { Buffer } from "node:buffer";
 import { encodeMessagingConversationCursor } from "../../../shared/messaging-cursor";
-import type { MessagingCapabilities, MessagingConversation, MessagingConversationSummary, MessagingConversationSummaryResponse, MessagingFolder, MessagingMessage, MessagingPage, MessagingParticipant, MessagingRecipient } from "../../../shared/messaging";
+import type { MessagingCapabilities, MessagingConversation, MessagingConversationSummary, MessagingConversationSummaryResponse, MessagingDraftAccessResponse, MessagingFolder, MessagingMessage, MessagingPage, MessagingParticipant, MessagingRecipient } from "../../../shared/messaging";
 import { isAccountRole } from "../../../shared/account-roles";
 import type { TrustedMessagingActor } from "./actor";
 import { withMessagingTransaction } from "./transactions";
@@ -11,13 +11,13 @@ import { conversationAccessSql } from "./access-sql";
 import { MessagingError, type ConversationCursor, type MessagingActorIdentity } from "./types";
 import { validateConversationCursor, validateSequence, validateUserId, validateUuid } from "./validation";
 
-export type MessagingRateAction = "browse" | "recipients" | "create" | "send" | "read" | "archive" | "unread";
-export const messagingRateLimits: Readonly<Record<MessagingRateAction, number>> = Object.freeze({ browse: 180, recipients: 60, create: 10, send: 30, read: 120, archive: 60, unread: 600 });
+export type MessagingRateAction = "browse" | "recipients" | "create" | "send" | "read" | "archive" | "unread" | "draft-access";
+export const messagingRateLimits: Readonly<Record<MessagingRateAction, number>> = Object.freeze({ browse: 180, recipients: 60, create: 10, send: 30, read: 120, archive: 60, unread: 600, "draft-access": 180 });
 type RateResult = Readonly<{ allowed: boolean; retryAfter: number }>;
 type LinkedMember = Readonly<{ userId: string; name: string }>;
 type SummaryRow = {
   id: string; subject: string; conversationType: "direct" | "supervised"; status: "active" | "closed" | "restricted";
-  participants: unknown; preview: unknown; lastMessageAt: string | null; unreadCount: string; archived: boolean; lastReadSequence: string;
+  participants: unknown; preview: unknown; lastMessageAt: string | null; unreadCount: string; archived: boolean; lastReadSequence: string; readAccessGeneration: string;
 };
 type MessageRow = { id: string; conversationId: string; sequence: string; body: string; createdAt: string; userId: string | null; name: string; role: unknown };
 
@@ -93,7 +93,7 @@ async function capabilities(client: PoolClient, identity: MessagingActorIdentity
   return links.rows.length ? { canStart: true, mode: "minor", linkedStudents: [], guardians: links.rows, message: null } : unavailable;
 }
 
-const summaryColumns = `c.id,c.subject,c."conversationType",c.status,${utc('c."lastMessageAt"')} AS "lastMessageAt",own."lastReadSequence"::text,
+const summaryColumns = `c.id,c.subject,c."conversationType",c.status,${utc('c."lastMessageAt"')} AS "lastMessageAt",own."lastReadSequence"::text,own."readAccessGeneration"::text,
   (own."archivedAt" IS NOT NULL) AS archived,
   (SELECT count(*)::text FROM message unread WHERE unread."conversationId"=c.id AND unread.sequence>own."lastReadSequence" AND unread."senderIdentityId"<>viewer.id) AS "unreadCount",
   (SELECT jsonb_agg(jsonb_build_object('userId',u.id,'name',left(coalesce(nullif(trim(u.name),''),'Unavailable member'),120),'role',u.role,'isCurrentUser',coalesce(u.id=$1,false)) ORDER BY p."participantType",u.name,p."identityId")
@@ -110,7 +110,7 @@ async function conversationSummary(client: PoolClient, identity: MessagingActorI
     ${summaryFrom} WHERE viewer."userId"=$1 AND c.id=$2 AND ${conversationAccessSql("$1")}`, [identity.userId, id, search, pattern(search)]);
   const row = result.rows[0];
   if (!row) throw new MessagingError("NOT_AUTHORIZED", "NOT_A_PARTICIPANT");
-  return Object.freeze({ conversation: Object.freeze({ ...summary(row), canReply: canSendMessage(context).allowed, lastReadSequence: row.lastReadSequence }), matchesSearch: row.matchesSearch, latestSequence: row.latestSequence });
+  return Object.freeze({ conversation: Object.freeze({ ...summary(row), canReply: canSendMessage(context).allowed, lastReadSequence: row.lastReadSequence, readAccessGeneration: row.readAccessGeneration }), matchesSearch: row.matchesSearch, latestSequence: row.latestSequence });
 }
 
 const messageColumns = `m.id,m."conversationId",m.sequence::text,m.body,${utc('m."createdAt"')} AS "createdAt",u.id AS "userId",left(coalesce(nullif(trim(u.name),''),'Unavailable member'),120) AS name,u.role`;
@@ -119,6 +119,24 @@ const messageFrom = `FROM message m JOIN messaging_identity sender ON sender.id=
 export function createMessagingViews(pool: Pick<Pool, "connect">) {
   return Object.freeze({
     capabilities: (actor: TrustedMessagingActor) => withMessagingTransaction(pool, actor, capabilities),
+    draftAccess(actor: TrustedMessagingActor, conversationIds: readonly string[]): Promise<MessagingDraftAccessResponse> {
+      if (!Array.isArray(conversationIds) || conversationIds.length > 20) throw new MessagingError("INVALID_INPUT");
+      const ids = [...new Set(conversationIds.map(validateUuid))];
+      return withMessagingTransaction(pool, actor, async (client, identity) => {
+        const result = await client.query<MessagingDraftAccessResponse["items"][number]>(`
+          WITH requested AS (SELECT id,position FROM unnest($2::uuid[]) WITH ORDINALITY AS input(id,position)),
+          authoritative AS MATERIALIZED (
+            SELECT requested.id,requested.position,own."readAccessGeneration",
+              COALESCE(${conversationAccessSql("$1")},false) AS allowed
+            FROM requested LEFT JOIN messaging_identity viewer ON viewer."userId"=$1
+            LEFT JOIN conversation_participant own ON own."identityId"=viewer.id AND own."conversationId"=requested.id
+            LEFT JOIN conversation c ON c.id=own."conversationId"
+          ) SELECT id::text AS "conversationId",allowed AS "canRead",
+            CASE WHEN allowed THEN "readAccessGeneration"::text ELSE NULL END AS "readAccessGeneration"
+          FROM authoritative ORDER BY position`, [identity.userId, ids]);
+        return { items: result.rows };
+      });
+    },
     rateLimit(actor: TrustedMessagingActor, action: MessagingRateAction, limit: number): Promise<RateResult> {
       if (!Object.hasOwn(messagingRateLimits, action) || !Number.isSafeInteger(limit) || limit < 1 || limit > 10_000) throw new MessagingError("INVALID_INPUT");
       return withMessagingTransaction(pool, actor, async (client, identity) => {

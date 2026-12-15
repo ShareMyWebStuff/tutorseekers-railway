@@ -17,12 +17,13 @@ import { connectionState } from "../src/lib/realtime/connection-state.js";
 
 const caps: MessagingCapabilities = { canStart: true, mode: "adult", linkedStudents: [], guardians: [], message: null };
 const noop = () => undefined;
-const conversation = (id = randomUUID()): MessagingConversation => ({ id, subject: "Fictional tutoring enquiry", conversationType: "direct", status: "active", participants: [], preview: null, lastMessageAt: "2026-12-15T12:00:00.000000Z", unreadCount: "0", archived: false, canReply: true, lastReadSequence: "0" });
+type MessagingClientDraftAccess = ReturnType<typeof createMessagingClient>["draftAccess"];
+const conversation = (id = randomUUID()): MessagingConversation => ({ id, subject: "Fictional tutoring enquiry", conversationType: "direct", status: "active", participants: [], preview: null, lastMessageAt: "2026-12-15T12:00:00.000000Z", unreadCount: "0", archived: false, canReply: true, readAccessGeneration: "0", lastReadSequence: "0" });
 const message = (id: string, sequence: string | number, own = false): MessagingMessage => ({ id: randomUUID(), conversationId: id, sequence: String(sequence), body: `Fictional message ${sequence}`, createdAt: "2026-12-15T12:00:00.000000Z", sender: { userId: own ? "member" : "tutor", name: "Fictional member", role: own ? "student" : "tutor", isCurrentUser: own } });
 function deferred<Value>() { let resolve!: (value: Value) => void; const promise = new Promise<Value>((done) => { resolve = done; }); return { promise, resolve }; }
 async function flush() { for (let index = 0; index < 60; index++) await Promise.resolve(); }
 
-async function fixture(t: TestContext, count = 3, initialFolder: MessagingFolder = "all", holdInitialList?: Promise<MessagingConversationsResponse>, holdInitialHistory?: Promise<MessagingPage<MessagingMessage>>) {
+async function fixture(t: TestContext, count = 3, initialFolder: MessagingFolder = "all", holdInitialList?: Promise<MessagingConversationsResponse>, holdInitialHistory?: Promise<MessagingPage<MessagingMessage>>, validateDrafts = false) {
   const dom = new JSDOM("<!doctype html><html><body><div id='root'></div></body></html>", { url: "http://localhost:3000/messages" });
   const globals = { window: dom.window, self: dom.window, document: dom.window.document, navigator: dom.window.navigator, HTMLElement: dom.window.HTMLElement, Node: dom.window.Node, Event: dom.window.Event, IS_REACT_ACT_ENVIRONMENT: true };
   const previous = new Map(Object.keys(globals).map((key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
@@ -35,21 +36,23 @@ async function fixture(t: TestContext, count = 3, initialFolder: MessagingFolder
   let getMessages = async (id: string, options: MessageOptions = {}): Promise<MessagingPage<MessagingMessage>> => { const source = (messages.get(id) ?? []).filter((item) => options.afterSequence === undefined || BigInt(item.sequence) > BigInt(options.afterSequence)).filter((item) => options.beforeSequence === undefined || BigInt(item.sequence) < BigInt(options.beforeSequence)); const rows = options.afterSequence === undefined ? source.slice(-50) : source.slice(0, 50); return { items: rows, nextCursor: source.length > 50 ? (options.afterSequence === undefined ? rows[0].sequence : rows.at(-1)!.sequence) : null }; };
   let getList = async (options: { folder: MessagingFolder; search: string }): Promise<MessagingConversationsResponse> => ({ items: [...records.values()].filter((item) => options.folder === "archived" ? item.archived : !item.archived && (options.folder !== "unread" || item.unreadCount !== "0")).filter((item) => !options.search || item.subject.includes(options.search)), nextCursor: null, capabilities: caps });
   let getSummary = async (id: string, search: string): Promise<MessagingConversationSummaryResponse> => ({ conversation: records.get(id)!, matchesSearch: !search || records.get(id)!.subject.includes(search), latestSequence: messages.get(id)?.at(-1)?.sequence ?? "0" });
-  const api = { ...createMessagingClient({ userId: "member", sessionId: "session" }), conversation: async (id: string) => ({ conversation: records.get(id)! }), messages: (id: string, options: MessageOptions = {}) => { historyCalls.push({ id, ...options }); return historyCalls.length === 1 && holdInitialHistory ? holdInitialHistory : getMessages(id, options); }, conversations: (options: { folder: MessagingFolder; search: string; signal?: AbortSignal; cursor?: string }) => { listCalls.push(options); return listCalls.length === 1 && holdInitialList ? holdInitialList : getList(options); }, summary: (id: string, options: { search: string; signal?: AbortSignal }) => { summaryCalls.push({ id, ...options }); return getSummary(id, options.search); } };
+  const draftAccessCalls: { ids: readonly string[]; signal?: AbortSignal }[] = [];
+  let getDraftAccess: MessagingClientDraftAccess = async (ids) => ({ items: ids.map((id) => ({ conversationId: id, canRead: records.has(id), readAccessGeneration: records.get(id)?.readAccessGeneration ?? null })) });
+  const api = { ...createMessagingClient({ userId: "member", sessionId: "session" }), draftAccess: (ids: readonly string[], signal?: AbortSignal) => { draftAccessCalls.push({ ids, signal }); return getDraftAccess(ids, signal); }, conversation: async (id: string) => ({ conversation: records.get(id)! }), messages: (id: string, options: MessageOptions = {}) => { historyCalls.push({ id, ...options }); return historyCalls.length === 1 && holdInitialHistory ? holdInitialHistory : getMessages(id, options); }, conversations: (options: { folder: MessagingFolder; search: string; signal?: AbortSignal; cursor?: string }) => { listCalls.push(options); return listCalls.length === 1 && holdInitialList ? holdInitialList : getList(options); }, summary: (id: string, options: { search: string; signal?: AbortSignal }) => { summaryCalls.push({ id, ...options }); return getSummary(id, options.search); } };
   let state = connectionState("disabled"); const listeners = new Set<() => void>(); const events = new Map<string, Set<(payload: unknown) => void>>();
   const realtime: RealtimeReactController<ServerToClientEvents> = { start: noop, stop: noop, setAuthentication: noop, reconnect: noop, suspendForSignOut: noop, recoverAfterSignOutFailure: async () => undefined, getSnapshot: () => state, getServerSnapshot: () => state, subscribe: (listener) => { listeners.add(listener); return () => { listeners.delete(listener); }; }, getScope: () => 0, subscribeScope: () => noop, subscribeEvent: (name, callback) => { const current = events.get(name) ?? new Set(); const listener = callback as (payload: unknown) => void; current.add(listener); events.set(name, current); return () => { current.delete(listener); }; } };
   let inbox!: ReturnType<typeof useConversations>; let history!: ReturnType<typeof useConversation>; let drafts!: ReturnType<typeof useMessageDrafts>; let coordinator!: ReturnType<typeof useMessagingRealtime>; const lost: string[] = []; const errors: unknown[] = [];
   const lostAccess = (id: string) => { lost.push(id); drafts.clear(id); inbox.remove(id); history.revoke(id); };
   const realtimeError = (error: unknown) => { errors.push(error); if (error instanceof MessagingClientError && error.status === 401) { drafts.clear(); inbox.invalidate(error); history.revoke(history.conversation!.id); } };
   function Probe({ id, folder, search }: { id: string | null; folder: MessagingFolder; search: string }) {
-    drafts = useMessageDrafts(); inbox = useConversations(api, folder, search, noop); history = useConversation(api, id, noop, lostAccess); coordinator = useMessagingRealtime({ api, selectedId: id, inbox, history, onError: realtimeError, onLostAccess: lostAccess });
+    drafts = useMessageDrafts(); inbox = useConversations(api, folder, search, noop); history = useConversation(api, id, noop, lostAccess); coordinator = useMessagingRealtime({ api, selectedId: id, inbox, history, ...(validateDrafts ? { drafts } : {}), onError: realtimeError, onLostAccess: lostAccess });
     return createElement("div", null, createElement("output", { "data-inbox": true }, inbox.items.map((item) => item.id).join(",")), createElement("ol", null, history.messages.map((item) => createElement("li", { key: item.id, "data-id": item.id, "data-sequence": item.sequence }, item.body))), createElement("textarea", { key: id, "aria-label": "Draft", value: id ? drafts.get(id) : "", onChange: noop }));
   }
   const render = async (id: string | null = first.id, folder = initialFolder, search = "") => { await act(async () => { root.render(createElement(RealtimeControllerProvider, { controller: realtime, authentication: { status: "authenticated", userId: "member", sessionId: "session", expiresAt: 9_000_000 } }, createElement(Probe, { id, folder, search }))); await flush(); }); };
   let mounted = true; const unmount = async () => { if (mounted) { mounted = false; await act(async () => root.unmount()); } };
   t.after(async () => { await unmount(); dom.window.close(); for (const [key, descriptor] of previous) { if (descriptor) Object.defineProperty(globalThis, key, descriptor); else Reflect.deleteProperty(globalThis, key); } });
   await render();
-  return { first, records, messages, api, historyCalls, summaryCalls, listCalls, lost, errors, container, window: dom.window, render, unmount, get inbox() { return inbox; }, get history() { return history; }, get drafts() { return drafts; }, get coordinator() { return coordinator; }, setMessages: (handler: typeof getMessages) => { getMessages = handler; }, setList: (handler: typeof getList) => { getList = handler; }, setSummary: (handler: typeof getSummary) => { getSummary = handler; }, tick: async (ms: number) => { await act(async () => { t.mock.timers.tick(ms); await flush(); }); }, emit: async (name: string, payload: unknown) => { await act(async () => { for (const listener of events.get(name) ?? []) listener(payload); await flush(); }); }, connect: async (connected: boolean) => { await act(async () => { state = connectionState(connected ? "connected" : "reconnecting", { connectedAt: connected ? Date.now() : null }); for (const listener of listeners) listener(); await flush(); }); } };
+  return { first, records, messages, api, draftAccessCalls, setDraftAccess: (handler: typeof getDraftAccess) => { getDraftAccess = handler; }, historyCalls, summaryCalls, listCalls, lost, errors, container, window: dom.window, render, unmount, get inbox() { return inbox; }, get history() { return history; }, get drafts() { return drafts; }, get coordinator() { return coordinator; }, setMessages: (handler: typeof getMessages) => { getMessages = handler; }, setList: (handler: typeof getList) => { getList = handler; }, setSummary: (handler: typeof getSummary) => { getSummary = handler; }, tick: async (ms: number) => { await act(async () => { t.mock.timers.tick(ms); await flush(); }); }, emit: async (name: string, payload: unknown) => { await act(async () => { for (const listener of events.get(name) ?? []) listener(payload); await flush(); }); }, connect: async (connected: boolean) => { await act(async () => { state = connectionState(connected ? "connected" : "reconnecting", { connectedAt: connected ? Date.now() : null }); for (const listener of listeners) listener(); await flush(); }); } };
 }
 
 test("HTTP-first own replies do not advance the loaded boundary past missing incoming messages", async (t) => {
@@ -333,4 +336,114 @@ test("pending permission refreshes share one request with realtime work and reta
   await act(async () => { old.resolve({ conversation: view.first, matchesSearch: true, latestSequence: "3" }); await flush(); });
   await view.tick(1000); assert.equal(view.history.conversation?.canReply, false); assert.equal(view.historyCalls.filter((item) => item.afterSequence).length, 1);
   const settled = calls; await view.tick(60_000); assert.equal(calls, settled);
+});
+
+test("workspace access changes discard an unselected draft and preserve other authorized drafts", async (t) => {
+  const view = await fixture(t, 3, "all", undefined, undefined, true);
+  const other = conversation(); const third = conversation(); view.records.set(other.id, other); view.records.set(third.id, third);
+  await act(async () => { view.drafts.set(view.first.id, "Private A", "0"); view.drafts.set(third.id, "Private C", "0"); });
+  await view.render(other.id); await act(async () => view.drafts.set(other.id, "Authorized B", "0"));
+  view.records.delete(view.first.id);
+  await view.emit("conversation:changed", { version: 1, conversationId: null });
+  assert.equal(view.drafts.isPending(view.first.id), true); assert.equal(view.drafts.get(other.id), "");
+  await view.tick(150);
+  assert.equal(view.drafts.ids().includes(view.first.id), false);
+  assert(view.drafts.get(other.id) === "Authorized B"); assert(view.drafts.get(third.id) === "Private C");
+  assert.equal(view.history.conversation?.id, other.id); assert.deepEqual(view.lost, [view.first.id]);
+  assert.equal(view.draftAccessCalls.length, 1); assert.equal(view.draftAccessCalls[0].ids.length, 3);
+  view.records.set(view.first.id, { ...view.first, readAccessGeneration: "1" }); await view.render(view.first.id);
+  assert.equal(view.drafts.get(view.first.id), ""); await view.render(other.id); assert(view.drafts.get(other.id) === "Authorized B");
+});
+
+test("targeted draft checks do not depend on search, archive folders, or loaded rows", async (t) => {
+  const view = await fixture(t, 3, "all", undefined, undefined, true); const other = conversation(); view.records.set(other.id, other);
+  await act(async () => { view.drafts.set(view.first.id, "Retained outside the current inbox", "0"); view.drafts.set(other.id, "Keep B", "0"); });
+  await view.render(other.id, "archived", "Excluded search"); assert.equal(view.draftAccessCalls.length, 0); assert.equal(view.inbox.items.length, 0);
+  view.records.delete(view.first.id); await view.emit("conversation:changed", { version: 1, conversationId: view.first.id });
+  assert.equal(view.drafts.isPending(other.id), false); await view.tick(150);
+  assert.deepEqual(view.draftAccessCalls.map((call) => call.ids), [[view.first.id]]);
+  assert.equal(view.drafts.ids().includes(view.first.id), false); assert(view.drafts.get(other.id) === "Keep B"); assert.equal(view.history.conversation?.id, other.id);
+});
+
+test("reply-only blocks and closure preserve draft content and submission identity", async (t) => {
+  const view = await fixture(t, 3, "all", undefined, undefined, true);
+  await act(async () => view.drafts.set(view.first.id, "Authorized historical draft", "0"));
+  const original = view.drafts.submission(view.first.id).clientMessageId;
+  for (const status of ["active", "closed", "active"] as const) {
+    view.records.set(view.first.id, { ...view.first, status, canReply: status !== "active" });
+    await view.emit("conversation:changed", { version: 1, conversationId: view.first.id }); await view.tick(1000);
+    assert(view.drafts.get(view.first.id) === "Authorized historical draft"); assert.equal(view.drafts.submission(view.first.id).clientMessageId, original);
+  }
+  assert.deepEqual(view.lost, []);
+});
+
+test("temporary draft permission errors preserve protected drafts and respect rate-limit recovery", async (t) => {
+  const view = await fixture(t, 3, "all", undefined, undefined, true);
+  await act(async () => view.drafts.set(view.first.id, "Preserve through temporary failures", "0")); const key = view.drafts.submission(view.first.id).clientMessageId;
+  let calls = 0; view.setDraftAccess(async (ids) => { if (++calls === 1) throw new MessagingClientError(503); if (calls === 2) throw new MessagingClientError(429, 5000); return { items: ids.map((id) => ({ conversationId: id, canRead: true, readAccessGeneration: "0" })) }; });
+  await view.emit("conversation:changed", { version: 1, conversationId: null }); await view.tick(150);
+  assert.equal(view.drafts.isPending(view.first.id), true); assert.equal(view.drafts.get(view.first.id), ""); assert.throws(() => view.drafts.submission(view.first.id), { name: "AbortError" });
+  await view.tick(1000); assert.equal(calls, 2); await view.tick(4999); assert.equal(calls, 2); await view.tick(1);
+  assert.equal(calls, 3); assert(view.drafts.get(view.first.id) === "Preserve through temporary failures"); assert.equal(view.drafts.submission(view.first.id).clientMessageId, key);
+  await view.tick(60_000); assert.equal(calls, 3);
+});
+
+test("a delayed successful draft check cannot undo a newer revocation", async (t) => {
+  const view = await fixture(t, 3, "all", undefined, undefined, true); const other = conversation(); view.records.set(other.id, other);
+  await act(async () => view.drafts.set(view.first.id, "Discard after the authoritative denial", "0")); await view.render(other.id);
+  const held = deferred<Awaited<ReturnType<MessagingClientDraftAccess>>>(); let calls = 0;
+  view.setDraftAccess(async (ids) => ++calls === 1 ? held.promise : { items: ids.map((id) => ({ conversationId: id, canRead: false, readAccessGeneration: null })) });
+  await view.emit("conversation:changed", { version: 1, conversationId: null }); await view.tick(150);
+  view.records.delete(view.first.id); await view.emit("conversation:changed", { version: 1, conversationId: null });
+  await act(async () => { held.resolve({ items: [{ conversationId: view.first.id, canRead: true, readAccessGeneration: "0" }] }); await flush(); });
+  assert.equal(view.drafts.get(view.first.id), ""); assert.equal(view.drafts.isPending(view.first.id), true);
+  await view.tick(1000); assert.equal(view.drafts.ids().includes(view.first.id), false);
+  view.records.set(view.first.id, { ...view.first, readAccessGeneration: "1" }); await view.render(view.first.id); assert.equal(view.drafts.get(view.first.id), "");
+});
+
+test("rapid and disconnected revocation restoration is detected without clearing unrelated authorized drafts", async (t) => {
+  const view = await fixture(t, 3, "all", undefined, undefined, true); const other = conversation(); view.records.set(other.id, other);
+  await act(async () => { view.drafts.set(view.first.id, "Old generation draft", "0"); view.drafts.set(other.id, "Unrelated authorized draft", "0"); });
+  const original = view.drafts.submission(view.first.id).clientMessageId; await view.render(other.id);
+  view.records.set(view.first.id, { ...view.first, readAccessGeneration: "2" });
+  await view.connect(true); await view.tick(150);
+  assert.equal(view.drafts.ids().includes(view.first.id), false); assert(view.drafts.get(other.id) === "Unrelated authorized draft");
+  await view.render(view.first.id); assert.equal(view.drafts.get(view.first.id), "");
+  await act(async () => view.drafts.set(view.first.id, "Newly composed authorized draft", "2"));
+  assert.notEqual(view.drafts.submission(view.first.id).clientMessageId, original);
+  await view.connect(false); await view.tick(1000); assert(view.drafts.get(view.first.id) === "Newly composed authorized draft");
+  await view.connect(true); await view.tick(1000); assert(view.drafts.get(view.first.id) === "Newly composed authorized draft");
+});
+
+test("ordinary messages, read positions and filters do not revalidate all retained drafts", async (t) => {
+  const view = await fixture(t, 3, "all", undefined, undefined, true);
+  await act(async () => view.drafts.set(view.first.id, "Keep without redundant checks", "0"));
+  await view.emit("message:created", { version: 1, conversationId: view.first.id, messageId: randomUUID(), sequence: "3" });
+  await view.emit("conversation:read-position-changed", { version: 1, conversationId: view.first.id, sequence: "3" }); await view.tick(150);
+  await view.render(view.first.id, "archived", "Different search"); await view.tick(1000);
+  assert.equal(view.draftAccessCalls.length, 0); assert(view.drafts.get(view.first.id) === "Keep without redundant checks");
+});
+
+test("an empty selected composer remains protected until a fresh authoritative summary completes", async (t) => {
+  const view = await fixture(t, 3, "all", undefined, undefined, true);
+  const held = deferred<MessagingConversationSummaryResponse>(); view.setSummary(async () => held.promise);
+  await view.emit("conversation:changed", { version: 1, conversationId: null });
+  assert.equal(view.coordinator.pendingDraftAccess, true); await view.tick(150);
+  assert.equal(view.draftAccessCalls.length, 0, "An empty draft map must not create a permission batch.");
+  assert.equal(view.coordinator.pendingDraftAccess, true);
+  await act(async () => { held.resolve({ conversation: view.first, matchesSearch: true, latestSequence: "3" }); await flush(); });
+  assert.equal(view.coordinator.pendingDraftAccess, false);
+});
+
+test("a superseded selected permission summary cannot release a newer draft gate", async (t) => {
+  const view = await fixture(t, 3, "all", undefined, undefined, true); const held = deferred<MessagingConversationSummaryResponse>(); let calls = 0;
+  view.setSummary(async () => ++calls === 1 ? held.promise : { conversation: view.records.get(view.first.id)!, matchesSearch: true, latestSequence: "3" });
+  await view.emit("conversation:changed", { version: 1, conversationId: null }); await view.tick(150);
+  view.records.set(view.first.id, { ...view.first, readAccessGeneration: "1" });
+  await view.emit("conversation:changed", { version: 1, conversationId: null });
+  await act(async () => { held.resolve({ conversation: view.first, matchesSearch: true, latestSequence: "3" }); await flush(); });
+  assert.equal(view.coordinator.pendingDraftAccess, true); await view.tick(1000);
+  assert.equal(view.coordinator.pendingDraftAccess, false); assert.equal(view.history.conversation?.readAccessGeneration, "1");
+  await act(async () => view.history.applyConversation(view.first, "3"));
+  assert.equal(view.history.conversation?.readAccessGeneration, "1", "Older metadata cannot move the known read generation backwards.");
 });

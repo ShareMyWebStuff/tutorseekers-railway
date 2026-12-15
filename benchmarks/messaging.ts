@@ -8,6 +8,7 @@ import { createMessagingRepository } from "../src/lib/messaging/repository.js";
 import { createMessagingViews } from "../src/lib/messaging/views.js";
 import { conversationAccessSql } from "../src/lib/messaging/access-sql.js";
 import { createMessagingNotificationStore } from "../realtime/src/notifications/messaging-store.js";
+import type { Queryable } from "../realtime/src/auth/store.js";
 import { messagingActorFor, messagingFixture } from "../tests/messaging-test-helpers.js";
 
 type SyntheticMember = { userId: string; identityId: string; role: "student" | "tutor" | "parent_guardian"; age: "adult" | "under_18" };
@@ -28,17 +29,22 @@ function safePlanNodes(value: unknown): SafePlanNode[] {
   return safe;
 }
 
-async function explain(pool: Pool, name: string, sql: string, values: unknown[]) {
+async function explain(pool: Queryable, name: string, sql: string, values: unknown[]) {
   const result = await pool.query<{ "QUERY PLAN": unknown }>(`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${sql}`, values);
   const plans = result.rows[0]["QUERY PLAN"];
   assert(Array.isArray(plans));
   const plan = plans[0] as Record<string, unknown>;
-  const report = { name, planningMs: plan["Planning Time"], executionMs: plan["Execution Time"], nodes: safePlanNodes(plan.Plan) };
+  const triggers = Array.isArray(plan.Triggers) ? plan.Triggers.flatMap((value: unknown) => {
+    if (!value || typeof value !== "object" || !("Trigger Name" in value) || typeof value["Trigger Name"] !== "string") return [];
+    return [{ name: value["Trigger Name"], ...( "Calls" in value && typeof value.Calls === "number" ? { calls: value.Calls } : {}), ...( "Time" in value && typeof value.Time === "number" ? { timeMs: value.Time } : {}) }];
+  }) : [];
+  const report = { name, planningMs: plan["Planning Time"], executionMs: plan["Execution Time"], nodes: safePlanNodes(plan.Plan), triggers };
   // Only aggregate timings and node/index names are recorded. PostgreSQL's raw
   // filter/index conditions can contain bound identifiers, so they are omitted.
   console.log(JSON.stringify({ name, planningMs: report.planningMs, executionMs: report.executionMs,
     indexes: [...new Set(report.nodes.flatMap((node) => node.index ? [node.index] : []))],
     executedSequentialScans: report.nodes.filter((node) => node.node === "Seq Scan" && (node.loops ?? 0) > 0).map((node) => node.relation),
+    ...(triggers.length ? { triggers } : {}),
   }));
   return report;
 }
@@ -145,6 +151,31 @@ async function main() {
       notificationCapabilityMs.push(performance.now() - before);
     }
     for (const [name, query] of notificationQueries) plans.push(await explain(environment.pool, name, query.sql, query.values));
+    const draftQueries: { sql: string; values: unknown[] }[] = [];
+    const measuredPool: Pick<Pool, "connect"> = { async connect() {
+      const client = await environment.pool.connect();
+      return new Proxy(client, { get(target, key) {
+        if (key === "query") return new Proxy(target.query, { apply(query, _receiver, argumentsList) {
+          const [sql, values] = argumentsList;
+          if (typeof sql === "string" && sql.includes("WITH requested AS") && Array.isArray(values)) draftQueries.push({ sql, values });
+          return Reflect.apply(query, target, argumentsList);
+        } });
+        return key === "release" ? target.release.bind(target) : Reflect.get(target, key);
+      } });
+    } };
+    const draftViews = createMessagingViews(measuredPool), draftIds = filtered.items.map((item) => item.id), draftAccessMs: number[] = [];
+    assert.equal(draftIds.length, 20);
+    for (let iteration = 0; iteration < 3; iteration++) {
+      const before = performance.now(), result = await draftViews.draftAccess(actor, draftIds);
+      draftAccessMs.push(performance.now() - before);
+      assert.equal(result.items.length, 20);
+      assert(result.items.every((item) => item.canRead && item.readAccessGeneration !== null && Object.keys(item).length === 3));
+    }
+    assert.equal(draftQueries.length, 3, "Each maximum-size check uses one permission projection.");
+    assert.doesNotMatch(draftQueries[0].sql, /\bmessage\b|\.body|\.subject|\.name|\.email/);
+    const draftPlan = await explain(environment.pool, "twenty draft read permissions", draftQueries[0].sql, draftQueries[0].values);
+    assert(!draftPlan.nodes.some((node) => node.relation === "message"));
+    plans.push(draftPlan);
     // Explain the exact enumeration installed by migration010 rather than a
     // separately maintained approximation of its identity-scoped trigger SQL.
     const source = (await environment.pool.query<{ body: string }>("SELECT prosrc AS body FROM pg_catalog.pg_proc WHERE oid='messaging_notify_reply_permission_changed()'::regprocedure")).rows[0].body;
@@ -155,11 +186,35 @@ async function main() {
     const pair = [fixtures.member.identityId, fixtures.conversation.tutor.identityId];
     assert.equal((await environment.pool.query(enumeration, pair)).rowCount, 3);
     plans.push(await explain(environment.pool, "changed block pair direct conversations", enumeration, pair));
-    const report = { generatedAt: new Date().toISOString(), runtime: process.version, counts, seededAndMeasuredMs: performance.now() - started, repositoryFirstPageMs: timings, uiFirstPageMs, uiFilteredSearchMs, notificationRecipientMs, notificationReadMs, notificationCapabilityMs, plans, notes: "Synthetic local fixture only; no production throughput/capacity guarantee. UI and notification samples use the actual production queries and policy. Plans omit conditions, parameters, identifiers and private content. All triggers/constraints stayed enabled; data exists only in a random disposable test schema." };
+    // Retrieve the exact installed generation UPDATE and its identity-scoped
+    // enumeration. Both restriction and EXPLAIN ANALYZE writes are rolled back.
+    const generationSource = (await environment.pool.query<{ body: string }>("SELECT prosrc AS body FROM pg_catalog.pg_proc WHERE oid='messaging_advance_read_access_generation()'::regprocedure")).rows[0].body;
+    const policyMatch = /\$read_policy\$([\s\S]*?)\$read_policy\$/.exec(generationSource);
+    const updateMatch = /EXECUTE pg_catalog\.format\(\s*'((?:[^']|'')*)', affected_sql, TG_TABLE_SCHEMA, read_policy\)/.exec(generationSource);
+    const scopeMatch = /affected_sql := pg_catalog\.format\('(SELECT "conversationId" AS id FROM %I\.conversation_participant[^']*)', TG_TABLE_SCHEMA\)/.exec(generationSource);
+    assert(policyMatch && updateMatch && scopeMatch, "Measure installed generation SQL, never a separately maintained policy.");
+    const schemaName = `"${environment.schema}"`;
+    const updateSql = updateMatch[1].replaceAll("''", "'").replaceAll("%1$s", scopeMatch[1].replaceAll("%I", schemaName)).replaceAll("%2$I", schemaName).replaceAll("%3$s", policyMatch[1].replaceAll("%1$I", schemaName));
+    assert.doesNotMatch(updateSql, /\bmessage\b|\.body|\.subject|\.name|\.email/);
+    const beforeGeneration = (await views.draftAccess(actor, draftIds)).items[0].readAccessGeneration;
+    const generationClient = await environment.pool.connect();
+    try {
+      await generationClient.query("BEGIN");
+      await generationClient.query('UPDATE messaging_profile SET "messagingStatus"=\'restricted\' WHERE "userId"=$1', [fixtures.member.userId]);
+      const beforeExplain = (await generationClient.query<{ count: number; generation: string }>('SELECT count(*)::int AS count,min("readAccessGeneration")::text AS generation FROM conversation_participant WHERE "identityId"=$1', [fixtures.member.identityId])).rows[0];
+      assert.equal(beforeExplain.count, 25);
+      const generationPlan = await explain(generationClient, "targeted denied membership generations", updateSql, [[fixtures.member.identityId]]);
+      assert(!generationPlan.nodes.some((node) => node.relation === "message"));
+      plans.push(generationPlan);
+      const afterExplain = (await generationClient.query<{ generation: string }>('SELECT min("readAccessGeneration")::text AS generation FROM conversation_participant WHERE "identityId"=$1', [fixtures.member.identityId])).rows[0].generation;
+      assert.equal(BigInt(afterExplain), BigInt(beforeExplain.generation) + BigInt(1));
+    } finally { await generationClient.query("ROLLBACK"); generationClient.release(); }
+    assert.equal((await views.draftAccess(actor, draftIds)).items[0].readAccessGeneration, beforeGeneration);
+    const report = { generatedAt: new Date().toISOString(), runtime: process.version, counts, seededAndMeasuredMs: performance.now() - started, repositoryFirstPageMs: timings, uiFirstPageMs, uiFilteredSearchMs, notificationRecipientMs, notificationReadMs, notificationCapabilityMs, draftAccessMs, plans, notes: "Synthetic local fixture only; no production throughput/capacity guarantee. UI, draft permission and notification samples use the actual production queries and policy; generation UPDATE is obtained from the installed trigger. Plans omit conditions, parameters, identifiers and private content. All triggers/constraints stayed enabled; data exists only in a random disposable test schema." };
     const output = resolve(__dirname, "../dist/messaging-benchmark/results.json");
     await mkdir(resolve(__dirname, "../dist/messaging-benchmark"), { recursive: true });
     await writeFile(output, `${JSON.stringify(report, null, 2)}\n`, "utf8");
-    console.log(JSON.stringify({ counts, repositoryFirstPageMs: timings, uiFirstPageMs, uiFilteredSearchMs, notificationRecipientMs, notificationReadMs, notificationCapabilityMs, output: "dist/messaging-benchmark/results.json" }));
+    console.log(JSON.stringify({ counts, repositoryFirstPageMs: timings, uiFirstPageMs, uiFilteredSearchMs, notificationRecipientMs, notificationReadMs, notificationCapabilityMs, draftAccessMs, output: "dist/messaging-benchmark/results.json" }));
   } finally { await environment.close(); }
 }
 

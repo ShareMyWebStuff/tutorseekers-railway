@@ -150,6 +150,16 @@ export function createMessagingApi(dependencies: Dependencies) {
   };
 
   return Object.freeze({
+    draftAccess: run("POST", async (request) => {
+      mutation(request); query(request, []);
+      const service = await authenticated(request);
+      await rate(service, "draft-access");
+      const body = object(await readBody(request), ["conversationIds"], ["conversationIds"]);
+      const input = body.conversationIds;
+      if (!Array.isArray(input) || input.length > 20) return invalid();
+      const ids = [...new Set(input.map(validateUuid))];
+      return json(await service.views.draftAccess(service.actor, ids));
+    }),
     recipients: run("GET", async (request) => {
       const parameters = query(request, ["cursor", "limit", "studentUserId", "guardianUserId"]);
       const term = search(request);

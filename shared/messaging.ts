@@ -29,7 +29,9 @@ export type MessagingConversationSummary = Readonly<{
 export type MessagingConversation = MessagingConversationSummary & Readonly<{
   canReply: boolean;
   lastReadSequence: string;
+  readAccessGeneration: string;
 }>;
+export type MessagingDraftAccessResponse = Readonly<{ items: readonly Readonly<{ conversationId: string; canRead: boolean; readAccessGeneration: string | null }>[] }>;
 export type MessagingConversationSummaryResponse = Readonly<{ conversation: MessagingConversation; matchesSearch: boolean; latestSequence: string }>;
 export type MessagingMessage = Readonly<{
   id: string;
