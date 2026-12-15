@@ -8,7 +8,7 @@ import { setImmediate } from "node:timers/promises";
 type AllDatabaseEventHandlers = {
   [Type in DatabaseRealtimeEvent["type"]]: (event: Extract<DatabaseRealtimeEvent, { type: Type }>) => Promise<void>;
 };
-export type DatabaseEventHandlers = Pick<AllDatabaseEventHandlers, "session.revoked" | "user.access_changed"> & Partial<Pick<AllDatabaseEventHandlers, "message.created" | "message.read" | "conversation.archive_changed">>;
+export type DatabaseEventHandlers = Pick<AllDatabaseEventHandlers, "session.revoked" | "user.access_changed"> & Partial<Pick<AllDatabaseEventHandlers, "message.created" | "message.read" | "conversation.archive_changed" | "conversation.capabilities_changed">>;
 
 // Database identifiers select a current-state check, never a room, browser
 // event, role or unconditional disconnect. The manager uses the authentication
@@ -65,6 +65,10 @@ export function createDatabaseEventHandlers<Events extends EventContract<Events>
     "conversation.archive_changed": async (event) => {
       const userId = await messaging?.archiveRecipient(event.conversationId, event.userId);
       if (userId) emitPrivate(connections, userId, "conversation:changed", { version: 1, conversationId: event.conversationId });
+    },
+    "conversation.capabilities_changed": async (event) => {
+      const users = await messaging?.conversationCapabilityRecipients(event.conversationId);
+      for (const userId of users ?? []) emitPrivate(connections, userId, "conversation:changed", { version: 1, conversationId: event.conversationId });
     },
   };
 }

@@ -398,7 +398,8 @@ test("real messaging browser workflows, privacy, read state and responsive acces
     await environment.pool.query("UPDATE conversation SET status='restricted' WHERE id=$1", [environment.conversations.maths]);
     try {
       await student.page.getByRole("button", { name: "Refresh conversation", exact: true }).click();
-      await student.page.getByText("Conversation unavailable", { exact: true }).waitFor();
+      await student.page.getByRole("status").filter({ hasText: /conversation.*no longer available/i }).waitFor();
+      assert.notEqual(new URL(student.page.url()).searchParams.get("conversation"), environment.conversations.maths);
       assert.equal(await student.page.getByRole("button", { name: /GCSE Mathematics tuition/ }).count(), 0);
       assert.equal(await student.page.getByRole("textbox", { name: "Write a reply", exact: true }).count(), 0);
       await absentPrivateNodes(student.page.getByText("Hello Rowan, could we discuss support with algebra and exam technique?", { exact: true }), "Access loss retained a private message in the DOM.");
@@ -472,7 +473,8 @@ test("real messaging browser workflows, privacy, read state and responsive acces
     await minor.page.screenshot({ path: resolve(screenshotDirectory, "desktop-supervised-conversation.png"), fullPage: true });
     const unrelated = await environment.signIn("unrelated");
     await unrelated.page.goto(`${environment.web.origin}/messages?conversation=${supervisedId}`);
-    await unrelated.page.getByText(/unavailable|not available/i).first().waitFor();
+    await unrelated.page.getByRole("status").filter({ hasText: /conversation.*no longer available/i }).waitFor();
+    assert.notEqual(new URL(unrelated.page.url()).searchParams.get("conversation"), supervisedId);
     assert.equal(await unrelated.page.getByText(supervisedBody, { exact: true }).count(), 0);
     assert.equal(await unrelated.page.getByText(supervisedReply, { exact: true }).count(), 0);
     await unrelated.context.close();
@@ -671,6 +673,8 @@ test("real messaging browser workflows, privacy, read state and responsive acces
       await student.page.getByRole("list", { name: "Conversation messages", exact: true }).getByText(incoming, { exact: true }).waitFor({ state: "attached" });
       await displayMessageHistory(student.page);
       await held.wait("The pending cross-filter read acknowledgement was not intercepted.");
+      const selectedUrl = student.page.url();
+      const draft = await student.page.getByRole("textbox", { name: "Write a reply", exact: true }).inputValue();
       await student.page.route(listPattern, async (route) => {
         if (route.request().method() !== "GET" || new URL(route.request().url()).searchParams.get("folder") !== "all") return route.continue();
         allRequests++;
@@ -681,13 +685,15 @@ test("real messaging browser workflows, privacy, read state and responsive acces
       });
       await student.page.getByRole("button", { name: "All", exact: true }).click();
       await waitUntil(async () => allRequests === 1 && await row.getByLabel(/^[1-9][0-9]* unread messages$/).count() === 1, "The saved real All snapshot did not arrive before the read acknowledgement.");
-      assert.equal(new URL(student.page.url()).searchParams.get("conversation"), null);
+      assert.equal(student.page.url(), selectedUrl);
+      assert.equal(new URL(student.page.url()).searchParams.get("conversation"), createdConversationId);
       held.release();
       await waitUntil(() => held.delivered(), "The cross-filter read acknowledgement was not delivered.");
       await waitUntil(async () => await row.getByLabel(/unread messages$/).count() === 0, "Switching filters discarded the successful read acknowledgement.");
       assert.equal(await row.count(), 1, "The fully read conversation was removed from All.");
       assert.equal(allRequests, 1, "Updating the authoritative read result unnecessarily fetched All again.");
       assert.equal(await student.page.getByRole("button", { name: "All", exact: true }).getAttribute("aria-pressed"), "true");
+      assert.equal(await student.page.getByRole("textbox", { name: "Write a reply", exact: true }).inputValue(), draft);
     } finally {
       await held.close(); await student.page.unroute(listPattern); await snapshot.dispose();
       await student.page.goto(`${environment.web.origin}/messages?conversation=${createdConversationId}`);

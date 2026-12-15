@@ -68,7 +68,7 @@ async function fixture(t: TestContext) {
   try {
     await migrationClient.query("BEGIN");
     try {
-      for (const name of ["004_realtime_auth_tickets.sql", "005_realtime_notifications.sql", "006_messaging_foundations.sql", "007_messaging_api_limits.sql", "008_unread_refresh_rate_limit.sql", "009_messaging_unread_access_notifications.sql"]) {
+      for (const name of ["004_realtime_auth_tickets.sql", "005_realtime_notifications.sql", "006_messaging_foundations.sql", "007_messaging_api_limits.sql", "008_unread_refresh_rate_limit.sql", "009_messaging_unread_access_notifications.sql", "010_messaging_reply_permission_notifications.sql"]) {
         await migrationClient.query(await readFile(resolve(__dirname, "../../db/migrations", name), "utf8"));
       }
       await migrationClient.query("COMMIT");
@@ -361,6 +361,7 @@ test("real PostgreSQL realtime authentication, concurrency and integrity", { tim
     const messagingTutorActor = await messagingActorFor(messagingTutor);
     const enquiry = await messagingRepository.createConversation(messagingStudentActor, { tutorUserId: messagingTutor.userId, subject: "Restricted read-grant fixture", initialMessage: "A fictional message whose contents the realtime role cannot read" });
     assert.deepEqual(await store.messaging?.messageCreatedRecipients(enquiry.conversation.id, enquiry.message.id), [messagingTutor.userId]);
+    assert.deepEqual(await store.messaging?.conversationCapabilityRecipients(enquiry.conversation.id), [messagingStudent.userId, messagingTutor.userId].sort());
     await messagingRepository.advanceReadPosition(messagingTutorActor, { conversationId: enquiry.conversation.id, sequence: enquiry.message.sequence });
     assert.equal(await store.messaging?.messageReadRecipient(enquiry.conversation.id, messagingTutor.userId, enquiry.message.sequence), messagingTutor.userId);
     const member = await seedMember(pool);

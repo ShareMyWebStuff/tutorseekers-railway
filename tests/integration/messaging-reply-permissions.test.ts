@@ -1,0 +1,197 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import { resolve } from "node:path";
+import { test } from "node:test";
+import { io, type Socket } from "socket.io-client";
+import type { ClientToServerEvents, ServerToClientEvents } from "../../shared/realtime/index.js";
+import type { DatabaseRealtimeEvent } from "../../shared/realtime/database-event-types.js";
+import { parseDatabaseRealtimeNotification } from "../../shared/realtime/database-events.js";
+import { publishRealtimeEvent } from "../../shared/server/realtime-event-publisher.js";
+import { createRealtimeTicket } from "../../shared/server/realtime-ticket.js";
+import { createRealtimeServer } from "../../realtime/src/server.js";
+import { loadRealtimeConfig } from "../../realtime/src/config.js";
+import { createAuthenticationStore } from "../../realtime/src/database.js";
+import { createNotificationListener } from "../../realtime/src/notifications/listener.js";
+import { createMessagingRepository } from "../../src/lib/messaging/repository.js";
+import { createMessagingViews } from "../../src/lib/messaging/views.js";
+import { linkGuardian, messagingActorFor, messagingFixture, seedMessagingMember, waitForMessagingCondition, type MessagingMemberFixture } from "../messaging-test-helpers.js";
+
+const origin = "http://localhost:3000";
+const logger = { debug() {}, info() {}, warn() {}, error() {} };
+const migrationName = "010_messaging_reply_permission_notifications.sql";
+type Browser = Socket<ServerToClientEvents, ClientToServerEvents>;
+
+test("permission changes reach only affected current devices across real realtime instances", { timeout: 120_000 }, async (t) => {
+  const fixture = await messagingFixture(undefined);
+  const { pool } = fixture;
+  const cleanup: (() => void | Promise<void>)[] = [];
+  t.after(async () => { try { for (const close of cleanup.reverse()) await close(); } finally { await fixture.close(); } });
+  const repository = createMessagingRepository(pool), views = createMessagingViews(pool);
+  const instances = await Promise.all([0, 1].map(async () => {
+    const seen = new Map<string, DatabaseRealtimeEvent>();
+    const service = createRealtimeServer({ ...loadRealtimeConfig({ DATABASE_URL: fixture.connectionString, REALTIME_ALLOWED_ORIGINS: origin, REALTIME_LOG_LEVEL: "error" }), port: 0 }, logger, {
+      notificationListenerFactory: (options) => createNotificationListener({ ...options, onNotification(notification) {
+        const parsed = parseDatabaseRealtimeNotification(notification.channel, notification.payload);
+        if (parsed.ok) { seen.set(parsed.event.eventId, parsed.event); if (seen.size > 256) seen.delete(seen.keys().next().value!); }
+        options.onNotification(notification);
+      } }),
+    });
+    cleanup.push(() => service.close());
+    await service.listen();
+    await waitForMessagingCondition(() => service.notifications.listener.isListening(), "A permission listener did not subscribe.");
+    const address = service.httpServer.address(); assert(address && typeof address !== "string");
+    return { service, seen, port: address.port };
+  }));
+  const browsers: { socket: Browser; events: { name: string; payload: unknown }[] }[] = [];
+  const connect = async (member: MessagingMemberFixture, instance = 0) => {
+    const ticket = createRealtimeTicket();
+    await pool.query('INSERT INTO realtime_auth_ticket ("ticketHash","sessionId","expiresAt") VALUES ($1,$2,clock_timestamp()+interval \'1 minute\')', [ticket.ticketHash, member.sessionId]);
+    const socket: Browser = io(`http://127.0.0.1:${instances[instance].port}`, { autoConnect: false, reconnection: false, transports: ["websocket"], extraHeaders: { Origin: origin }, auth: { ticket: ticket.ticket } });
+    const events: { name: string; payload: unknown }[] = [];
+    socket.onAny((name, payload) => events.push({ name, payload }));
+    cleanup.push(() => { socket.close(); socket.removeAllListeners(); socket.io.removeAllListeners(); });
+    await new Promise<void>((done, reject) => { const timer = setTimeout(() => reject(new Error("A permission test socket did not authenticate.")), 3_000); socket.once("connect", () => { clearTimeout(timer); done(); }); socket.once("connect_error", (error) => { clearTimeout(timer); reject(error); }); socket.connect(); });
+    const browser = { socket, events }; browsers.push(browser); return browser;
+  };
+  const barrier = async () => {
+    const marker = await publishRealtimeEvent(pool, { type: "message.created", conversationId: randomUUID(), messageId: randomUUID() });
+    for (const instance of instances) {
+      await waitForMessagingCondition(() => instance.seen.has(marker.eventId), "A permission listener missed the transaction barrier.");
+      await waitForMessagingCondition(() => { const state = instance.service.notifications.dispatcher.getDiagnostics(); return state.active === 0 && state.pending === 0 && !state.reconciling && !state.reconciliationNeeded; }, "Permission handlers did not finish.");
+    }
+    await Promise.all(browsers.map((browser) => browser.socket.timeout(3_000).emitWithAck("system:ping")));
+  };
+  const student = await seedMessagingMember(pool), tutor = await seedMessagingMember(pool, { role: "tutor", tutorVerificationStatus: "verified" }), outsider = await seedMessagingMember(pool);
+  const studentActor = await messagingActorFor(student), tutorActor = await messagingActorFor(tutor);
+  const tabs = [await connect(student), await connect(student, 1), await connect(tutor), await connect(outsider, 1)];
+  const created = await repository.createConversation(studentActor, { tutorUserId: tutor.userId, subject: "Permission regression fixture", initialMessage: "Fictional historical content", clientMessageId: randomUUID() });
+  const id = created.conversation.id;
+  await barrier();
+  const clear = () => { for (const browser of browsers) browser.events.length = 0; };
+  const assertPersonalChange = () => {
+    for (const browser of tabs.slice(0, 3)) assert.deepEqual(browser.events, [{ name: "conversation:changed", payload: { version: 1, conversationId: id } }]);
+    assert.deepEqual(tabs[3].events, []);
+  };
+
+  await t.test("direct block and unblock refresh capabilities without unread events or loss of historical reads", async () => {
+    clear();
+    await repository.blockUser(tutorActor, student.userId); await barrier();
+    assertPersonalChange();
+    for (const actor of [studentActor, tutorActor]) assert.equal((await views.getConversation(actor, id)).canReply, false);
+    assert.equal((await repository.listMessages(studentActor, { conversationId: id })).items[0].body, "Fictional historical content");
+    await assert.rejects(repository.sendMessage(studentActor, { conversationId: id, body: "Must be denied" }));
+    clear();
+    await repository.unblockUser(tutorActor, student.userId); await barrier(); assertPersonalChange();
+    assert.equal((await views.getConversation(studentActor, id)).canReply, true);
+  });
+
+  await t.test("closing and reopening are personal capability invalidations for both participants", async () => {
+    for (const status of ["closed", "active"]) {
+      clear(); await pool.query("UPDATE conversation SET status=$1 WHERE id=$2", [status, id]); await barrier(); assertPersonalChange();
+      for (const actor of [studentActor, tutorActor]) assert.equal((await views.getConversation(actor, id)).canReply, status === "active");
+    }
+  });
+
+  await t.test("uncommitted permission changes cannot notify before the writer commits", async () => {
+    clear();
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN");
+      await client.query('INSERT INTO user_block ("blockerIdentityId","blockedIdentityId") VALUES ($1,$2)', [tutor.identityId, student.identityId]);
+      await barrier(); assert(browsers.every((browser) => browser.events.length === 0));
+      await client.query("COMMIT"); await barrier(); assertPersonalChange();
+    } catch (error) { await client.query("ROLLBACK"); throw error; }
+    finally { client.release(); }
+    await repository.unblockUser(tutorActor, student.userId); await barrier();
+  });
+
+  await t.test("no-op blocks, absent unblock, unchanged status and unrelated pairs emit no permission updates", async () => {
+    await repository.blockUser(tutorActor, student.userId); await barrier(); clear();
+    await repository.blockUser(tutorActor, student.userId); await barrier();
+    assert(browsers.every((browser) => browser.events.length === 0));
+    await repository.unblockUser(tutorActor, student.userId); await barrier(); clear();
+    await repository.unblockUser(tutorActor, student.userId);
+    await pool.query("UPDATE conversation SET status=status WHERE id=$1", [id]);
+    await repository.blockUser(tutorActor, outsider.userId); await barrier();
+    assert(browsers.every((browser) => browser.events.length === 0));
+  });
+
+  await t.test("rollback discards block and status notifications while retaining read, archive and cursor state", async () => {
+    await repository.archiveConversation(studentActor, { conversationId: id, archived: true });
+    await repository.advanceReadPosition(studentActor, { conversationId: id, sequence: "1" });
+    await barrier(); clear();
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN");
+      await client.query('INSERT INTO user_block ("blockerIdentityId","blockedIdentityId") VALUES ($1,$2)', [tutor.identityId, student.identityId]);
+      await client.query("UPDATE conversation SET status='closed' WHERE id=$1", [id]);
+      await client.query("ROLLBACK");
+    } finally { client.release(); }
+    await barrier(); assert(browsers.every((browser) => browser.events.length === 0));
+    const current = await views.getConversation(studentActor, id);
+    assert.equal(current.canReply, true); assert.equal(current.archived, true); assert.equal(current.lastReadSequence, "1");
+  });
+
+  await t.test("restriction and restoration retain existing unread and read-access invalidation", async () => {
+    for (const status of ["restricted", "active"]) {
+      clear(); await pool.query("UPDATE conversation SET status=$1 WHERE id=$2", [status, id]); await barrier();
+      for (const browser of tabs.slice(0, 3)) assert.deepEqual(browser.events, [{ name: "message:unread-count-changed", payload: { version: 1 } }, { name: "conversation:changed", payload: { version: 1, conversationId: null } }]);
+      assert.deepEqual(tabs[3].events, []);
+      if (status === "restricted") await assert.rejects(views.getConversation(studentActor, id));
+      else assert.equal((await views.getConversation(studentActor, id)).canReply, true);
+    }
+  });
+
+  await t.test("supervised guardian and block changes still revoke and restore all required participants", async () => {
+    const child = await seedMessagingMember(pool, { ageCategory: "under_18" }), guardian = await seedMessagingMember(pool, { role: "parent_guardian" });
+    const relationship = await linkGuardian(pool, guardian, child), childActor = await messagingActorFor(child);
+    const childTab = await connect(child), guardianTab = await connect(guardian, 1);
+    const supervised = await repository.createConversation(childActor, { tutorUserId: tutor.userId, studentUserId: child.userId, guardianUserId: guardian.userId, subject: "Supervised permission fixture", initialMessage: "Fictional supervised history" });
+    await barrier();
+    for (const restore of [false, true]) {
+      clear();
+      if (restore) await linkGuardian(pool, guardian, child);
+      else await pool.query('UPDATE guardian_student SET status=\'revoked\',"revokedAt"=clock_timestamp() WHERE id=$1', [relationship]);
+      await barrier();
+      for (const browser of [childTab, guardianTab, tabs[2]]) assert(browser.events.some((event) => event.name === "conversation:changed" && (event.payload as { conversationId: unknown }).conversationId === null));
+      assert.deepEqual(tabs[0].events, []); assert.deepEqual(tabs[1].events, []); assert.deepEqual(tabs[3].events, []);
+      if (restore) assert.equal((await views.getConversation(childActor, supervised.conversation.id)).canReply, true);
+      else await assert.rejects(views.getConversation(childActor, supervised.conversation.id));
+    }
+    clear(); await repository.blockUser(tutorActor, child.userId); await barrier();
+    for (const browser of [childTab, guardianTab, tabs[2]]) assert(browser.events.some((event) => event.name === "message:unread-count-changed"));
+    await assert.rejects(views.getConversation(childActor, supervised.conversation.id));
+    clear(); await repository.unblockUser(tutorActor, child.userId); await barrier();
+    assert.equal((await views.getConversation(childActor, supervised.conversation.id)).canReply, true);
+  });
+});
+
+test("migration010 upgrades populated009 databases without changing persisted messaging state", async (t) => {
+  const fixture = await messagingFixture(t, { applyMessaging: false });
+  const { pool } = fixture;
+  for (const name of ["006_messaging_foundations.sql", "007_messaging_api_limits.sql", "008_unread_refresh_rate_limit.sql", "009_messaging_unread_access_notifications.sql"]) await pool.query(await readFile(resolve(__dirname, "../../db/migrations", name), "utf8"));
+  const student = await seedMessagingMember(pool), tutor = await seedMessagingMember(pool, { role: "tutor", tutorVerificationStatus: "verified" });
+  const child = await seedMessagingMember(pool, { ageCategory: "under_18" }), guardian = await seedMessagingMember(pool, { role: "parent_guardian" });
+  await linkGuardian(pool, guardian, child);
+  const actor = await messagingActorFor(student), tutorActor = await messagingActorFor(tutor), repository = createMessagingRepository(pool);
+  const created = await repository.createConversation(actor, { tutorUserId: tutor.userId, subject: "Preserved upgrade fixture", initialMessage: "Preserved fictional content" });
+  await repository.advanceReadPosition(actor, { conversationId: created.conversation.id, sequence: "1" });
+  await repository.archiveConversation(actor, { conversationId: created.conversation.id, archived: true });
+  await repository.blockUser(tutorActor, student.userId);
+  const snapshot = async () => (await pool.query(`SELECT json_build_object('conversations',(SELECT json_agg(c) FROM conversation c),'messages',(SELECT json_agg(m) FROM message m),'participants',(SELECT json_agg(p ORDER BY p."identityId") FROM conversation_participant p),'blocks',(SELECT json_agg(b) FROM user_block b),'guardians',(SELECT json_agg(g) FROM guardian_student g)) AS value`)).rows[0].value;
+  const before = await snapshot();
+  const store = createAuthenticationStore(loadRealtimeConfig({ DATABASE_URL: fixture.connectionString }), logger);
+  t.after(() => store.close());
+  assert.equal(await store.readiness(), false);
+  const client = await pool.connect();
+  try { await client.query("BEGIN"); await client.query(await readFile(resolve(__dirname, "../../db/migrations", migrationName), "utf8")); await client.query("COMMIT"); }
+  catch (error) { await client.query("ROLLBACK"); throw error; }
+  finally { client.release(); }
+  assert.deepEqual(await snapshot(), before);
+  assert.equal(await store.readiness(), true);
+  for (const [table, trigger] of [["user_block", "messaging_block_reply_permission_changed"], ["conversation", "messaging_conversation_reply_permission_changed"]]) {
+    await pool.query(`ALTER TABLE ${table} DISABLE TRIGGER ${trigger}`); assert.equal(await store.readiness(), false);
+    await pool.query(`ALTER TABLE ${table} ENABLE TRIGGER ${trigger}`); assert.equal(await store.readiness(), true);
+  }
+});

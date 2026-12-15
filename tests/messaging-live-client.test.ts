@@ -7,7 +7,7 @@ import type { MessagingCapabilities, MessagingConversation, MessagingConversatio
 import type { ServerToClientEvents } from "../shared/realtime/index.js";
 import { createMessagingClient } from "../src/lib/messaging/client/api.js";
 import { MessagingClientError } from "../src/lib/messaging/client/errors.js";
-import { boundConversationPage, orderConversations } from "../src/lib/messaging/client/live-state.js";
+import { boundConversationPage, conversationBoundary, orderConversations } from "../src/lib/messaging/client/live-state.js";
 import { useConversations } from "../src/hooks/messaging/use-conversations.js";
 import { useConversation } from "../src/hooks/messaging/use-conversation.js";
 import { useMessageDrafts } from "../src/hooks/messaging/use-message-drafts.js";
@@ -38,17 +38,18 @@ async function fixture(t: TestContext, count = 3, initialFolder: MessagingFolder
   const api = { ...createMessagingClient({ userId: "member", sessionId: "session" }), conversation: async (id: string) => ({ conversation: records.get(id)! }), messages: (id: string, options: MessageOptions = {}) => { historyCalls.push({ id, ...options }); return historyCalls.length === 1 && holdInitialHistory ? holdInitialHistory : getMessages(id, options); }, conversations: (options: { folder: MessagingFolder; search: string; signal?: AbortSignal; cursor?: string }) => { listCalls.push(options); return listCalls.length === 1 && holdInitialList ? holdInitialList : getList(options); }, summary: (id: string, options: { search: string; signal?: AbortSignal }) => { summaryCalls.push({ id, ...options }); return getSummary(id, options.search); } };
   let state = connectionState("disabled"); const listeners = new Set<() => void>(); const events = new Map<string, Set<(payload: unknown) => void>>();
   const realtime: RealtimeReactController<ServerToClientEvents> = { start: noop, stop: noop, setAuthentication: noop, reconnect: noop, suspendForSignOut: noop, recoverAfterSignOutFailure: async () => undefined, getSnapshot: () => state, getServerSnapshot: () => state, subscribe: (listener) => { listeners.add(listener); return () => { listeners.delete(listener); }; }, getScope: () => 0, subscribeScope: () => noop, subscribeEvent: (name, callback) => { const current = events.get(name) ?? new Set(); const listener = callback as (payload: unknown) => void; current.add(listener); events.set(name, current); return () => { current.delete(listener); }; } };
-  let inbox!: ReturnType<typeof useConversations>; let history!: ReturnType<typeof useConversation>; let drafts!: ReturnType<typeof useMessageDrafts>; let coordinator!: ReturnType<typeof useMessagingRealtime>; const lost: string[] = [];
+  let inbox!: ReturnType<typeof useConversations>; let history!: ReturnType<typeof useConversation>; let drafts!: ReturnType<typeof useMessageDrafts>; let coordinator!: ReturnType<typeof useMessagingRealtime>; const lost: string[] = []; const errors: unknown[] = [];
   const lostAccess = (id: string) => { lost.push(id); drafts.clear(id); inbox.remove(id); history.revoke(id); };
+  const realtimeError = (error: unknown) => { errors.push(error); if (error instanceof MessagingClientError && error.status === 401) { drafts.clear(); inbox.invalidate(error); history.revoke(history.conversation!.id); } };
   function Probe({ id, folder, search }: { id: string | null; folder: MessagingFolder; search: string }) {
-    drafts = useMessageDrafts(); inbox = useConversations(api, folder, search, noop); history = useConversation(api, id, noop, lostAccess); coordinator = useMessagingRealtime({ selectedId: id, inbox, history, onLostAccess: lostAccess });
+    drafts = useMessageDrafts(); inbox = useConversations(api, folder, search, noop); history = useConversation(api, id, noop, lostAccess); coordinator = useMessagingRealtime({ api, selectedId: id, inbox, history, onError: realtimeError, onLostAccess: lostAccess });
     return createElement("div", null, createElement("output", { "data-inbox": true }, inbox.items.map((item) => item.id).join(",")), createElement("ol", null, history.messages.map((item) => createElement("li", { key: item.id, "data-id": item.id, "data-sequence": item.sequence }, item.body))), createElement("textarea", { key: id, "aria-label": "Draft", value: id ? drafts.get(id) : "", onChange: noop }));
   }
   const render = async (id: string | null = first.id, folder = initialFolder, search = "") => { await act(async () => { root.render(createElement(RealtimeControllerProvider, { controller: realtime, authentication: { status: "authenticated", userId: "member", sessionId: "session", expiresAt: 9_000_000 } }, createElement(Probe, { id, folder, search }))); await flush(); }); };
   let mounted = true; const unmount = async () => { if (mounted) { mounted = false; await act(async () => root.unmount()); } };
   t.after(async () => { await unmount(); dom.window.close(); for (const [key, descriptor] of previous) { if (descriptor) Object.defineProperty(globalThis, key, descriptor); else Reflect.deleteProperty(globalThis, key); } });
   await render();
-  return { first, records, messages, api, historyCalls, summaryCalls, listCalls, lost, container, window: dom.window, render, unmount, get inbox() { return inbox; }, get history() { return history; }, get drafts() { return drafts; }, get coordinator() { return coordinator; }, setMessages: (handler: typeof getMessages) => { getMessages = handler; }, setList: (handler: typeof getList) => { getList = handler; }, setSummary: (handler: typeof getSummary) => { getSummary = handler; }, tick: async (ms: number) => { await act(async () => { t.mock.timers.tick(ms); await flush(); }); }, emit: async (name: string, payload: unknown) => { await act(async () => { for (const listener of events.get(name) ?? []) listener(payload); await flush(); }); }, connect: async (connected: boolean) => { await act(async () => { state = connectionState(connected ? "connected" : "reconnecting", { connectedAt: connected ? Date.now() : null }); for (const listener of listeners) listener(); await flush(); }); } };
+  return { first, records, messages, api, historyCalls, summaryCalls, listCalls, lost, errors, container, window: dom.window, render, unmount, get inbox() { return inbox; }, get history() { return history; }, get drafts() { return drafts; }, get coordinator() { return coordinator; }, setMessages: (handler: typeof getMessages) => { getMessages = handler; }, setList: (handler: typeof getList) => { getList = handler; }, setSummary: (handler: typeof getSummary) => { getSummary = handler; }, tick: async (ms: number) => { await act(async () => { t.mock.timers.tick(ms); await flush(); }); }, emit: async (name: string, payload: unknown) => { await act(async () => { for (const listener of events.get(name) ?? []) listener(payload); await flush(); }); }, connect: async (connected: boolean) => { await act(async () => { state = connectionState(connected ? "connected" : "reconnecting", { connectedAt: connected ? Date.now() : null }); for (const listener of listeners) listener(); await flush(); }); } };
 }
 
 test("HTTP-first own replies do not advance the loaded boundary past missing incoming messages", async (t) => {
@@ -131,8 +132,9 @@ test("summary insertion, SQL timestamp ordering and authoritative search matches
   const list = deferred<MessagingConversationsResponse>(); const view = await fixture(t, 3, "all", list.promise);
   const newest = { ...conversation(), subject: "A new conversation", lastMessageAt: "2026-12-15T12:00:00.000002Z" }; view.records.set(newest.id, newest); view.messages.set(newest.id, [message(newest.id, 1)]);
   await act(async () => { await view.inbox.reconcileConversation(newest.id); });
-  await act(async () => { list.resolve({ items: [view.first], nextCursor: "older", capabilities: caps }); await flush(); });
-  assert.deepEqual(view.inbox.items.map((item) => item.id), [newest.id, view.first.id]); assert.equal(view.inbox.nextCursor, "older");
+  const boundary = conversationBoundary(view.first);
+  await act(async () => { list.resolve({ items: [view.first], nextCursor: boundary, capabilities: caps }); await flush(); });
+  assert.deepEqual(view.inbox.items.map((item) => item.id), [newest.id, view.first.id]); assert.equal(view.inbox.nextCursor, boundary);
   const later = { ...view.first, lastMessageAt: "2026-12-15T12:00:00.000003Z" }; view.records.set(later.id, later); await act(async () => { await view.inbox.reconcileConversation(later.id); }); assert.equal(view.inbox.items[0].id, later.id);
   await view.render(view.first.id, "all", "nonmatching"); view.setSummary(async (id) => ({ conversation: view.records.get(id)!, matchesSearch: false, latestSequence: "3" })); await act(async () => { await view.inbox.reconcileConversation(later.id); }); assert.deepEqual(view.inbox.items, []);
 });
@@ -199,5 +201,136 @@ test("reconnection reconciles current list and selected incremental history whil
 test("inbox ordering preserves microseconds, UUID ties and a bounded page with access to older results", () => {
   const first = { ...conversation("00000000-0000-0000-0000-000000000001"), lastMessageAt: "2026-12-15T12:00:00.000001Z" }; const second = { ...conversation("00000000-0000-0000-0000-000000000002"), lastMessageAt: "2026-12-15T12:00:00.000002Z" }; assert.deepEqual(orderConversations([first, second]).map((item) => item.id), [second.id, first.id]);
   assert.deepEqual(orderConversations([first, { ...second, lastMessageAt: first.lastMessageAt }]).map((item) => item.id), [second.id, first.id], "Equal PostgreSQL timestamps use UUID descending rather than insertion order.");
-  const rows = Array.from({ length: 350 }, () => conversation()); const ordered = orderConversations(rows); const bounded = boundConversationPage(rows); assert.equal(bounded.length, 300); assert.equal(bounded[0].id, ordered[0].id); assert.equal(bounded.at(-1)?.id, ordered.at(-1)?.id);
+  const rows = Array.from({ length: 350 }, () => conversation()); const ordered = orderConversations(rows); const bounded = boundConversationPage(rows); assert.equal(bounded.length, 300); assert.deepEqual(bounded.map((item) => item.id), ordered.slice(-300).map((item) => item.id), "An older window is contiguous and keeps its adjacent edge.");
+});
+
+test("selected reconciliation survives inbox search changes without losing history or composer state", async (t) => {
+  const view = await fixture(t); const held = deferred<MessagingConversationSummaryResponse>();
+  await act(async () => { view.drafts.set(view.first.id, "Keep this focused draft"); });
+  const composer = view.container.querySelector("textarea")!; composer.focus(); composer.setSelectionRange(4, 11);
+  const incoming = message(view.first.id, 4); view.messages.get(view.first.id)!.push(incoming);
+  view.setSummary((_id, search) => search === "" ? held.promise : Promise.resolve({ conversation: view.first, matchesSearch: false, latestSequence: "4" }));
+  await view.emit("message:created", { version: 1, conversationId: view.first.id, messageId: incoming.id, sequence: "4" }); await view.tick(150);
+  const selected = view.summaryCalls.find((call) => call.search === "")!;
+  await view.render(view.first.id, "all", "unrelated search");
+  assert.equal(selected.signal?.aborted, false, "An inbox filter must not cancel selected permission/history work.");
+  await act(async () => { held.resolve({ conversation: view.first, matchesSearch: true, latestSequence: "4" }); await flush(); });
+  await view.tick(1000);
+  assert.equal(view.history.boundary, "4"); assert.deepEqual(view.inbox.items, []);
+  assert.equal(view.container.querySelector("textarea"), composer); assert.equal(composer.value, "Keep this focused draft");
+  assert.equal(view.window.document.activeElement, composer); assert.equal(composer.selectionStart, 4); assert.equal(composer.selectionEnd, 11);
+});
+
+test("selected permission denial still clears private data after folder and search changes", async (t) => {
+  const view = await fixture(t); const held = deferred<void>();
+  await act(async () => { view.drafts.set(view.first.id, "Private unsent composition"); });
+  view.setSummary(async () => { await held.promise; throw new MessagingClientError(404); });
+  await view.emit("conversation:changed", { version: 1, conversationId: view.first.id }); await view.tick(150);
+  await view.render(view.first.id, "archived", "changed filter");
+  await act(async () => { held.resolve(); await flush(); });
+  assert.equal(view.history.unavailable, true); assert.deepEqual(view.history.messages, []);
+  assert.equal(view.drafts.get(view.first.id), ""); assert(view.lost.includes(view.first.id));
+});
+
+test("obsolete selected adapters cannot block another selected conversation or restore old permission metadata", async (t) => {
+  const view = await fixture(t); const held = deferred<MessagingConversationSummaryResponse>();
+  const other = conversation(); view.records.set(other.id, other); view.messages.set(other.id, [message(other.id, 1)]);
+  view.setSummary(async (id) => id === view.first.id ? held.promise : { conversation: other, matchesSearch: true, latestSequence: view.messages.get(other.id)!.at(-1)!.sequence });
+  await view.emit("conversation:changed", { version: 1, conversationId: view.first.id }); await view.tick(150);
+  const obsolete = view.summaryCalls[0]; await view.render(other.id);
+  const incoming = message(other.id, 2); view.messages.get(other.id)!.push(incoming);
+  await view.emit("message:created", { version: 1, conversationId: other.id, messageId: incoming.id, sequence: "2" }); await view.tick(1000);
+  assert.equal(obsolete.signal?.aborted, true); assert.equal(view.history.boundary, "2", "An abort-ignoring old adapter must not block current selected work.");
+  await act(async () => { held.resolve({ conversation: { ...view.first, canReply: false }, matchesSearch: true, latestSequence: "3" }); await flush(); });
+  assert.equal(view.history.conversation?.id, other.id); assert.equal(view.history.conversation?.canReply, true);
+  assert.deepEqual(view.history.messages.map((item) => item.sequence), ["1", "2"]);
+});
+
+test("selected catch-up already loading history survives unrelated inbox key changes", async (t) => {
+  const view = await fixture(t); const held = deferred<MessagingPage<MessagingMessage>>(); const incoming = message(view.first.id, 4);
+  view.messages.get(view.first.id)!.push(incoming);
+  view.setMessages(async (_id, options = {}) => options.afterSequence ? held.promise : { items: [], nextCursor: null });
+  await view.emit("message:created", { version: 1, conversationId: view.first.id, messageId: incoming.id, sequence: "4" }); await view.tick(150);
+  const live = view.historyCalls.at(-1)!; assert.equal(live.afterSequence, "3");
+  await view.render(view.first.id, "archived", "a different filter"); assert.equal(live.signal?.aborted, false);
+  await act(async () => { held.resolve({ items: [incoming], nextCursor: null }); await flush(); });
+  assert.equal(view.history.boundary, "4"); assert.deepEqual(view.history.messages.map((item) => item.sequence), ["1", "2", "3", "4"]);
+});
+
+test("a successful selected summary started before confirmed history denial cannot restore private previews", async (t) => {
+  const view = await fixture(t, 100); const held = deferred<MessagingConversationSummaryResponse>();
+  view.setSummary(() => held.promise);
+  await view.emit("conversation:changed", { version: 1, conversationId: view.first.id }); await view.tick(150);
+  view.setMessages(async () => { throw new MessagingClientError(404); });
+  await act(async () => { await view.history.loadPage(); await flush(); }); assert.equal(view.history.unavailable, true);
+  await act(async () => { held.resolve({ conversation: view.first, matchesSearch: true, latestSequence: "100" }); await flush(); });
+  assert.equal(view.history.unavailable, true); assert.deepEqual(view.history.messages, []); assert.deepEqual(view.inbox.items, []);
+});
+
+test("account workspace disposal cancels selected ownership and fences late authentication failures", async (t) => {
+  const view = await fixture(t); const held = deferred<void>();
+  view.setSummary(async () => { await held.promise; throw new MessagingClientError(401); });
+  await view.emit("conversation:changed", { version: 1, conversationId: view.first.id }); await view.tick(150);
+  const selected = view.summaryCalls[0]; await view.unmount(); assert.equal(selected.signal?.aborted, true);
+  await act(async () => { held.resolve(); await flush(); }); await view.tick(60_000);
+  assert.equal(view.summaryCalls.length, 1); assert.deepEqual(view.lost, []); assert.deepEqual(view.errors, []); assert.equal(view.container.childNodes.length, 0);
+});
+
+test("current selected-summary401 reaches the owning authentication suspension handler", async (t) => {
+  const view = await fixture(t); await act(async () => { view.drafts.set(view.first.id, "Private draft before expiry"); });
+  view.setSummary(async () => { throw new MessagingClientError(401); });
+  await view.emit("conversation:changed", { version: 1, conversationId: view.first.id }); await view.tick(150);
+  assert.equal((view.errors[0] as MessagingClientError | undefined)?.status, 401);
+  assert.equal(view.history.unavailable, true); assert.deepEqual(view.inbox.items, []); assert.equal(view.drafts.get(view.first.id), "");
+});
+
+test("a selected summary held before local archive acknowledgement cannot reinsert its old inbox row", async (t) => {
+  const view = await fixture(t); const held = deferred<MessagingConversationSummaryResponse>(); view.setSummary(() => held.promise);
+  await view.emit("conversation:changed", { version: 1, conversationId: view.first.id }); await view.tick(150);
+  view.records.set(view.first.id, { ...view.first, archived: true }); await act(async () => { view.inbox.remove(view.first.id); });
+  await act(async () => { held.resolve({ conversation: view.first, matchesSearch: true, latestSequence: "3" }); await flush(); });
+  assert.deepEqual(view.inbox.items, []);
+  view.setSummary(async () => ({ conversation: view.first, matchesSearch: true, latestSequence: "3" }));
+  await act(async () => { await view.inbox.reconcileConversation(view.first.id); }); assert.equal((view.inbox.items as readonly { id: string }[])[0]?.id, view.first.id, "A genuinely fresh authorized restoration remains possible.");
+});
+
+test("fresh write-denial permission checks supersede old selected results and preserve readable drafts", async (t) => {
+  const view = await fixture(t); const held = deferred<MessagingConversationSummaryResponse>();
+  await act(async () => { view.drafts.set(view.first.id, "Keep the blocked reply draft"); });
+  const composer = view.container.querySelector("textarea")!; composer.focus(); composer.setSelectionRange(3, 8);
+  view.setSummary(() => held.promise); await view.emit("conversation:changed", { version: 1, conversationId: view.first.id }); await view.tick(150);
+  const old = view.summaryCalls[0]; const readonly = { ...view.first, canReply: false };
+  view.setSummary(async () => ({ conversation: readonly, matchesSearch: true, latestSequence: "3" }));
+  await act(async () => { await view.coordinator.refreshConversationPermissions(view.first.id); });
+  assert.equal(old.signal?.aborted, true); assert.equal(view.history.conversation?.canReply, false); assert.equal(view.history.messages.length, 3);
+  await act(async () => { held.resolve({ conversation: view.first, matchesSearch: true, latestSequence: "3" }); await flush(); });
+  assert.equal(view.history.conversation?.canReply, false); assert.equal(composer.value, "Keep the blocked reply draft");
+  assert.equal(view.window.document.activeElement, composer); assert.equal(composer.selectionStart, 3); assert.equal(composer.selectionEnd, 8);
+});
+
+test("permission checks clear only confirmed read loss and preserve content on temporary errors", async (t) => {
+  const view = await fixture(t); await act(async () => { view.drafts.set(view.first.id, "Retain until read loss is confirmed"); });
+  view.setSummary(async () => { throw new MessagingClientError(503); });
+  await act(async () => { await assert.rejects(view.coordinator.refreshConversationPermissions(view.first.id), (error: unknown) => error instanceof MessagingClientError && error.status === 503); });
+  assert.equal(view.history.messages.length, 3); assert.equal(view.drafts.get(view.first.id), "Retain until read loss is confirmed"); assert.deepEqual(view.lost, []);
+  view.setSummary(async () => { throw new MessagingClientError(404); });
+  await act(async () => { await assert.rejects(view.coordinator.refreshConversationPermissions(view.first.id), (error: unknown) => error instanceof MessagingClientError && error.status === 404); });
+  assert.equal(view.history.unavailable, true); assert.deepEqual(view.history.messages, []); assert.equal(view.drafts.get(view.first.id), "");
+});
+
+test("pending permission refreshes share one request with realtime work and retain required history catch-up", async (t) => {
+  const view = await fixture(t); const old = deferred<MessagingConversationSummaryResponse>(); const fresh = deferred<MessagingConversationSummaryResponse>(); let calls = 0;
+  const incoming = message(view.first.id, 4); view.messages.get(view.first.id)!.push(incoming);
+  view.setSummary(() => ++calls === 1 ? old.promise : fresh.promise);
+  await view.emit("message:created", { version: 1, conversationId: view.first.id, messageId: incoming.id, sequence: "4" }); await view.tick(150);
+  let first!: Promise<void>; let repeated!: Promise<void>;
+  await act(async () => { first = view.coordinator.refreshConversationPermissions(view.first.id); repeated = view.coordinator.refreshConversationPermissions(view.first.id); await flush(); });
+  for (let index = 0; index < 10; index++) await view.emit("message:created", { version: 1, conversationId: view.first.id, messageId: incoming.id, sequence: "4" });
+  await view.tick(5000); assert.equal(calls, 2, "The superseded request plus one shared fresh request are the only selected GETs while permission checking is pending.");
+  assert.equal(view.summaryCalls[0].signal?.aborted, true); assert.equal(view.summaryCalls[1].signal?.aborted, false);
+  await act(async () => { fresh.resolve({ conversation: { ...view.first, canReply: false }, matchesSearch: true, latestSequence: "4" }); await Promise.all([first, repeated]); await flush(); });
+  assert.equal(view.history.boundary, "4"); assert.equal(view.history.conversation?.canReply, false); assert.equal(view.historyCalls.filter((item) => item.afterSequence).length, 1);
+  await act(async () => { old.resolve({ conversation: view.first, matchesSearch: true, latestSequence: "3" }); await flush(); });
+  await view.tick(1000); assert.equal(view.history.conversation?.canReply, false); assert.equal(view.historyCalls.filter((item) => item.afterSequence).length, 1);
+  const settled = calls; await view.tick(60_000); assert.equal(calls, settled);
 });

@@ -1,4 +1,4 @@
-import { isAbort, MessagingClientError } from "./errors";
+import { MessagingClientError } from "./errors";
 import { compareSequence } from "./formatting";
 
 type Work = { sequence?: string; history: boolean; attempts: number };
@@ -43,14 +43,16 @@ export function createMessagingRealtimeController(options: Options) {
       }
       retryAt = 0;
     } catch (error) {
-      if (!active || generation !== expected || abort.signal.aborted || isAbort(error)) return;
+      if (!active || generation !== expected || abort.signal.aborted) return;
       if (error instanceof MessagingClientError && error.status === 429) retryAt = Math.max(retryAt, clock.now() + error.retryAfterMs);
       const denied = error instanceof MessagingClientError && [401, 403, 404].includes(error.status);
       if (current && !denied && current.work.attempts < 3) {
         const work = { ...current.work, attempts: current.work.attempts + 1 };
         retryAt = Math.max(retryAt, clock.now() + Math.max(1000 * 2 ** (work.attempts - 1), error instanceof MessagingClientError && error.status === 429 ? error.retryAfterMs : 0));
         if (current.id === null) full = merge(full ?? undefined, work); else { const newer = pending.get(current.id); pending.set(current.id, merge(newer, work)); }
-      } else if (current) { if (current.id === null) full = null; else pending.delete(current.id); }
+      }
+      // Current work was removed before it started. A pending entry belongs to
+      // a newer invalidation and must survive even an exhausted or denied try.
     } finally {
       if (request === abort) { request = null; if (pending.size || full) firstDirtyAt ??= clock.now(); schedule(); }
     }

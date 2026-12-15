@@ -66,6 +66,35 @@ test("disposal aborts active work and cancels retry timers and obsolete queues",
   const controller = createMessagingRealtimeController({ clock: time.value, conversation: async (_id, _work, owner) => { calls++; signal = owner; await pending.promise; }, workspace: noop }); controller.start(); controller.invalidateConversation(randomUUID()); await time.tick(150); controller.invalidateConversation(randomUUID()); controller.stop(); assert(signal.aborted); pending.resolve(); await flush(); await time.tick(60_000); assert.equal(calls, 1); assert.equal(time.timers.size, 0);
 });
 
+test("newer invalidations survive an older exhausted failure", async () => {
+  const time = clock(); const id = randomUUID(); const held = deferred<void>(); const sequences: (string | undefined)[] = [];
+  const controller = createMessagingRealtimeController({ clock: time.value, conversation: async (_id, work) => { sequences.push(work.sequence); if (sequences.length <= 3) throw new MessagingClientError(503); if (sequences.length === 4) { await held.promise; throw new MessagingClientError(503); } }, workspace: noop });
+  controller.start(); controller.invalidateConversation(id, "1"); await time.tick(7150); assert.equal(sequences.length, 4);
+  controller.invalidateConversation(id, "9223372036854775807"); held.resolve(); await flush(); await time.tick(1000);
+  assert.equal(sequences.at(-1), "9223372036854775807"); assert.equal(sequences.length, 5); assert.equal(time.timers.size, 0); controller.stop();
+});
+
+test("newer generic invalidation survives an older denied workspace attempt", async () => {
+  const time = clock(); const held = deferred<void>(); let calls = 0;
+  const controller = createMessagingRealtimeController({ clock: time.value, conversation: noop, workspace: async () => { if (++calls === 1) { await held.promise; throw new MessagingClientError(404); } } });
+  controller.start(); controller.reconcile(); await time.tick(150); controller.reconcile(); held.resolve(); await flush(); await time.tick(1000);
+  assert.equal(calls, 2); assert.equal(time.timers.size, 0); controller.stop();
+});
+
+test("still-required aborted work is requeued finitely without introducing polling", async () => {
+  const time = clock(); const id = randomUUID(); let calls = 0;
+  const controller = createMessagingRealtimeController({ clock: time.value, conversation: async () => { if (++calls === 1) throw new DOMException("Obsolete inbox owner", "AbortError"); }, workspace: noop });
+  controller.start(); controller.invalidateConversation(id, "4"); await time.tick(60_000);
+  assert.equal(calls, 2); assert.equal(time.timers.size, 0); controller.stop();
+});
+
+test("repeated local cancellations exhaust the finite retry budget until fresh external work arrives", async () => {
+  const time = clock(); let calls = 0; const id = randomUUID();
+  const controller = createMessagingRealtimeController({ clock: time.value, conversation: async () => { calls++; throw new DOMException("Cancelled owner", "AbortError"); }, workspace: noop });
+  controller.start(); controller.invalidateConversation(id); await time.tick(60_000); assert.equal(calls, 4); assert.equal(time.timers.size, 0);
+  await time.tick(60_000); assert.equal(calls, 4); controller.invalidateConversation(id); await time.tick(150); assert.equal(calls, 5); controller.stop(); assert.equal(time.timers.size, 0);
+});
+
 test("summary fetches carry encoded private search and reject malformed ownership and sequence DTOs", async (t) => {
   const id = randomUUID(); const item: MessagingConversation = { id, subject: "Fictional enquiry", conversationType: "direct", status: "active", participants: [], preview: null, lastMessageAt: null, unreadCount: "0", archived: false, canReply: true, lastReadSequence: "0" };
   const search = "π × maths";

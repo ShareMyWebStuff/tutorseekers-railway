@@ -42,7 +42,7 @@ export type MessagingMessage = Readonly<{
 export type MessagingRecipient = Readonly<{ userId: string; name: string; role: "tutor" }>;
 export type MessagingFolder = "all" | "unread" | "archived";
 export type MessagingPage<Item> = Readonly<{ items: readonly Item[]; nextCursor: string | null }>;
-export type MessagingConversationsResponse = MessagingPage<MessagingConversationSummary> & Readonly<{ capabilities: MessagingCapabilities }>;
+export type MessagingConversationsResponse = MessagingPage<MessagingConversationSummary> & Readonly<{ capabilities: MessagingCapabilities; previousCursor?: string | null }>;
 export type MessagingRecipientsResponse = MessagingPage<MessagingRecipient> & Readonly<{ capabilities: MessagingCapabilities }>;
 export type MessagingCreateInput = Readonly<{
   tutorUserId: string;

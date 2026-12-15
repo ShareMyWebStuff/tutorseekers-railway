@@ -6,7 +6,7 @@ import { mkdir, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { test, type TestContext } from "node:test";
 import { betterAuth } from "better-auth";
-import { chromium, type Browser, type BrowserContext, type Page, type Request as BrowserRequest } from "playwright-core";
+import { chromium, type Browser, type BrowserContext, type Page, type Request as BrowserRequest, type Route } from "playwright-core";
 import { messagingFixture } from "../messaging-test-helpers.js";
 import { seedLocalMessagingFixture, type LocalMessagingAccountKey } from "../../scripts/lib/local-messaging-fixture.js";
 import { createAuthOptions } from "../../src/lib/auth-options.js";
@@ -52,9 +52,9 @@ async function count(context: BrowserContext, origin: string) {
   assert(value && typeof value === "object" && "unreadMessages" in value && typeof value.unreadMessages === "string" && /^(0|[1-9][0-9]*)$/.test(value.unreadMessages));
   return value.unreadMessages;
 }
-type Statistics = { unreadRequests: number; active: number; maxActive: number; errors: number; webSockets: number; failures: number; historyRequests: number; summaryRequests: number; listRequests: number; readRequests: number; historyActive: number; maxHistoryActive: number; statuses: Record<string, number> };
+type Statistics = { unreadRequests: number; active: number; maxActive: number; errors: number; webSockets: number; failures: number; historyRequests: number; summaryRequests: number; listRequests: number; readRequests: number; sendRequests: number; historyActive: number; maxHistoryActive: number; statuses: Record<string, number> };
 function observe(page: Page) {
-  const statistics: Statistics = { unreadRequests: 0, active: 0, maxActive: 0, errors: 0, webSockets: 0, failures: 0, historyRequests: 0, summaryRequests: 0, listRequests: 0, readRequests: 0, historyActive: 0, maxHistoryActive: 0, statuses: {} };
+  const statistics: Statistics = { unreadRequests: 0, active: 0, maxActive: 0, errors: 0, webSockets: 0, failures: 0, historyRequests: 0, summaryRequests: 0, listRequests: 0, readRequests: 0, sendRequests: 0, historyActive: 0, maxHistoryActive: 0, statuses: {} };
   const pending = new Set<unknown>();
   const histories = new Set<unknown>();
   page.on("request", (request) => {
@@ -63,6 +63,7 @@ function observe(page: Page) {
     if (request.method() === "GET" && url.pathname.endsWith("/summary")) statistics.summaryRequests++;
     if (request.method() === "GET" && url.pathname === "/api/messaging/conversations") statistics.listRequests++;
     if (request.method() === "PATCH" && url.pathname.endsWith("/read")) statistics.readRequests++;
+    if (request.method() === "POST" && /\/api\/messaging\/conversations\/[^/]+\/messages$/.test(url.pathname)) statistics.sendRequests++;
     if (url.pathname !== "/api/messaging/unread-count") return;
     statistics.unreadRequests++; pending.add(request); statistics.active++; statistics.maxActive = Math.max(statistics.maxActive, statistics.active);
   });
@@ -227,6 +228,32 @@ async function visibleAnchor(page: Page, preferredId?: string) {
 async function bottom(page: Page) {
   await historyRegion(page).evaluate((node) => { node.scrollTop = node.scrollHeight; });
   await page.evaluate(() => new Promise<void>((resolveFrame) => requestAnimationFrame(() => requestAnimationFrame(() => resolveFrame()))));
+}
+async function frames(page: Page) {
+  await page.evaluate(() => new Promise<void>((resolveFrame) => requestAnimationFrame(() => requestAnimationFrame(() => resolveFrame()))));
+}
+async function bounded<Result>(operation: Promise<Result>, description: string, timeout = 10_000): Promise<Result> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try { return await Promise.race([operation, new Promise<never>((_resolve, reject) => { timer = setTimeout(() => reject(new Error(description)), timeout); })]); }
+  finally { clearTimeout(timer); }
+}
+async function holdResponses(page: Page, pattern: string, status: number, accepts: (request: BrowserRequest) => boolean = () => true) {
+  let release!: () => void; let held = 0; let settled = 0;
+  const gate = new Promise<void>((resolveGate) => { release = resolveGate; });
+  const handler = async (route: Route) => {
+    if (!accepts(route.request())) return route.continue();
+    const response = await route.fetch();
+    if (response.status() !== status) { await route.fulfill({ response }).catch(() => undefined); return; }
+    held++;
+    await gate;
+    try { await route.fulfill({ response }); } catch { /* Cancellation is an expected privacy fence. */ }
+    finally { settled++; }
+  };
+  await page.route(pattern, handler);
+  return { release, wait: () => until(() => held > 0, "The real authenticated response was not intercepted."), async completed() { await until(() => settled === held, "Held response handlers did not settle."); await frames(page); }, async dispose() { release(); await page.unroute(pattern, handler); } };
+}
+async function absentConversation(page: Page, id: string, subject: string, body: string, draft: string) {
+  await until(async () => new URL(page.url()).searchParams.get("conversation") !== id && await page.getByText(body, { exact: true }).count() === 0 && await page.getByRole("heading", { name: subject, exact: true, includeHidden: true }).count() === 0 && await page.locator("textarea").evaluateAll((nodes, value) => nodes.every((node) => (node as HTMLTextAreaElement).value !== value), draft), "Confirmed access loss retained a URL, private history, heading or draft, including hidden route DOM.");
 }
 
 test("real live messaging across authenticated tabs, devices, notifications and recovery", { timeout: 600_000 }, async (t) => {
@@ -586,14 +613,14 @@ test("real live messaging across authenticated tabs, devices, notifications and 
     const first = "An open-thread reply committed while realtime is restarting."; const last = "A second missed reply recovered by authoritative incremental HTTP.";
     await environment.send(tutor.context, first, liveId); await environment.send(tutor.context, last, liveId);
     await environment.startRealtime();
-    await until(() => environment.service().connections.getUserConnectionCount(environment.members.student.userId) === 3, "Open-thread sessions did not reconnect.");
+    await until(() => environment.service().connections.getUserConnectionCount(environment.members.student.userId) === 3 && environment.service().connections.getUserConnectionCount(environment.members.tutor.userId) === 1 && environment.service().connections.getUserConnectionCount(environment.members.unrelated.userId) === 1 && environment.service().io.sockets.sockets.size === 5, "All five open-thread sessions did not reconnect before the continuity snapshot.");
     for (const page of [student.page, peer.page]) { await historyList(page).getByText(last, { exact: true }).waitFor({ state: "attached" }); await orderedHistory(page, await persisted(liveId)); }
     await keepDraft();
     const service = environment.service(); const sockets = [...service.io.sockets.sockets.keys()].sort();
     await service.notifications.listener.stop();
-    const listenerMissed = "An open-thread reply recovered after LISTEN alone reconnects."; await trustedSend(liveId, listenerMissed);
-    assert.deepEqual([...service.io.sockets.sockets.keys()].sort(), sockets);
-    service.notifications.listener.start(); await until(() => service.notifications.listener.isListening(), "The open-thread listener did not recover.");
+    const listenerMissed = "An open-thread reply recovered after LISTEN alone reconnects.";
+    try { await trustedSend(liveId, listenerMissed); assert.deepEqual([...service.io.sockets.sockets.keys()].sort(), sockets, "An established socket changed while only the listener was stopped."); }
+    finally { service.notifications.listener.start(); await until(() => service.notifications.listener.isListening(), "The open-thread listener did not recover."); }
     for (const page of [student.page, peer.page]) { await historyList(page).getByText(listenerMissed, { exact: true }).waitFor({ state: "attached" }); await orderedHistory(page, await persisted(liveId)); }
     assert.deepEqual([...service.io.sockets.sockets.keys()].sort(), sockets); await keepDraft();
   });
@@ -634,5 +661,214 @@ test("real live messaging across authenticated tabs, devices, notifications and 
     assert(statistics.every((item) => item.errors === 0 && item.maxActive <= 1 && item.maxHistoryActive <= 1));
     await until(() => environment.service().connections.getUserConnectionCount(environment.members.student.userId) === 3 && environment.service().connections.getUserConnectionCount(environment.members.tutor.userId) === 1 && environment.service().connections.getUserConnectionCount(environment.members.unrelated.userId) === 1 && environment.service().io.sockets.sockets.size === 5, "The active pages no longer own exactly one authenticated socket each.");
     await writeFile(resolve(root, "dist/messaging-live-browser/performance.json"), `${JSON.stringify({ synthetic: true, productionCapacityClaim: false, samples: metrics, socketConnectionsPerActiveTab: 1, privatePayloadFieldsObserved: false }, null, 2)}\n`);
+  });
+
+  const scenario = async (name: string) => {
+    const subject = `Corrective ${name}`; const body = `Fictional initial content for ${name}.`;
+    const result = await repository.createConversation(studentActor, { tutorUserId: environment.members.tutor.userId, subject, initialMessage: body, clientMessageId: randomUUID() });
+    await repository.advanceReadPosition(studentActor, { conversationId: result.conversation.id, sequence: "1" });
+    return { id: result.conversation.id, subject, body };
+  };
+  const inboxReady = async (page: Page) => {
+    await page.setViewportSize({ width: 1440, height: 1000 }); await workspace(page);
+    const search = page.getByRole("searchbox", { name: "Search messages", exact: true });
+    await search.fill(""); await page.getByRole("button", { name: "All", exact: true }).click();
+  };
+  const emptySearch = (request: BrowserRequest) => request.method() === "GET" && !(request.headers()["x-messaging-search"] ?? "");
+  const changeFilter = async (page: Page, filter: "search" | "folder", value: string) => {
+    const received = page.waitForResponse((response) => {
+      const url = new URL(response.url());
+      return response.request().method() === "GET" && url.pathname === "/api/messaging/conversations" && (filter === "folder" ? url.searchParams.get("folder") === "unread" : response.request().headers()["x-messaging-search"] === encodeURIComponent(value));
+    });
+    if (filter === "search") await page.getByRole("searchbox", { name: "Search messages", exact: true }).fill(value);
+    else await page.getByRole("button", { name: "Unread", exact: true }).click();
+    assert.equal((await received).status(), 200);
+  };
+
+  for (const filter of ["search", "folder"] as const) await t.test(`a delayed selected summary survives an unrelated inbox ${filter} change`, async () => {
+    await inboxReady(student.page); const current = await scenario(`incoming during ${filter}`); await choose(student.page, current.id, current.subject);
+    const held = await holdResponses(student.page, `**/api/messaging/conversations/${current.id}/summary`, 200, emptySearch);
+    const draft = `Keep this ${filter} draft, its caret and keyboard focus while a selected refresh is pending.`;
+    try {
+      const body = `An incoming reply survives the pending ${filter} transition without manual refresh.`;
+      await trustedSend(current.id, body); await held.wait();
+      await changeFilter(student.page, filter, "unrelated search value");
+      const keepDraft = await draftSelection(student.page, draft); const selectedUrl = student.page.url();
+      held.release(); await historyList(student.page).getByText(body, { exact: true }).waitFor({ state: "attached" });
+      await keepDraft(); assert.equal(student.page.url(), selectedUrl); assert.equal(new URL(selectedUrl).searchParams.get("conversation"), current.id);
+      if (filter === "search") { assert.equal(await student.page.getByRole("searchbox", { name: "Search messages", exact: true }).inputValue(), "unrelated search value"); assert.equal(await conversationRow(student.page, current.id).count(), 0); }
+      else assert.equal(await student.page.getByRole("button", { name: "Unread", exact: true }).getAttribute("aria-pressed"), "true");
+      await orderedHistory(student.page, await persisted(current.id));
+    } finally { await held.dispose(); await inboxReady(student.page); }
+  });
+
+  for (const filter of ["search", "folder"] as const) await t.test(`confirmed access loss during an inbox ${filter} change fences a delayed successful old response`, async () => {
+    await inboxReady(student.page); const current = await scenario(`private ${filter} race`); await choose(student.page, current.id, current.subject);
+    await historyList(student.page).getByText(current.body, { exact: true }).waitFor({ state: "attached" });
+    const draft = `Private ${filter} draft that must never return after confirmed access loss.`;
+    await student.page.getByRole("textbox", { name: "Write a reply", exact: true }).fill(draft);
+    const old = await holdResponses(student.page, `**/api/messaging/conversations/${current.id}`, 200, (request) => request.method() === "GET");
+    const denied = await holdResponses(student.page, `**/api/messaging/conversations/${current.id}/summary`, 404, emptySearch);
+    try {
+      await student.page.getByRole("button", { name: "Refresh conversation", exact: true }).click(); await old.wait();
+      await environment.pool.query("UPDATE conversation SET status='restricted' WHERE id=$1", [current.id]); await denied.wait();
+      await changeFilter(student.page, filter, "private race search");
+      denied.release(); await absentConversation(student.page, current.id, current.subject, current.body, draft);
+      await student.page.getByRole("status").filter({ hasText: /conversation.*no longer available/i }).waitFor();
+      old.release(); await old.completed(); await absentConversation(student.page, current.id, current.subject, current.body, draft);
+      if (filter === "search") await student.page.screenshot({ path: resolve(screenshots, "corrective-access-denied-desktop.png") });
+      const summary = await student.context.request.get(`${environment.web.origin}/api/messaging/conversations/${current.id}/summary`); assert.equal(summary.status(), 404);
+      const messages = await student.context.request.get(`${environment.web.origin}/api/messaging/conversations/${current.id}/messages`); assert.equal(messages.status(), 404);
+      const rejected = await student.context.request.post(`${environment.web.origin}/api/messaging/conversations/${current.id}/messages`, { headers: { Origin: environment.web.origin, "Sec-Fetch-Site": "same-origin" }, data: { body: "This restricted attempt must not persist.", clientMessageId: randomUUID() } }); assert([403, 404].includes(rejected.status()));
+      assert.equal((await persisted(current.id)).length, 1);
+      await environment.pool.query("UPDATE conversation SET status='active' WHERE id=$1", [current.id]); await inboxReady(student.page); await choose(student.page, current.id, current.subject);
+      assert.equal(await student.page.getByRole("textbox", { name: "Write a reply", exact: true }).inputValue(), "", "Restored read access revived a draft erased by complete access loss.");
+    } finally {
+      await old.dispose(); await denied.dispose(); await environment.pool.query("UPDATE conversation SET status='active' WHERE id=$1", [current.id]); await inboxReady(student.page);
+    }
+  });
+
+  await t.test("a transient selected-summary failure retries without revoking readable history or its draft", async () => {
+    await inboxReady(student.page); const current = await scenario("temporary selected network failure"); await choose(student.page, current.id, current.subject);
+    const keepDraft = await draftSelection(student.page, "Preserve this authorized working draft across a temporary request failure.");
+    const pattern = `**/api/messaging/conversations/${current.id}/summary`; let interrupted = false;
+    await student.page.route(pattern, async (route) => { if (!interrupted) { interrupted = true; await route.abort("connectionreset"); } else await route.continue(); });
+    try {
+      const body = "The selected conversation recovers after one interrupted summary request."; await trustedSend(current.id, body);
+      await historyList(student.page).getByText(body, { exact: true }).waitFor({ state: "attached" }); assert(interrupted);
+      await keepDraft(); assert.equal(new URL(student.page.url()).searchParams.get("conversation"), current.id); await orderedHistory(student.page, await persisted(current.id));
+    } finally { await student.page.unroute(pattern); }
+  });
+
+  await t.test("direct block and unblock update both independent devices while preserving readable history and unsent drafts", async () => {
+    await inboxReady(student.page); await inboxReady(peer.page); await inboxReady(tutor.page);
+    const current = await scenario("direct block devices");
+    for (const page of [student.page, peer.page, tutor.page]) await choose(page, current.id, current.subject);
+    const drafts = ["Student primary draft remains unsent while reply permissions change.", "Independent student device draft remains private and unsent."];
+    await student.page.getByRole("textbox", { name: "Write a reply", exact: true }).fill(drafts[0]); await peer.page.getByRole("textbox", { name: "Write a reply", exact: true }).fill(drafts[1]);
+    try {
+      await repository.blockUser(tutorActor, environment.members.student.userId);
+      for (const page of [student.page, peer.page, tutor.page]) {
+        await until(async () => await page.getByRole("textbox", { name: "Write a reply", exact: true }).count() === 0, "Direct block did not remove an enabled reply editor automatically.");
+        assert.equal(await historyList(page).getByText(current.body, { exact: true }).count(), 1); assert.equal(new URL(page.url()).searchParams.get("conversation"), current.id);
+        await page.getByRole("status").filter({ hasText: /(?:no longer reply|replies are not available)/i }).waitFor();
+      }
+      await peer.context.setOffline(true); await until(() => environment.service().connections.getUserConnectionCount(environment.members.student.userId) === 2, "The independent permission-test device did not disconnect.");
+      await repository.unblockUser(tutorActor, environment.members.student.userId);
+      for (const page of [student.page, tutor.page]) await page.getByRole("textbox", { name: "Write a reply", exact: true }).waitFor();
+      await peer.context.setOffline(false); await peer.page.getByRole("textbox", { name: "Write a reply", exact: true }).waitFor();
+      await until(() => environment.service().connections.getUserConnectionCount(environment.members.student.userId) === 3, "The independent device did not reconnect with current reply permissions.");
+      assert.equal(await student.page.getByRole("textbox", { name: "Write a reply", exact: true }).inputValue(), drafts[0]); assert.equal(await peer.page.getByRole("textbox", { name: "Write a reply", exact: true }).inputValue(), drafts[1]);
+      await frames(student.page); assert.equal((await persisted(current.id)).length, 1, "Restoring reply permission automatically submitted a draft.");
+    } finally { await peer.context.setOffline(false); await repository.unblockUser(tutorActor, environment.members.student.userId); await peer.page.locator("header").getByRole("link", { name: "Dashboard", exact: true }).click(); await peer.page.waitForURL(`${environment.web.origin}/dashboard`); }
+  });
+
+  await t.test("a real forbidden send reconciles reply permission without removing history or automatically retrying", { timeout: 45_000 }, async () => {
+    await inboxReady(student.page); const current = await scenario("send permission race"); await choose(student.page, current.id, current.subject);
+    const draft = "This already entered draft must remain unsent after a server-forbidden reply."; await student.page.getByRole("textbox", { name: "Write a reply", exact: true }).fill(draft);
+    const held = await holdResponses(student.page, `**/api/messaging/conversations/${current.id}/summary`, 200, emptySearch);
+    const sendPattern = `**/api/messaging/conversations/${current.id}/messages`;
+    let validatedError = false;
+    const passThrough = async (route: Route) => {
+      if (route.request().method() !== "POST") return route.continue();
+      const actual = await route.fetch({ timeout: 10_000 }); assert.equal(actual.status(), 404);
+      const error: unknown = await bounded(actual.json(), "The actual denied-send JSON did not complete.");
+      assert(error && typeof error === "object" && "error" in error && error.error && typeof error.error === "object" && "code" in error.error && error.error.code === "NOT_AVAILABLE");
+      validatedError = true; await route.fulfill({ response: actual });
+    };
+    await student.page.route(sendPattern, passThrough);
+    const stage = (value: string) => console.log("Corrective denied-send stage:", value);
+    const sends = student.statistics.sendRequests;
+    try {
+      await repository.blockUser(tutorActor, environment.members.student.userId); await held.wait(); stage("blocked-summary-held");
+      const response = student.page.waitForResponse((reply) => new URL(reply.url()).pathname === `/api/messaging/conversations/${current.id}/messages` && reply.request().method() === "POST");
+      await student.page.getByRole("button", { name: "Send reply", exact: true }).click(); stage("clicked");
+      const rejected = await response; assert.equal(rejected.status(), 404); assert(validatedError); stage("actual-error-validated");
+      held.release(); await until(async () => await student.page.getByRole("textbox", { name: "Write a reply", exact: true }).count() === 0, "The forbidden send did not reconcile current reply permission.");
+      assert.equal(await historyList(student.page).getByText(current.body, { exact: true }).count(), 1); assert.equal(new URL(student.page.url()).searchParams.get("conversation"), current.id); stage("readable-history-retained");
+      await repository.unblockUser(tutorActor, environment.members.student.userId); stage("unblocked"); await student.page.getByRole("textbox", { name: "Write a reply", exact: true }).waitFor(); stage("editor-restored");
+      assert.equal(await student.page.getByRole("textbox", { name: "Write a reply", exact: true }).inputValue(), draft); await frames(student.page);
+      assert.equal(student.statistics.sendRequests - sends, 1); assert.equal((await persisted(current.id)).length, 1);
+    } finally { await bounded(held.dispose(), "The summary interception did not release during cleanup."); await student.page.unroute(sendPattern, passThrough); await repository.unblockUser(tutorActor, environment.members.student.userId); stage("cleaned"); }
+  });
+
+  await t.test("closing and reopening a readable direct conversation updates reply permissions on every device", async () => {
+    await inboxReady(student.page); await inboxReady(peer.page); await inboxReady(tutor.page); const current = await scenario("closed conversation devices");
+    for (const page of [student.page, peer.page, tutor.page]) { await choose(page, current.id, current.subject); await page.getByRole("textbox", { name: "Write a reply", exact: true }).fill("Preserve this draft without automatically sending it after reopening."); }
+    try {
+      await environment.pool.query("UPDATE conversation SET status='closed' WHERE id=$1", [current.id]);
+      for (const page of [student.page, peer.page, tutor.page]) { await until(async () => await page.getByRole("textbox", { name: "Write a reply", exact: true }).count() === 0, "A connected device retained an enabled composer after closure."); assert.equal(await historyList(page).getByText(current.body, { exact: true }).count(), 1); await page.getByRole("status").filter({ hasText: /(?:no longer reply|replies are not available)/i }).waitFor(); }
+      await student.page.screenshot({ path: resolve(screenshots, "corrective-read-only-desktop.png") });
+      await student.page.setViewportSize({ width: 390, height: 844 });
+      assert(await student.page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
+      assert.equal(await student.page.getByRole("button", { name: "Send reply", exact: true }).count(), 0);
+      await student.page.screenshot({ path: resolve(screenshots, "corrective-read-only-390.png") }); await student.page.setViewportSize({ width: 1440, height: 1000 });
+      await environment.pool.query("UPDATE conversation SET status='active' WHERE id=$1", [current.id]);
+      for (const page of [student.page, peer.page, tutor.page]) { await page.getByRole("textbox", { name: "Write a reply", exact: true }).waitFor(); assert.equal(await page.getByRole("textbox", { name: "Write a reply", exact: true }).inputValue(), "Preserve this draft without automatically sending it after reopening."); }
+      await frames(student.page); assert.equal((await persisted(current.id)).length, 1);
+    } finally { await environment.pool.query("UPDATE conversation SET status='active' WHERE id=$1", [current.id]); }
+  });
+
+  await t.test("330 tied-timestamp conversations remain reachable forwards and backwards through a bounded live window", async () => {
+    for (const page of [student.page, peer.page, tutor.page]) { await page.locator("header").getByRole("link", { name: "Dashboard", exact: true }).click(); await page.waitForURL(`${environment.web.origin}/dashboard`); }
+    const receivedBefore = environment.createdEvents.get(environment.members.tutor.userId) ?? 0;
+    const ids: string[] = [];
+    for (let index = 1; index <= 330; index++) {
+      const result = await repository.createConversation(studentActor, { tutorUserId: environment.members.tutor.userId, subject: `Paging regression ${String(index).padStart(3, "0")}`, initialMessage: "A fictional paging fixture enquiry.", clientMessageId: randomUUID() }); ids.push(result.conversation.id);
+    }
+    // Controlled fixture metadata creates groups of equal ordering timestamps;
+    // every conversation/message is still created by the real authorized repo.
+    await environment.pool.query(`WITH fixture AS (SELECT id,(ordinal-1)/3 AS bucket FROM unnest($1::uuid[]) WITH ORDINALITY AS input(id,ordinal)), moment AS MATERIALIZED (SELECT clock_timestamp() AS at)
+      UPDATE conversation c SET "lastMessageAt"=moment.at-fixture.bucket*interval '1 second' FROM fixture,moment WHERE c.id=fixture.id`, [ids]);
+    await until(() => {
+      const diagnostics = environment.service().notifications.dispatcher.getDiagnostics();
+      return (environment.createdEvents.get(environment.members.tutor.userId) ?? 0) >= receivedBefore + 330 && diagnostics.pending === 0 && diagnostics.active === 0;
+    }, "The actual fixture-created notifications did not finish before paging verification.");
+    const oracle = async () => (await environment.pool.query<{ id: string }>('SELECT id FROM conversation WHERE id=ANY($1::uuid[]) ORDER BY "lastMessageAt" DESC,id DESC', [ids])).rows.map((row) => row.id);
+    let expected = await oracle(); const expectedSet = new Set(expected);
+    await inboxReady(student.page); await changeFilter(student.page, "search", "Paging regression");
+    const rows = () => student.page.getByRole("list", { name: "Conversations", exact: true }).locator("button[data-conversation-id]");
+    const displayed = () => rows().evaluateAll((nodes) => nodes.map((node) => (node as HTMLElement).dataset.conversationId!));
+    await until(async () => { const visible = await displayed(); return visible.length > 0 && visible.every((id) => expectedSet.has(id)); }, "The large-inbox search did not load its first authorized page.");
+    let maximumRows = 0;
+    const record = async (seen: Set<string>) => {
+      const visible = await displayed(); assert(visible.length > 0 && visible.length <= 300); maximumRows = Math.max(maximumRows, visible.length);
+      assert.equal(new Set(visible).size, visible.length, "The visible pagination window contains duplicate conversations.");
+      const position = expected.indexOf(visible[0]); assert(position >= 0); assert.deepEqual(visible, expected.slice(position, position + visible.length), "The bounded inbox window has a silently missing middle range.");
+      for (const id of visible) seen.add(id); return visible;
+    };
+    const walk = async (direction: "older" | "newer", seen: Set<string>) => {
+      for (let page = 0; page < 30; page++) {
+        const before = await record(seen); const control = student.page.getByRole("button", { name: direction === "older" ? "Load more conversations" : "Load newer conversations", exact: true });
+        if (!await control.isVisible()) return;
+        await control.click(); await until(async () => JSON.stringify(await displayed()) !== JSON.stringify(before), "A pagination cursor failed to advance the contiguous window.");
+      }
+      assert.fail("The finite 330-conversation fixture did not reach its pagination boundary.");
+    };
+    const forwards = new Set<string>(); await walk("older", forwards); assert.deepEqual([...forwards].sort(), [...expected].sort());
+    const backwards = new Set<string>(); await walk("newer", backwards); assert.deepEqual([...backwards].sort(), [...expected].sort());
+    await walk("older", new Set());
+    const selected = expected[190]; const subject = (await environment.pool.query<{ subject: string }>('SELECT subject FROM conversation WHERE id=$1', [selected])).rows[0].subject;
+    await choose(student.page, selected, subject); const keepDraft = await draftSelection(student.page, "Keep this older-page conversation selected while a live reply moves its row.");
+    const selectedUrl = student.page.url(); const list = student.page.getByTestId("conversation-scroll");
+    await list.evaluate((node) => { node.scrollTop = Math.max(0, node.scrollTop - 180); }); await frames(student.page);
+    const anchor = await list.evaluate((node) => { const top = node.getBoundingClientRect().top; const item = [...node.querySelectorAll<HTMLElement>("button[data-conversation-id]")].find((element) => element.getBoundingClientRect().bottom > top + 5); return item ? { id: item.dataset.conversationId!, offset: item.getBoundingClientRect().top - top } : null; }); assert(anchor && anchor.id !== selected);
+    const body = "A live reply promotes this older-page conversation while preserving selection and paging."; await trustedSend(selected, body);
+    await historyList(student.page).getByText(body, { exact: true }).waitFor({ state: "attached" }); await keepDraft(); assert.equal(student.page.url(), selectedUrl);
+    const anchorOffset = await list.evaluate((node, id) => { const item = [...node.querySelectorAll<HTMLElement>("button[data-conversation-id]")].find((element) => element.dataset.conversationId === id); return item ? item.getBoundingClientRect().top - node.getBoundingClientRect().top : null; }, anchor.id); assert(anchorOffset !== null && Math.abs(anchorOffset - anchor.offset) <= 2, "Live reorder moved the older-page inbox reading anchor.");
+    expected = await oracle(); assert.equal(expected[0], selected); await record(new Set());
+    await student.page.screenshot({ path: resolve(screenshots, "corrective-paging-older-desktop.png") });
+    const afterLive = new Set<string>(); await walk("newer", afterLive); await walk("older", afterLive); assert.deepEqual([...afterLive].sort(), [...expected].sort());
+    const stale = await holdResponses(student.page, "**/api/messaging/conversations?*", 200, (request) => request.method() === "GET" && request.headers()["x-messaging-search"] === encodeURIComponent("Paging regression 0"));
+    try {
+      await student.page.getByRole("searchbox", { name: "Search messages", exact: true }).fill("Paging regression 0"); await stale.wait();
+      await changeFilter(student.page, "search", "Paging regression 3");
+      const matching = new Set((await environment.pool.query<{ id: string }>("SELECT id FROM conversation WHERE id=ANY($1::uuid[]) AND subject LIKE 'Paging regression 3%'", [ids])).rows.map((row) => row.id));
+      await until(async () => { const visible = await displayed(); return visible.length > 0 && visible.every((id) => matching.has(id)); }, "The newer search did not replace the old paging scope.");
+      stale.release(); await stale.completed(); assert((await displayed()).every((id) => matching.has(id)), "A delayed previous search polluted the current inbox.");
+    } finally { await stale.dispose(); }
+    await writeFile(resolve(root, "dist/messaging-live-browser/corrective-pagination.json"), `${JSON.stringify({ fictional: true, conversations: 330, forwardsReached: forwards.size, backwardsReached: backwards.size, afterLiveReached: afterLive.size, maximumRenderedRows: maximumRows, duplicateRows: 0, contiguous: true, anchorDriftPixels: Number(Math.abs(anchorOffset - anchor.offset).toFixed(3)) }, null, 2)}\n`);
+    assert(environment.privacy.cookieFree && environment.privacy.minimalEvents);
+    assert(statistics.every((item) => item.errors === 0 && item.maxActive <= 1), "Corrective flows produced an unhandled page error or overlapping unread request.");
   });
 });

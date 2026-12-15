@@ -10,7 +10,7 @@ import type { Queryable } from "../realtime/src/auth/store.js";
 import { TestAuthenticationStore } from "./realtime-helpers.js";
 import { connectClient, protocolBarrier, startConnectionHarness, waitFor } from "./realtime-connections-helpers.js";
 
-const emptyStore: MessagingNotificationStore = { messageCreatedState: async () => null, messageReadState: async () => null, archiveRecipient: async () => null, messageCreatedRecipients: async () => [], messageReadRecipient: async () => null };
+const emptyStore: MessagingNotificationStore = { messageCreatedState: async () => null, messageReadState: async () => null, archiveRecipient: async () => null, conversationCapabilityRecipients: async () => [], messageCreatedRecipients: async () => [], messageReadRecipient: async () => null };
 
 test("browser messaging contracts reject malformed, noncanonical and private extra fields", () => {
   const conversationId = randomUUID(), messageId = randomUUID();

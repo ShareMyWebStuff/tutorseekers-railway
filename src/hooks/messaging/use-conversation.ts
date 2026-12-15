@@ -16,6 +16,7 @@ export function useConversation(api: MessagingClient, id: string | null, onError
   const { request, cancel } = useRequestScope();
   const currentId = useRef(id);
   const generation = useRef(0);
+  const accessVersion = useRef(0);
   const busy = useRef<"initial" | "page" | "live" | null>(null);
   const idle = useRef<{ promise: Promise<void>; resolve(): void } | null>(null);
   const followingLatest = useRef(true);
@@ -36,13 +37,14 @@ export function useConversation(api: MessagingClient, id: string | null, onError
   useLayoutEffect(() => {
     const localMessages = locals.current;
     const ownedGeneration = generation;
-    currentId.current = id; generation.current++; busy.current = null; releaseIdle(); followingLatest.current = true; localMessages.clear();
-    return () => { ownedGeneration.current++; busy.current = null; releaseIdle(); localMessages.clear(); cancelHistory(); };
+    const ownedAccessVersion = accessVersion;
+    currentId.current = id; generation.current++; accessVersion.current++; busy.current = null; releaseIdle(); followingLatest.current = true; localMessages.clear();
+    return () => { ownedGeneration.current++; ownedAccessVersion.current++; busy.current = null; releaseIdle(); localMessages.clear(); cancelHistory(); };
   }, [cancelHistory, id, releaseIdle]);
   const fail = useCallback((error: unknown, expectedId: string, page = false) => {
     if (isAbort(error) || currentId.current !== expectedId) return;
     onError(error);
-    if (unavailableError(error)) { generation.current++; cancelHistory(); busy.current = null; releaseIdle(); locals.current.clear(); onLostAccess(expectedId); commit(() => ({ ...empty(expectedId), loading: false, unavailable: true })); }
+    if (unavailableError(error)) { generation.current++; accessVersion.current++; cancelHistory(); busy.current = null; releaseIdle(); locals.current.clear(); onLostAccess(expectedId); commit(() => ({ ...empty(expectedId), loading: false, unavailable: true })); }
     else commit((value) => ({ ...value, loading: false, loadingPage: false, ...(page ? { pageError: safeErrorMessage(error) } : { error: safeErrorMessage(error) }) }));
   }, [cancelHistory, commit, onError, onLostAccess, releaseIdle]);
   const confirmLocals = useCallback((messages: readonly MessagingMessage[]) => { const last = messages.at(-1); if (last) for (const [key, message] of locals.current) if (compareSequence(message.sequence, last.sequence) <= 0) locals.current.delete(key); }, []);
@@ -153,10 +155,11 @@ export function useConversation(api: MessagingClient, id: string | null, onError
       return { ...value, messages: merged.messages, latestKnown: greater(value.latestKnown, message.sequence), hasNewer: value.hasNewer || merged.deferred };
     });
   }, [commit]);
-  const revoke = useCallback((expected: string) => { if (currentId.current !== expected) return; generation.current++; cancelHistory(); busy.current = null; releaseIdle(); locals.current.clear(); commit(() => ({ ...empty(expected), loading: false, unavailable: true })); }, [cancelHistory, commit, releaseIdle]);
+  const revoke = useCallback((expected: string) => { if (currentId.current !== expected) return; generation.current++; accessVersion.current++; cancelHistory(); busy.current = null; releaseIdle(); locals.current.clear(); commit(() => ({ ...empty(expected), loading: false, unavailable: true })); }, [cancelHistory, commit, releaseIdle]);
+  const getAccessVersion = useCallback(() => accessVersion.current, []);
   const setFollowingLatest = useCallback((value: boolean) => { followingLatest.current = value; }, []);
   const effective = state.id === id ? state : empty(id);
   const first = effective.messages[0];
   const readReady = effective.anchoredUnread || effective.direction === "older" && (!effective.nextCursor || !!first && compareSequence(first.sequence, String(BigInt(effective.conversation?.lastReadSequence ?? "0") + BigInt(1))) <= 0);
-  return { ...effective, refresh, jumpToLatest, reconcile, applyConversation, setFollowingLatest, loadPage, updateRead, append, revoke, readReady };
+  return { ...effective, refresh, jumpToLatest, reconcile, applyConversation, setFollowingLatest, loadPage, updateRead, append, revoke, getAccessVersion, readReady };
 }

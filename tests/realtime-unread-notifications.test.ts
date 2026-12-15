@@ -13,7 +13,7 @@ import type { Queryable } from "../realtime/src/auth/store.js";
 import { TestAuthenticationStore } from "./realtime-helpers.js";
 import { connectClient, protocolBarrier, startConnectionHarness, waitFor } from "./realtime-connections-helpers.js";
 
-const noRecipients: MessagingNotificationStore = { messageCreatedRecipients: async () => [], messageReadRecipient: async () => null, messageCreatedState: async () => null, messageReadState: async () => null, archiveRecipient: async () => null };
+const noRecipients: MessagingNotificationStore = { messageCreatedRecipients: async () => [], messageReadRecipient: async () => null, messageCreatedState: async () => null, messageReadState: async () => null, archiveRecipient: async () => null, conversationCapabilityRecipients: async () => [] };
 
 test("created messages invalidate only resolved application users across tabs and never expose the database envelope", async (t) => {
   const conversationId = randomUUID(), messageId = randomUUID();

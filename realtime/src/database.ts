@@ -21,7 +21,9 @@ const readinessQuery = `
     EXISTS (SELECT 1 FROM pg_catalog.pg_trigger WHERE tgrelid = 'user_block'::regclass AND tgname = 'messaging_block_unread_access_changed' AND tgenabled IN ('O', 'A')) AND
     EXISTS (SELECT 1 FROM pg_catalog.pg_trigger WHERE tgrelid = 'conversation'::regclass AND tgname = 'messaging_conversation_unread_access_changed' AND tgenabled IN ('O', 'A')) AND
     EXISTS (SELECT 1 FROM pg_catalog.pg_trigger WHERE tgrelid = '"user"'::regclass AND tgname = 'messaging_user_unread_access_changed' AND tgenabled IN ('O', 'A')) AND
-    EXISTS (SELECT 1 FROM pg_catalog.pg_trigger WHERE tgrelid = '"user"'::regclass AND tgname = 'messaging_user_unread_before_delete' AND tgenabled IN ('O', 'A')) AS permitted,
+    EXISTS (SELECT 1 FROM pg_catalog.pg_trigger WHERE tgrelid = '"user"'::regclass AND tgname = 'messaging_user_unread_before_delete' AND tgenabled IN ('O', 'A')) AND
+    EXISTS (SELECT 1 FROM pg_catalog.pg_trigger WHERE tgrelid = 'user_block'::regclass AND tgname = 'messaging_block_reply_permission_changed' AND tgenabled IN ('O', 'A')) AND
+    EXISTS (SELECT 1 FROM pg_catalog.pg_trigger WHERE tgrelid = 'conversation'::regclass AND tgname = 'messaging_conversation_reply_permission_changed' AND tgenabled IN ('O', 'A')) AS permitted,
     EXISTS (SELECT 1 FROM realtime_auth_ticket WHERE false AND "ticketHash" = '' AND "sessionId" = '' AND "expiresAt" > now()) AS ticket_probe,
     EXISTS (SELECT 1 FROM realtime_ticket_rate_limit WHERE false AND "sessionId" = '' AND "windowExpiresAt" > now()) AS rate_probe,
     EXISTS (SELECT 1 FROM "session" WHERE false AND "id" = '' AND "userId" = '' AND "expiresAt" > now()) AS session_probe,

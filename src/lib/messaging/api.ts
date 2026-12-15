@@ -159,13 +159,17 @@ export function createMessagingApi(dependencies: Dependencies) {
         studentUserId: parameters.get("studentUserId") ?? undefined, guardianUserId: parameters.get("guardianUserId") ?? undefined }));
     }),
     conversations: run("GET", async (request) => {
-      const parameters = query(request, ["cursor", "limit", "folder"]);
+      const parameters = query(request, ["cursor", "limit", "folder", "direction", "inclusive"]);
       const term = search(request);
       const folder = parameters.get("folder") ?? "all";
       if (!["all", "unread", "archived"].includes(folder)) invalid();
+      const direction = parameters.get("direction") ?? "older";
+      if (!["older", "newer"].includes(direction) || direction === "newer" && !parameters.get("cursor")) invalid();
+      const inclusive = parameters.get("inclusive");
+      if (inclusive !== null && !["true", "false"].includes(inclusive) || inclusive === "true" && !parameters.get("cursor")) invalid();
       const service = await authenticated(request);
       await rate(service, "browse");
-      return json(await service.views.listConversations(service.actor, { search: term, folder: folder as MessagingFolder, limit: limit(parameters, 30, 100), cursor: parameters.get("cursor") ?? undefined }));
+      return json(await service.views.listConversations(service.actor, { search: term, folder: folder as MessagingFolder, limit: limit(parameters, 30, 100), cursor: parameters.get("cursor") ?? undefined, ...(direction === "newer" ? { direction: "newer" } : {}), ...(inclusive === "true" ? { inclusive: true } : {}) }));
     }),
     createConversation: run("POST", async (request) => {
       mutation(request); query(request, []);

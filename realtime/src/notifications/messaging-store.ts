@@ -46,6 +46,17 @@ export function createMessagingNotificationStore(database: Queryable) {
   return {
     messageCreatedState,
     messageReadState,
+    async conversationCapabilityRecipients(conversationId: string): Promise<readonly string[]> {
+      if (!uuid.test(conversationId)) return [];
+      const result = await database.query<{ userId: string }>(`
+        SELECT recipient.id AS "userId" FROM conversation c
+        JOIN conversation_participant participant ON participant."conversationId"=c.id
+        JOIN messaging_identity identity ON identity.id=participant."identityId"
+        JOIN "user" recipient ON recipient.id=identity."userId"
+        WHERE c.id=$1 AND ${conversationAccessSql({ userAlias: "recipient" })}
+        ORDER BY recipient.id LIMIT 3`, [conversationId]);
+      return result.rows.map((row) => row.userId).filter(validUser);
+    },
     // Compatibility entry points for existing callers/benchmarks. Live handlers
     // use the richer lookup once for both live and unread-count delivery.
     async messageCreatedRecipients(conversationId: string, messageId: string): Promise<readonly string[]> {

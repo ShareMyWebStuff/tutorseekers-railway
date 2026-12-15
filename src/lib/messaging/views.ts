@@ -1,5 +1,6 @@
 import type { Pool, PoolClient } from "pg";
 import { Buffer } from "node:buffer";
+import { encodeMessagingConversationCursor } from "../../../shared/messaging-cursor";
 import type { MessagingCapabilities, MessagingConversation, MessagingConversationSummary, MessagingConversationSummaryResponse, MessagingFolder, MessagingMessage, MessagingPage, MessagingParticipant, MessagingRecipient } from "../../../shared/messaging";
 import { isAccountRole } from "../../../shared/account-roles";
 import type { TrustedMessagingActor } from "./actor";
@@ -132,8 +133,12 @@ export function createMessagingViews(pool: Pick<Pool, "connect">) {
         return result.rows[0];
       });
     },
-    listConversations(actor: TrustedMessagingActor, input: { search: string; folder: MessagingFolder; limit: number; cursor?: string }) {
+    listConversations(actor: TrustedMessagingActor, input: { search: string; folder: MessagingFolder; limit: number; cursor?: string; direction?: "older" | "newer"; inclusive?: boolean }) {
       const cursor = parseMessagingConversationCursor(input.cursor);
+      const direction = input.direction ?? "older";
+      if (!["older", "newer"].includes(direction) || direction === "newer" && !cursor) throw new MessagingError("INVALID_INPUT");
+      if (input.inclusive !== undefined && typeof input.inclusive !== "boolean" || input.inclusive && !cursor) throw new MessagingError("INVALID_INPUT");
+      const newer = direction === "newer";
       return withMessagingTransaction(pool, actor, async (client, identity) => {
         const result = await client.query<SummaryRow>(`
           SELECT ${summaryColumns} ${summaryFrom}
@@ -141,11 +146,15 @@ export function createMessagingViews(pool: Pick<Pool, "connect">) {
             AND (($2='archived' AND own."archivedAt" IS NOT NULL) OR ($2 IN ('all','unread') AND own."archivedAt" IS NULL))
             AND ($2<>'unread' OR EXISTS(SELECT 1 FROM message unread WHERE unread."conversationId"=c.id AND unread.sequence>own."lastReadSequence" AND unread."senderIdentityId"<>viewer.id))
             AND ${searchPredicate}
-            AND ($5::timestamptz IS NULL OR (c."lastMessageAt",c.id)<($5::timestamptz,$6::uuid))
-          ORDER BY c."lastMessageAt" DESC,c.id DESC LIMIT $7`, [identity.userId, input.folder, input.search, pattern(input.search), cursor?.lastMessageAt ?? null, cursor?.id ?? null, input.limit + 1]);
+            AND ($5::timestamptz IS NULL OR (c."lastMessageAt",c.id)${newer ? ">" : "<"}${input.inclusive ? "=" : ""}($5::timestamptz,$6::uuid))
+          ORDER BY c."lastMessageAt" ${newer ? "ASC" : "DESC"},c.id ${newer ? "ASC" : "DESC"} LIMIT $7`, [identity.userId, input.folder, input.search, pattern(input.search), cursor?.lastMessageAt ?? null, cursor?.id ?? null, input.limit + 1]);
         const rows = result.rows.slice(0, input.limit);
+        if (newer) rows.reverse();
+        const first = rows[0];
         const last = rows.at(-1);
-        return { items: rows.map(summary), nextCursor: result.rows.length > input.limit && last?.lastMessageAt ? encodeCursor({ lastMessageAt: last.lastMessageAt, id: last.id }) : null,
+        const more = result.rows.length > input.limit;
+        return { items: rows.map(summary), nextCursor: last?.lastMessageAt && (newer ? !!cursor : more) ? encodeMessagingConversationCursor({ lastMessageAt: last.lastMessageAt, id: last.id }) : newer && !last ? input.cursor ?? null : null,
+          previousCursor: first?.lastMessageAt && (newer ? more : !!cursor) ? encodeMessagingConversationCursor({ lastMessageAt: first.lastMessageAt, id: first.id }) : !newer && !first ? input.cursor ?? null : null,
           capabilities: await capabilities(client, identity) };
       });
     },

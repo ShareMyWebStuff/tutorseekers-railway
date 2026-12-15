@@ -62,9 +62,9 @@ export function createMessagingClient(identity: MessagingClientIdentity) {
   }
   return {
     getUnreadCounts: (signal?: AbortSignal) => request<MessagingUnreadResponse>("unread-count", isUnreadResponse, { signal }),
-    conversations: (options: { folder: MessagingFolder; search: string; cursor?: string; signal?: AbortSignal }) => {
-      const query = new URLSearchParams({ folder: options.folder, limit: "30", ...(options.cursor ? { cursor: options.cursor } : {}) });
-      return request<MessagingConversationsResponse>(`conversations?${query}`, (value) => page(value, summary) && object(value) && capabilities(value.capabilities), { signal: options.signal, search: options.search });
+    conversations: (options: { folder: MessagingFolder; search: string; cursor?: string; direction?: "older" | "newer"; inclusive?: boolean; limit?: number; signal?: AbortSignal }) => {
+      const query = new URLSearchParams({ folder: options.folder, limit: String(options.limit ?? 30), ...(options.cursor ? { cursor: options.cursor } : {}), ...(options.direction === "newer" ? { direction: "newer" } : {}), ...(options.inclusive ? { inclusive: "true" } : {}) });
+      return request<MessagingConversationsResponse>(`conversations?${query}`, (value) => page(value, summary) && object(value) && capabilities(value.capabilities) && (value.previousCursor === undefined || nullableText(value.previousCursor)), { signal: options.signal, search: options.search });
     },
     conversation: (id: string, signal?: AbortSignal) => request<{ conversation: MessagingConversation }>(`conversations/${encodeURIComponent(id)}`, (value) => object(value) && conversation(value.conversation), { signal }),
     summary: (id: string, options: { search: string; signal?: AbortSignal }) => request<MessagingConversationSummaryResponse>(`conversations/${encodeURIComponent(id)}/summary`, (value) => object(value) && conversation(value.conversation) && value.conversation.id === id && typeof value.matchesSearch === "boolean" && isUnreadCount(value.latestSequence), { signal: options.signal, search: options.search }),

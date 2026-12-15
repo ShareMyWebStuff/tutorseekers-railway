@@ -129,7 +129,7 @@ async function main() {
     const notificationQueries = new Map<string, { sql: string; values: unknown[] }>();
     let lookup = "";
     const notifications = createMessagingNotificationStore({ query: (sql, values) => { notificationQueries.set(lookup, { sql, values: values ?? [] }); return environment.pool.query(sql, values); } });
-    const notificationRecipientMs: number[] = [], notificationReadMs: number[] = [];
+    const notificationRecipientMs: number[] = [], notificationReadMs: number[] = [], notificationCapabilityMs: number[] = [];
     for (let iteration = 0; iteration < 3; iteration++) {
       lookup = "message notification recipients";
       let before = performance.now();
@@ -139,13 +139,27 @@ async function main() {
       before = performance.now();
       assert.equal(await notifications.messageReadRecipient(fixtures.conversation.id, fixtures.member.userId, "1"), fixtures.member.userId);
       notificationReadMs.push(performance.now() - before);
+      lookup = "conversation capability notification recipients";
+      before = performance.now();
+      assert.deepEqual(await notifications.conversationCapabilityRecipients(fixtures.conversation.id), [fixtures.member.userId, fixtures.conversation.tutor.userId].sort());
+      notificationCapabilityMs.push(performance.now() - before);
     }
     for (const [name, query] of notificationQueries) plans.push(await explain(environment.pool, name, query.sql, query.values));
-    const report = { generatedAt: new Date().toISOString(), runtime: process.version, counts, seededAndMeasuredMs: performance.now() - started, repositoryFirstPageMs: timings, uiFirstPageMs, uiFilteredSearchMs, notificationRecipientMs, notificationReadMs, plans, notes: "Synthetic local fixture only; no production throughput/capacity guarantee. UI and notification samples use the actual production queries and policy. Plans omit conditions, parameters, identifiers and private content. All triggers/constraints stayed enabled; data exists only in a random disposable test schema." };
+    // Explain the exact enumeration installed by migration010 rather than a
+    // separately maintained approximation of its identity-scoped trigger SQL.
+    const source = (await environment.pool.query<{ body: string }>("SELECT prosrc AS body FROM pg_catalog.pg_proc WHERE oid='messaging_notify_reply_permission_changed()'::regprocedure")).rows[0].body;
+    const match = /affected_sql := pg_catalog\.format\(\s*'((?:[^']|'')*)', TG_TABLE_SCHEMA\)/.exec(source);
+    assert(match, "The installed permission trigger must expose its scoped enumeration query.");
+    assert.match(environment.schema, /^messaging_test_[a-f0-9]{32}$/);
+    const enumeration = match[1].replaceAll("''", "'").replaceAll("%1$I", `"${environment.schema}"`);
+    const pair = [fixtures.member.identityId, fixtures.conversation.tutor.identityId];
+    assert.equal((await environment.pool.query(enumeration, pair)).rowCount, 3);
+    plans.push(await explain(environment.pool, "changed block pair direct conversations", enumeration, pair));
+    const report = { generatedAt: new Date().toISOString(), runtime: process.version, counts, seededAndMeasuredMs: performance.now() - started, repositoryFirstPageMs: timings, uiFirstPageMs, uiFilteredSearchMs, notificationRecipientMs, notificationReadMs, notificationCapabilityMs, plans, notes: "Synthetic local fixture only; no production throughput/capacity guarantee. UI and notification samples use the actual production queries and policy. Plans omit conditions, parameters, identifiers and private content. All triggers/constraints stayed enabled; data exists only in a random disposable test schema." };
     const output = resolve(__dirname, "../dist/messaging-benchmark/results.json");
     await mkdir(resolve(__dirname, "../dist/messaging-benchmark"), { recursive: true });
     await writeFile(output, `${JSON.stringify(report, null, 2)}\n`, "utf8");
-    console.log(JSON.stringify({ counts, repositoryFirstPageMs: timings, uiFirstPageMs, uiFilteredSearchMs, notificationRecipientMs, notificationReadMs, output: "dist/messaging-benchmark/results.json" }));
+    console.log(JSON.stringify({ counts, repositoryFirstPageMs: timings, uiFirstPageMs, uiFilteredSearchMs, notificationRecipientMs, notificationReadMs, notificationCapabilityMs, output: "dist/messaging-benchmark/results.json" }));
   } finally { await environment.close(); }
 }
 
