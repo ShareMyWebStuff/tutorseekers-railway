@@ -9,6 +9,7 @@ import { connectionState } from "./connection-state";
 import type { RealtimeStatus } from "./connection-state";
 import { RealtimeClientError, socketErrorCode, type RealtimeClientErrorCode } from "./errors";
 import { getRetryDelayMs } from "./retry";
+import { isConversationTypingInput } from "../../../shared/realtime/typing-events";
 
 export type RealtimeAuthentication = { status: "loading" | "unauthenticated" | "error" } | ({ status: "authenticated" } & RealtimeSessionIdentity);
 export type RealtimeBrowserEvent = "online" | "offline" | "visible" | "pageshow" | "pagehide";
@@ -40,6 +41,7 @@ export interface RealtimeController<Events extends RealtimeEventMap<Events> = Se
   reconnect(): void;
   suspendForSignOut(): void;
   recoverAfterSignOutFailure(): Promise<void>;
+  publishTyping?(conversationId: string, isTyping: boolean): boolean;
 }
 
 const maximumTimerDelay = 2_147_483_647;
@@ -426,6 +428,12 @@ export function createRealtimeController<Events extends RealtimeEventMap<Events>
     subscribe(callback) { listeners.add(callback); return () => { listeners.delete(callback); }; },
     getScope: () => scope,
     subscribeScope(callback) { scopeListeners.add(callback); return () => { scopeListeners.delete(callback); }; },
+    publishTyping(conversationId, isTyping) {
+      if (!available() || !online() || !identity || identity.expiresAt <= clock.now() || state.status !== "connected" || !port?.connected ||
+          typeof isTyping !== "boolean" || !isConversationTypingInput({ version: 1, conversationId })) return false;
+      try { return port.publishTyping?.(conversationId, isTyping) === true; }
+      catch { return false; }
+    },
     subscribeEvent(event, callback) {
       const subscription: Subscription = {
         scope,

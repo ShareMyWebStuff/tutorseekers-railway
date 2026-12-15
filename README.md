@@ -12,6 +12,8 @@ TS-RT-007B revalidates up to 20 local reply drafts independently of the selected
 
 TS-RT-007C separates draft permission retries from conversation reconciliation. A slow or rate-limited draft check cannot delay the selected conversation's authoritative access check. The existing coordinator has two bounded operation lanes with independent retry deadlines; unresolved own-access checks temporarily protect private history while preserving authorized state in memory. The [TS-RT-007C handover](docs/ts-rt-007c-handover.md) records the privacy reproduction, browser lifecycle investigation and validation. No migration or deployment configuration change is required.
 
+TS-RT-009 adds ephemeral typing indicators to direct and supervised conversations through the existing authenticated connection. Current reply permissions govern sending and visibility, multiple devices aggregate into one participant indicator, and independent expiry removes abandoned activity. Typing does not save drafts, change unread state or enter durable recovery. See the [typing handover](docs/ts-rt-009-handover.md) and [typing performance evidence](docs/messaging-typing-benchmark.md).
+
 ## Run locally
 
 Use Node.js 24 and start Docker Desktop or Docker Engine with Compose v2. From the repository root, run:
@@ -50,6 +52,8 @@ Realtime runs at http://localhost:3001 with process health at http://localhost:3
 | `npm run messaging:seed:local` | Explicit guarded fictional accounts in an approved local development database; see the messaging guide |
 | `npm run messaging:test:browser` | Installed Edge/Chromium messaging workflows and fictional desktop/mobile screenshots |
 | `npm run messaging:test:live` | Actual Next.js, Socket.IO and PostgreSQL conversation/badge flows, burst measurements, privacy, devices, outages and five widths |
+| `npm run messaging:test:typing` | Real authenticated direct/supervised typing, devices, safeguarding, expiry, accessibility and responsive regressions |
+| `npm run messaging:benchmark:typing` | Bounded ephemeral typing workloads and isolated PostgreSQL authorisation measurements |
 
 The named Docker volume `tutorseekers_postgis_data` is mounted at `/var/lib/postgresql/data`. Deleting that volume erases the local accounts and sessions.
 

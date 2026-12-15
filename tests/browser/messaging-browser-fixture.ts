@@ -12,6 +12,8 @@ import { seedLocalMessagingFixture, type LocalMessagingAccountKey } from "../../
 import { createAuthOptions } from "../../src/lib/auth-options.js";
 import { createMessagingActorResolver } from "../../src/lib/messaging/actor.js";
 import { createRealtimeServer } from "../../realtime/src/server.js";
+import { createAuthenticationStore } from "../../realtime/src/database.js";
+import type { AuthenticationStore } from "../../realtime/src/auth/store.js";
 import { createNotificationListener } from "../../realtime/src/notifications/listener.js";
 import { loadRealtimeConfig } from "../../realtime/src/config.js";
 import type { Logger } from "../../realtime/src/logger.js";
@@ -19,8 +21,10 @@ import type { MessagingDraftAccessResponse } from "../../shared/messaging.js";
 import type { ServerToClientEvents } from "../../shared/realtime/index.js";
 import type { DatabaseRealtimeEvent } from "../../shared/realtime/database-event-types.js";
 import { parseDatabaseRealtimeNotification } from "../../shared/realtime/database-events.js";
+import { isConversationTypingChanged } from "../../shared/realtime/typing-events.js";
 import { waitForAccountPageReady } from "./account-page-readiness.js";
 import { cleanupBrowserFixture, withBrowserCleanup } from "./browser-test-cleanup.js";
+import { launchNativeVisibilityBrowser } from "./native-visibility-browser.js";
 
 const root = resolve(__dirname, "../..");
 const logger: Logger = { debug() {}, info() {}, warn() {}, error() {} };
@@ -30,6 +34,8 @@ export type MessagingBrowserFixtureOptions = Readonly<{
   // This trusted Node fixture can suppress a validated signal without changing
   // the real business transaction, journal, listener or production endpoint.
   filterNotification?(event: DatabaseRealtimeEvent): boolean;
+  configureRealtimeStore?(store: AuthenticationStore): AuthenticationStore;
+  nativeVisibility?: boolean;
 }>;
 
 export function localOrigin(name: string) {
@@ -110,7 +116,7 @@ export async function fixture(t: TestContext, options: MessagingBrowserFixtureOp
     if (!stopped) { stopped = Promise.resolve().then(() => owned.close()); shutdowns.set(owned, stopped); }
     return stopped;
   };
-  const resources: { browser?: Browser; child?: ChildProcess } = {};
+  const resources: { browser?: Browser; child?: ChildProcess; closeNativeBrowser?: () => Promise<void> } = {};
   const webChildren = new Set<ChildProcess>();
   const webShutdowns = new Map<ChildProcess, Promise<void>>();
   const closeWeb = (child: ChildProcess) => {
@@ -120,7 +126,7 @@ export async function fixture(t: TestContext, options: MessagingBrowserFixtureOp
   };
   const database = await messagingFixture(undefined, { maxConnections: 10 });
   t.after(() => cleanupBrowserFixture([
-    { name: "live browser", run: () => resources.browser?.close() },
+    { name: "live browser", run: () => resources.closeNativeBrowser ? resources.closeNativeBrowser() : resources.browser?.close() },
     ...[...services].reverse().map((owned) => ({ name: "live realtime instance", run: () => closeService(owned) })),
     ...[...webChildren].reverse().map((child) => ({ name: "live web process", run: () => closeWeb(child) })),
     { name: "live database fixture", run: () => database.close() },
@@ -134,7 +140,9 @@ export async function fixture(t: TestContext, options: MessagingBrowserFixtureOp
     if (service && !service.isShuttingDown && service.httpServer.listening && service.notifications.listener.isListening()) return;
     if (service && !service.isShuttingDown) await closeService(service);
     if (service) await until(() => !service!.httpServer.listening, "The obsolete live realtime listener did not release its test port.");
-    service = createRealtimeServer(loadRealtimeConfig({ NODE_ENV: "test", DATABASE_URL: database.connectionString, REALTIME_PORT: realtime.port, REALTIME_ALLOWED_ORIGINS: web.origin, REALTIME_SESSION_CHECK_INTERVAL_SECONDS: "60", REALTIME_DB_POOL_MAX: "4", REALTIME_LOG_LEVEL: "error" }), logger, {
+    const config = loadRealtimeConfig({ NODE_ENV: "test", DATABASE_URL: database.connectionString, REALTIME_PORT: realtime.port, REALTIME_ALLOWED_ORIGINS: web.origin, REALTIME_SESSION_CHECK_INTERVAL_SECONDS: "60", REALTIME_DB_POOL_MAX: "4", REALTIME_LOG_LEVEL: "error" });
+    service = createRealtimeServer(config, logger, {
+      store: options.configureRealtimeStore?.(createAuthenticationStore(config, logger)),
       notificationListenerFactory: filterNotification ? (listenerOptions) => createNotificationListener({
         ...listenerOptions,
         onNotification(notification) {
@@ -159,7 +167,8 @@ export async function fixture(t: TestContext, options: MessagingBrowserFixtureOp
         event === "message:unread-count-changed" && keys === "version" ||
         event === "message:created" && keys === "conversationId,messageId,sequence,version" && uuid(record?.conversationId) && uuid(record?.messageId) && sequence(record?.sequence) ||
         event === "conversation:read-position-changed" && keys === "conversationId,sequence,version" && uuid(record?.conversationId) && sequence(record?.sequence) ||
-        event === "conversation:changed" && keys === "conversationId,version" && (record?.conversationId === null || uuid(record?.conversationId))
+        event === "conversation:changed" && keys === "conversationId,version" && (record?.conversationId === null || uuid(record?.conversationId)) ||
+        event === "conversation:typing-changed" && isConversationTypingChanged(value)
       );
     }));
     await service.listen();
@@ -175,7 +184,10 @@ export async function fixture(t: TestContext, options: MessagingBrowserFixtureOp
     await until(async () => { assert.equal(child?.exitCode, null); try { const response = await fetch(`${web.origin}/help`, { signal: AbortSignal.timeout(1_000) }); await response.arrayBuffer(); return response.ok; } catch { return false; } }, "The production web process did not start.");
   };
   await startWeb();
-  const browser = resources.browser = await chromium.launch({ executablePath: process.env.MESSAGING_BROWSER_EXECUTABLE ?? "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe", headless: true });
+  const executablePath = process.env.MESSAGING_BROWSER_EXECUTABLE ?? "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe";
+  const nativeBrowser = options.nativeVisibility ? await launchNativeVisibilityBrowser(executablePath) : undefined;
+  if (nativeBrowser) resources.closeNativeBrowser = () => nativeBrowser.close();
+  const browser = resources.browser = nativeBrowser?.browser ?? await chromium.launch({ executablePath, headless: true });
   await mkdir(screenshots, { recursive: true });
   const auth = betterAuth(createAuthOptions({ database: database.pool, baseURL: web.origin, secret }));
   const sessionHeaders = async (context: BrowserContext) => new Headers({ cookie: (await context.cookies(web.origin)).map((cookie) => `${cookie.name}=${cookie.value}`).join("; ") });
@@ -245,7 +257,7 @@ export async function fixture(t: TestContext, options: MessagingBrowserFixtureOp
     assert.equal(response.status(), 201);
     const value: unknown = await response.json(); assert(value && typeof value === "object" && "conversation" in value && value.conversation && typeof value.conversation === "object" && "id" in value.conversation && typeof value.conversation.id === "string"); return value.conversation.id;
   };
-  return { ...database, ...seeded, web, realtime, privacy, createdEvents, signIn, authenticate, requireAccount, restoreAccount, observeSignOut, signOutThroughUi, newPage, actor, send, create, startWeb, async stopWeb() { if (resources.child) await closeWeb(resources.child); }, service: () => { assert(service); return service; }, async stopRealtime() { assert(service); await closeService(service); }, startRealtime };
+  return { ...database, ...seeded, web, realtime, privacy, createdEvents, signIn, authenticate, requireAccount, restoreAccount, observeSignOut, signOutThroughUi, newPage, actor, send, create, startWeb, nativeVisibilityDiagnostics: () => nativeBrowser?.getDiagnostics(), async stopWeb() { if (resources.child) await closeWeb(resources.child); }, service: () => { assert(service); return service; }, async stopRealtime() { assert(service); await closeService(service); }, startRealtime };
 }
 export async function displayHistory(page: Page, newest: string) {
   const list = page.getByRole("list", { name: "Conversation messages", exact: true });

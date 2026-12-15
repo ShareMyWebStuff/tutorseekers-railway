@@ -164,14 +164,14 @@ One `DELETE ... RETURNING` operation atomically consumes a matching unexpired ti
 
 The server assigns only `userId`, `sessionId`, `role`, `sessionExpiresAt` and `authenticatedAt` to `socket.data`, from trusted database information. Supported roles are `admin`, `student`, `tutor`, `parent_guardian`. No email, name, session token, password, OAuth credential or ticket is retained there. Handshake auth is cleared; extra client claims cannot override identity. `socket.data` is never emitted to the client.
 
-`shared/realtime` defines `ClientToServerEvents`, `ServerToClientEvents`, `InterServerEvents`, `SocketData`, acknowledgement types and authentication error codes. The only client-to-server application event remains:
+`shared/realtime` defines `ClientToServerEvents`, `ServerToClientEvents`, `InterServerEvents`, `SocketData`, acknowledgement types and authentication error codes. The system liveness event remains:
 
 ```text
 authenticated client -> system:ping(acknowledge)
 server -> acknowledge({success: true, timestamp: Date.now()})
 ```
 
-The acknowledgement contains no private information. No client-controlled room subscriptions or broadcasts exist. The production private browser event is `message:unread-count-changed`, carrying exactly `{version:1}`. Future names such as `message:created`, `message:read`, `notification:created`, `presence:changed`, `typing:started`, `typing:stopped` and `lesson:updated` remain documentation only.
+The acknowledgement contains no private information. No client-controlled room subscriptions or broadcasts exist. Production messaging events are listed below. TS-RT-009 additionally accepts strict `conversation:typing-start` and `conversation:typing-stop` payloads containing only `{version:1,conversationId}`; see [ephemeral typing](#ephemeral-typing-indicators). Presence and lesson events remain outside the implemented contract.
 
 Restricted origins are checked for handshakes, subsequent HTTP polling requests and WebSocket upgrades, including existing transport sessions. Missing Origin is rejected for Socket.IO, including non-browser clients. CORS alone does not protect WebSockets; an allowed Origin alone does not authenticate a member. `/health` and `/ready` require neither Origin nor authentication.
 
@@ -207,7 +207,7 @@ Delivery and counts look up the target room's members, not every connection on t
 
 No-target delivery returns zero without retaining a payload or throwing. The numeric delivery result counts local attempts, not delivery guarantees or received client acknowledgements. This service does not queue undelivered events or persist notifications. Future business operations must authorize their current application data before asking for delivery: membership is a routing primitive, not business authorization.
 
-The production `ServerToClientEvents` map contains only the unread invalidation contract. Tests retain their own additional event maps. A conceptual server-side example with a **test-only** contract is:
+The production `ServerToClientEvents` map contains the fixed messaging and typing contracts below. Tests retain their own additional event maps. A conceptual server-side example with a **test-only** contract is:
 
 ```ts
 interface ExampleEvents {
@@ -243,7 +243,7 @@ The typed public hooks are:
 
 Use these hooks only beneath `RealtimeProvider`. `reconnect()` requests recovery; it does not bypass an active rate-limit deadline. The controller stays outside React rendering, while `useSyncExternalStore` gives consumers consistent snapshots. Components using `useRealtime()` only observe the connected flag, rather than rerendering for every retry-state change. React context never exposes a mutable raw Socket.IO client or handshake data.
 
-`ServerToClientEvents` permits four typed messaging notifications consumed through `useRealtimeEvent`:
+`ServerToClientEvents` permits these typed notifications consumed through `useRealtimeEvent`:
 
 | Event | Fixed payload fields | Audience |
 | --- | --- | --- |
@@ -251,6 +251,7 @@ Use these hooks only beneath `RealtimeProvider`. `reconnect()` requests recovery
 | `message:created` | `{version:1,conversationId,messageId,sequence}` | Current authorized conversation members, including the sender's other sessions |
 | `conversation:read-position-changed` | `{version:1,conversationId,sequence}` | The reader's own authenticated sessions only |
 | `conversation:changed` | `{version:1,conversationId}` | The personal archive owner's sessions; `conversationId:null` for bounded exceptional access/recovery reconciliation |
+| `conversation:typing-changed` | `{version:1,conversationId,participantId,isTyping,sequence}` | Current communicating participants other than the sender's account; ephemeral, never durable recovery |
 
 Conversation/message identifiers are UUIDs and sequences are exact positive signed-int64 decimal strings. Exact runtime validators for the three new conversation/message events reject unknown versions, extra fields and malformed identifiers before consumers act. The existing unread producer emits the fixed `{version:1}` literal and its consumer checks the version. These notifications contain no body, subject, name, email, auth material, unread count or another participant's read position. Test-only event maps remain separate; no unrestricted event name, browser-controlled room, generic emit hook or new socket is introduced.
 
@@ -262,7 +263,7 @@ Offline transitions cancel pending connection work. Online, visibility and page 
 
 Both existing sign-out controls suspend their realtime connection before calling Better Auth, abort in-flight work and notify sibling tabs with a nonsensitive invalidation signal. No credentials or tickets are shared between tabs. Successful sign-out leaves the old connection closed; failed sign-out retains the existing error message and only reconnects after authoritative revalidation confirms a still-valid session. Sign-in and Google connection flows retain their existing behavior. Better Auth's session synchronization and fresh session checks also cover changes made in another tab; separate browser profiles/devices keep their independent sessions.
 
-Realtime delivery is ephemeral. Reconnect obtains a fresh ticket; the count provider and mounted messaging workspace refetch authoritative totals, summaries and selected incremental history. This is basic current-state recovery, with no durable event replay. General missed-message/notification recovery remains TS-RT-008. PostgreSQL remains the source of truth.
+Socket delivery is ephemeral. Reconnect obtains a fresh ticket; TS-RT-008 independently recovers missed durable messaging changes through the recipient journal and authorised HTTP snapshots. Typing is excluded from that journal and expires across disconnection or process restart. PostgreSQL remains the source of truth for messages and permissions.
 
 ## Live unread counts
 
@@ -617,8 +618,20 @@ In DevTools Network, filter by `realtime/ticket` and `socket.io`. Verify a no-bo
 | Browser URL edits have no effect | Restart development web or rebuild production web; `NEXT_PUBLIC_REALTIME_URL` is embedded in the browser bundle. |
 | Web works but no browser realtime connection | Check confirmed Better Auth session, public browser URL, HTTPS in production and exact realtime allowed web origin. |
 
+## Ephemeral typing indicators
+
+TS-RT-009 uses the existing authenticated provider and protected user routing. A narrow typed publisher sends best-effort start/stop signals only while its current owned socket is connected; it never buffers offline activity. The selected composer reports genuine value-changing input, including mobile input, paste, replacement, deletion and IME. Focus, restored drafts, rendering and reconnect do not start activity. Initial input sends immediately, further input refreshes at most every three seconds, and four seconds of inactivity stops. Submission, clearing, selection changes, hidden tabs, permissions and disposal stop immediately where transport is available. Failed submission leaves typing stopped until another edit.
+
+The service uses one bounded in-memory typing manager, not another connection registry or service. Each socket contributes to at most one conversation; participant aggregation preserves another tab's active contribution. The authenticated sender/session and currently communicating recipients are resolved from existing permission metadata. The canonical send policy excludes direct blocks and closed/restricted conversations even where historical messages remain readable, and retains the complete supervised tutor/student/verified guardian arrangement. No client can supply a sender, recipient, room or permission claim. Recipient names come from existing authorised browser participant data; the wire carries only the already-exposed user identifier.
+
+Exact shape/version/identifier guards and in-memory admission precede SQL. Continuous same-conversation refreshes require two seconds spacing. Socket starts allow a 12-event burst replenished at 1.2/second; account starts allow a 30-event burst replenished at 3/second. Stops bypass start limits. At most 20,000 registered typing sources, 256 queued permission operations and eight in-flight lookups are retained. Equivalent simultaneous checks for the same user/session/conversation coalesce; different sessions require their own current session validation. No indefinitely cached allow decision exists. Overload suppresses optional activity without blocking HTTP messaging, recovery or transport authentication.
+
+One indexed expiry queue and shared timer cover source/lookup deadlines. Server activity expires after eight seconds; the receiving client independently expires after ten seconds. Relevant committed access/capability notifications synchronously fence older lookups before dispatcher admission and clear affected activity. Listener reconciliation clears old activity; unhealthy notification subscription suppresses new starts. A missed access signal cannot refresh from a cached decision: the next admitted refresh must pass a fresh authoritative query. Until then, expiry bounds an abandoned indicator. A stop tombstone targets only the previous authorised audience to clear an already displayed indicator; it discloses no new activity.
+
+Typing creates no PostgreSQL write, NOTIFY, message, timestamp, read/unread change, archive update, access generation or recovery position. It uses existing narrow metadata grants and never reads private message bodies. No migration, production variable, additional socket, replica or Railway service is required. Shutdown releases the manager with the existing service lifecycle. See the [handover](ts-rt-009-handover.md) for executed acceptance evidence and [benchmark](messaging-typing-benchmark.md) for query cost, cleanup and explicit capacity limits.
+
 ## Next tickets and scaling
 
-TS-RT-003 supplies protected rooms, TS-RT-004 the persistent provider/hooks, TS-RT-005 transactional notifications, TS-RT-006 live aggregate unread counts and TS-RT-007 live incoming conversation updates. TS-RT-008 adds durable missed-change detection and bounded current-state recovery. PostgreSQL remains authoritative and `LISTEN/NOTIFY` remains a transient change signal.
+TS-RT-003 supplies protected rooms, TS-RT-004 the persistent provider/hooks, TS-RT-005 transactional notifications, TS-RT-006 live aggregate unread counts and TS-RT-007 live incoming conversation updates. TS-RT-008 adds durable missed-change detection and bounded current-state recovery; TS-RT-009 adds ephemeral authorised typing. PostgreSQL remains authoritative and `LISTEN/NOTIFY` remains a transient change signal.
 
 Keep one realtime replica initially. Multiple instances need a compatible Socket.IO adapter and careful transport routing; an adapter alone does not provide HTTP polling session affinity. Railway's current [scaling documentation](https://docs.railway.com/deployments/scaling) says sticky sessions are unsupported. Resolve that constraint before adding replicas with polling. Future work may add admission/rate controls, while privileged business operations must always authorize their own current data.

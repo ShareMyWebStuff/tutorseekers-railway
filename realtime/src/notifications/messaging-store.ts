@@ -1,6 +1,8 @@
 import { conversationAccessSql } from "../../../shared/server/messaging-access-sql";
 import { isPositiveMessagingSequence } from "../../../shared/realtime/messaging-events";
 import type { Queryable } from "../auth/store";
+import { isAccountRole } from "../../../shared/account-roles";
+import type { TypingPermissionState } from "../messaging/typing-manager";
 
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const validUser = (value: string) => value.length > 0 && value.length <= 512 && !/[\s\p{C}]/u.test(value);
@@ -44,6 +46,30 @@ export function createMessagingNotificationStore(database: Queryable) {
     return row && isPositiveMessagingSequence(row.sequence) ? Object.freeze({ conversationId, userId: row.userId, sequence: row.sequence }) : null;
   };
   return {
+    async typingState(conversationId: string, userId: string, sessionId: string): Promise<TypingPermissionState | null> {
+      if (!uuid.test(conversationId) || !validUser(userId) || !validUser(sessionId)) return null;
+      const result = await database.query<{ userId: string; role: string; expiresAt: Date }>(`
+        SELECT recipient.id AS "userId",sender.role,session."expiresAt"
+        FROM conversation c
+        JOIN "user" sender ON sender.id=$2
+        JOIN session ON session."userId"=sender.id AND session.id=$3 AND session."expiresAt">clock_timestamp()
+        JOIN conversation_participant participant ON participant."conversationId"=c.id
+        JOIN messaging_identity identity ON identity.id=participant."identityId"
+        JOIN "user" recipient ON recipient.id=identity."userId"
+        WHERE c.id=$1 AND ${conversationAccessSql("$2", "c", "send")}
+          AND participant.status='active' AND participant."leftAt" IS NULL
+        ORDER BY recipient.id LIMIT 3`, [conversationId, userId, sessionId]);
+      // The canonical send policy validates the complete 2/3-person arrangement:
+      // every member must be linked, active, eligible and unbanned, with the
+      // required roles/guardian link and no relevant block. For each joined
+      // recipient, its only actor-dependent clause is that same membership.
+      // Reusing it once therefore enforces send visibility for all recipients
+      // without planning an identical whole-arrangement predicate twice.
+      const first = result.rows[0];
+      if (!first || !isAccountRole(first.role) || !(first.expiresAt instanceof Date) || !Number.isFinite(first.expiresAt.getTime())) return null;
+      const participantUserIds = [...new Set(result.rows.map((row) => row.userId).filter(validUser))];
+      return participantUserIds.includes(userId) ? Object.freeze({ role: first.role, sessionExpiresAt: first.expiresAt.getTime(), participantUserIds: Object.freeze(participantUserIds) }) : null;
+    },
     messageCreatedState,
     messageReadState,
     async conversationCapabilityRecipients(conversationId: string): Promise<readonly string[]> {
@@ -79,4 +105,4 @@ export function createMessagingNotificationStore(database: Queryable) {
   };
 }
 
-export type MessagingNotificationStore = ReturnType<typeof createMessagingNotificationStore>;
+export type MessagingNotificationStore = Omit<ReturnType<typeof createMessagingNotificationStore>, "typingState"> & Partial<Pick<ReturnType<typeof createMessagingNotificationStore>, "typingState">>;

@@ -988,20 +988,47 @@ test("real live messaging across authenticated tabs, devices, notifications and 
 
   await t.test("closing and reopening a readable direct conversation updates reply permissions on every device", async () => {
     await inboxReady(student.page); await inboxReady(peer.page); await inboxReady(tutor.page); const current = await scenario("closed conversation devices");
+    const closurePages = [student.page, peer.page, tutor.page]; const closureStarted = performance.now(); let closurePhase = "before-close";
+    const closureEvidence: Record<string, unknown>[] = []; const closurePending = new Set<Promise<void>>();
+    const recordClosure = (data: Record<string, unknown>) => { const entry = { phase: closurePhase, afterMs: Number((performance.now() - closureStarted).toFixed(3)), ...data }; closureEvidence.push(entry); console.log("Sanitized closure diagnostic:", JSON.stringify(entry)); };
+    const closureSnapshot = async (device: number) => {
+      const state = await closurePages[device].evaluate(({ id, expected }) => {
+        const editor = [...document.querySelectorAll<HTMLTextAreaElement>('textarea[id$="-reply"]')].find((node) => node.getClientRects().length > 0);
+        const statuses = [...document.querySelectorAll('[role="status"]')].filter((node) => node.getClientRects().length > 0).map((node) => node.textContent ?? "");
+        return { selectedMatches: new URL(location.href).searchParams.get("conversation") === id, editor: editor ? { valueMatches: editor.value === expected, empty: editor.value.length === 0, readOnly: editor.readOnly, disabled: editor.disabled } : null, checkingAccess: statuses.some((text) => text.includes("Checking conversation access")), checkingDraft: statuses.some((text) => text.includes("Checking draft access")), replyOnly: statuses.some((text) => /(?:no longer reply|replies are not available)/i.test(text)) };
+      }, { id: current.id, expected: "Preserve this draft without automatically sending it after reopening." });
+      recordClosure({ kind: "dom", device, ...state }); return state;
+    };
+    const closureDatabase = async () => { const rows = (await environment.pool.query<{ generation: string; status: string }>('SELECT participant."readAccessGeneration"::text AS generation,conversation.status FROM conversation_participant participant JOIN conversation ON conversation.id=participant."conversationId" WHERE participant."conversationId"=$1 ORDER BY participant."identityId"', [current.id])).rows; recordClosure({ kind: "database", participants: rows }); };
+    const closureObservers = closurePages.map((_, device) => (response: import("playwright-core").Response) => {
+      const path = new URL(response.url()).pathname; const category = path === `/api/messaging/conversations/${current.id}/summary` ? "summary" : path === "/api/messaging/draft-access" ? "draft" : null; if (!category) return;
+      recordClosure({ kind: "headers", device, category, status: response.status() }); if (response.status() !== 200) return;
+      const task = bounded(response.json(), "The passive closure authority observation did not complete.").then((value: unknown) => {
+        if (!value || typeof value !== "object") return;
+        if (category === "summary" && "conversation" in value && value.conversation && typeof value.conversation === "object") { const conversation = value.conversation as Record<string, unknown>; recordClosure({ kind: "authority", device, category, canReply: conversation.canReply, generation: conversation.readAccessGeneration }); }
+        else if (category === "draft" && "items" in value && Array.isArray(value.items)) { const item = value.items.find((item: Record<string, unknown>) => item.conversationId === current.id); recordClosure({ kind: "authority", device, category, containsCurrent: !!item, canRead: item?.canRead, generation: item?.readAccessGeneration }); }
+      }).catch(() => { recordClosure({ kind: "observation-unavailable", device, category }); });
+      closurePending.add(task); void task.finally(() => closurePending.delete(task));
+    });
     for (const page of [student.page, peer.page, tutor.page]) { await choose(page, current.id, current.subject); await page.getByRole("textbox", { name: "Write a reply", exact: true }).fill("Preserve this draft without automatically sending it after reopening."); }
     await withBrowserCleanup(async () => {
+      for (let device = 0; device < closurePages.length; device++) closurePages[device].on("response", closureObservers[device]);
+      for (let device = 0; device < closurePages.length; device++) { const state = await closureSnapshot(device); assert(state.selectedMatches && state.editor?.valueMatches && !state.editor.readOnly && !state.editor.disabled && !state.checkingAccess && !state.checkingDraft, "The closure fixture did not start with its exact accepted editable draft on every device."); } await closureDatabase();
       await environment.pool.query("UPDATE conversation SET status='closed' WHERE id=$1", [current.id]);
-      for (const page of [student.page, peer.page, tutor.page]) { await until(async () => await page.getByRole("textbox", { name: "Write a reply", exact: true }).count() === 0, "A connected device retained an enabled composer after closure."); assert.equal(await historyList(page).getByText(current.body, { exact: true }).count(), 1); await page.getByRole("status").filter({ hasText: /(?:no longer reply|replies are not available)/i }).waitFor(); }
+      for (const page of [student.page, peer.page, tutor.page]) { closurePhase = `closed-${closurePages.indexOf(page)}`; await until(async () => await page.getByRole("textbox", { name: "Write a reply", exact: true }).count() === 0, "A connected device retained an enabled composer after closure."); assert.equal(await historyList(page).getByText(current.body, { exact: true }).count(), 1); await page.getByRole("status").filter({ hasText: /(?:no longer reply|replies are not available)/i }).waitFor(); await closureSnapshot(closurePages.indexOf(page)); }
       await student.page.screenshot({ path: resolve(screenshots, "corrective-read-only-desktop.png") });
       await student.page.setViewportSize({ width: 390, height: 844 });
       assert(await student.page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
       assert.equal(await student.page.getByRole("button", { name: "Send reply", exact: true }).count(), 0);
       await student.page.screenshot({ path: resolve(screenshots, "corrective-read-only-390.png") }); await student.page.setViewportSize({ width: 1440, height: 1000 });
-      await environment.pool.query("UPDATE conversation SET status='active' WHERE id=$1", [current.id]);
-      for (const page of [student.page, peer.page, tutor.page]) { await authorizedDraft(page, "Preserve this draft without automatically sending it after reopening."); assert.equal(await page.getByRole("textbox", { name: "Write a reply", exact: true }).inputValue(), "Preserve this draft without automatically sending it after reopening."); }
+      closurePhase = "reopening"; await closureDatabase(); await environment.pool.query("UPDATE conversation SET status='active' WHERE id=$1", [current.id]); await closureDatabase();
+      for (const page of [student.page, peer.page, tutor.page]) { closurePhase = `restore-${closurePages.indexOf(page)}`; await closureSnapshot(closurePages.indexOf(page)); try { await authorizedDraft(page, "Preserve this draft without automatically sending it after reopening."); assert.equal(await page.getByRole("textbox", { name: "Write a reply", exact: true }).inputValue(), "Preserve this draft without automatically sending it after reopening."); } finally { await closureSnapshot(closurePages.indexOf(page)); } }
       await frames(student.page); assert.equal((await persisted(current.id)).length, 1);
     }, [
+      { name: "closed direct conversation passive snapshot", run: async () => { for (let device = 0; device < closurePages.length; device++) await closureSnapshot(device); await closureDatabase(); } },
       { name: "closed direct conversation status", run: () => environment.pool.query("UPDATE conversation SET status='active' WHERE id=$1", [current.id]) },
+      { name: "closed direct conversation passive observers", run: async () => { for (let device = 0; device < closurePages.length; device++) closurePages[device].off("response", closureObservers[device]); await Promise.allSettled([...closurePending]); } },
+      { name: "closed direct conversation passive evidence", run: () => writeFile(resolve(root, "dist/messaging-live-browser/closure-reopening-passive.json"), `${JSON.stringify({ fictional: true, events: closureEvidence }, null, 2)}\n`) },
     ]);
   });
 

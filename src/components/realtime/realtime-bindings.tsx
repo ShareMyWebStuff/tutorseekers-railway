@@ -17,6 +17,7 @@ export type RealtimeReactController<Events extends RealtimeEventMap<Events>> = O
 type RealtimeFacade<Events extends RealtimeEventMap<Events>> = Pick<RealtimeReactController<Events>, "getSnapshot" | "subscribe" | "getScope" | "subscribeScope" | "subscribeEvent" | "reconnect" | "suspendForSignOut" | "recoverAfterSignOutFailure"> & {
   getServerSnapshot(): RealtimeProviderSnapshot;
   notifyAuthenticationChanged(): void;
+  publishTyping(conversationId: string, isTyping: boolean): boolean;
 };
 
 export function createRealtimeBindings<Events extends RealtimeEventMap<Events>>() {
@@ -40,6 +41,7 @@ export function createRealtimeBindings<Events extends RealtimeEventMap<Events>>(
       suspendForSignOut() { controller.suspendForSignOut(); onAuthInvalidation?.("suspend"); },
       recoverAfterSignOutFailure() { onAuthInvalidation?.("revalidate"); return controller.recoverAfterSignOutFailure(); },
       notifyAuthenticationChanged: () => onAuthInvalidation?.("revalidate"),
+      publishTyping: (conversationId, isTyping) => controller.publishTyping?.(conversationId, isTyping) === true,
     }), [controller, onAuthInvalidation]);
 
     useEffect(() => {
@@ -89,7 +91,13 @@ export function createRealtimeBindings<Events extends RealtimeEventMap<Events>>(
     }), [value]);
   }
 
-  return { Provider, useRealtime, useRealtimeStatus, useRealtimeEvent, useRealtimeAuthLifecycle };
+  function useTypingPublisher() {
+    const value = useFacade();
+    const scope = useSyncExternalStore(value.subscribeScope, value.getScope, () => 0);
+    return useMemo(() => (conversationId: string, isTyping: boolean) => value.getScope() === scope && value.publishTyping(conversationId, isTyping), [value, scope]);
+  }
+
+  return { Provider, useRealtime, useRealtimeStatus, useRealtimeEvent, useRealtimeAuthLifecycle, useTypingPublisher };
 }
 
 const bindings = createRealtimeBindings<ServerToClientEvents>();
@@ -98,3 +106,4 @@ export const useRealtime = bindings.useRealtime;
 export const useRealtimeStatus = bindings.useRealtimeStatus;
 export const useRealtimeEvent = bindings.useRealtimeEvent;
 export const useRealtimeAuthLifecycle = bindings.useRealtimeAuthLifecycle;
+export const useTypingPublisher = bindings.useTypingPublisher;

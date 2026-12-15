@@ -11,11 +11,13 @@
     "tests/integration/messaging-*.ts",
     "benchmarks/messaging.ts",
     "benchmarks/messaging-recovery.ts",
+    "benchmarks/messaging-typing.ts",
     "scripts/seed-local-messaging.ts",
     "scripts/lib/local-messaging-fixture.ts",
     "tests/browser/messaging-browser.test.ts",
     "tests/browser/messaging-live-browser.test.ts",
-    "tests/browser/messaging-recovery-browser.test.ts"
+    "tests/browser/messaging-recovery-browser.test.ts",
+    "tests/browser/messaging-typing-browser.test.ts"
   ],
   "exclude": [
     "node_modules",

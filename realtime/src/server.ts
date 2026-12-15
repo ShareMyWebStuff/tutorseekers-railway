@@ -20,6 +20,7 @@ import { createNotificationListener } from "./notifications/listener";
 import type { NotificationListener, NotificationListenerOptions } from "./notifications/types";
 import { createEventDispatcher } from "./notifications/dispatcher";
 import { createDatabaseEventHandlers, invalidateConnectedUnreadCounts, type DatabaseEventHandlers } from "./notifications/handlers";
+import { parseDatabaseRealtimeNotification } from "../../shared/realtime/database-events";
 
 export function createRealtimeServer<Events extends EventContract<Events> = ServerToClientEvents>(config: RealtimeConfig, logger: Logger = createLogger(config.logLevel), options: {
   shutdownTimeoutMs?: number;
@@ -58,12 +59,13 @@ export function createRealtimeServer<Events extends EventContract<Events> = Serv
     connection.once("close", () => connections.delete(connection));
   });
   httpServer.on("error", (error) => logger.error("server_error", { code: operationalErrorCode(error) }));
-  const { io, connections: connectionManager } = createSocketServer<Events>(httpServer, config, logger, () => shuttingDown, authenticator, monitor, store);
+  const { io, connections: connectionManager, typing } = createSocketServer<Events>(httpServer, config, logger, () => shuttingDown, authenticator, monitor, store, () => listener.isListening());
   const dispatcher = createEventDispatcher({
     handlers: { ...createDatabaseEventHandlers(connectionManager, store.messaging), ...options.notificationHandlers?.(connectionManager) },
     concurrency: config.eventConcurrency,
     queueMax: config.eventQueueMax,
     reconcile: async () => {
+      typing.invalidateAll();
       await monitor.reconcile();
       if (store.messaging && !shuttingDown) await invalidateConnectedUnreadCounts(connectionManager, () => shuttingDown);
     },
@@ -74,8 +76,19 @@ export function createRealtimeServer<Events extends EventContract<Events> = Serv
     connectTimeoutMs: config.listenerConnectTimeoutMs,
     retryMaxMs: config.listenerRetryMaxMs,
     logger,
-    onNotification: (notification) => { dispatcher.receive(notification.channel, notification.payload); },
-    onSubscribed: () => { dispatcher.reconcile(); },
+    onNotification: (notification) => {
+      // Fence asynchronous typing checks before bounded event-queue admission.
+      // A later successful lookup cannot revive pre-revocation activity.
+      const parsed = parseDatabaseRealtimeNotification(notification.channel, notification.payload);
+      if (parsed.ok) {
+        const event = parsed.event;
+        if (event.type === "session.revoked") typing.invalidateSession(event.sessionId);
+        else if (event.type === "user.access_changed") typing.invalidateUser(event.userId);
+        else if (event.type === "conversation.capabilities_changed") typing.invalidateConversation(event.conversationId);
+      }
+      dispatcher.receive(notification.channel, notification.payload);
+    },
+    onSubscribed: () => { typing.invalidateAll(); dispatcher.reconcile(); },
   });
 
   function close(): Promise<void> {
@@ -89,6 +102,7 @@ export function createRealtimeServer<Events extends EventContract<Events> = Serv
     // End the pool concurrently: an in-flight cleanup can finish its current
     // query, but cannot enqueue a second query after shutdown has begun.
     const monitorStopped = monitor.stop();
+    typing.stop();
     connectionManager.stop();
     const stopped = Promise.allSettled([listenerStopped, dispatcherStopped, authenticator.stop(), monitorStopped, cleanup.stop(), syncCleanup.stop(), store.close()]);
     shutdown = (async () => {
@@ -106,6 +120,7 @@ export function createRealtimeServer<Events extends EventContract<Events> = Serv
     httpServer,
     io,
     connections: connectionManager,
+    typing,
     notifications: { listener, dispatcher },
     get isShuttingDown() { return shuttingDown; },
     listen(): Promise<void> {

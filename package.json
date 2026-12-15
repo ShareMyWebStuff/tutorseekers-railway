@@ -32,8 +32,10 @@
     "dev:all": "concurrently --kill-others --kill-signal SIGINT --kill-timeout 10000 --names web,realtime \"npm run dev\" \"npm run realtime:dev\"",
     "messaging:seed:local": "node --env-file-if-exists=.env --import tsx scripts/seed-local-messaging.ts",
     "messaging:test:browser": "node --import tsx --test tests/browser/messaging-browser.test.ts",
-    "messaging:test:live": "node --import tsx --test tests/browser/messaging-live-browser.test.ts",
-    "messaging:test:recovery": "node --import tsx --test tests/browser/messaging-recovery-browser.test.ts"
+    "messaging:test:live": "node --import tsx --test --test-reporter=tap tests/browser/messaging-live-browser.test.ts",
+    "messaging:test:recovery": "node --import tsx --test tests/browser/messaging-recovery-browser.test.ts",
+    "messaging:test:typing": "node --import tsx --test --test-reporter=tap tests/browser/messaging-typing-browser.test.ts",
+    "messaging:benchmark:typing": "node --expose-gc --import tsx benchmarks/messaging-typing.ts"
   },
   "dependencies": {
     "better-auth": "^1.7.30",

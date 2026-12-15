@@ -72,8 +72,9 @@ async function fixture(t: TestContext) {
   const web = webOrigin();
   const environment = await messagingFixture(undefined, { maxConnections: 10 });
   const password = randomBytes(24).toString("base64url");
-  const resources: { browser?: Browser; webProcess?: ChildProcess } = {};
+  const resources: { browser?: Browser; webProcess?: ChildProcess; reportAuthenticationDiagnostics?: () => Promise<void> } = {};
   t.after(() => cleanupBrowserFixture([
+    { name: "messaging-authentication-diagnostics", run: () => resources.reportAuthenticationDiagnostics?.() },
     { name: "messaging-browser", run: () => resources.browser?.close() },
     { name: "messaging-web-process", run: () => stopProcess(resources.webProcess) },
     { name: "messaging-database-fixture", run: () => environment.close() },
@@ -99,8 +100,54 @@ async function fixture(t: TestContext) {
   const contexts: BrowserContext[] = [];
   let pageErrors = 0;
   let duplicateKeyWarnings = 0;
+  const authStarted = performance.now(); const authEvidence: Record<string, unknown>[] = []; const authPending = new Set<Promise<void>>(); const authErrorCategories = new Set<string>();
+  const authPages: { page: Page; index: number; login: number; phase: string; expectedUserId: string; failed: boolean; statuses: Record<string, Record<string, number>>; active: Map<import("playwright-core").Request, string>; request: (request: import("playwright-core").Request) => void; response: (response: import("playwright-core").Response) => void; requestFailed: (request: import("playwright-core").Request) => void }[] = [];
+  const recordAuth = (entry: Record<string, unknown>) => { const value = { afterMs: Number((performance.now() - authStarted).toFixed(3)), ...entry }; authEvidence.push(value); console.log("Sanitized account navigation diagnostic:", JSON.stringify(value)); };
+  const observeAuth = (page: Page) => {
+    const existing = authPages.find((entry) => entry.page === page); if (existing) return existing;
+    const entry: (typeof authPages)[number] = { page, index: authPages.length, login: 0, phase: "created", expectedUserId: "", failed: false, statuses: {}, active: new Map(), request: () => {}, response: () => {}, requestFailed: () => {} };
+    entry.request = (request) => { const path = new URL(request.url()).pathname; const category = path === "/api/auth/get-session" ? "session" : path === "/api/realtime/ticket" ? "ticket" : path === "/api/auth/sign-in/email" ? "signin" : null; if (category) entry.active.set(request, category); };
+    entry.requestFailed = (request) => { const category = entry.active.get(request); if (category) recordAuth({ kind: "transport-failure", page: entry.index, login: entry.login, phase: entry.phase, category }); entry.active.delete(request); };
+    entry.response = (response) => {
+      const request = response.request(); const category = entry.active.get(request); if (!category) return; entry.active.delete(request);
+      const status = String(response.status()); const counts = entry.statuses[category] ??= {}; counts[status] = (counts[status] ?? 0) + 1;
+      const retry = Number(response.headers()["retry-after"]); const alternateRetry = Number(response.headers()["x-retry-after"]); const identityAtHeaders = entry.expectedUserId; const login = entry.login; const phase = entry.phase;
+      recordAuth({ kind: "headers", page: entry.index, login, phase, category, status: response.status(), retryAfterSeconds: Number.isFinite(retry) ? retry : null, xRetryAfterSeconds: Number.isFinite(alternateRetry) ? alternateRetry : null, activeRequests: entry.active.size });
+      if (category !== "session" || response.status() !== 200) return;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const task = Promise.race([response.json() as Promise<unknown>, new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error("Authentication diagnostic body deadline.")), 10_000); })]).then((value) => {
+        const candidate = value && typeof value === "object" && "data" in value ? value.data : value;
+        const user = candidate && typeof candidate === "object" && "user" in candidate ? candidate.user : null;
+        const userId = user && typeof user === "object" && "id" in user && typeof user.id === "string" ? user.id : null;
+        recordAuth({ kind: "session-authority", page: entry.index, login, phase, anonymous: candidate === null, expectedUser: userId !== null && userId === identityAtHeaders, recognized: candidate === null || userId !== null });
+      }).catch(() => { recordAuth({ kind: "session-observation-unavailable", page: entry.index, login, phase }); }).finally(() => clearTimeout(timer));
+      authPending.add(task); void task.finally(() => authPending.delete(task));
+    };
+    page.on("request", entry.request); page.on("response", entry.response); page.on("requestfailed", entry.requestFailed); authPages.push(entry); return entry;
+  };
+  const authSnapshot = async (page: Page, phase: string) => {
+    const entry = observeAuth(page); entry.phase = phase;
+    const state = await page.evaluate(() => {
+      const headers = [...document.querySelectorAll("header")].filter((node) => node.getClientRects().length > 0 && !node.closest("main"));
+      const links = headers.flatMap((node) => [...node.querySelectorAll<HTMLAnchorElement>("a")]).filter((node) => node.getClientRects().length > 0);
+      const buttons = headers.flatMap((node) => [...node.querySelectorAll("button")]).filter((node) => node.getClientRects().length > 0);
+      return { path: location.pathname === "/dashboard" ? "dashboard" : location.pathname === "/account" ? "account" : location.pathname === "/messages" ? "messages" : "other", documentReadyState: document.readyState, dashboardHeading: [...document.querySelectorAll("h1,h2")].some((node) => node.getClientRects().length > 0 && /^Dashboard$/i.test(node.textContent?.trim() ?? "")), visibleAccountForm: [...document.querySelectorAll('input[type="password"]')].some((node) => node.getClientRects().length > 0), messagesAction: links.some((node) => new URL(node.href).pathname === "/messages"), signInAction: links.some((node) => /^Sign In$/i.test(node.textContent?.trim() ?? "")), accountAction: links.some((node) => /^Account$/i.test(node.textContent?.trim() ?? "")), signOutAction: buttons.some((node) => /^Sign Out$/i.test(node.textContent?.trim() ?? "")) };
+    }).catch(() => null);
+    recordAuth({ kind: "dom", page: entry.index, login: entry.login, phase, pageClosed: page.isClosed(), state, pageErrors, pageErrorCategories: [...authErrorCategories] });
+  };
+  resources.reportAuthenticationDiagnostics = async () => {
+    for (const entry of authPages) if (!entry.page.isClosed()) await authSnapshot(entry.page, entry.failed ? "failure-before-cleanup" : "before-cleanup");
+    for (const entry of authPages) { entry.page.off("request", entry.request); entry.page.off("response", entry.response); entry.page.off("requestfailed", entry.requestFailed); }
+    await Promise.allSettled([...authPending]);
+    const pages = authPages.map((entry) => ({ page: entry.index, login: entry.login, failed: entry.failed, statuses: entry.statuses, activeAtCleanup: entry.active.size }));
+    console.log("Sanitized account navigation aggregate:", JSON.stringify(pages));
+    await writeFile(resolve(root, "dist/messaging-browser/account-navigation-passive.json"), `${JSON.stringify({ fictional: true, passiveOnly: true, pages, pageErrors, pageErrorCategories: [...authErrorCategories], events: authEvidence }, null, 2)}\n`);
+  };
   const authenticate = async (page: Page, key: LocalMessagingAccountKey) => {
+    const observation = observeAuth(page); observation.login++; observation.expectedUserId = seeded.members[key].userId; observation.phase = "account-ready";
+    try {
     const form = await waitForAccountPageReady(page, web);
+    await authSnapshot(page, "anonymous-form-ready");
     await form.email.fill(seeded.members[key].email);
     await form.password.fill(password);
     // Respect the unchanged Better Auth sensitive-endpoint limit. The suite
@@ -109,15 +156,18 @@ async function fixture(t: TestContext) {
       const response = page.waitForResponse((response) => response.url().endsWith("/api/auth/sign-in/email") && response.request().method() === "POST");
       await form.submit.click();
       const result = await response;
-      if (result.status() === 200) break;
+      if (result.status() === 200) { await authSnapshot(page, "signin-200"); break; }
       assert.equal(result.status(), 429, "The disposable account could not sign in.");
-      const delay = Number(result.headers()["retry-after"] ?? "10");
+      const delay = Number(result.headers()["x-retry-after"] ?? result.headers()["retry-after"] ?? "10");
       await page.waitForTimeout(Math.max(1_000, Math.min(15_000, Number.isFinite(delay) ? delay * 1_000 : 10_000)));
     }
     await page.waitForURL(`${web.origin}/dashboard`);
+    await authSnapshot(page, "dashboard-before-messages");
     await page.locator("header").getByRole("link", { name: /^Messages/ }).click();
     await page.waitForURL(`${web.origin}/messages`);
     await page.getByRole("heading", { name: "Messages", exact: true }).waitFor();
+    await authSnapshot(page, "messages-ready");
+    } catch (error) { observation.failed = true; await authSnapshot(page, "authenticate-failed"); throw error; }
   };
   const signIn = async (key: LocalMessagingAccountKey, width = 1440, height = 1000) => {
     const context = await browser.newContext({ viewport: { width, height } });
@@ -129,7 +179,7 @@ async function fixture(t: TestContext) {
     page.on("request", (request) => { if (new URL(request.url()).pathname === "/api/messaging/unread-count") unreadRequests++; });
     page.setDefaultTimeout(15_000);
     page.setDefaultNavigationTimeout(20_000);
-    page.on("pageerror", () => { pageErrors++; });
+    page.on("pageerror", (error) => { pageErrors++; authErrorCategories.add(error.name); });
     page.on("console", (entry) => {
       // Classify this React reconciliation warning without retaining or
       // printing console payloads, identifiers or private content.
@@ -145,6 +195,21 @@ async function fixture(t: TestContext) {
     assert.equal(webProcess.exitCode, null, "Messaging scenario prerequisite failed: its production web process exited.");
   };
   return { ...environment, ...seeded, browser, web, signIn, authenticate, pageErrors: () => pageErrors, duplicateKeyWarnings: () => duplicateKeyWarnings, contexts, requireAvailable,
+    async waitForFreshSessionBudget(page: Page) {
+      requireAvailable();
+      assert.equal(new URL(page.url()).pathname, "/account", "The fixture session-budget precondition requires its already signed-out account route.");
+      await waitUntil(async () => await page.locator("header").getByRole("link", { name: "Sign In", exact: true }).isVisible() && await page.locator("header").getByRole("button", { name: "Sign Out", exact: true }).count() === 0 && (authPages.find((entry) => entry.page === page)?.active.size ?? 0) === 0, "The signed-out fixture did not finish its existing authentication requests.");
+      // Installed Better Auth uses a per-IP/path key ending |/get-session,
+      // with its unchanged generic 100-request / 10-second inactivity window.
+      // Read only this isolated fixture's endpoint rows. Never reset the bucket.
+      const quota = async () => (await environment.pool.query<{ used: number; remainingMs: number }>('SELECT "count" AS used,GREATEST(0,CEIL("lastRequest"::numeric+10000-EXTRACT(EPOCH FROM clock_timestamp())*1000))::int AS "remainingMs" FROM "rateLimit" WHERE RIGHT("key",CHAR_LENGTH($1))=$1', ["|/get-session"])).rows;
+      const before = await quota();
+      recordAuth({ kind: "session-budget-before", rows: before.length, used: before.map((row) => row.used), remainingMs: before.map((row) => row.remainingMs) });
+      assert(before.length > 0, "The fixture's actual get-session quota key did not match the installed endpoint suffix.");
+      if (before.some((row) => row.remainingMs > 0)) await waitUntil(async () => (await quota()).every((row) => row.remainingMs === 0), "The fixture's existing session budget did not expire naturally before its next profile transition.");
+      const after = await quota();
+      recordAuth({ kind: "session-budget-ready", rows: after.length, used: after.map((row) => row.used), remainingMs: after.map((row) => row.remainingMs) });
+    },
     async requireReady(page: Page) {
       requireAvailable();
       assert(!page.isClosed(), "Messaging scenario prerequisite failed: its owned page is unavailable.");
@@ -925,6 +990,9 @@ test("real messaging browser workflows, privacy, read state and responsive acces
   });
 
   await scenario("sign out clears private DOM and drafts while the HTTP sign-out and an old private response are held", async () => {
+    // Every tutor assertion is complete; stop its unused no-listener retries
+    // before the separate same-page profile-transition privacy proof.
+    await tutor.context.close();
     await student.page.setViewportSize({ width: 1440, height: 1000 });
     await selectSubject(student.page, subject);
     const privateDraft = "This fictional unsent question must disappear immediately when signing out.";
@@ -964,6 +1032,7 @@ test("real messaging browser workflows, privacy, read state and responsive acces
       releaseSignOut();
       assert.equal((await signOutResponse).status(), 200);
       await student.page.waitForURL(`${environment.web.origin}/account`);
+      await environment.waitForFreshSessionBudget(student.page);
       await environment.authenticate(student.page, "guardian");
       assert.equal(await student.page.getByText(subject, { exact: true }).count(), 0);
       await noDraftInDOM(student.page, privateDraft);

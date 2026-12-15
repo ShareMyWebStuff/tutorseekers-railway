@@ -1,5 +1,6 @@
 import { io, type Socket } from "socket.io-client";
 import type { ClientToServerEvents, PingAcknowledgement, ServerToClientEvents } from "../../../shared/realtime";
+import { isConversationTypingInput } from "../../../shared/realtime/typing-events";
 
 export type RealtimeEventMap<Events> = { [Event in keyof Events]: (...args: never[]) => void };
 export type RealtimeEventName<Events> = Exclude<{
@@ -15,6 +16,7 @@ export type RealtimeSocketPort<Events extends RealtimeEventMap<Events> = ServerT
   onConnectError(callback: (error: unknown) => void): () => void;
   onEvent<Event extends RealtimeEventName<Events>>(event: Event, callback: (...args: Parameters<Events[Event]>) => void): () => void;
   ping(): Promise<PingAcknowledgement>;
+  publishTyping?(conversationId: string, isTyping: boolean): boolean;
 };
 
 export function createRealtimeSocket<Events extends RealtimeEventMap<Events> = ServerToClientEvents>(url: string): RealtimeSocketPort<Events> {
@@ -35,5 +37,12 @@ export function createRealtimeSocket<Events extends RealtimeEventMap<Events> = S
     onConnectError(callback) { socket.on("connect_error", callback); return () => { socket.off("connect_error", callback); }; },
     onEvent: on,
     ping: () => socket.timeout(5_000).emitWithAck("system:ping"),
+    publishTyping(conversationId, isTyping) {
+      const payload = { version: 1 as const, conversationId };
+      if (!socket.connected || !isConversationTypingInput(payload) || typeof isTyping !== "boolean") return false;
+      if (isTyping) socket.volatile.emit("conversation:typing-start", payload);
+      else socket.volatile.emit("conversation:typing-stop", payload);
+      return true;
+    },
   };
 }

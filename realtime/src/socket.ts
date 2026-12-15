@@ -6,13 +6,15 @@ import type { Logger } from "./logger";
 import type { createSocketAuthenticator } from "./auth/authenticate-socket";
 import type { createSessionMonitor } from "./auth/session-monitor";
 import { socketAuthenticationError } from "./auth/errors";
-import { createConnectionManager } from "./connections/connection-manager";
+import { createConnectionManager, type ConnectionManager } from "./connections/connection-manager";
 import type { AuthenticationStore } from "./auth/store";
 import type { EventContract, RealtimeSocketServer } from "./connections/types";
+import { createTypingManager } from "./messaging/typing-manager";
+import { isConversationTypingInput, type ConversationTypingChanged } from "../../shared/realtime";
 
 export type { RealtimeSocketServer } from "./connections/types";
 
-export function createSocketServer<Events extends EventContract<Events> = ServerToClientEvents>(httpServer: HttpServer, config: RealtimeConfig, logger: Logger, isShuttingDown: () => boolean, authenticator: ReturnType<typeof createSocketAuthenticator<Events>>, monitor: ReturnType<typeof createSessionMonitor>, store: AuthenticationStore) {
+export function createSocketServer<Events extends EventContract<Events> = ServerToClientEvents>(httpServer: HttpServer, config: RealtimeConfig, logger: Logger, isShuttingDown: () => boolean, authenticator: ReturnType<typeof createSocketAuthenticator<Events>>, monitor: ReturnType<typeof createSessionMonitor>, store: AuthenticationStore, typingHealthy: () => boolean = () => true) {
   const origins = new Set(config.allowedOrigins);
   const isAllowed = (origin: string | undefined) => origin !== undefined && origins.has(origin);
   const io: RealtimeSocketServer<Events> = new Server(httpServer, {
@@ -38,6 +40,15 @@ export function createSocketServer<Events extends EventContract<Events> = Server
     },
   });
   const connections = createConnectionManager<Events>(io, monitor, { timeoutMs: config.authTimeoutMs, isShuttingDown, logger, onDisconnect: () => authenticator.noteDisconnect(), validateSessions: (ids) => store.validateSessions(ids) });
+  const typing = createTypingManager({
+    lookup: (conversationId, userId, sessionId) => store.messaging?.typingState?.(conversationId, userId, sessionId) ?? Promise.resolve(null),
+    isHealthy: () => !isShuttingDown() && typingHealthy(),
+    emit(userId: string, payload: ConversationTypingChanged) {
+      // The production shared contract is fixed; test event maps may extend it.
+      const emit = connections.emitToUser as ConnectionManager<ServerToClientEvents>["emitToUser"];
+      emit(userId, "conversation:typing-changed", payload);
+    },
+  });
 
   io.engine.on("connection", (connection) => {
     // Engine.IO otherwise buffers a non-writable polling transport's close for
@@ -76,11 +87,19 @@ export function createSocketServer<Events extends EventContract<Events> = Server
       };
       const onDisconnect = () => logger.debug("client_disconnected");
       const onError = () => logger.warn("socket_error");
+      const unregisterTyping = typing.register({ ...activeSocket.data, socketId: activeSocket.id, isCurrent: () => connections.isReady(activeSocket) });
+      const onTypingStart = (payload: unknown) => typing.start(activeSocket.id, payload);
+      const onTypingStop = (payload: unknown) => { if (isConversationTypingInput(payload)) typing.stopSocket(activeSocket.id, payload.conversationId); };
       activeSocket.on("system:ping", onPing);
+      activeSocket.on("conversation:typing-start", onTypingStart);
+      activeSocket.on("conversation:typing-stop", onTypingStop);
       activeSocket.on("disconnect", onDisconnect);
       activeSocket.on("error", onError);
       logger.debug("client_connected");
       return () => {
+        unregisterTyping();
+        activeSocket.off("conversation:typing-start", onTypingStart);
+        activeSocket.off("conversation:typing-stop", onTypingStop);
         activeSocket.off("system:ping", onPing);
         activeSocket.off("disconnect", onDisconnect);
         activeSocket.off("error", onError);
@@ -88,5 +107,5 @@ export function createSocketServer<Events extends EventContract<Events> = Server
     });
   });
 
-  return { io, connections };
+  return { io, connections, typing };
 }
