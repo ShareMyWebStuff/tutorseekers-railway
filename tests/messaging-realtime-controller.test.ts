@@ -108,15 +108,15 @@ test("incremental responses cannot return another conversation or invalid64-bit 
   for (const invalid of [{ ...valid, conversationId: randomUUID() }, { ...valid, sequence: "0" }, { ...valid, sequence: "9223372036854775808" }]) { t.mock.method(globalThis, "fetch", async () => Response.json({ items: [invalid], nextCursor: null })); await assert.rejects(createMessagingClient({ userId: "member", sessionId: "session" }).messages(id, { afterSequence: "0" }), (error: unknown) => error instanceof MessagingClientError && error.status === 503); }
 });
 
-test("draft permission bursts coalesce in the existing queue before workspace reconciliation", async () => {
+test("draft permission bursts coalesce while eligible workspace reconciliation starts first", async () => {
   const time = clock(); const observed: string[] = [];
   const controller = createMessagingRealtimeController({ clock: time.value, draftAccess: async () => { observed.push("drafts"); }, conversation: async () => { observed.push("conversation"); }, workspace: async () => { observed.push("workspace"); } });
   controller.start();
   for (let index = 0; index < 1000; index++) controller.invalidateDraftAccess();
   controller.reconcile(); await time.tick(150);
-  assert.deepEqual(observed, ["drafts", "workspace"]);
+  assert.deepEqual(observed, ["workspace", "drafts"]);
   controller.invalidateConversation(randomUUID()); await time.tick(1000);
-  assert.deepEqual(observed, ["drafts", "workspace", "conversation"]);
+  assert.deepEqual(observed, ["workspace", "drafts", "conversation"]);
   assert.equal(time.timers.size, 0); controller.stop();
 });
 
@@ -128,11 +128,84 @@ test("draft checks retain newer work through retry exhaustion and honor Retry-Af
   await time.tick(1); assert.equal(calls, 5); await time.tick(60_000); assert.equal(calls, 5); assert.equal(time.timers.size, 0); controller.stop();
 });
 
-test("draft permission requests share the coordinator's one active owner and stop on account disposal", async () => {
+test("draft permission requests remain single-owner while independent conversation work continues", async () => {
   const time = clock(); const held = deferred<void>(); let signal!: AbortSignal; const observed: string[] = [];
   const controller = createMessagingRealtimeController({ clock: time.value, draftAccess: async (owned) => { signal = owned; observed.push("drafts"); await held.promise; }, conversation: async () => { observed.push("conversation"); }, workspace: noop });
   controller.start(); controller.invalidateDraftAccess(); await time.tick(150);
-  controller.invalidateConversation(randomUUID()); controller.invalidateDraftAccess(); await time.tick(5000); assert.deepEqual(observed, ["drafts"]);
+  controller.invalidateConversation(randomUUID()); controller.invalidateDraftAccess(); await time.tick(5000); assert.deepEqual(observed, ["drafts", "conversation"]);
   controller.stop(); assert.equal(signal.aborted, true); held.resolve(); await flush(); await time.tick(60_000);
-  assert.deepEqual(observed, ["drafts"]); assert.equal(time.timers.size, 0);
+  assert.deepEqual(observed, ["drafts", "conversation"]); assert.equal(time.timers.size, 0);
+});
+
+test("draft429 backoff never delays selected conversation work or loses its own retry deadline", async () => {
+  const time = clock(); const selected = randomUUID(); let drafts = 0; const conversation: number[] = []; const workspace: number[] = [];
+  const controller = createMessagingRealtimeController({ clock: time.value, selectedId: () => selected, draftAccess: async () => { if (++drafts === 1) throw new MessagingClientError(429, 15_000); }, conversation: async () => { conversation.push(time.value.now()); }, workspace: async () => { workspace.push(time.value.now()); } });
+  controller.start(); controller.invalidateDraftAccess(); await time.tick(150);
+  controller.invalidateConversation(selected, "4", false); await time.tick(150);
+  assert.equal(conversation.length, 1, "Selected access must proceed before the draft's15-second retry deadline."); assert.equal(drafts, 1);
+  controller.reconcile(); await time.tick(1000); assert.equal(workspace.length, 1);
+  for (let index = 0; index < 1000; index++) controller.invalidateDraftAccess();
+  await time.tick(13_849); assert.equal(drafts, 1, "Browse success and reconnect-style invalidation must not reset the draft deadline.");
+  await time.tick(1); assert.equal(drafts, 2); await time.tick(60_000); assert.equal(drafts, 2); assert.equal(time.timers.size, 0); controller.stop();
+});
+
+test("a held draft request allows one independent selected operation and disposal cancels both owners", async () => {
+  const time = clock(); const heldDraft = deferred<void>(); const heldConversation = deferred<void>(); const selected = randomUUID(); const calls: string[] = []; const signals: AbortSignal[] = []; let active = 0; let maximum = 0;
+  const run = async (kind: string, signal: AbortSignal, held: Promise<void>) => { calls.push(kind); signals.push(signal); active++; maximum = Math.max(maximum, active); await held; active--; };
+  const controller = createMessagingRealtimeController({ clock: time.value, draftAccess: (signal) => run("draft", signal, heldDraft.promise), conversation: (_id, _work, signal) => run("conversation", signal, heldConversation.promise), workspace: noop });
+  controller.start(); controller.invalidateDraftAccess(); await time.tick(150); controller.invalidateConversation(selected, "7"); await time.tick(150);
+  assert.deepEqual(calls, ["draft", "conversation"]); assert.equal(maximum, 2);
+  for (let index = 0; index < 1000; index++) { controller.invalidateDraftAccess(); controller.invalidateConversation(selected, "9"); }
+  await time.tick(5000); assert.equal(calls.length, 2, "Neither lane may start an equivalent second request while its owner is active.");
+  controller.stop(); assert(signals.every((signal) => signal.aborted)); heldDraft.resolve(); heldConversation.resolve(); await flush(); await time.tick(60_000); assert.equal(calls.length, 2); assert.equal(time.timers.size, 0);
+});
+
+test("draft503 retries do not hold incoming message reconciliation behind exponential backoff", async () => {
+  const time = clock(); const selected = randomUUID(); let drafts = 0; const messages: (string | undefined)[] = [];
+  const controller = createMessagingRealtimeController({ clock: time.value, draftAccess: async () => { if (++drafts === 1) throw new MessagingClientError(503); }, conversation: async (_id, work) => { messages.push(work.sequence); }, workspace: noop });
+  controller.start(); controller.invalidateDraftAccess(); await time.tick(150); controller.invalidateConversation(selected, "9223372036854775807"); await time.tick(150);
+  assert.deepEqual(messages, ["9223372036854775807"]); assert.equal(drafts, 1); await time.tick(849); assert.equal(drafts, 1); await time.tick(1); assert.equal(drafts, 2); controller.stop();
+});
+
+test("browse429 deadlines remain shared by conversation work and independent from successful draft validation", async () => {
+  const time = clock(); const id = randomUUID(); let drafts = 0; const messages: (string | undefined)[] = [];
+  const controller = createMessagingRealtimeController({ clock: time.value, draftAccess: async () => { drafts++; }, conversation: async (_id, work) => { messages.push(work.sequence); if (messages.length === 1) throw new MessagingClientError(429, 15_000); }, workspace: noop });
+  controller.start(); controller.invalidateConversation(id, "1"); await time.tick(150); controller.invalidateDraftAccess(); await time.tick(150);
+  assert.equal(drafts, 1, "Draft work must remain eligible while only the shared browse bucket is blocked.");
+  controller.invalidateConversation(id, "9223372036854775807"); await time.tick(14_849); assert.deepEqual(messages, ["1"]); await time.tick(1);
+  assert.deepEqual(messages, ["1", "9223372036854775807"]); assert.equal(time.timers.size, 0); controller.stop();
+});
+
+test("draft timeout and its retry do not interrupt selected reconciliation before or after expiry", async () => {
+  const time = clock(); const id = randomUUID(); let drafts = 0; const messages: (string | undefined)[] = [];
+  const controller = createMessagingRealtimeController({ clock: time.value, draftAccess: async () => { if (++drafts === 1) await new Promise<never>((_resolve, reject) => { time.value.setTimeout(() => reject(new MessagingClientError(503)), 12_000); }); }, conversation: async (_id, work) => { messages.push(work.sequence); }, workspace: noop });
+  controller.start(); controller.invalidateDraftAccess(); await time.tick(150); controller.invalidateConversation(id, "4"); await time.tick(150); assert.deepEqual(messages, ["4"]);
+  await time.tick(11_850); assert.equal(drafts, 1); controller.invalidateConversation(id, "5"); await time.tick(150); assert.deepEqual(messages, ["4", "5"]);
+  await time.tick(849); assert.equal(drafts, 1); await time.tick(1); assert.equal(drafts, 2); assert.equal(time.timers.size, 0); controller.stop();
+});
+
+test("continuous browse invalidations cannot starve draft validation behind a held browse operation", async () => {
+  const time = clock(); const held = deferred<void>(); const id = randomUUID(); let drafts = 0; let browse = 0;
+  const controller = createMessagingRealtimeController({ clock: time.value, conversation: async () => { browse++; await held.promise; }, draftAccess: async () => { drafts++; }, workspace: noop });
+  controller.start(); controller.invalidateConversation(id); await time.tick(150);
+  for (let index = 0; index < 1000; index++) controller.invalidateConversation(id, "7");
+  controller.invalidateDraftAccess(); assert.equal(time.timers.size, 1); await time.tick(150); assert.equal(drafts, 1); assert.equal(browse, 1);
+  held.resolve(); await flush(); await time.tick(1000); assert.equal(browse, 2); assert.equal(drafts, 1); await time.tick(60_000); assert.equal(browse, 2); controller.stop();
+});
+
+for (const kind of ["browse", "draft"] as const) test(`a disposed${kind} success cannot clear the next owner's active Retry-After`, async () => {
+  const time = clock(); const held = deferred<void>(); const id = randomUUID(); let calls = 0;
+  const operation = async () => { if (++calls === 1) await held.promise; else if (calls === 2) throw new MessagingClientError(429, 15_000); };
+  const controller = createMessagingRealtimeController({ clock: time.value, conversation: kind === "browse" ? operation : noop, draftAccess: kind === "draft" ? operation : noop, workspace: noop });
+  const invalidate = () => kind === "browse" ? controller.invalidateConversation(id) : controller.invalidateDraftAccess();
+  controller.start(); invalidate(); await time.tick(150); controller.stop(); controller.start(); invalidate(); await time.tick(150); assert.equal(calls, 2);
+  held.resolve(); await flush(); invalidate(); await time.tick(14_999); assert.equal(calls, 2, "A late success belongs to its disposed generation, never the replacement owner's deadline.");
+  await time.tick(1); assert.equal(calls, 3); assert.equal(time.timers.size, 0); controller.stop();
+});
+
+test("a long draft Retry-After survives timer chunking and intervening browse work", async () => {
+  const time = clock(); const id = randomUUID(); const delay = 2_147_484_000; let drafts = 0; let browse = 0;
+  const controller = createMessagingRealtimeController({ clock: time.value, draftAccess: async () => { if (++drafts === 1) throw new MessagingClientError(429, delay); }, conversation: async () => { browse++; }, workspace: noop });
+  controller.start(); controller.invalidateDraftAccess(); await time.tick(150); controller.invalidateConversation(id); await time.tick(150); assert.equal(browse, 1); assert.equal(time.timers.size, 1);
+  await time.tick(delay - 151); assert.equal(drafts, 1); await time.tick(1); assert.equal(drafts, 2); assert.equal(time.timers.size, 0); controller.stop();
 });

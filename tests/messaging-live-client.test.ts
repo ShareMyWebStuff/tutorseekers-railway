@@ -46,7 +46,7 @@ async function fixture(t: TestContext, count = 3, initialFolder: MessagingFolder
   const realtimeError = (error: unknown) => { errors.push(error); if (error instanceof MessagingClientError && error.status === 401) { drafts.clear(); inbox.invalidate(error); history.revoke(history.conversation!.id); } };
   function Probe({ id, folder, search }: { id: string | null; folder: MessagingFolder; search: string }) {
     drafts = useMessageDrafts(); inbox = useConversations(api, folder, search, noop); history = useConversation(api, id, noop, lostAccess); coordinator = useMessagingRealtime({ api, selectedId: id, inbox, history, ...(validateDrafts ? { drafts } : {}), onError: realtimeError, onLostAccess: lostAccess });
-    return createElement("div", null, createElement("output", { "data-inbox": true }, inbox.items.map((item) => item.id).join(",")), createElement("ol", null, history.messages.map((item) => createElement("li", { key: item.id, "data-id": item.id, "data-sequence": item.sequence }, item.body))), createElement("textarea", { key: id, "aria-label": "Draft", value: id ? drafts.get(id) : "", onChange: noop }));
+    return createElement("div", null, createElement("output", { "data-inbox": true }, inbox.items.map((item) => item.id).join(",")), createElement("ol", null, (coordinator.historyAccessMasked ? [] : history.messages).map((item) => createElement("li", { key: item.id, "data-id": item.id, "data-sequence": item.sequence }, item.body))), createElement("textarea", { key: id, "aria-label": "Draft", readOnly: validateDrafts && coordinator.pendingDraftAccess, value: id && !coordinator.pendingDraftAccess ? drafts.get(id) : "", onChange: noop }));
   }
   const render = async (id: string | null = first.id, folder = initialFolder, search = "") => { await act(async () => { root.render(createElement(RealtimeControllerProvider, { controller: realtime, authentication: { status: "authenticated", userId: "member", sessionId: "session", expiresAt: 9_000_000 } }, createElement(Probe, { id, folder, search }))); await flush(); }); };
   let mounted = true; const unmount = async () => { if (mounted) { mounted = false; await act(async () => root.unmount()); } };
@@ -446,4 +446,47 @@ test("a superseded selected permission summary cannot release a newer draft gate
   assert.equal(view.coordinator.pendingDraftAccess, false); assert.equal(view.history.conversation?.readAccessGeneration, "1");
   await act(async () => view.history.applyConversation(view.first, "3"));
   assert.equal(view.history.conversation?.readAccessGeneration, "1", "Older metadata cannot move the known read generation backwards.");
+});
+
+test("draft429 cannot delay authoritative selected denial, other messages, or reset its own retry deadline", async (t) => {
+  const view = await fixture(t, 3, "all", undefined, undefined, true); const other = conversation(); view.records.set(other.id, other);
+  await act(async () => { view.drafts.set(view.first.id, "Discard the revoked draft", "0"); view.drafts.set(other.id, "Keep the authorized other draft", "0"); });
+  let batches = 0; view.setDraftAccess(async (ids) => { if (++batches === 1) throw new MessagingClientError(429, 15_000); return { items: ids.map((id) => ({ conversationId: id, canRead: view.records.has(id), readAccessGeneration: view.records.get(id)?.readAccessGeneration ?? null })) }; });
+  view.setSummary(async (id) => { const item = view.records.get(id); if (!item) throw new MessagingClientError(404); return { conversation: item, matchesSearch: true, latestSequence: view.messages.get(id)?.at(-1)?.sequence ?? "0" }; });
+  view.records.delete(view.first.id); await view.emit("conversation:changed", { version: 1, conversationId: null }); await view.tick(150);
+  assert.equal(view.summaryCalls.filter((call) => call.id === view.first.id).length, 1); assert.equal(view.history.unavailable, true); assert.deepEqual(view.history.messages, []);
+  assert.equal(view.drafts.ids().includes(view.first.id), false); assert.equal(batches, 1);
+  await view.render(other.id); view.messages.set(other.id, [message(other.id, "1")]);
+  await view.emit("message:created", { version: 1, conversationId: other.id, messageId: view.messages.get(other.id)![0].id, sequence: "1" }); await view.tick(1000);
+  assert.equal(view.history.boundary, "1"); assert.equal(batches, 1); assert.equal(view.drafts.get(other.id), "");
+  await view.tick(13_999); assert.equal(batches, 1); await view.tick(1); assert.equal(batches, 2);
+  assert(view.drafts.get(other.id) === "Keep the authorized other draft"); assert.equal(view.drafts.get(view.first.id), "");
+});
+
+test("a held draft response cannot block selected revocation or restore erased state after denial", async (t) => {
+  const view = await fixture(t, 3, "all", undefined, undefined, true); const other = conversation(); view.records.set(other.id, other);
+  await act(async () => { view.drafts.set(view.first.id, "Never restore after denial", "0"); view.drafts.set(other.id, "Still authorized", "0"); });
+  const held = deferred<Awaited<ReturnType<MessagingClientDraftAccess>>>(); let calls = 0;
+  view.setDraftAccess(async (ids) => ++calls === 1 ? held.promise : { items: ids.map((id) => ({ conversationId: id, canRead: view.records.has(id), readAccessGeneration: view.records.get(id)?.readAccessGeneration ?? null })) });
+  view.setSummary(async (id) => { const item = view.records.get(id); if (!item) throw new MessagingClientError(404); return { conversation: item, matchesSearch: true, latestSequence: "3" }; });
+  await view.emit("conversation:changed", { version: 1, conversationId: null }); await view.tick(150); assert.equal(calls, 1);
+  view.records.delete(view.first.id); await view.emit("conversation:changed", { version: 1, conversationId: null }); await view.tick(1000);
+  assert.equal(calls, 1); assert.equal(view.history.unavailable, true); assert.deepEqual(view.history.messages, []); assert.equal(view.drafts.ids().includes(view.first.id), false);
+  await act(async () => { held.resolve({ items: [view.first.id, other.id].map((id) => ({ conversationId: id, canRead: true, readAccessGeneration: "0" })) }); await flush(); });
+  await view.tick(1000); assert.equal(view.drafts.get(view.first.id), ""); assert(view.drafts.get(other.id) === "Still authorized");
+});
+
+test("selected validation failures protect history without deleting authorized memory and manual recovery releases it", async (t) => {
+  const view = await fixture(t, 3, "all", undefined, undefined, true);
+  await act(async () => view.drafts.set(view.first.id, "Preserve the authorized draft", "0"));
+  let calls = 0; view.setSummary(async () => { calls++; throw new MessagingClientError(503); });
+  await view.emit("conversation:changed", { version: 1, conversationId: null }); await view.tick(150);
+  assert.equal(view.coordinator.historyAccessMasked, true); assert.equal(view.history.messages.length, 3); assert.equal(view.container.querySelectorAll("[data-id]").length, 0);
+  assert.equal(view.container.querySelector("textarea")!.value, ""); assert.equal(view.lost.length, 0);
+  await view.tick(1000); await view.tick(2000); await view.tick(4000); assert.equal(calls, 4);
+  await view.tick(60_000); assert.equal(calls, 4); assert.equal(view.history.messages.length, 3);
+  view.setSummary(async () => ({ conversation: view.first, matchesSearch: true, latestSequence: "3" }));
+  await act(async () => view.coordinator.reconcile()); await view.tick(150);
+  assert.equal(view.coordinator.historyAccessMasked, false); assert.equal(view.container.querySelectorAll("[data-id]").length, 3);
+  assert(view.container.querySelector("textarea")!.value === "Preserve the authorized draft"); assert.equal(view.lost.length, 0);
 });

@@ -10,6 +10,8 @@ TS-RT-007A corrects selected-conversation refresh races during filtering, keeps 
 
 TS-RT-007B revalidates up to 20 local reply drafts independently of the selected conversation, inbox search, archive and pagination window. Complete read-access loss erases the affected draft and submission identifier permanently; reply-only restrictions preserve it. Pending permission checks hide the draft and disable submission, and durable participant access generations detect revocation even after rapid restoration or an offline gap. Draft bodies remain in session memory only. See the [TS-RT-007B corrective handover](docs/ts-rt-007b-handover.md) for reproduction, acceptance evidence and migration 011 deployment requirements.
 
+TS-RT-007C separates draft permission retries from conversation reconciliation. A slow or rate-limited draft check cannot delay the selected conversation's authoritative access check. The existing coordinator has two bounded operation lanes with independent retry deadlines; unresolved own-access checks temporarily protect private history while preserving authorized state in memory. The [TS-RT-007C handover](docs/ts-rt-007c-handover.md) records the privacy reproduction, browser lifecycle investigation and validation. No migration or deployment configuration change is required.
+
 ## Run locally
 
 Use Node.js 24 and start Docker Desktop or Docker Engine with Compose v2. From the repository root, run:

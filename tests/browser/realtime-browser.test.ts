@@ -71,7 +71,9 @@ async function fixture(t: TestContext) {
   scoped.searchParams.set("options", `-c search_path=${schema}`);
   const pool = new Pool({ connectionString: scoped.toString(), max: 2, connectionTimeoutMillis: 2_000, statement_timeout: 5_000 });
   const resources: { webProcess?: ChildProcess; browser?: Browser } = {};
-  const transportPrivacy = { httpCookiesAbsent: true, websocketCookiesAbsent: true, upgrades: 0 };
+  const transportPrivacy = { httpCookiesAbsent: true, websocketCookiesAbsent: true, configuredOriginMatches: true, upgrades: 0 };
+  const lifecycle: { event: string; transport: string; reason?: string; at: number; connections: number }[] = [];
+  const started = Date.now();
   let service: ReturnType<typeof createRealtimeServer> | undefined;
   t.after(async () => {
     await resources.browser?.close();
@@ -98,11 +100,22 @@ async function fixture(t: TestContext) {
       REALTIME_LOG_LEVEL: "error",
     }), quietLogger);
     service.httpServer.prependListener("request", (request) => {
-      if (request.url?.startsWith("/socket.io/")) transportPrivacy.httpCookiesAbsent &&= request.headers.cookie === undefined;
+      if (request.url?.startsWith("/socket.io/")) { transportPrivacy.httpCookiesAbsent &&= request.headers.cookie === undefined; transportPrivacy.configuredOriginMatches &&= request.headers.host === realtime.host; }
     });
     service.httpServer.on("upgrade", (request) => {
       transportPrivacy.upgrades++;
+      transportPrivacy.configuredOriginMatches &&= request.headers.host === realtime.host;
       transportPrivacy.websocketCookiesAbsent &&= request.headers.cookie === undefined;
+    });
+    const reasons = new Set(["client namespace disconnect", "server namespace disconnect", "server shutting down", "transport close", "transport error", "ping timeout", "parse error", "forced close"]);
+    const note = (event: string, transport: string, reason?: string) => {
+      lifecycle.push({ event, transport, ...(reason ? { reason: reasons.has(reason) ? reason : "other" } : {}), at: Date.now() - started, connections: service?.io.sockets.sockets.size ?? 0 });
+      if (lifecycle.length > 32) lifecycle.shift();
+    };
+    service.io.on("connection", (socket) => {
+      note("connected", socket.conn.transport.name);
+      socket.conn.on("upgrade", () => note("upgraded", socket.conn.transport.name));
+      socket.on("disconnect", (reason) => note("disconnected", socket.conn.transport.name, reason));
     });
     await service.listen();
     await waitUntil(() => service?.notifications.listener.isListening() === true, "The test PostgreSQL listener did not subscribe.");
@@ -141,7 +154,7 @@ async function fixture(t: TestContext) {
     return service;
   };
   return {
-    browser, web, realtime, pool, transportPrivacy, service: currentService,
+    browser, web, realtime, pool, transportPrivacy, lifecycle, service: currentService,
     async restartRealtime() { await service?.close(); await startRealtime(); },
     async stopRealtime() { await service?.close(); },
   };
@@ -152,6 +165,7 @@ type NetworkStatistics = {
   ticketRequests: number;
   pollingRequests: number;
   websocketConnections: number;
+  websocketClosures: number;
   emptyTicketBodies: boolean;
   uncachedTicketResponses: boolean;
   ticketsAbsentFromURLs: boolean;
@@ -159,10 +173,11 @@ type NetworkStatistics = {
   ticketStatuses: Record<string, number>;
   unreadStatuses: Record<string, number>;
   sessionStatuses: Record<string, number>;
+  signupStatuses: Record<string, number>;
 };
 
 function observe(context: BrowserContext, realtime: URL): NetworkStatistics {
-  const statistics: NetworkStatistics = { sessionRequests: 0, ticketRequests: 0, pollingRequests: 0, websocketConnections: 0, emptyTicketBodies: true, uncachedTicketResponses: true, ticketsAbsentFromURLs: true, pageErrors: 0, ticketStatuses: {}, unreadStatuses: {}, sessionStatuses: {} };
+  const statistics: NetworkStatistics = { sessionRequests: 0, ticketRequests: 0, pollingRequests: 0, websocketConnections: 0, websocketClosures: 0, emptyTicketBodies: true, uncachedTicketResponses: true, ticketsAbsentFromURLs: true, pageErrors: 0, ticketStatuses: {}, unreadStatuses: {}, sessionStatuses: {}, signupStatuses: {} };
   context.on("request", (request) => {
     const url = new URL(request.url());
     if (url.pathname === "/api/auth/get-session") statistics.sessionRequests++;
@@ -176,6 +191,7 @@ function observe(context: BrowserContext, realtime: URL): NetworkStatistics {
     }
   });
   context.on("response", (response) => {
+    if (new URL(response.url()).pathname === "/api/auth/sign-up/email") { const status = String(response.status()); statistics.signupStatuses[status] = (statistics.signupStatuses[status] ?? 0) + 1; }
     if (new URL(response.url()).pathname === "/api/auth/get-session") { const status = String(response.status()); statistics.sessionStatuses[status] = (statistics.sessionStatuses[status] ?? 0) + 1; }
     if (new URL(response.url()).pathname === "/api/messaging/unread-count") { const status = String(response.status()); statistics.unreadStatuses[status] = (statistics.unreadStatuses[status] ?? 0) + 1; }
     if (new URL(response.url()).pathname === "/api/realtime/ticket") {
@@ -187,10 +203,34 @@ function observe(context: BrowserContext, realtime: URL): NetworkStatistics {
     page.on("pageerror", () => { statistics.pageErrors++; });
     page.on("websocket", (socket) => {
       statistics.websocketConnections++;
+      socket.on("close", () => { statistics.websocketClosures++; });
       statistics.ticketsAbsentFromURLs &&= !new URL(socket.url()).searchParams.has("ticket");
     });
   });
   return statistics;
+}
+
+async function observeBrowserLifecycle(context: BrowserContext) {
+  await context.addInitScript(() => {
+    const events: { event: string; online: boolean; at: number }[] = [];
+    Reflect.set(window, "__realtimeBrowserLifecycle", events);
+    for (const event of ["online", "offline", "pageshow", "pagehide"]) window.addEventListener(event, () => {
+      events.push({ event, online: navigator.onLine, at: Math.round(performance.now()) });
+      if (events.length > 16) events.shift();
+    });
+  });
+}
+
+async function browserLifecycle(context: BrowserContext) {
+  return Promise.all(context.pages().filter((page) => !page.isClosed()).map((page) => page.evaluate(() => {
+    const events: unknown = Reflect.get(window, "__realtimeBrowserLifecycle");
+    return { online: navigator.onLine, visibility: document.visibilityState, events };
+  })));
+}
+
+async function withOfflineBrowser<Result>(context: BrowserContext, operation: () => Promise<Result>): Promise<Result> {
+  try { await context.setOffline(true); return await operation(); }
+  finally { await context.setOffline(false); }
 }
 
 async function register(page: Page, web: URL, email: string, password: string): Promise<void> {
@@ -213,15 +253,18 @@ async function signIn(page: Page, web: URL, email: string, password: string): Pr
 test("real browser authenticated realtime lifecycle", { timeout: 150_000 }, async (t) => {
   const environment = await fixture(t);
   const primary = await environment.browser.newContext();
+  await observeBrowserLifecycle(primary);
   const primaryStatistics = observe(primary, environment.realtime);
   const page = await primary.newPage();
   const secondary = await environment.browser.newContext();
+  await observeBrowserLifecycle(secondary);
   const secondaryStatistics = observe(secondary, environment.realtime);
   const device = await secondary.newPage();
   const account = { email: `${randomUUID()}@example.test`, password: randomBytes(24).toString("base64url"), userId: "" };
   const secondAccount = { email: `${randomUUID()}@example.test`, password: randomBytes(24).toString("base64url"), userId: "" };
   let secondTab: Page;
   let firstSocketId = "";
+  t.diagnostic(JSON.stringify({ engine: "chromium", browserVersion: environment.browser.version() }));
 
   await t.test("anonymous rendering makes no ticket or Socket.IO connection", async () => {
     await page.goto(`${environment.web.origin}/account`);
@@ -240,6 +283,7 @@ test("real browser authenticated realtime lifecycle", { timeout: 150_000 }, asyn
     assert(socket);
     firstSocketId = socket.id;
     await waitUntil(() => socket.conn.transport.name === "websocket", "The browser polling connection did not upgrade to WebSocket.");
+    assert.equal(environment.transportPrivacy.configuredOriginMatches, true, "The production build's public realtime origin must match REALTIME_BROWSER_REALTIME_URL; use the corresponding different web hostname.");
     assert.equal(primaryStatistics.ticketRequests, 1);
     assert(primaryStatistics.pollingRequests > 0);
     assert(primaryStatistics.websocketConnections > 0);
@@ -281,21 +325,51 @@ test("real browser authenticated realtime lifecycle", { timeout: 150_000 }, asyn
 
   await t.test("offline and online transitions replace both tab connections with fresh tickets", async () => {
     const before = primaryStatistics.ticketRequests;
-    await primary.setOffline(true);
-    await waitUntil(() => environment.service().connections.getUserConnectionCount(account.userId) === 1, "Offline browser tabs did not release their realtime connections.");
-    await primary.setOffline(false);
+    const priorTransports = [...environment.service().io.sockets.sockets.values()].map((socket) => socket.conn.transport.name);
+    await withOfflineBrowser(primary, async () => {
+      try { await waitUntil(() => environment.service().connections.getUserConnectionCount(account.userId) === 1, "Offline browser tabs did not release their realtime connections."); }
+      catch (error) {
+        t.diagnostic(JSON.stringify({ phase: "offline-release", expectedConnections: 1, actualConnections: environment.service().connections.getUserConnectionCount(account.userId), totalConnections: environment.service().io.sockets.sockets.size,
+          pages: await browserLifecycle(primary), primaryNetwork: primaryStatistics, secondaryNetwork: secondaryStatistics, lifecycle: environment.lifecycle }));
+        throw error;
+      }
+    });
     await waitUntil(() => environment.service().connections.getUserConnectionCount(account.userId) === 3, "Online browser tabs did not restore independent connections.");
     assert.equal(primaryStatistics.ticketRequests, before + 2);
+    t.diagnostic(JSON.stringify({ phase: "offline-online-complete", priorTransports, actualConnections: environment.service().connections.getUserConnectionCount(account.userId), freshTickets: primaryStatistics.ticketRequests - before, pages: await browserLifecycle(primary) }));
+  });
+
+  await t.test("an assertion failing while offline restores authenticated HTTP and fresh tab connections", async () => {
+    const before = primaryStatistics.ticketRequests;
+    const expectedFailure = new assert.AssertionError({ message: "Controlled offline cleanup assertion" });
+    await assert.rejects(withOfflineBrowser(primary, async () => {
+      const states = await browserLifecycle(primary);
+      assert(states.length === 2 && states.every((state) => state.online === false));
+      throw expectedFailure;
+    }), (error: unknown) => error === expectedFailure);
+    const session = await page.evaluate(async () => {
+      const response = await fetch("/api/auth/get-session", { cache: "no-store", credentials: "same-origin" });
+      const value: unknown = await response.json();
+      const authenticated = !!value && typeof value === "object" && "user" in value && !!value.user && typeof value.user === "object" && "id" in value.user && typeof value.user.id === "string" && value.user.id.length > 0 &&
+        "session" in value && !!value.session && typeof value.session === "object" && "id" in value.session && typeof value.session.id === "string" && value.session.id.length > 0;
+      return { status: response.status, online: navigator.onLine, authenticated };
+    });
+    assert.deepEqual(session, { status: 200, online: true, authenticated: true });
+    assert((await browserLifecycle(primary)).every((state) => state.online));
+    await waitUntil(() => environment.service().connections.getUserConnectionCount(account.userId) === 3, "Forced offline failure cleanup did not recover both tab connections.");
+    assert.equal(primaryStatistics.ticketRequests, before + 2);
+    t.diagnostic(JSON.stringify({ phase: "forced-offline-cleanup", expectedAssertionObserved: true, authenticatedHttpStatus: session.status, actualConnections: 3, freshTickets: primaryStatistics.ticketRequests - before }));
   });
 
   await t.test("the website remains functional during realtime downtime and connections recover", async () => {
     const before = primaryStatistics.ticketRequests + secondaryStatistics.ticketRequests;
     await environment.stopRealtime();
-    await page.getByRole("link", { name: "About us", exact: true }).click();
-    await page.waitForURL(`${environment.web.origin}/about`);
-    await page.getByRole("heading", { name: "About us", exact: true }).waitFor();
-    await waitUntil(() => primaryStatistics.ticketRequests + secondaryStatistics.ticketRequests > before, "A disconnected authenticated browser did not request replacement authentication.");
-    await environment.restartRealtime();
+    try {
+      await page.getByRole("link", { name: "About us", exact: true }).click();
+      await page.waitForURL(`${environment.web.origin}/about`);
+      await page.getByRole("heading", { name: "About us", exact: true }).waitFor();
+      await waitUntil(() => primaryStatistics.ticketRequests + secondaryStatistics.ticketRequests > before, "A disconnected authenticated browser did not request replacement authentication.");
+    } finally { await environment.restartRealtime(); }
     await waitUntil(() => environment.service().connections.getUserConnectionCount(account.userId) === 3, "Authenticated browsers did not recover after realtime restarted.");
   });
 
@@ -380,6 +454,7 @@ test("real browser authenticated realtime lifecycle", { timeout: 150_000 }, asyn
     const context = await environment.browser.newContext();
     roleChange.after(() => context.close());
     const statistics = observe(context, environment.realtime);
+    roleChange.after(() => t.diagnostic(JSON.stringify({ phase: "role-change-authentication", signupStatuses: statistics.signupStatuses, sessionStatuses: statistics.sessionStatuses, ticketStatuses: statistics.ticketStatuses })));
     const memberPage = await context.newPage();
     const email = `${randomUUID()}@example.test`;
     await register(memberPage, environment.web, email, randomBytes(24).toString("base64url"));

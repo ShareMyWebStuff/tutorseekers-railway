@@ -19,10 +19,11 @@ function visibleBounds(element: HTMLElement | null) {
   return bounds.bottom > bounds.top && bounds.right > bounds.left ? bounds : null;
 }
 
-export function MessageHistory({ conversation, messages, nextCursor, direction, readReady, loadingPage, pageError, onLoadPage, onRefresh, onRead, hasNewer = false, onJumpToLatest, onFollowingLatestChanged, ownSentMessageId }: {
+export function MessageHistory({ conversation, messages, nextCursor, direction, readReady, loadingPage, pageError, onLoadPage, onRefresh, onRead, hasNewer = false, onJumpToLatest, onFollowingLatestChanged, ownSentMessageId, accessPending = false }: {
   conversation: MessagingConversation; messages: readonly MessagingMessage[]; nextCursor: string | null; direction: "older" | "newer"; readReady: boolean; loadingPage: boolean; pageError: string | null;
   onLoadPage(firstUnread?: boolean): void; onRefresh(): void; onRead(sequence: string): Promise<MessagingReadResponse | null>;
   hasNewer?: boolean; onJumpToLatest?(): Promise<void> | void; onFollowingLatestChanged?(following: boolean): void; ownSentMessageId?: string | null;
+  accessPending?: boolean;
 }) {
   const root = useRef<HTMLDivElement>(null);
   const seen = useRef(new Set<string>());
@@ -44,12 +45,14 @@ export function MessageHistory({ conversation, messages, nextCursor, direction, 
   const frame = useRef<number | null>(null);
   const mounted = useRef(false);
   const newer = useRef(hasNewer);
+  const protectedHistory = useRef(accessPending);
   const snapshot = useRef<{ first: string | null; last: string | null; ids: Set<string>; position: HistoryViewport | null; direction: string }>({ first: null, last: null, ids: new Set(), position: null, direction });
   useLayoutEffect(() => { followingCallback.current = onFollowingLatestChanged; newer.current = hasNewer; }, [hasNewer, onFollowingLatestChanged]);
+  useLayoutEffect(() => { protectedHistory.current = accessPending; }, [accessPending]);
   useLayoutEffect(() => { mounted.current = true; return () => { mounted.current = false; if (frame.current !== null) window.cancelAnimationFrame(frame.current); }; }, []);
   const recordPosition = useCallback(() => {
     const element = root.current;
-    if (!element) return;
+    if (!element || protectedHistory.current) return;
     const position = captureHistoryViewport(element);
     snapshot.current.position = position;
     setFollowing(position.nearBottom);
@@ -58,7 +61,7 @@ export function MessageHistory({ conversation, messages, nextCursor, direction, 
   }, []);
   useLayoutEffect(() => {
     const element = root.current;
-    if (!element || messages.length === 0) return;
+    if (!element || accessPending || messages.length === 0) return;
     const previous = snapshot.current;
     const first = messages[0].sequence;
     const last = messages[messages.length - 1].sequence;
@@ -81,7 +84,7 @@ export function MessageHistory({ conversation, messages, nextCursor, direction, 
     snapshot.current = { first, last, ids, position: captureHistoryViewport(element), direction };
     setNewCount(pending.current.size);
     recordPosition();
-  }, [conversation.unreadCount, direction, messages, ownSentMessageId, readReady, recordPosition]);
+  }, [accessPending, conversation.unreadCount, direction, messages, ownSentMessageId, readReady, recordPosition]);
   const loadPage = (firstUnread?: boolean) => onLoadPage(firstUnread);
   const jumpToLatest = async () => {
     if (jumpingNow.current) return;
@@ -99,23 +102,24 @@ export function MessageHistory({ conversation, messages, nextCursor, direction, 
     }
   };
   const requestRead = useCallback(() => {
-    if (!visibleBounds(root.current)) return;
+    if (protectedHistory.current || !visibleBounds(root.current)) return;
     const sequence = contiguousDisplayedSequence(messages, conversation.lastReadSequence, seen.current, readReady);
     if (compareSequence(sequence, conversation.lastReadSequence) <= 0 || compareSequence(sequence, lastRequested.current) <= 0) return;
     clearTimeout(readTimer.current);
     readTimer.current = setTimeout(() => {
-      if (!visibleBounds(root.current)) return;
+      if (protectedHistory.current || !visibleBounds(root.current)) return;
       lastRequested.current = sequence;
       void onRead(sequence).then((response) => { if (!response) { lastRequested.current = conversation.lastReadSequence; setReadError(true); } else setReadError(false); });
     }, 450);
   }, [conversation.lastReadSequence, messages, onRead, readReady]);
   useEffect(() => {
     const element = root.current;
-    if (!element) return;
+    if (!element || accessPending) return;
     const currentSequences = new Set(messages.map((message) => message.sequence));
     for (const sequence of seen.current) if (!currentSequences.has(sequence)) seen.current.delete(sequence);
     for (const sequence of points.current.keys()) if (!currentSequences.has(sequence)) points.current.delete(sequence);
     const mark = (point: HTMLElement) => {
+      if (protectedHistory.current) return;
       const bounds = visibleBounds(element);
       if (!bounds) return;
       const rectangle = point.getBoundingClientRect();
@@ -153,11 +157,12 @@ export function MessageHistory({ conversation, messages, nextCursor, direction, 
     window.visualViewport?.addEventListener("scroll", measure);
     measure();
     return () => { observer?.disconnect(); element.removeEventListener("scroll", measure); document.removeEventListener("visibilitychange", visibility); document.removeEventListener("focusin", measure); window.removeEventListener("resize", measure); window.removeEventListener("scroll", measure); window.visualViewport?.removeEventListener("resize", measure); window.visualViewport?.removeEventListener("scroll", measure); clearTimeout(readTimer.current); };
-  }, [messages, recordPosition, requestRead]);
+  }, [accessPending, messages, recordPosition, requestRead]);
   const firstUnread = messages.find((message) => compareSequence(message.sequence, firstRead) > 0 && !message.sender.isCurrentUser)?.id;
   return <>
-    {!readReady && BigInt(conversation.unreadCount) > BigInt(0) && <div className="shrink-0 border-b border-border bg-soft-honey/15 px-4 py-2.5 text-sm sm:px-6"><p>Earlier unread messages are not loaded yet.</p><button type="button" onClick={() => loadPage(true)} disabled={loadingPage} className="min-h-9 font-semibold underline underline-offset-4">Go to first unread</button></div>}
+    {!accessPending && !readReady && BigInt(conversation.unreadCount) > BigInt(0) && <div className="shrink-0 border-b border-border bg-soft-honey/15 px-4 py-2.5 text-sm sm:px-6"><p>Earlier unread messages are not loaded yet.</p><button type="button" onClick={() => loadPage(true)} disabled={loadingPage} className="min-h-9 font-semibold underline underline-offset-4">Go to first unread</button></div>}
     <div ref={root} tabIndex={0} aria-label="Message history" data-following-latest={following ? "true" : "false"} className="relative min-h-0 flex-1 overflow-y-auto overscroll-contain bg-warm-ivory/65 px-4 py-5 outline-none [overflow-anchor:none] focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring sm:px-6" onScroll={recordPosition}>
+      {accessPending ? <p role="status" className="text-sm text-muted-foreground">Checking conversation access…</p> : <>
       {direction === "older" && nextCursor && <div className="mb-5 text-center"><Button type="button" variant="outline" onClick={() => loadPage()} disabled={loadingPage} className="min-h-11 bg-white px-4">{loadingPage ? <Progress>Loading earlier messages…</Progress> : "Load earlier messages"}</Button></div>}
       {pageError && <div role="alert" className="mb-4 rounded-lg border border-destructive/25 bg-white p-3 text-sm"><p>{pageError}</p><button type="button" onClick={() => onLoadPage()} className="mt-1 min-h-9 font-medium underline underline-offset-4">Retry loading messages</button></div>}
       <ol className="space-y-3" aria-label="Conversation messages">{messages.map((message, index) => {
@@ -182,8 +187,9 @@ export function MessageHistory({ conversation, messages, nextCursor, direction, 
       {direction === "newer" && nextCursor && <div className="mt-5 text-center"><Button type="button" variant="outline" onClick={() => loadPage()} disabled={loadingPage} className="min-h-11 bg-white px-4">{loadingPage ? <Progress>Loading messages…</Progress> : "Load newer messages"}</Button></div>}
       {direction === "newer" && <div className="mt-3 text-center"><button type="button" onClick={() => void jumpToLatest()} disabled={jumping} className="min-h-10 text-xs font-medium underline underline-offset-4">Jump to latest messages</button></div>}
       {readError && <div role="status" className="mt-4 rounded-lg border border-border bg-white p-3 text-xs"><p>We could not save your read position.</p><button type="button" className="min-h-9 font-medium underline underline-offset-4" onClick={requestRead}>Retry saving read position</button></div>}
+      </>}
     </div>
-    {(hasNewer || newCount > 0) && <div className="flex shrink-0 justify-center border-t border-border bg-warm-ivory px-4 py-2"><Button type="button" onClick={() => void jumpToLatest()} disabled={jumping} className="min-h-10 gap-2 rounded-full px-4 text-sm"><span>{jumping ? "Loading new messages…" : hasNewer ? "New messages" : `${newCount} new ${newCount === 1 ? "message" : "messages"}`}</span><ArrowDown aria-hidden="true" className="size-4" /></Button></div>}
-    <p className="sr-only" aria-live="polite" aria-atomic="true" data-testid="new-message-announcement"><span key={announcement.revision}>{announcement.text}</span></p>
+    {!accessPending && (hasNewer || newCount > 0) && <div className="flex shrink-0 justify-center border-t border-border bg-warm-ivory px-4 py-2"><Button type="button" onClick={() => void jumpToLatest()} disabled={jumping} className="min-h-10 gap-2 rounded-full px-4 text-sm"><span>{jumping ? "Loading new messages…" : hasNewer ? "New messages" : `${newCount} new ${newCount === 1 ? "message" : "messages"}`}</span><ArrowDown aria-hidden="true" className="size-4" /></Button></div>}
+    <p className="sr-only" aria-live="polite" aria-atomic="true" data-testid="new-message-announcement"><span key={announcement.revision}>{accessPending ? "" : announcement.text}</span></p>
   </>;
 }

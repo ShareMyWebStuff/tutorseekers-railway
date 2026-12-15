@@ -45,6 +45,7 @@ export function useMessagingRealtime(props: Props) {
   const selectedReadRevision = useRef(0);
   const [draftGate] = useState(createSelectedDraftAccessGate);
   const pendingSelectedDraftAccess = useSyncExternalStore(draftGate.subscribe, useCallback(() => draftGate.isPending(props.api, props.selectedId), [draftGate, props.api, props.selectedId]), () => false);
+  const historyAccessMasked = useSyncExternalStore(draftGate.subscribe, useCallback(() => draftGate.isHistoryMasked(props.api, props.selectedId), [draftGate, props.api, props.selectedId]), () => false);
   const markSelectedReadPending = useCallback((id?: string) => {
     const owner = latest.current;
     if (!owner.drafts || !owner.selectedId || id && id !== owner.selectedId) return;
@@ -64,7 +65,7 @@ export function useMessagingRealtime(props: Props) {
   }, []);
   const draftValidation = useOwnedDraftValidation({ owner: draftOwner, beforePending: beforeDraftCheck, completed: completedDraftCheck });
   useLayoutEffect(() => { latest.current = props; }, [props]);
-  useLayoutEffect(() => { const scope = { controller: new AbortController() }; selectedScope.current = scope; permissionRefresh.current = null; selectedReadRevision.current++; draftGate.reset(); return () => scope.controller.abort(); }, [draftGate, props.api, props.selectedId, props.history.unavailable]);
+  useLayoutEffect(() => { const scope = { controller: new AbortController() }; selectedScope.current = scope; permissionRefresh.current = null; selectedReadRevision.current++; draftGate.reset(); return () => { scope.controller.abort(); draftGate.reset(); }; }, [draftGate, props.api, props.selectedId, props.history.unavailable]);
   useLayoutEffect(() => { const scope = new AbortController(); inboxScope.current = scope; return () => scope.abort(); }, [props.api, props.inbox.key]);
   const filteredConversation = useCallback(async (id: string, signal: AbortSignal) => {
     const owner = latest.current; const scope = inboxScope.current!;
@@ -101,10 +102,10 @@ export function useMessagingRealtime(props: Props) {
         latest.current.history.revoke(id);
         latest.current.inbox.remove(id);
         latest.current.onLostAccess?.(id);
-      }
+      } else if (current() && !isAbort(error)) draftGate.protect(owner.api, id, readRevision);
       throw error;
     }
-  }, [filteredConversation, releaseSelectedRead]);
+  }, [draftGate, filteredConversation, releaseSelectedRead]);
   const conversation = useCallback(async (id: string, work: { sequence?: string; history: boolean }, signal: AbortSignal) => {
     const owner = latest.current; const scope = selectedScope.current; const originalSignal = scope?.controller.signal;
     const joinPermissionRefresh = async (refresh: PermissionRefresh) => {
@@ -153,5 +154,5 @@ export function useMessagingRealtime(props: Props) {
   const realtime = useRealtimeStatus();
   const wasConnected = useRef(false);
   useEffect(() => { if (realtime.isConnected || wasConnected.current) { markSelectedReadPending(); revalidateDrafts(); controller.reconcile(); } wasConnected.current = realtime.isConnected; }, [controller, realtime.isConnected, realtime.connectedAt, markSelectedReadPending, revalidateDrafts]);
-  return useMemo(() => ({ pendingDraftAccess: pendingSelectedDraftAccess, invalidateConversation: (id: string) => controller.invalidateConversation(id), reconcile: () => { markSelectedReadPending(); revalidateDrafts(); controller.reconcile(); }, revalidateDrafts, refreshConversationPermissions }), [controller, pendingSelectedDraftAccess, markSelectedReadPending, refreshConversationPermissions, revalidateDrafts]);
+  return useMemo(() => ({ pendingDraftAccess: pendingSelectedDraftAccess, historyAccessMasked, invalidateConversation: (id: string) => controller.invalidateConversation(id), reconcile: () => { markSelectedReadPending(); revalidateDrafts(); controller.reconcile(); }, revalidateDrafts, refreshConversationPermissions }), [controller, historyAccessMasked, pendingSelectedDraftAccess, markSelectedReadPending, refreshConversationPermissions, revalidateDrafts]);
 }

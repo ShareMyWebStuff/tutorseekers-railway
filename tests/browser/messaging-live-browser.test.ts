@@ -309,7 +309,7 @@ async function authorizedDraft(page: Page, expected: string) {
 async function draftAbsent(page: Page, values: readonly string[]) {
   assert(await page.locator("textarea").evaluateAll((nodes, forbidden) => nodes.every((node) => !forbidden.includes((node as HTMLTextAreaElement).value)), values), "A quarantined or discarded draft is still exposed in a textarea.");
 }
-async function observeDraftResponses(page: Page, options: { holdFirst?: boolean; holdBeforeFetch?: boolean; failFirst?: boolean; onResult?(result: MessagingDraftAccessResponse): void } = {}) {
+async function observeDraftResponses(page: Page, options: { holdFirst?: boolean; holdBeforeFetch?: boolean; failFirst?: boolean; holdDeniedConversationId?: string; onResult?(result: MessagingDraftAccessResponse): void } = {}) {
   const pattern = "**/api/messaging/draft-access";
   let release!: () => void; let requested = 0; let held = false; let delivered = 0; let failures = 0;
   const gate = new Promise<void>((resolveGate) => { release = resolveGate; });
@@ -322,12 +322,258 @@ async function observeDraftResponses(page: Page, options: { holdFirst?: boolean;
     let value: unknown;
     try { value = await bounded(actual.json(), "The actual draft access response did not complete."); } catch { throw new Error("The actual draft access response could not be validated."); }
     const result = draftAccessResponse(value); options.onResult?.(result);
-    if (options.holdFirst && ordinal === (options.failFirst ? 2 : 1)) { held = true; await gate; }
+    if (options.holdFirst && ordinal === (options.failFirst ? 2 : 1) || options.holdDeniedConversationId && result.items.some((item) => item.conversationId === options.holdDeniedConversationId && !item.canRead)) { held = true; await gate; }
     await route.fulfill({ response: actual }).catch(() => undefined); delivered++;
   };
   await page.route(pattern, handler);
-  return { release, requested: () => requested, failures: () => failures, delivered: () => delivered, wait: () => until(() => held, "The real draft permission response was not held."), async dispose() { release(); await bounded(page.unroute(pattern, handler), "The draft permission interception did not clean up."); } };
+  return { release, requested: () => requested, failures: () => failures, delivered: () => delivered, isHeld: () => held, wait: () => until(() => held, "The real draft permission response was not held."), async dispose() { release(); await bounded(page.unroute(pattern, handler), "The draft permission interception did not clean up."); } };
 }
+
+function observePermissionScheduling(environment: Awaited<ReturnType<typeof fixture>>, page: Page, conversationId: string, userId: string) {
+  const active = new Map<BrowserRequest, "draft" | "summary">();
+  let notificationAt: number | null = null; let summaryAt: number | null = null; let denialAt: number | null = null;
+  let maximumTracked = 0; let maximumDraft = 0; let maximumSummary = 0;
+  const deniedEndpoints: Record<string, number> = {};
+  const sockets = [...environment.service().io.sockets.sockets.values()].filter((socket) => socket.data.userId === userId);
+  const event = (name: string, ...args: unknown[]) => {
+    const payload = args[0];
+    if (name === "conversation:changed" && payload && typeof payload === "object" && "conversationId" in payload && (payload.conversationId === null || payload.conversationId === conversationId)) notificationAt ??= performance.now();
+  };
+  for (const socket of sockets) socket.onAnyOutgoing(event);
+  const request = (item: BrowserRequest) => {
+    const path = new URL(item.url()).pathname;
+    const kind = path === "/api/messaging/draft-access" ? "draft" : path === `/api/messaging/conversations/${conversationId}/summary` ? "summary" : null;
+    if (!kind) return;
+    if (kind === "summary" && notificationAt !== null) summaryAt ??= performance.now();
+    active.set(item, kind); maximumTracked = Math.max(maximumTracked, active.size);
+    maximumDraft = Math.max(maximumDraft, [...active.values()].filter((value) => value === "draft").length);
+    maximumSummary = Math.max(maximumSummary, [...active.values()].filter((value) => value === "summary").length);
+  };
+  const finished = (item: BrowserRequest) => { active.delete(item); };
+  const response = (item: import("playwright-core").Response) => {
+    active.delete(item.request()); const path = new URL(item.url()).pathname;
+    if (path.startsWith(`/api/messaging/conversations/${conversationId}`) && [403, 404].includes(item.status())) { const category = path.split("/").at(-1) === conversationId ? "detail" : path.split("/").at(-1)!; deniedEndpoints[category] = (deniedEndpoints[category] ?? 0) + 1; }
+    if (path === `/api/messaging/conversations/${conversationId}/summary` && item.status() === 404) denialAt ??= performance.now();
+  };
+  page.on("request", request); page.on("requestfinished", finished); page.on("requestfailed", finished); page.on("response", response);
+  return {
+    notification: () => notificationAt, summary: () => summaryAt, denial: () => denialAt,
+    measurements: () => ({ maximumTracked, maximumDraft, maximumSummary, deniedEndpoints }),
+    dispose() { for (const socket of sockets) socket.offAnyOutgoing(event); page.off("request", request); page.off("requestfinished", finished); page.off("requestfailed", finished); page.off("response", response); },
+  };
+}
+
+async function schedulingParticipants(t: TestContext) {
+  const environment = await fixture(t); const student = await environment.signIn("student"); const tutor = await environment.signIn("tutor");
+  await until(() => environment.service().connections.getUserConnectionCount(environment.members.student.userId) === 1 && environment.service().connections.getUserConnectionCount(environment.members.tutor.userId) === 1, "The independent scheduling sessions did not connect.");
+  return { environment, student, tutor };
+}
+async function settleDisplayedRead(environment: Awaited<ReturnType<typeof fixture>>, page: Page, conversationId: string) {
+  await until(async () => (await environment.pool.query<{ complete: boolean }>(`SELECT cp."lastReadSequence">=COALESCE((SELECT max(m.sequence) FROM message m WHERE m."conversationId"=cp."conversationId"),0) AS complete
+    FROM conversation_participant cp JOIN messaging_identity i ON i.id=cp."identityId" WHERE cp."conversationId"=$1 AND i."userId"=$2`, [conversationId, environment.members.student.userId])).rows[0]?.complete === true, "Initial displayed history did not finish its actual read acknowledgement before the revocation fixture.");
+  await frames(page);
+}
+async function notifyAccess(environment: Awaited<ReturnType<typeof fixture>>, userId = environment.members.student.userId) {
+  const client = await environment.pool.connect();
+  try { await client.query("BEGIN"); await publishRealtimeEvent(client, { type: "user.access_changed", userId }); await client.query("COMMIT"); }
+  catch (error) { await client.query("ROLLBACK"); throw error; } finally { client.release(); }
+}
+async function temporaryDraftFailures(page: Page, options: { status: 429 | 503; failures: number; retryAfter?: number; holdSuccess?: boolean }) {
+  const starts: number[] = []; let failures = 0; let successes = 0; let held = false; let release!: () => void;
+  const gate = new Promise<void>((resolveGate) => { release = resolveGate; }); const pattern = "**/api/messaging/draft-access";
+  const handler = async (route: Route) => {
+    if (route.request().method() !== "POST") return route.continue();
+    starts.push(performance.now());
+    if (starts.length <= options.failures) {
+      await route.fulfill({ status: options.status, headers: { "Content-Type": "application/json", "Cache-Control": "no-store", ...(options.status === 429 ? { "Retry-After": String(options.retryAfter ?? 15) } : {}) }, body: JSON.stringify({ error: { code: options.status === 429 ? "RATE_LIMITED" : "UNAVAILABLE", message: "Messaging is temporarily unavailable." } }) }); failures++; return;
+    }
+    const actual = await route.fetch({ timeout: 10_000 }); assert.equal(actual.status(), 200); draftAccessResponse(await bounded(actual.json(), "The authoritative draft recovery response did not complete."));
+    if (options.holdSuccess) { held = true; await gate; }
+    await route.fulfill({ response: actual }).catch(() => undefined); successes++;
+  };
+  await page.route(pattern, handler);
+  return { starts, failed: () => failures, recovered: () => successes, release, waitHeld: () => until(() => held, "The actual authorized draft response was not held."), async dispose() { release(); await bounded(page.unroute(pattern, handler), "Draft failure interception did not clean up."); } };
+}
+
+test("Draft rate limiting does not delay selected conversation access revocation", { timeout: 90_000 }, async (t) => {
+  const environment = await fixture(t); const student = await environment.signIn("student"); await environment.signIn("tutor");
+  await until(() => environment.service().connections.getUserConnectionCount(environment.members.student.userId) === 1 && environment.service().connections.getUserConnectionCount(environment.members.tutor.userId) === 1, "The scheduling-regression sessions did not connect.");
+  const selected = environment.conversations.maths; const other = environment.conversations.history;
+  const privateDraft = "A fictional selected draft must remain protected while its permission endpoint backs off.";
+  const otherDraft = "An unrelated authorized retained draft allows the actual retry deadline to be observed.";
+  await choose(student.page, other, "Exam practice and revision notes"); await enterDraft(student.page, otherDraft);
+  await choose(student.page, selected, "GCSE Mathematics tuition"); await enterDraft(student.page, privateDraft);
+  const sentinel = await historyList(student.page).locator("[data-message-content]").first().textContent(); assert(sentinel);
+  const sentinelId = await historyList(student.page).locator("li[data-message-id]").first().getAttribute("data-message-id"); assert(sentinelId);
+  const sentinelNode = student.page.locator(`li[data-message-id="${sentinelId}"] [data-message-content]`);
+  assert(await sentinelNode.isVisible(), "The restricted-history sentinel was not displayed before the permission change.");
+  await settleDisplayedRead(environment, student.page, selected);
+  const requests: number[] = []; let limitedAt = 0; let recovered = false; let prompt = false; let removedAt: number | null = null;
+  const pattern = "**/api/messaging/draft-access";
+  const handler = async (route: Route) => {
+    if (route.request().method() !== "POST") return route.continue();
+    requests.push(performance.now());
+    if (requests.length === 1) {
+      limitedAt = performance.now();
+      await route.fulfill({ status: 429, headers: { "Content-Type": "application/json", "Cache-Control": "no-store", "Retry-After": "15" }, body: JSON.stringify({ error: { code: "RATE_LIMITED", message: "Messaging is temporarily unavailable." } }) });
+      return;
+    }
+    const actual = await route.fetch({ timeout: 10_000 }); assert.equal(actual.status(), 200); draftAccessResponse(await bounded(actual.json(), "The actual retry response did not complete."));
+    await route.fulfill({ response: actual }).catch(() => undefined); recovered = true;
+  };
+  await student.page.route(pattern, handler);
+  const scheduling = observePermissionScheduling(environment, student.page, selected, environment.members.student.userId);
+  const sentBefore = student.statistics.sendRequests;
+  try {
+    await environment.pool.query("UPDATE conversation SET status='restricted' WHERE id=$1", [selected]);
+    await until(() => limitedAt > 0 && scheduling.notification() !== null, "The real committed permission signal did not reach the browser's draft permission request.");
+    await draftAbsent(student.page, [privateDraft]);
+    try { await until(() => scheduling.summary() !== null, "Selected access validation waited for draft backoff.", 5_000); prompt = true; } catch { prompt = false; }
+    const visibleAfterPromptWindow = await sentinelNode.isVisible();
+    const historyRowsAfterPromptWindow = await student.page.locator(`li[data-message-id="${sentinelId}"]`).count();
+    const historySampleAt = performance.now();
+    await absentConversation(student.page, selected, "GCSE Mathematics tuition", sentinel, privateDraft); removedAt = performance.now();
+    const notification = scheduling.notification(); const summary = scheduling.summary(); const denial = scheduling.denial(); const requestBounds = scheduling.measurements(); scheduling.dispose();
+    const authoritative = await student.context.request.get(`${environment.web.origin}/api/messaging/conversations/${selected}/summary`); assert.equal(authoritative.status(), 404);
+    await student.page.getByText("This conversation is no longer available.", { exact: true }).waitFor();
+    await until(() => requests.length >= 2 && recovered, "The retained authorized draft never reached its permitted retry.");
+    assert(requests[1] >= limitedAt + 15_000, "Draft permission validation retried before Retry-After allowed it.");
+    await environment.pool.query("UPDATE conversation SET status='active' WHERE id=$1", [selected]); await conversationRow(student.page, selected).waitFor();
+    await choose(student.page, selected, "GCSE Mathematics tuition"); await authorizedDraft(student.page, "");
+    await choose(student.page, other, "Exam practice and revision notes"); await authorizedDraft(student.page, otherDraft);
+    assert.equal(student.statistics.sendRequests, sentBefore);
+    const measurements = { fictional: true, selectedSummaryBeforeDraftDeadline: prompt, notificationToSummaryMs: notification !== null && summary !== null ? Number((summary - notification).toFixed(3)) : null, denialToRemovalMs: denial !== null && removedAt !== null ? Number(Math.max(0, removedAt - denial).toFixed(3)) : null, notificationToRemovalMs: notification !== null ? Number((removedAt - notification).toFixed(3)) : null, earliestDraftRetryMs: Number((requests[1] - limitedAt).toFixed(3)), historySampleAfterNotificationMs: notification !== null ? Number((historySampleAt - notification).toFixed(3)) : null, restrictedHistoryVisibleAfterPromptWindow: visibleAfterPromptWindow, historyRowsAfterPromptWindow, concurrencyDefinition: "tracked request start to response headers or transport failure during notification-to-cleanup", ...requestBounds };
+    await writeFile(resolve(root, "dist/messaging-live-browser/independent-permission-scheduling.json"), `${JSON.stringify(measurements, null, 2)}\n`);
+    console.log("Sanitized permission-scheduling measurements:", measurements);
+    assert(prompt, "The selected conversation summary was not issued within five seconds while only draft access was rate-limited for 15 seconds.");
+    assert(notification !== null && summary !== null && summary - notification < 5_000, "Selected conversation access validation did not proceed independently.");
+    assert(denial !== null && removedAt !== null && removedAt - denial < 2_000, "Confirmed denial did not promptly clear restricted content.");
+    assert(requestBounds.maximumTracked <= 2 && requestBounds.maximumDraft <= 1 && requestBounds.maximumSummary <= 1, "Tracked response-header concurrency exceeded the independent-lane bounds.");
+  } finally { scheduling.dispose(); await student.page.unroute(pattern, handler); await environment.pool.query("UPDATE conversation SET status='active' WHERE id=$1", [selected]); }
+});
+
+test("a hanging draft response times out without delaying selected denial and its late success stays obsolete", { timeout: 90_000 }, async (t) => {
+  const { environment, student } = await schedulingParticipants(t);
+  const selected = environment.conversations.maths; const other = environment.conversations.history;
+  const draftA = "Discard this fictional selected draft even when its old permission response hangs."; const draftB = "Keep this unrelated authorized draft through another request's timeout.";
+  await choose(student.page, other, "Exam practice and revision notes"); await enterDraft(student.page, draftB);
+  await choose(student.page, selected, "GCSE Mathematics tuition"); await enterDraft(student.page, draftA);
+  await settleDisplayedRead(environment, student.page, selected);
+  const sentinel = await historyList(student.page).locator("[data-message-content]").first().textContent(); assert(sentinel);
+  let first: BrowserRequest | undefined; let startedAt = 0; let failedAt = 0;
+  const requested = (request: BrowserRequest) => { if (!first && new URL(request.url()).pathname === "/api/messaging/draft-access") { first = request; startedAt = performance.now(); } };
+  const failed = (request: BrowserRequest) => { if (request === first) failedAt = performance.now(); };
+  student.page.on("request", requested); student.page.on("requestfailed", failed);
+  const held = await observeDraftResponses(student.page, { holdFirst: true });
+  try {
+    await notifyAccess(environment); await held.wait();
+    const denied = student.page.waitForResponse((response) => new URL(response.url()).pathname === `/api/messaging/conversations/${selected}/summary` && response.status() === 404, { timeout: 5_000 });
+    await environment.pool.query("UPDATE conversation SET status='restricted' WHERE id=$1", [selected]); assert.equal((await denied).status(), 404);
+    await absentConversation(student.page, selected, "GCSE Mathematics tuition", sentinel, draftA);
+    assert.equal(held.delivered(), 0, "Restricted history cleanup waited for the held draft response.");
+    await until(() => failedAt > 0 && held.requested() >= 2 && held.delivered() > 0, "The unresponsive draft request did not time out and release its independent retry.");
+    assert(failedAt - startedAt >= 11_000, "The hanging draft operation was not observed through the real HTTP timeout.");
+    held.release(); await until(() => held.delivered() >= 2, "The obsolete actual draft response did not release."); await absentConversation(student.page, selected, "GCSE Mathematics tuition", sentinel, draftA);
+    await environment.pool.query("UPDATE conversation SET status='active' WHERE id=$1", [selected]); await conversationRow(student.page, selected).waitFor(); await choose(student.page, selected, "GCSE Mathematics tuition"); await authorizedDraft(student.page, "");
+    await choose(student.page, other, "Exam practice and revision notes"); await authorizedDraft(student.page, draftB); assert.equal(student.statistics.sendRequests, 0);
+  } finally { student.page.off("request", requested); student.page.off("requestfailed", failed); await held.dispose(); await environment.pool.query("UPDATE conversation SET status='active' WHERE id=$1", [selected]); }
+});
+
+test("temporary draft503 and slow selected checks preserve authorized history and recover its draft caret", { timeout: 90_000 }, async (t) => {
+  const { environment, student, tutor } = await schedulingParticipants(t); const selected = environment.conversations.history; const subject = "Exam practice and revision notes";
+  await choose(student.page, selected, subject); const body = "Keep this fictional authorized draft through independent503 and selected verification recovery."; const keepDraft = await retainDraftState(student.page, body);
+  await historyRegion(student.page).evaluate((node) => { node.scrollTop = node.scrollHeight * 0.4; }); await frames(student.page); const anchor = await visibleAnchor(student.page); assert(anchor);
+  const oldBody = await historyList(student.page).locator("[data-message-content]").first().textContent(); assert(oldBody);
+  const oldPreview = await conversationRow(student.page, selected).locator(".line-clamp-2").textContent(); assert(oldPreview);
+  const slow = await holdResponses(student.page, `**/api/messaging/conversations/${selected}/summary`, 200);
+  const failures = await temporaryDraftFailures(student.page, { status: 503, failures: 1, holdSuccess: true });
+  const summaries = student.statistics.summaryRequests;
+  try {
+    await notifyAccess(environment); await until(() => failures.failed() === 1 && student.statistics.summaryRequests > summaries, "Selected access validation did not run independently of the draft503 failure."); await slow.wait(); await draftAbsent(student.page, [body]);
+    await student.page.getByRole("status").filter({ hasText: "Checking conversation access…" }).waitFor();
+    assert.equal(await student.page.locator("[data-message-content]").count(), 0, "An unresolved own-access check retained private history anywhere in the DOM.");
+    assert.equal(await student.page.getByRole("heading", { name: subject, exact: true, includeHidden: true }).count(), 0, "The protected selected header retained its subject in the DOM.");
+    assert.equal(await student.page.locator(`button[data-conversation-id="${selected}"]`).getByText(subject, { exact: true }).count(), 0, "The protected inbox row retained a private subject or preview.");
+    assert(await student.page.locator(`button[data-conversation-id="${selected}"] .line-clamp-2`).evaluateAll((nodes, preview) => nodes.every((node) => node.textContent !== preview), oldPreview), "The protected selected preview remained in the DOM.");
+    assert.equal(new URL(student.page.url()).searchParams.get("conversation"), selected);
+    await student.page.screenshot({ path: resolve(screenshots, "independent-selected-access-pending-desktop.png") });
+    slow.release(); await historyList(student.page).getByText(oldBody, { exact: true }).waitFor({ state: "attached" }); await frames(student.page);
+    const restoredAnchor = await visibleAnchor(student.page, anchor.id); assert(restoredAnchor && Math.abs(restoredAnchor.offset - anchor.offset) <= 2, "Temporary own-access protection moved the retained history reading anchor.");
+    const incoming = "A real authorized reply arrives while draft validation is unavailable."; await environment.send(tutor.context, incoming, selected);
+    await historyList(student.page).getByText(incoming, { exact: true }).waitFor({ state: "attached" }); await failures.waitHeld();
+    assert(await student.page.getByRole("button", { name: "Send reply", exact: true }).isDisabled()); assert(await historyList(student.page).isVisible());
+    failures.release(); await authorizedDraft(student.page, body); await keepDraft();
+    assert.equal(student.statistics.sendRequests, 0); assert(failures.starts.length <= 3, "Temporary draft recovery created duplicate or unbounded requests."); await orderedHistory(student.page);
+  } finally { await failures.dispose(); await slow.dispose(); }
+});
+
+test("incoming history previews and unread totals reconcile while the draft bucket respects its15second deadline", { timeout: 90_000 }, async (t) => {
+  const { environment, student, tutor } = await schedulingParticipants(t); const selected = environment.conversations.maths;
+  await choose(student.page, selected, "GCSE Mathematics tuition"); const body = "Preserve this fictional local draft during an independent rate-limited permission check."; await enterDraft(student.page, body);
+  const failures = await temporaryDraftFailures(student.page, { status: 429, failures: 1, retryAfter: 15 });
+  try {
+    await notifyAccess(environment); await until(() => failures.failed() === 1, "The independent draft rate limit was not observed.");
+    const incoming = "An ordinary incoming reply must not wait for a draft rate-limit deadline."; const sent = await environment.send(tutor.context, incoming, selected);
+    await historyList(student.page).getByText(incoming, { exact: true }).waitFor({ state: "attached" }); await conversationRow(student.page, selected).getByText(incoming, { exact: true }).waitFor();
+    assert.equal(failures.starts.length, 1); await draftAbsent(student.page, [body]); assert(await student.page.getByRole("button", { name: "Send reply", exact: true }).isDisabled());
+    await displayHistory(student.page, incoming);
+    await until(async () => (await environment.pool.query<{ sequence: string }>(`SELECT cp."lastReadSequence"::text AS sequence FROM conversation_participant cp JOIN messaging_identity i ON i.id=cp."identityId" WHERE cp."conversationId"=$1 AND i."userId"=$2`, [selected, environment.members.student.userId])).rows[0].sequence === sent.sequence, "Visible history did not acknowledge its actual incoming sequence.");
+    await badge(student.page, await count(student.context, environment.web.origin)); await orderedHistory(student.page);
+    await until(() => failures.recovered() > 0, "The rate-limited authorized draft did not recover."); assert(failures.starts[1] - failures.starts[0] >= 15_000, "Unrelated reconciliation reset the draft retry deadline.");
+    await authorizedDraft(student.page, body); assert.equal(student.statistics.sendRequests, 0);
+  } finally { await failures.dispose(); }
+});
+
+test("switching selected conversations fences a pending draft result and preserves unrelated authorized state", { timeout: 90_000 }, async (t) => {
+  const { environment, student } = await schedulingParticipants(t); const selected = environment.conversations.maths; const other = environment.conversations.history;
+  const draftA = "Discard this fictional A draft after loss while another conversation is selected."; const draftB = "Keep the independent B draft and its authorized conversation state.";
+  await choose(student.page, other, "Exam practice and revision notes"); await enterDraft(student.page, draftB); await choose(student.page, selected, "GCSE Mathematics tuition"); await enterDraft(student.page, draftA);
+  const held = await observeDraftResponses(student.page, { holdFirst: true });
+  try {
+    await notifyAccess(environment); await held.wait(); await choose(student.page, other, "Exam practice and revision notes"); const selectedUrl = student.page.url();
+    await environment.pool.query("UPDATE conversation SET status='restricted' WHERE id=$1", [selected]); await until(async () => await conversationRow(student.page, selected).count() === 0, "Independent inbox reconciliation did not remove the revoked unselected row.");
+    assert.equal(student.page.url(), selectedUrl); assert(await student.page.getByRole("heading", { name: "Exam practice and revision notes", exact: true }).isVisible());
+    held.release(); await until(() => held.requested() >= 2 && held.delivered() >= 2, "The newer access invalidation lost its pending draft batch."); await authorizedDraft(student.page, draftB);
+    await environment.pool.query("UPDATE conversation SET status='active' WHERE id=$1", [selected]); await conversationRow(student.page, selected).waitFor();
+    await choose(student.page, selected, "GCSE Mathematics tuition"); await authorizedDraft(student.page, ""); await choose(student.page, other, "Exam practice and revision notes"); await authorizedDraft(student.page, draftB);
+    assert.equal(student.statistics.sendRequests, 0);
+  } finally { await held.dispose(); await environment.pool.query("UPDATE conversation SET status='active' WHERE id=$1", [selected]); }
+});
+
+test("independent devices clear selected restricted history when one draft endpoint is rate-limited", { timeout: 90_000 }, async (t) => {
+  const { environment, student } = await schedulingParticipants(t); const peer = await environment.signIn("student"); const selected = environment.conversations.maths;
+  const values = ["A fictional primary-device draft must be discarded.", "A separate fictional device draft must also be discarded."];
+  for (const [index, entry] of [student, peer].entries()) { await choose(entry.page, selected, "GCSE Mathematics tuition"); await enterDraft(entry.page, values[index]); }
+  await settleDisplayedRead(environment, student.page, selected); await frames(peer.page);
+  const sentinel = await historyList(student.page).locator("[data-message-content]").first().textContent(); assert(sentinel);
+  const failures = await temporaryDraftFailures(student.page, { status: 429, failures: 1, retryAfter: 15 });
+  try {
+    await notifyAccess(environment); await until(() => failures.failed() === 1, "The primary device did not enter the independent draft backoff before revocation.");
+    const denied = student.page.waitForResponse((response) => new URL(response.url()).pathname === `/api/messaging/conversations/${selected}/summary` && response.status() === 404, { timeout: 5_000 });
+    await environment.pool.query("UPDATE conversation SET status='restricted' WHERE id=$1", [selected]); assert.equal((await denied).status(), 404);
+    for (const [index, entry] of [student, peer].entries()) await absentConversation(entry.page, selected, "GCSE Mathematics tuition", sentinel, values[index]);
+    assert.equal(failures.starts.length, 1, "The rate-limited device waited for a draft retry before clearing history.");
+    await environment.pool.query("UPDATE conversation SET status='active' WHERE id=$1", [selected]);
+    for (const entry of [student, peer]) { await conversationRow(entry.page, selected).waitFor(); await choose(entry.page, selected, "GCSE Mathematics tuition"); await authorizedDraft(entry.page, ""); assert.equal(entry.statistics.sendRequests, 0); }
+  } finally { await failures.dispose(); await peer.context.close(); await environment.pool.query("UPDATE conversation SET status='active' WHERE id=$1", [selected]); }
+});
+
+test("exhausted draft retries remain finite while messages reconcile and manual refresh recovers authorization", { timeout: 120_000 }, async (t) => {
+  const { environment, student, tutor } = await schedulingParticipants(t); const selected = environment.conversations.maths;
+  await choose(student.page, selected, "GCSE Mathematics tuition"); const body = "Keep this fictional authorized draft in memory after its finite retry budget is exhausted."; await enterDraft(student.page, body);
+  const failures = await temporaryDraftFailures(student.page, { status: 503, failures: 4, holdSuccess: true });
+  try {
+    await notifyAccess(environment); await until(() => failures.failed() === 4, "The expected finite draft retry budget did not exhaust.");
+    const summaries = student.statistics.summaryRequests;
+    for (let index = 0; index < 9; index++) {
+      const incoming = `Ordinary authorized recovery checkpoint ${index + 1}.`; await environment.send(tutor.context, incoming, selected); await historyList(student.page).getByText(incoming, { exact: true }).waitFor({ state: "attached" });
+      assert.equal(failures.starts.length, 4, "Exhausted draft retries continued without a recovery trigger.");
+    }
+    assert(student.statistics.summaryRequests > summaries, "Exhausted draft work blocked independent selected reconciliation."); await draftAbsent(student.page, [body]); assert(await student.page.getByRole("button", { name: "Send reply", exact: true }).isDisabled());
+    await student.page.getByRole("button", { name: "Refresh messages", exact: true }).click(); await failures.waitHeld(); failures.release(); await authorizedDraft(student.page, body);
+    assert.equal(failures.starts.length, 5); assert.equal(student.statistics.sendRequests, 0); await orderedHistory(student.page);
+  } finally { await failures.dispose(); }
+});
 
 test("real live messaging across authenticated tabs, devices, notifications and recovery", { timeout: 600_000 }, async (t) => {
   const environment = await fixture(t);
@@ -798,13 +1044,26 @@ test("real live messaging across authenticated tabs, devices, notifications and 
     await student.page.getByRole("textbox", { name: "Write a reply", exact: true }).fill(draft);
     const old = await holdResponses(student.page, `**/api/messaging/conversations/${current.id}`, 200, (request) => request.method() === "GET");
     const denied = await holdResponses(student.page, `**/api/messaging/conversations/${current.id}/summary`, 404, emptySearch);
+    let stage = "before-refresh"; let draftDenied = false; const started = performance.now(); const authorityOrder: { kind: string; status: number; afterMs: number }[] = [];
+    const observed = (kind: string, status: number, at = performance.now()) => { if (authorityOrder.length < 40) authorityOrder.push({ kind, status, afterMs: Number((at - started).toFixed(3)) }); };
+    const authorityResponse = (response: import("playwright-core").Response) => {
+      const path = new URL(response.url()).pathname; const at = performance.now();
+      if (path === "/api/messaging/draft-access" && response.status() === 200) {
+        void bounded(response.json(), "The private permission diagnostic did not finish.").then((value: unknown) => { if (draftAccessResponse(value).items.some((item) => item.conversationId === current.id && !item.canRead)) { draftDenied = true; observed("draft-denied", 200, at); } }).catch(() => { observed("draft-diagnostic-unavailable", 0, at); });
+      } else if (path.startsWith(`/api/messaging/conversations/${current.id}`)) observed(path === `/api/messaging/conversations/${current.id}` ? "detail" : path.split("/").at(-1)!, response.status(), at);
+    };
+    student.page.on("response", authorityResponse);
+    const competing = await observeDraftResponses(student.page, { holdDeniedConversationId: current.id, onResult: (result) => { if (result.items.some((item) => item.conversationId === current.id && !item.canRead)) observed("competing-draft-denial-held", 200); } });
     try {
-      await student.page.getByRole("button", { name: "Refresh conversation", exact: true }).click(); await old.wait();
-      await environment.pool.query("UPDATE conversation SET status='restricted' WHERE id=$1", [current.id]); await denied.wait();
+      await student.page.getByRole("button", { name: "Refresh conversation", exact: true }).click(); await old.wait(); stage = "old-detail-held"; observed(stage, 200);
+      await environment.pool.query("UPDATE conversation SET status='restricted' WHERE id=$1", [current.id]); stage = "restriction-committed"; observed(stage, 0); await denied.wait(); stage = "denied-summary-held"; observed(stage, 404);
       await changeFilter(student.page, filter, "private race search");
       denied.release(); await absentConversation(student.page, current.id, current.subject, current.body, draft);
       await student.page.getByRole("status").filter({ hasText: /conversation.*no longer available/i }).waitFor();
       old.release(); await old.completed(); await absentConversation(student.page, current.id, current.subject, current.body, draft);
+      const deliveredBefore = competing.delivered(); const hadHeldDenial = competing.isHeld(); competing.release();
+      if (hadHeldDenial) await until(() => competing.delivered() > deliveredBefore, "The actual competing draft denial did not release after the selected-summary stale-success checks.");
+      await absentConversation(student.page, current.id, current.subject, current.body, draft);
       if (filter === "search") await student.page.screenshot({ path: resolve(screenshots, "corrective-access-denied-desktop.png") });
       const summary = await student.context.request.get(`${environment.web.origin}/api/messaging/conversations/${current.id}/summary`); assert.equal(summary.status(), 404);
       const messages = await student.context.request.get(`${environment.web.origin}/api/messaging/conversations/${current.id}/messages`); assert.equal(messages.status(), 404);
@@ -813,7 +1072,12 @@ test("real live messaging across authenticated tabs, devices, notifications and 
       await environment.pool.query("UPDATE conversation SET status='active' WHERE id=$1", [current.id]); await inboxReady(student.page); await choose(student.page, current.id, current.subject);
       await authorizedDraft(student.page, "");
       assert.equal(await student.page.getByRole("textbox", { name: "Write a reply", exact: true }).inputValue(), "", "Restored read access revived a draft erased by complete access loss.");
+    } catch (error) {
+      console.log("Sanitized selected-denial ordering:", { filter, stage, draftDenied, selectedStillCurrent: new URL(student.page.url()).searchParams.get("conversation") === current.id, privateHistoryInDom: await student.page.locator("[data-message-content]").evaluateAll((nodes, body) => nodes.some((node) => node.textContent === body), current.body), unavailableNotice: await student.page.getByText("This conversation is no longer available.", { exact: true }).count() > 0, authorityOrder });
+      throw error;
     } finally {
+      student.page.off("response", authorityResponse);
+      await competing.dispose();
       await old.dispose(); await denied.dispose(); await environment.pool.query("UPDATE conversation SET status='active' WHERE id=$1", [current.id]); await inboxReady(student.page);
     }
   });
