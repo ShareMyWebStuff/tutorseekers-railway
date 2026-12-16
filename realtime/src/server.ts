@@ -21,12 +21,14 @@ import type { NotificationListener, NotificationListenerOptions } from "./notifi
 import { createEventDispatcher } from "./notifications/dispatcher";
 import { createDatabaseEventHandlers, invalidateConnectedUnreadCounts, type DatabaseEventHandlers } from "./notifications/handlers";
 import { parseDatabaseRealtimeNotification } from "../../shared/realtime/database-events";
+import type { PresenceClock } from "./presence/presence-manager";
 
 export function createRealtimeServer<Events extends EventContract<Events> = ServerToClientEvents>(config: RealtimeConfig, logger: Logger = createLogger(config.logLevel), options: {
   shutdownTimeoutMs?: number;
   store?: AuthenticationStore;
   notificationListenerFactory?: (options: NotificationListenerOptions) => NotificationListener;
   notificationHandlers?: (connections: ConnectionManager<Events>) => Partial<DatabaseEventHandlers>;
+  presenceClock?: PresenceClock;
 } = {}) {
   const shutdownTimeoutMs = options.shutdownTimeoutMs ?? 5_000;
   if (!Number.isSafeInteger(shutdownTimeoutMs) || shutdownTimeoutMs < 1) {
@@ -59,13 +61,14 @@ export function createRealtimeServer<Events extends EventContract<Events> = Serv
     connection.once("close", () => connections.delete(connection));
   });
   httpServer.on("error", (error) => logger.error("server_error", { code: operationalErrorCode(error) }));
-  const { io, connections: connectionManager, typing } = createSocketServer<Events>(httpServer, config, logger, () => shuttingDown, authenticator, monitor, store, () => listener.isListening());
+  const { io, connections: connectionManager, typing, presence } = createSocketServer<Events>(httpServer, config, logger, () => shuttingDown, authenticator, monitor, store, () => listener.isListening(), options.presenceClock);
   const dispatcher = createEventDispatcher({
     handlers: { ...createDatabaseEventHandlers(connectionManager, store.messaging), ...options.notificationHandlers?.(connectionManager) },
     concurrency: config.eventConcurrency,
     queueMax: config.eventQueueMax,
     reconcile: async () => {
       typing.invalidateAll();
+      presence.invalidateAll();
       await monitor.reconcile();
       if (store.messaging && !shuttingDown) await invalidateConnectedUnreadCounts(connectionManager, () => shuttingDown);
     },
@@ -82,13 +85,15 @@ export function createRealtimeServer<Events extends EventContract<Events> = Serv
       const parsed = parseDatabaseRealtimeNotification(notification.channel, notification.payload);
       if (parsed.ok) {
         const event = parsed.event;
-        if (event.type === "session.revoked") typing.invalidateSession(event.sessionId);
-        else if (event.type === "user.access_changed") typing.invalidateUser(event.userId);
-        else if (event.type === "conversation.capabilities_changed") typing.invalidateConversation(event.conversationId);
+        if (event.type === "session.revoked") { typing.invalidateSession(event.sessionId); presence.invalidateSession(event.sessionId); }
+        else if (event.type === "user.access_changed") { typing.invalidateUser(event.userId); presence.invalidateUser(event.userId); }
+        else if (event.type === "conversation.capabilities_changed") { typing.invalidateConversation(event.conversationId); presence.invalidateConversation(event.conversationId); }
+        else if (event.type === "presence.preference_changed") presence.invalidateUser(event.userId);
       }
       dispatcher.receive(notification.channel, notification.payload);
     },
-    onSubscribed: () => { typing.invalidateAll(); dispatcher.reconcile(); },
+    onSubscribed: () => { typing.invalidateAll(); presence.invalidateAll(); dispatcher.reconcile(); },
+    onUnavailable: () => { typing.invalidateAll(); presence.invalidateAll(); },
   });
 
   function close(): Promise<void> {
@@ -103,6 +108,7 @@ export function createRealtimeServer<Events extends EventContract<Events> = Serv
     // query, but cannot enqueue a second query after shutdown has begun.
     const monitorStopped = monitor.stop();
     typing.stop();
+    presence.stop();
     connectionManager.stop();
     const stopped = Promise.allSettled([listenerStopped, dispatcherStopped, authenticator.stop(), monitorStopped, cleanup.stop(), syncCleanup.stop(), store.close()]);
     shutdown = (async () => {
@@ -121,6 +127,7 @@ export function createRealtimeServer<Events extends EventContract<Events> = Serv
     io,
     connections: connectionManager,
     typing,
+    presence,
     notifications: { listener, dispatcher },
     get isShuttingDown() { return shuttingDown; },
     listen(): Promise<void> {

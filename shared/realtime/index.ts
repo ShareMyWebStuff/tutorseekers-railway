@@ -4,3 +4,5 @@ export type { PingAcknowledgement, SocketData, RealtimeAuthErrorCode, RealtimeAu
 export type { AccountRole } from "../account-roles";
 export type { ConversationTypingInput, ConversationTypingChanged } from "./typing-events";
 export { typingTiming, isConversationTypingInput, isConversationTypingChanged } from "./typing-events";
+export type { PresenceStatus, PresenceSubscribe, PresenceActivity, PresenceVisibility, PresenceParticipant, PresenceConversation, PresenceSnapshot, PresenceChanged, PresenceRemoved, PresencePreference } from "./presence-events";
+export { presenceTiming, presenceLimits, isPresenceSubscribe, isPresenceActivity, isPresenceVisibility, isPresenceSnapshot, isPresenceChanged, isPresenceRemoved, isPresencePreference } from "./presence-events";

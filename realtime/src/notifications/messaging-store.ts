@@ -3,12 +3,26 @@ import { isPositiveMessagingSequence } from "../../../shared/realtime/messaging-
 import type { Queryable } from "../auth/store";
 import { isAccountRole } from "../../../shared/account-roles";
 import type { TypingPermissionState } from "../messaging/typing-manager";
+import { presencePublisherEligibilitySql } from "../../../shared/server/presence-eligibility";
+import { isAccountPrivacyVersion } from "../../../shared/account-privacy";
+import type { AccountRole } from "../../../shared/account-roles";
 
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const validUser = (value: string) => value.length > 0 && value.length <= 512 && !/[\s\p{C}]/u.test(value);
 const validSequence = (value: string) => /^(0|[1-9][0-9]{0,18})$/.test(value) && BigInt(value) <= BigInt("9223372036854775807");
 export type MessageCreatedState = Readonly<{ conversationId: string; messageId: string; sequence: string; senderUserId: string; participantUserIds: readonly string[] }>;
 export type MessageReadState = Readonly<{ conversationId: string; userId: string; sequence: string }>;
+export type PresencePermissionState = Readonly<{
+  role: AccountRole;
+  sessionExpiresAt: number;
+  eligible: boolean;
+  shareOnlinePresence: boolean;
+  preferenceVersion: string;
+  // Internal invalidation dependencies, never an authorisation or browser DTO.
+  // Optional only for legacy injected stores; production always supplies it.
+  relationshipUserIds?: readonly string[];
+  participants: readonly Readonly<{ conversationId: string; userId: string; preferenceVersion: string }>[];
+}>;
 
 // One bounded query per notification, using the existing authentication pool.
 // Only identifiers, sequences and current policy columns are read.
@@ -46,6 +60,51 @@ export function createMessagingNotificationStore(database: Queryable) {
     return row && isPositiveMessagingSequence(row.sequence) ? Object.freeze({ conversationId, userId: row.userId, sequence: row.sequence }) : null;
   };
   return {
+    async presenceState(conversationIds: readonly string[], userId: string, sessionId: string): Promise<PresencePermissionState | null> {
+      if (!Array.isArray(conversationIds) || conversationIds.length > 50 || conversationIds.some((id) => typeof id !== "string" || !uuid.test(id)) || !validUser(userId) || !validUser(sessionId)) return null;
+      const ids = [...new Set(conversationIds)], startedAt = Date.now();
+      const result = await database.query<{ role: string; remainingMs: number; eligible: boolean; savedShare: boolean; preferenceVersion: string; relationshipUserIds: string[]; participants: PresencePermissionState["participants"] }>(`
+        WITH actor AS MATERIALIZED (
+          SELECT viewer.id,viewer.role,(extract(epoch FROM (session."expiresAt"-clock_timestamp()))*1000)::double precision AS "remainingMs",
+            COALESCE(${presencePublisherEligibilitySql("viewer", "viewer_profile")},false) AS eligible,
+            COALESCE(viewer_preference."shareOnlinePresence",false) AS "savedShare",COALESCE(viewer_preference.version,0)::text AS "preferenceVersion"
+          FROM "user" viewer JOIN session ON session."userId"=viewer.id AND session.id=$2 AND session."expiresAt">clock_timestamp()
+          LEFT JOIN messaging_profile viewer_profile ON viewer_profile."userId"=viewer.id
+          LEFT JOIN account_presence_preference viewer_preference ON viewer_preference."userId"=viewer.id
+          WHERE viewer.id=$1 AND (viewer.banned IS DISTINCT FROM TRUE OR viewer."banExpires"<=clock_timestamp())
+        ), allowed AS MATERIALIZED (
+          SELECT c.id FROM conversation c CROSS JOIN actor
+          WHERE c.id=ANY($3::uuid[]) AND ${conversationAccessSql("$1", "c", "send")}
+        ), relationships AS MATERIALIZED (
+          SELECT DISTINCT related_identity."userId" AS "userId"
+          FROM actor JOIN messaging_identity viewer_identity ON viewer_identity."userId"=actor.id
+          JOIN conversation_participant viewer_member ON viewer_member."identityId"=viewer_identity.id
+            AND viewer_member."conversationId"=ANY($3::uuid[]) AND viewer_member.status='active' AND viewer_member."leftAt" IS NULL
+          JOIN conversation_participant related_member ON related_member."conversationId"=viewer_member."conversationId"
+            AND related_member.status='active' AND related_member."leftAt" IS NULL
+          JOIN messaging_identity related_identity ON related_identity.id=related_member."identityId"
+          WHERE related_identity."userId" IS NOT NULL AND related_identity."userId"<>actor.id
+        ), targets AS (
+          SELECT allowed.id AS "conversationId",recipient.id AS "userId",preference.version::text AS "preferenceVersion"
+          FROM allowed JOIN conversation_participant participant ON participant."conversationId"=allowed.id
+          JOIN messaging_identity identity ON identity.id=participant."identityId" JOIN "user" recipient ON recipient.id=identity."userId"
+          JOIN messaging_profile profile ON profile."userId"=recipient.id
+          JOIN account_presence_preference preference ON preference."userId"=recipient.id AND preference."shareOnlinePresence" IS TRUE
+          WHERE recipient.id<>$1 AND participant.status='active' AND participant."leftAt" IS NULL AND ${presencePublisherEligibilitySql("recipient", "profile")}
+        ) SELECT actor.role,actor."remainingMs",actor.eligible,actor."savedShare",actor."preferenceVersion",
+          (SELECT COALESCE(jsonb_agg(relationships."userId" ORDER BY relationships."userId"),'[]'::jsonb) FROM relationships) AS "relationshipUserIds",
+          COALESCE(jsonb_agg(jsonb_build_object('conversationId',targets."conversationId",'userId',targets."userId",'preferenceVersion',targets."preferenceVersion")
+            ORDER BY targets."conversationId",targets."userId") FILTER(WHERE targets."userId" IS NOT NULL),'[]'::jsonb) AS participants
+          FROM actor LEFT JOIN targets ON true GROUP BY actor.role,actor."remainingMs",actor.eligible,actor."savedShare",actor."preferenceVersion"`, [userId, sessionId, ids]);
+      const row = result.rows[0];
+      if (!row || !isAccountRole(row.role) || !Number.isFinite(row.remainingMs) || row.remainingMs <= 0 || !isAccountPrivacyVersion(row.preferenceVersion) || !Array.isArray(row.relationshipUserIds) || row.relationshipUserIds.length > 100 ||
+          row.relationshipUserIds.some((id) => typeof id !== "string" || !validUser(id) || id === userId) || new Set(row.relationshipUserIds).size !== row.relationshipUserIds.length || !Array.isArray(row.participants) || row.participants.length > 100 ||
+          row.participants.some((member) => !uuid.test(member.conversationId) || !ids.includes(member.conversationId) || !validUser(member.userId) || member.userId === userId || !isAccountPrivacyVersion(member.preferenceVersion))) return null;
+      const sessionExpiresAt = startedAt + Math.floor(row.remainingMs);
+      if (sessionExpiresAt <= Date.now()) return null;
+      return Object.freeze({ role: row.role, sessionExpiresAt, eligible: row.eligible === true, shareOnlinePresence: row.eligible === true && row.savedShare === true,
+        preferenceVersion: row.preferenceVersion, relationshipUserIds: Object.freeze([...row.relationshipUserIds]), participants: Object.freeze(row.participants.map((member) => Object.freeze({ ...member }))) });
+    },
     async typingState(conversationId: string, userId: string, sessionId: string): Promise<TypingPermissionState | null> {
       if (!uuid.test(conversationId) || !validUser(userId) || !validUser(sessionId)) return null;
       const result = await database.query<{ userId: string; role: string; expiresAt: Date }>(`
@@ -105,4 +164,4 @@ export function createMessagingNotificationStore(database: Queryable) {
   };
 }
 
-export type MessagingNotificationStore = Omit<ReturnType<typeof createMessagingNotificationStore>, "typingState"> & Partial<Pick<ReturnType<typeof createMessagingNotificationStore>, "typingState">>;
+export type MessagingNotificationStore = Omit<ReturnType<typeof createMessagingNotificationStore>, "typingState" | "presenceState"> & Partial<Pick<ReturnType<typeof createMessagingNotificationStore>, "typingState" | "presenceState">>;

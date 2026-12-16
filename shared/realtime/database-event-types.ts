@@ -13,6 +13,7 @@ export type DatabaseRealtimeEvent = DatabaseEventEnvelope & (
   | Readonly<{ type: "message.read"; conversationId: string; userId: string; sequence: string }>
   | Readonly<{ type: "conversation.archive_changed"; conversationId: string; userId: string }>
   | Readonly<{ type: "conversation.capabilities_changed"; conversationId: string }>
+  | Readonly<{ type: "presence.preference_changed"; userId: string }>
 );
 
 export type DatabaseRealtimeEventInput = Partial<DatabaseEventEnvelope> & (
@@ -22,6 +23,7 @@ export type DatabaseRealtimeEventInput = Partial<DatabaseEventEnvelope> & (
   | Readonly<{ type: "message.read"; conversationId: string; userId: string; sequence: string }>
   | Readonly<{ type: "conversation.archive_changed"; conversationId: string; userId: string }>
   | Readonly<{ type: "conversation.capabilities_changed"; conversationId: string }>
+  | Readonly<{ type: "presence.preference_changed"; userId: string }>
 );
 
 export type DatabaseEventRejection = "unexpected_channel" | "empty_payload" | "oversized_payload" | "invalid_json" | "invalid_event" | "unsupported_version" | "unsupported_type";

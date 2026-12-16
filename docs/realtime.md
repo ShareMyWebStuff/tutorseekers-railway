@@ -1,6 +1,6 @@
 # Realtime service
 
-TS-RT-001 introduced the independent Socket.IO process. TS-RT-002 authenticates connections with short-lived, single-use Better Auth tickets. TS-RT-003 adds protected user/session rooms and monitored sessions. TS-RT-004 adds the persistent browser provider and typed hooks. TS-RT-005 adds transactional PostgreSQL notifications and authoritative access invalidation. TS-RT-006 delivers live unread totals. TS-RT-007 adds incoming conversation history and personal metadata synchronization through minimal signals followed by authorized HTTP reads. Only authenticated connections can use `system:ping`.
+TS-RT-001 introduced the independent Socket.IO process. TS-RT-002 authenticates connections with short-lived, single-use Better Auth tickets. TS-RT-003 adds protected user/session rooms and monitored sessions. TS-RT-004 adds the persistent browser provider and typed hooks. TS-RT-005 adds transactional PostgreSQL notifications and authoritative access invalidation. TS-RT-006 delivers live unread totals. TS-RT-007 adds incoming conversation history and personal metadata synchronization through minimal signals followed by authorized HTTP reads. TS-RT-008 adds durable messaging recovery, TS-RT-009 ephemeral typing and TS-RT-010 optional adult presence. Only authenticated connections can use `system:ping`.
 
 ## Architecture
 
@@ -11,7 +11,7 @@ TS-RT-001 introduced the independent Socket.IO process. TS-RT-002 authenticates 
 
 Both processes use one root npm package and the same PostgreSQL database, but start and build independently. Realtime uses `node:http` and `pg`; it does not import Next.js or Better Auth and does not require `BETTER_AUTH_SECRET`, OAuth credentials or browser cookies. The web process works without realtime. Different Railway domains are supported because the browser sends a ticket rather than sharing authentication cookies with realtime.
 
-The protected `/messages` workspace uses authenticated HTTP APIs; `/lessons` remains a placeholder. The global badge displays authoritative unread messages across tabs/devices without opening Messages. Existing eligibility and permissions remain unchanged. PostgreSQL notifications carry minimal access and messaging signals; open history, previews and ordering update through HTTP reconciliation. Presence and conversation/lesson rooms remain unimplemented. Migration 008 extends the existing API rate-action check, 009 adds focused access notifications, 010 adds targeted direct-block/closure reply-permission signals, and 011 adds durable participant read-access generations for local draft disposal. No cached count table, dependency, additional grant, environment variable or Railway resource is added.
+The protected `/messages` workspace uses authenticated HTTP APIs; `/lessons` remains a placeholder. The global badge displays authoritative unread messages across tabs/devices without opening Messages. Existing messaging eligibility and permissions remain unchanged. PostgreSQL notifications carry minimal access and messaging signals; open history, previews and ordering update through HTTP reconciliation. Optional presence uses the same connection and server-authorized conversation subscriptions, without adding conversation or lesson rooms. Migration 008 extends the existing API rate-action check, 009 adds focused access notifications, 010 adds targeted direct-block/closure reply-permission signals, and 011 adds durable participant read-access generations for local draft disposal. Migration 012 supplies the content-free recovery journal; 013 stores only an explicit presence preference/version and needs a narrow preference-column SELECT grant. No cached count table, dependency, environment variable or Railway resource is added.
 
 ```mermaid
 sequenceDiagram
@@ -80,7 +80,7 @@ npm run setup:local
 npm run dev:all
 ```
 
-Setup creates `.env` only when missing, preserves existing values, starts local PostgreSQL and applies pending migrations without resetting data. Existing installations need all pending migrations through 012: `npm run db:up` followed by `npm run db:migrate`, plus the narrow messaging and recovery-maintenance grants for restricted realtime principals. Never replace a working `.env` or reset an existing database to install this ticket.
+Setup creates `.env` only when missing, preserves existing values, starts local PostgreSQL and applies pending migrations without resetting data. Existing installations need all pending migrations through 013: `npm run db:up` followed by `npm run db:migrate`, plus the narrow messaging, recovery-maintenance and presence-preference grants for restricted realtime principals. Never replace a working `.env` or reset an existing database to install this ticket.
 
 | Command | Behavior |
 | --- | --- |
@@ -171,7 +171,7 @@ authenticated client -> system:ping(acknowledge)
 server -> acknowledge({success: true, timestamp: Date.now()})
 ```
 
-The acknowledgement contains no private information. No client-controlled room subscriptions or broadcasts exist. Production messaging events are listed below. TS-RT-009 additionally accepts strict `conversation:typing-start` and `conversation:typing-stop` payloads containing only `{version:1,conversationId}`; see [ephemeral typing](#ephemeral-typing-indicators). Presence and lesson events remain outside the implemented contract.
+The acknowledgement contains no private information. No client-controlled room subscriptions or broadcasts exist. Production messaging events are listed below. TS-RT-009 additionally accepts strict `conversation:typing-start` and `conversation:typing-stop` payloads containing only `{version:1,conversationId}`; see [ephemeral typing](#ephemeral-typing-indicators). TS-RT-010 adds the narrow [presence subscription, activity and visibility contracts](#optional-online-presence). Lesson events remain outside the implemented contract.
 
 Restricted origins are checked for handshakes, subsequent HTTP polling requests and WebSocket upgrades, including existing transport sessions. Missing Origin is rejected for Socket.IO, including non-browser clients. CORS alone does not protect WebSockets; an allowed Origin alone does not authenticate a member. `/health` and `/ready` require neither Origin nor authentication.
 
@@ -225,7 +225,7 @@ These methods disconnect transports; they do not mutate Better Auth sessions or 
 
 Targeted disconnection cancels matching pending room initialization as well as ready connections. If it overlaps an earlier ticket-redemption query, authentication revalidates the resulting session before acceptance within the existing timeout. This uses one process-local operation counter, not retained user/session tombstones. Database invalidation handlers also use the manager's targeted validation operations; periodic validation remains the fallback if a signal is missed.
 
-Clients have no join/leave/subscribe/broadcast/disconnect-user handlers, generic emit endpoint, room inspector, or member/count enumeration endpoint. Spoofed user IDs, session IDs, roles and room names cannot influence membership. Multiple tabs and devices remain supported without evicting earlier connections. Local counts describe this single realtime process; a live transport does not prove that a person is viewing the website, is online in a product sense, or is available for a lesson. Presence remains a separate feature.
+Clients have no arbitrary room join/leave/subscribe/broadcast/disconnect-user handlers, generic emit endpoint, room inspector, or member/count enumeration endpoint. The presence subscription accepts bounded conversation identifiers and derives its audience from current server policy. Spoofed user IDs, session IDs, roles and room names cannot influence membership. Multiple tabs and devices remain supported without evicting earlier connections. Local connection counts describe this single realtime process; a live transport alone does not establish the separate opt-in product presence status or availability for a lesson.
 
 ## Browser provider and hooks
 
@@ -462,6 +462,9 @@ GRANT SELECT ("guardianIdentityId", "studentIdentityId", "status", "verifiedAt",
   ON TABLE public.guardian_student TO realtime_service;
 GRANT SELECT ("blockerIdentityId", "blockedIdentityId")
   ON TABLE public.user_block TO realtime_service;
+-- Migration 013: preference metadata only; presence activity is never written.
+GRANT SELECT ("userId", "shareOnlinePresence", version)
+  ON TABLE public.account_presence_preference TO realtime_service;
 -- Migration 012: content-free recovery retention on the existing pool.
 GRANT SELECT ON TABLE public.messaging_sync_state, public.messaging_sync_change
   TO realtime_service;
@@ -472,7 +475,9 @@ GRANT EXECUTE ON FUNCTION public.messaging_cleanup_sync_changes(text, integer)
   TO realtime_service;
 ```
 
-No message body, conversation subject, member name/email, session token, full account access or business messaging writes are needed by realtime. Only the listed eligibility enums and protected membership/ownership columns are selected. Recovery cleanup can delete journal metadata and advance its retention floor; it cannot change the version counter or insert journal records. Authentication ticket deletion remains separate from messaging reads. Readiness probes all required messaging columns without returning records or modifying data; apply these grants to an existing restricted realtime principal before deployment. Review inherited/public privileges as well as explicit grants, and never use the database owner as the restricted service. Real PostgreSQL tests verify narrow grants and deny sensitive reads/writes. See [PostgreSQL GRANT](https://www.postgresql.org/docs/17/sql-grant.html) for column privileges.
+No message body, conversation subject, member name/email, session token, full account access or business messaging writes are needed by realtime. Only the listed eligibility enums, protected membership/ownership columns and presence preference/version are selected. Realtime does not insert or update presence preferences or activity. Recovery cleanup can delete journal metadata and advance its retention floor; it cannot change the version counter or insert journal records. Authentication ticket deletion remains separate from messaging reads. Readiness probes all required columns without returning records or modifying data; apply these grants to an existing restricted realtime principal before deployment. Review inherited/public privileges as well as explicit grants, and never use the database owner as the restricted service. Real PostgreSQL tests verify narrow grants and deny sensitive reads/writes. See [PostgreSQL GRANT](https://www.postgresql.org/docs/17/sql-grant.html) for column privileges.
+
+For migration 013, a separately restricted **web writer** also needs SELECT, INSERT and UPDATE on `public.account_presence_preference`; DELETE is unnecessary. Its existing user/session/profile and API-rate-limit grants remain required. The normal migration-owner web principal already has these rights. Keep these writes and the web credentials separate from the realtime principal's three-column SELECT grant.
 
 The listener can reuse this restricted principal. A separate listener-only principal needs database `CONNECT` and permission for the ordinary `LISTEN`/liveness commands; it needs no table read/write privileges. PostgreSQL channels do not provide per-member authorization and notifications can be observed by other database users, so channel access is never trusted as an authorization boundary. Keep payloads minimal and validate every signal against application data. [PostgreSQL NOTIFY](https://www.postgresql.org/docs/17/sql-notify.html)
 
@@ -493,7 +498,7 @@ curl http://localhost:3001/health
 curl http://localhost:3001/ready
 ```
 
-`GET /health` remains a lightweight process check returning HTTP 200 and operational JSON (`status`, `service`, `uptime`, `timestamp`), independent of PostgreSQL. `GET /ready` returns 200 only after startup, outside shutdown, when required authentication/messaging columns, narrow permissions, enabled migration 005/009/010/011/012 access, ownership and recovery triggers and the dedicated `LISTEN` subscription are available; otherwise it returns 503 with a generic body. Recovery readiness also checks journal SELECT, floor UPDATE, journal DELETE and cleanup EXECUTE privileges. Readiness probes remain coalesced and cached for two seconds, while current listener/shutdown state is checked outside that cache. Listener loss cannot leave stale cached HTTP 200 readiness. Unknown routes return 404. Shutdown marks both endpoints unavailable where a request can still be served.
+`GET /health` remains a lightweight process check returning HTTP 200 and operational JSON (`status`, `service`, `uptime`, `timestamp`), independent of PostgreSQL. `GET /ready` returns 200 only after startup, outside shutdown, when required authentication/messaging/presence columns, narrow permissions, enabled migration 005/009/010/011/012 access, ownership and recovery triggers, migration 013's `account_presence_preference_guard` and `account_presence_preference_changed` triggers, and the dedicated `LISTEN` subscription are available; otherwise it returns 503 with a generic body. Recovery readiness also checks journal SELECT, floor UPDATE, journal DELETE and cleanup EXECUTE privileges. Presence readiness checks SELECT on the three preference columns. Readiness probes remain coalesced and cached for two seconds, while current listener/shutdown state is checked outside that cache. Listener loss cannot leave stale cached HTTP 200 readiness. Unknown routes return 404. Shutdown marks both endpoints unavailable where a request can still be served.
 
 Logs contain structured operational events, not cookies, raw tickets, complete hashes, credentials, headers, query strings, payloads or user records. Connection/authentication diagnostics use debug level; infrastructure failures are generic. No database exception text is returned to clients.
 
@@ -505,11 +510,11 @@ SIGINT/SIGTERM stop new authentication and event admission, mark readiness unava
 
 Both services use repository root `/`, the existing npm lockfile and Node.js 24. Keep web build `npm run build`, start `npm start`, existing variables, and Pre-deploy Command `npm run db:migrate`. Deployment order is:
 
-1. Apply all pending migrations through 012 and the narrow messaging/recovery-maintenance grants for the realtime principal; do not reset data or edit previous migrations.
+1. Apply all pending migrations through 013 and the narrow messaging/recovery-maintenance/presence-preference grants for the realtime principal; do not reset data or edit previous migrations.
 2. Deploy the updated existing realtime service.
 3. Verify `listener_subscribed` and HTTP 200 from `/ready`.
 4. Deploy updated web code if required, retaining the existing auth/public realtime URL configuration.
-5. Verify authentication, a test session revocation and account access invalidation using disposable test accounts.
+5. Verify authentication, a test session revocation, account access invalidation and presence opt-in/opt-out using disposable test accounts.
 
 Configure `tutorseekers-realtime` separately:
 
@@ -607,7 +612,7 @@ In DevTools Network, filter by `realtime/ticket` and `socket.io`. Verify a no-bo
 | Ticket endpoint 403 | Exact `BETTER_AUTH_URL` Origin, same-origin request, active ban or unsupported role. |
 | Ticket endpoint 429 | Respect `Retry-After`; tabs share one session allowance. |
 | `AUTH_INVALID` | Obtain a fresh ticket; it may have expired or a previous attempt consumed it. |
-| `AUTH_UNAVAILABLE` / readiness 503 | Database reachability, migrations through 012, enabled access/generation/ownership/recovery triggers, required authentication/messaging/recovery grants and bounded pool capacity. |
+| `AUTH_UNAVAILABLE` / readiness 503 | Database reachability, migrations through 013, enabled access/generation/ownership/recovery/privacy triggers, required authentication/messaging/recovery/presence preference grants and bounded pool capacity. |
 | Health 200 but readiness 503 | Check authentication readiness and `listener_subscribed`; the process can remain healthy during a listener/database interruption. |
 | Listener repeatedly reconnects | Verify its private URL reaches the same database through a direct/session-preserving connection, database connection budget, firewall and TLS requirements. |
 | Committed invalidation appears delayed | Verify migration 005 triggers are enabled, listener is subscribed, dispatcher is not saturated and the relevant authoritative validation can complete; periodic checks remain the fallback. |
@@ -630,8 +635,38 @@ One indexed expiry queue and shared timer cover source/lookup deadlines. Server 
 
 Typing creates no PostgreSQL write, NOTIFY, message, timestamp, read/unread change, archive update, access generation or recovery position. It uses existing narrow metadata grants and never reads private message bodies. No migration, production variable, additional socket, replica or Railway service is required. Shutdown releases the manager with the existing service lifecycle. See the [handover](ts-rt-009-handover.md) for executed acceptance evidence and [benchmark](messaging-typing-benchmark.md) for query cost, cleanup and explicit capacity limits.
 
+## Optional online presence
+
+TS-RT-010 publishes only **Online**, **Away** or **Offline** for an eligible adult who explicitly enables **Show when I’m online** under account Privacy. Every existing and future account starts with sharing disabled. Eligibility uses the existing trusted server-side adult age category and account/messaging policy; this ticket adds no age-verification or public profile-editing flow. Under-18 members never publish presence, but can view an opted-in eligible adult in a currently authorised supervised conversation. A hidden, ineligible, unknown, expired or ungranted participant has no indicator; it is never relabelled Offline.
+
+Both viewer and target must satisfy the current canonical communicating relationship, including direct blocks, closure/restriction, participant membership and the complete supervised tutor/student/verified guardian arrangement. Historically readable messages alone do not grant presence. The client renders only known non-self participants granted for that particular conversation. Selected participant labels include status text; direct inbox avatars have an accessible status label. No last-seen timestamp, explanation for hidden status or public account-wide presence endpoint is exposed.
+
+The existing provider owns the only authenticated socket. These exact version-1 contracts extend its narrow typed publisher and receivers:
+
+| Event | Direction | Payload beyond `version:1` |
+| --- | --- | --- |
+| `presence:subscribe` | Client to server | `subscriptionId` UUID and up to 50 distinct `conversationIds`; full replacement, with an empty list to unsubscribe |
+| `presence:activity` | Client to server | None |
+| `presence:visibility` | Client to server | `visible` boolean |
+| `presence:snapshot` | Server to client | Current `subscriptionId`, positive int64 decimal `sequence`, conversation-specific participant grants and at most 100 participant/status entries |
+| `presence:changed` | Server to client | Current `subscriptionId`, `sequence`, `participantId` and `status` |
+| `presence:removed` | Server to client | Current `subscriptionId`, `sequence` and participant identifiers to remove from grants and status state |
+| `presence:preference` | Server to its owner's devices | `eligible`, effective `shareOnlinePresence` and nonnegative int64 decimal `preferenceVersion` |
+
+Every payload has exact shape, version, identifier, deduplication and size guards. The browser never supplies a target user, room, permission, activity content or timestamp. Subscribe and visibility use normal emits only on the current connected scope, so transport backpressure does not silently discard a one-shot visibility transition. Ordinary activity remains volatile; none of these signals is buffered while disconnected. The selected conversation has priority, followed by inbox rows intersecting the list viewport plus an 80px overscan. Coalesced replacement subscriptions retain at most 50 conversations, independent of the bounded inbox's other rows. The client does not periodically resubscribe while healthy. An unanswered initial subscription has a 12-second deadline and at most three finite backoff retries; reconnect establishes a fresh subscription identifier. Old account, socket, subscription and sequence scopes cannot restore retired indicators, and a removal requires a fresh snapshot grant before later changes can display that participant again.
+
+Confirmed opted-in clients report genuine input at most once per 60 seconds, without reading or transmitting key values, message content, pointer coordinates or URLs. Visibility is a separate minimal report and does not spend that ordinary-input budget. The initial visible state and genuine foreground/focus establish current activity; rendering, restored drafts and background timers do not create ordinary input. There is no periodic activity heartbeat. Accounts aggregate independent tabs/devices: recent activity is Online, five minutes without activity or 30 seconds continuously hidden becomes Away, and loss of the final connection has a 15-second grace before Offline. Another active device keeps the account Online. Explicit opt-out, confirmed logout or revoked access does not receive a disconnect grace period.
+
+One batched current metadata query resolves the owner, sessions, preferences and requested canonical relationships. Server-owned renewal runs every 60–75 seconds with a 90-second permission lease. Ordinary activity/visibility changes use already authorised bounded state and issue no SQL. Public received state and the private own-preference authority independently expire on the client after 120 seconds without confirmation; an expired own authority stops activity reporting without claiming the saved preference changed. Listener loss, stale permission results and overload fail closed for optional presence while ordinary HTTP messages, typing, unread totals and durable recovery remain independent.
+
+The manager caps registered sources at 20,000, retained accounts at 40,000, conversation subscription edges and authorised target edges at 100,000 each, and internal relationship dependency edges at 200,000. Permission work has eight physical slots, 256 waiting operations and a 2.2-second logical deadline; a timed-out adapter retains its physical slot until settlement. One indexed expiry heap and shared timer process at most 500 due entries per callback. Accounts without sources or watchers expire after 90 seconds. Participants and recipient sockets are deduplicated, so multiple contributing devices do not duplicate a participant indicator. Unchanged aggregate status/preference versions are memoized to avoid repeated audience traversal; changed public status still goes only to current authorised subscribers, while private policy hints go only to that owner's devices. These are resource bounds, not measured production-user capacity.
+
+Migration `013_account_presence_privacy.sql` stores only `userId`, explicit `shareOnlinePresence` and its concurrency `version`. An absent row means false/version 0; no bulk opt-in or activity backfill occurs. The guard prevents resetting a live account's marker by deletion or ownership changes, and meaningful preference changes increment the version and emit one minimal transactional invalidation. Activity, visibility, subscriptions and status transitions create no PostgreSQL write, NOTIFY, recovery position, unread change or activity history. Apply 013 and the [three-column preference SELECT grant](#database-permissions) before deploying realtime, verify both new triggers and `/ready`, then deploy web. Keep the additive preference table and existing saved choices during binary rollback; do not rewrite applied migrations or reset data.
+
+The authenticated [account privacy HTTP API](messaging.md#optional-online-presence) provides explicit GET/PATCH settings with version-conflict handling. Ordinary global presence initialization uses the own private preference event on the existing socket and needs no initial HTTP request. Opening account Privacy fetches authoritative settings; stale updates refresh before any explicit retry. No production environment variable, dependency, second socket, service or browser storage is added. Run `npm run messaging:test:presence` against the guarded fixture and matching production build, and `npm run messaging:benchmark:presence` for isolated cost measurements. The [TS-RT-010 handover](ts-rt-010-handover.md) records executed validation status; the [presence benchmark](messaging-presence-benchmark.md) distinguishes measured workloads from capacity limits.
+
 ## Next tickets and scaling
 
-TS-RT-003 supplies protected rooms, TS-RT-004 the persistent provider/hooks, TS-RT-005 transactional notifications, TS-RT-006 live aggregate unread counts and TS-RT-007 live incoming conversation updates. TS-RT-008 adds durable missed-change detection and bounded current-state recovery; TS-RT-009 adds ephemeral authorised typing. PostgreSQL remains authoritative and `LISTEN/NOTIFY` remains a transient change signal.
+TS-RT-003 supplies protected rooms, TS-RT-004 the persistent provider/hooks, TS-RT-005 transactional notifications, TS-RT-006 live aggregate unread counts and TS-RT-007 live incoming conversation updates. TS-RT-008 adds durable missed-change detection and bounded current-state recovery; TS-RT-009 adds ephemeral authorised typing and TS-RT-010 opt-in adult presence. PostgreSQL remains authoritative and `LISTEN/NOTIFY` remains a transient change signal; neither typing nor presence activity enters durable recovery.
 
 Keep one realtime replica initially. Multiple instances need a compatible Socket.IO adapter and careful transport routing; an adapter alone does not provide HTTP polling session affinity. Railway's current [scaling documentation](https://docs.railway.com/deployments/scaling) says sticky sessions are unsupported. Resolve that constraint before adding replicas with polling. Future work may add admission/rate controls, while privileged business operations must always authorize their own current data.

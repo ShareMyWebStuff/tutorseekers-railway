@@ -8,7 +8,7 @@ import { setImmediate } from "node:timers/promises";
 type AllDatabaseEventHandlers = {
   [Type in DatabaseRealtimeEvent["type"]]: (event: Extract<DatabaseRealtimeEvent, { type: Type }>) => Promise<void>;
 };
-export type DatabaseEventHandlers = Pick<AllDatabaseEventHandlers, "session.revoked" | "user.access_changed"> & Partial<Pick<AllDatabaseEventHandlers, "message.created" | "message.read" | "conversation.archive_changed" | "conversation.capabilities_changed">>;
+export type DatabaseEventHandlers = Pick<AllDatabaseEventHandlers, "session.revoked" | "user.access_changed"> & Partial<Omit<AllDatabaseEventHandlers, "session.revoked" | "user.access_changed">>;
 
 // Database identifiers select a current-state check, never a room, browser
 // event, role or unconditional disconnect. The manager uses the authentication

@@ -1,5 +1,7 @@
 # Session monitor benchmark
 
+The separate [TS-RT-010 presence benchmark](messaging-presence-benchmark.md) measures the actual bounded presence manager, subscription/recipient aggregation, expiry and cleanup, batched PostgreSQL authorization and ordinary-activity query cost. It distinguishes registered sources, opted-in adults and authorized subscriptions; its local results are not production capacity claims. Presence remains separate from the session-monitor measurements below.
+
 The separate [TS-RT-009 typing benchmark](messaging-typing-benchmark.md) measures the actual ephemeral activity manager, bounded permission admission, multi-socket aggregation, expiry/disconnect cleanup and isolated PostgreSQL permission-query cost. Its simulated concurrent typists are distinct from registered accounts and from proven end-to-end production capacity.
 
 The separate [TS-RT-008 recovery benchmark](messaging-recovery-benchmark.md) measures durable journal paging, current authorization, large inbox/history recovery, write/storage overhead and bounded retention cleanup. Its local workload and measurements do not change the session-monitor scope or capacity limits below.

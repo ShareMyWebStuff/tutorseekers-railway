@@ -12,6 +12,8 @@
     "benchmarks/messaging.ts",
     "benchmarks/messaging-recovery.ts",
     "benchmarks/messaging-typing.ts",
+    "benchmarks/messaging-presence.ts",
+    "tests/browser/messaging-presence-browser.test.ts",
     "scripts/seed-local-messaging.ts",
     "scripts/lib/local-messaging-fixture.ts",
     "tests/browser/messaging-browser.test.ts",

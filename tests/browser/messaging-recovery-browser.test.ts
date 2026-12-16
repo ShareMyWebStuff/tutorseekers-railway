@@ -6,7 +6,10 @@ import { test, type TestContext } from "node:test";
 import type { BrowserContext, Page, Request as BrowserRequest, Route } from "playwright-core";
 import { isMessagingSyncResponse, messagingSyncCursorHeader, type MessagingSyncResponse } from "../../shared/messaging-sync.js";
 import { messagingExpectedUserHeader } from "../../shared/messaging.js";
+import { isPresencePreference } from "../../shared/realtime/presence-events.js";
 import { createMessagingRepository } from "../../src/lib/messaging/repository.js";
+import { getMessagingActorIdentity } from "../../src/lib/messaging/actor.js";
+import { createAccountPrivacyRepository } from "../../src/lib/account-privacy/repository.js";
 import type { LocalMessagingAccountKey } from "../../scripts/lib/local-messaging-fixture.js";
 import { cleanupBrowserFixture, withBrowserCleanup } from "./browser-test-cleanup.js";
 import { absentConversation, authoritativeDraftAccess, authorizedDraft, badge, bottom, bounded, choose, conversationRow, count, displayHistory, draftAbsent, enterDraft, fixture, frames, historyList, historyRegion, holdResponses, messagesLink, observeDraftResponses, orderedHistory, retainDraftState, until, visibleAnchor, workspace } from "./messaging-browser-fixture.js";
@@ -713,6 +716,9 @@ test("E: a silently lost committed notification recovers without another busines
   if (student.recovery.statistics.requests > 0) await recoveryReady(student);
   if (tutor.recovery.statistics.requests > 0) await recoveryReady(tutor);
   await until(() => student.statistics.active === 0, "The initial unread request did not settle before the quiet observation window.");
+  const actor = await environment.actor(student.context); const identity = getMessagingActorIdentity(actor);
+  const ownPreference = await createAccountPrivacyRepository(environment.pool).get(actor);
+  assert.deepEqual(ownPreference, { eligible: true, shareOnlinePresence: false, version: "0" });
   let quietSince = performance.now(); let settledRequests = student.recovery.statistics.requests;
   // Observe a quiet interval covering the existing one-second start spacing
   // plus maximum coalescing wait; a late connected-trigger cycle resets it.
@@ -722,8 +728,15 @@ test("E: a silently lost committed notification recovers without another busines
   }, "Initial connection-trigger recovery did not become quiescent before silent notification loss.");
   const probe = student.recovery; const recoveryRequestsBefore = probe.statistics.requests; const native = await observeNativeRecoveryEvents(student.page);
   const owned = [...environment.service().io.sockets.sockets.values()].filter((socket) => socket.data.userId === environment.members.student.userId);
-  assert.equal(owned.length, 1); const originalSocket = owned[0]; let privateSignals = 0;
-  const emitted = () => { privateSignals++; }; originalSocket.onAnyOutgoing(emitted);
+  assert.equal(owned.length, 1); const originalSocket = owned[0]; let privateSignals = 0; let validatedOwnPreferenceSignals = 0;
+  assert.equal(originalSocket.data.userId, identity.userId); assert.equal(originalSocket.data.sessionId, identity.sessionId);
+  const signalCategories: Record<string, unknown>[] = [];
+  const emitted = (name: string, ...args: unknown[]) => {
+    const own = name === "presence:preference" && args.length === 1 && isPresencePreference(args[0]) ? args[0] : null;
+    const expectedOwnPreference = !!own && originalSocket.data.userId === identity.userId && originalSocket.data.sessionId === identity.sessionId && own.eligible === ownPreference.eligible && own.shareOnlinePresence === ownPreference.shareOnlinePresence && own.preferenceVersion === ownPreference.version;
+    if (expectedOwnPreference) validatedOwnPreferenceSignals++; else privateSignals++;
+    signalCategories.push({ event: ["presence:preference", "presence:snapshot", "presence:changed", "presence:removed", "message:created", "message:unread-count-changed", "conversation:changed", "conversation:read-position-changed", "conversation:typing-changed", "system:auth-revalidate", "system:status"].includes(name) ? name : "unexpected-event", exactOwnPreference: !!own, validatedExpectedOwnPreference: expectedOwnPreference, eligible: own?.eligible ?? null, sharing: own?.shareOnlinePresence ?? null, zeroPreferenceVersion: own?.preferenceVersion === "0", expectedOwnUser: originalSocket.data.userId === identity.userId, expectedOwnSession: originalSocket.data.sessionId === identity.sessionId, elapsedMs: Number((performance.now() - started).toFixed(3)) });
+  }; originalSocket.onAnyOutgoing(emitted);
   const navigationBefore = probe.statistics.navigationEvents; const webSocketsBefore = student.statistics.webSockets;
   const started = performance.now(); let converged = false;
   await withBrowserCleanup(async () => {
@@ -744,7 +757,7 @@ test("E: a silently lost committed notification recovers without another busines
   }, [
     { name: "silent-loss aggregate evidence", run: async () => {
       const lifecycle = await native.snapshot();
-      const state = { fictional: true, productionCapacityClaim: false, suppressedNotifications: suppressed, converged, elapsedMs: Number((performance.now() - started).toFixed(3)), integrityMaximumMs: healthyIntegrityMaximumMs, processingBudgetMs: healthyProcessingBudgetMs, recoveryRequests: probe.statistics.requests - recoveryRequestsBefore, maximumRecoveryRequests: probe.statistics.maximumActive, responseStatuses: probe.statistics.responses, privateSignals, socketUnchanged: environment.service().io.sockets.sockets.get(originalSocket.id) === originalSocket, newWebSockets: student.statistics.webSockets - webSocketsBefore, navigations: probe.statistics.navigationEvents - navigationBefore, lifecycle, manualRefreshes: 0 };
+      const state = { fictional: true, productionCapacityClaim: false, suppressedNotifications: suppressed, converged, elapsedMs: Number((performance.now() - started).toFixed(3)), integrityMaximumMs: healthyIntegrityMaximumMs, processingBudgetMs: healthyProcessingBudgetMs, recoveryRequests: probe.statistics.requests - recoveryRequestsBefore, maximumRecoveryRequests: probe.statistics.maximumActive, responseStatuses: probe.statistics.responses, privateSignals, validatedOwnPreferenceSignals, signalCategories, socketUnchanged: environment.service().io.sockets.sockets.get(originalSocket.id) === originalSocket, newWebSockets: student.statistics.webSockets - webSocketsBefore, navigations: probe.statistics.navigationEvents - navigationBefore, lifecycle, manualRefreshes: 0 };
       await mkdir(artifacts, { recursive: true }); await writeFile(resolve(artifacts, "silent-loss.json"), `${JSON.stringify(state, null, 2)}\n`); console.log("Sanitized silent-loss recovery evidence:", state);
       assert(state.socketUnchanged && state.newWebSockets === 0 && state.privateSignals === 0 && state.navigations === 0);
       assert(lifecycle.onlineNow && lifecycle.visibilityNow === "visible" && lifecycle.online === 0 && lifecycle.offline === 0 && lifecycle.visibility === 0 && lifecycle.pageshow === 0 && lifecycle.focus === 0);

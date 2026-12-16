@@ -28,6 +28,7 @@ export type NotificationListenerOptions = NotificationConnectionOptions & {
   logger: Logger;
   onNotification(message: NotificationMessage): void;
   onSubscribed?(): void | Promise<void>;
+  onUnavailable?(): void;
   createClient?(options: NotificationConnectionOptions): NotificationClient;
   clock?: NotificationClock;
   random?: () => number;

@@ -5,6 +5,7 @@ import type { RealtimeEventMap, RealtimeEventName, RealtimeSocketPort } from "./
 import type { RealtimeSessionIdentity, RealtimeTicket } from "./ticket";
 import { requestRealtimeTicket } from "./ticket";
 import { createRealtimeSocket } from "./client";
+import { isPresencePublication, type PresencePublication } from "./client";
 import { connectionState } from "./connection-state";
 import type { RealtimeStatus } from "./connection-state";
 import { RealtimeClientError, socketErrorCode, type RealtimeClientErrorCode } from "./errors";
@@ -42,6 +43,7 @@ export interface RealtimeController<Events extends RealtimeEventMap<Events> = Se
   suspendForSignOut(): void;
   recoverAfterSignOutFailure(): Promise<void>;
   publishTyping?(conversationId: string, isTyping: boolean): boolean;
+  publishPresence?(value: PresencePublication): boolean;
 }
 
 const maximumTimerDelay = 2_147_483_647;
@@ -433,6 +435,10 @@ export function createRealtimeController<Events extends RealtimeEventMap<Events>
           typeof isTyping !== "boolean" || !isConversationTypingInput({ version: 1, conversationId })) return false;
       try { return port.publishTyping?.(conversationId, isTyping) === true; }
       catch { return false; }
+    },
+    publishPresence(value) {
+      if (!available() || !online() || !identity || identity.expiresAt <= clock.now() || state.status !== "connected" || !port?.connected || !isPresencePublication(value)) return false;
+      try { return port.publishPresence?.(value) === true; } catch { return false; }
     },
     subscribeEvent(event, callback) {
       const subscription: Subscription = {

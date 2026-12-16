@@ -1,10 +1,14 @@
 import type { PingAcknowledgement } from "./types";
 import type { ConversationTypingChanged, ConversationTypingInput } from "./typing-events";
+import type { PresenceSubscribe, PresenceActivity, PresenceVisibility, PresenceSnapshot, PresenceChanged, PresenceRemoved, PresencePreference } from "./presence-events";
 
 export interface ClientToServerEvents {
   "system:ping": (acknowledge: (response: PingAcknowledgement) => void) => void;
   "conversation:typing-start": (payload: ConversationTypingInput) => void;
   "conversation:typing-stop": (payload: ConversationTypingInput) => void;
+  "presence:subscribe": (payload: PresenceSubscribe) => void;
+  "presence:activity": (payload: PresenceActivity) => void;
+  "presence:visibility": (payload: PresenceVisibility) => void;
 }
 
 export type UnreadCountChanged = Readonly<{ version: 1 }>;
@@ -18,5 +22,9 @@ export interface ServerToClientEvents {
   "conversation:read-position-changed": (payload: ConversationReadPositionChangedEvent) => void;
   "conversation:changed": (payload: ConversationChangedEvent) => void;
   "conversation:typing-changed": (payload: ConversationTypingChanged) => void;
+  "presence:snapshot": (payload: PresenceSnapshot) => void;
+  "presence:changed": (payload: PresenceChanged) => void;
+  "presence:removed": (payload: PresenceRemoved) => void;
+  "presence:preference": (payload: PresencePreference) => void;
 }
 export type InterServerEvents = Record<string, never>;

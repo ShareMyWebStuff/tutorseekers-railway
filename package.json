@@ -21,7 +21,7 @@
     "realtime:typecheck": "tsc --noEmit -p realtime/tsconfig.json && tsc -p realtime/tsconfig.test.json",
     "realtime:client:typecheck": "tsc -p tsconfig.realtime-client.json",
     "realtime:test": "node --import tsx --test tests/realtime-*.test.ts",
-    "realtime:test:db": "node --import tsx --test tests/integration/realtime-*.test.ts",
+    "realtime:test:db": "node --import tsx --test --test-concurrency=1 tests/integration/realtime-*.test.ts",
     "realtime:test:browser": "node --import tsx --test tests/browser/realtime-browser.test.ts",
     "realtime:benchmark": "npm run realtime:build && tsc -p realtime/tsconfig.benchmark.json && node dist/realtime-benchmark/benchmarks/realtime-session-monitor.js",
     "messaging:typecheck": "tsc -p tsconfig.messaging.json",
@@ -35,7 +35,9 @@
     "messaging:test:live": "node --import tsx --test --test-reporter=tap tests/browser/messaging-live-browser.test.ts",
     "messaging:test:recovery": "node --import tsx --test tests/browser/messaging-recovery-browser.test.ts",
     "messaging:test:typing": "node --import tsx --test --test-reporter=tap tests/browser/messaging-typing-browser.test.ts",
-    "messaging:benchmark:typing": "node --expose-gc --import tsx benchmarks/messaging-typing.ts"
+    "messaging:benchmark:typing": "node --expose-gc --import tsx benchmarks/messaging-typing.ts",
+    "messaging:test:presence": "node --import tsx --test --test-reporter=tap tests/browser/messaging-presence-browser.test.ts",
+    "messaging:benchmark:presence": "node --expose-gc --import tsx benchmarks/messaging-presence.ts"
   },
   "dependencies": {
     "better-auth": "^1.7.30",

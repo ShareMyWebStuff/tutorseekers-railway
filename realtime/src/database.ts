@@ -37,6 +37,8 @@ const readinessQuery = `
     has_column_privilege(current_user, 'messaging_sync_state', 'retainedThrough', 'UPDATE') AND
     has_table_privilege(current_user, 'messaging_sync_change', 'DELETE') AND
     has_function_privilege(current_user, 'messaging_cleanup_sync_changes(text,integer)', 'EXECUTE') AND
+    EXISTS (SELECT 1 FROM pg_catalog.pg_trigger WHERE tgrelid='account_presence_preference'::regclass AND tgname='account_presence_preference_guard' AND tgenabled IN ('O','A')) AND
+    EXISTS (SELECT 1 FROM pg_catalog.pg_trigger WHERE tgrelid='account_presence_preference'::regclass AND tgname='account_presence_preference_changed' AND tgenabled IN ('O','A')) AND
     NOT EXISTS (
       SELECT 1 FROM (VALUES
         ('message','messaging_message_sync_changed'),
@@ -52,6 +54,7 @@ const readinessQuery = `
     ) AS permitted,
     EXISTS (SELECT 1 FROM messaging_sync_state WHERE false AND "userId"='' AND version>=0 AND "retainedThrough">=0) AS sync_state_probe,
     EXISTS (SELECT 1 FROM messaging_sync_change WHERE false AND "userId"='' AND version>0 AND kind='' AND "conversationId" IS NULL AND "createdAt"<now()) AS sync_change_probe,
+    EXISTS (SELECT 1 FROM account_presence_preference WHERE false AND "userId"='' AND "shareOnlinePresence" IS TRUE AND version>=0) AS presence_preference_probe,
     EXISTS (SELECT 1 FROM realtime_auth_ticket WHERE false AND "ticketHash" = '' AND "sessionId" = '' AND "expiresAt" > now()) AS ticket_probe,
     EXISTS (SELECT 1 FROM realtime_ticket_rate_limit WHERE false AND "sessionId" = '' AND "windowExpiresAt" > now()) AS rate_probe,
     EXISTS (SELECT 1 FROM "session" WHERE false AND "id" = '' AND "userId" = '' AND "expiresAt" > now()) AS session_probe,

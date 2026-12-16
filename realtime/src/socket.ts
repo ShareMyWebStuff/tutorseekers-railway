@@ -11,10 +11,11 @@ import type { AuthenticationStore } from "./auth/store";
 import type { EventContract, RealtimeSocketServer } from "./connections/types";
 import { createTypingManager } from "./messaging/typing-manager";
 import { isConversationTypingInput, type ConversationTypingChanged } from "../../shared/realtime";
+import { createPresenceManager, type PresenceClock } from "./presence/presence-manager";
 
 export type { RealtimeSocketServer } from "./connections/types";
 
-export function createSocketServer<Events extends EventContract<Events> = ServerToClientEvents>(httpServer: HttpServer, config: RealtimeConfig, logger: Logger, isShuttingDown: () => boolean, authenticator: ReturnType<typeof createSocketAuthenticator<Events>>, monitor: ReturnType<typeof createSessionMonitor>, store: AuthenticationStore, typingHealthy: () => boolean = () => true) {
+export function createSocketServer<Events extends EventContract<Events> = ServerToClientEvents>(httpServer: HttpServer, config: RealtimeConfig, logger: Logger, isShuttingDown: () => boolean, authenticator: ReturnType<typeof createSocketAuthenticator<Events>>, monitor: ReturnType<typeof createSessionMonitor>, store: AuthenticationStore, typingHealthy: () => boolean = () => true, presenceClock?: PresenceClock) {
   const origins = new Set(config.allowedOrigins);
   const isAllowed = (origin: string | undefined) => origin !== undefined && origins.has(origin);
   const io: RealtimeSocketServer<Events> = new Server(httpServer, {
@@ -47,6 +48,20 @@ export function createSocketServer<Events extends EventContract<Events> = Server
       // The production shared contract is fixed; test event maps may extend it.
       const emit = connections.emitToUser as ConnectionManager<ServerToClientEvents>["emitToUser"];
       emit(userId, "conversation:typing-changed", payload);
+    },
+  });
+  const presence = createPresenceManager({
+    clock: presenceClock,
+    lookup: (conversationIds, userId, sessionId) => store.messaging?.presenceState?.(conversationIds, userId, sessionId) ?? Promise.resolve(null),
+    isHealthy: () => !isShuttingDown() && typingHealthy(),
+    hasConnections: connections.hasUserConnections,
+    emit(socketId, event, payload) {
+      const target = io.sockets.sockets.get(socketId);
+      if (!target || !connections.isReady(target)) return;
+      // Presence subscriptions are connection-owned. Protected user rooms still
+      // own authentication; no new room or client-selected identity is created.
+      const emit = target.emit as (...args: unknown[]) => boolean;
+      emit.call(target, event, payload);
     },
   });
 
@@ -85,21 +100,43 @@ export function createSocketServer<Events extends EventContract<Events> = Server
         // TypeScript contracts do not validate untrusted runtime packets.
         if (typeof acknowledge === "function") acknowledge({ success: true, timestamp: Date.now() });
       };
-      const onDisconnect = () => logger.debug("client_disconnected");
+      let presenceExplicitDisconnect = false;
+      const onDisconnect = (reason: string) => { presenceExplicitDisconnect = reason === "server namespace disconnect"; logger.debug("client_disconnected"); };
       const onError = () => logger.warn("socket_error");
       const unregisterTyping = typing.register({ ...activeSocket.data, socketId: activeSocket.id, isCurrent: () => connections.isReady(activeSocket) });
+      let presenceDisposed = false;
+      let unregisterPresence: (grace?: boolean) => void = () => undefined;
+      // activate installs handlers before marking the existing registration
+      // ready. Start metadata work only after that authenticated transition;
+      // teardown during the handoff must not create an orphan contribution.
+      queueMicrotask(() => {
+        if (!presenceDisposed && connections.isReady(activeSocket)) unregisterPresence = presence.register({ ...activeSocket.data, socketId: activeSocket.id, isCurrent: () => connections.isReady(activeSocket) });
+      });
       const onTypingStart = (payload: unknown) => typing.start(activeSocket.id, payload);
       const onTypingStop = (payload: unknown) => { if (isConversationTypingInput(payload)) typing.stopSocket(activeSocket.id, payload.conversationId); };
+      const onPresenceSubscribe = (payload: unknown) => { presence.subscribe(activeSocket.id, payload); };
+      const onPresenceActivity = (payload: unknown) => { presence.activity(activeSocket.id, payload); };
+      const onPresenceVisibility = (payload: unknown) => { presence.visibility(activeSocket.id, payload); };
       activeSocket.on("system:ping", onPing);
       activeSocket.on("conversation:typing-start", onTypingStart);
       activeSocket.on("conversation:typing-stop", onTypingStop);
+      activeSocket.on("presence:subscribe", onPresenceSubscribe);
+      activeSocket.on("presence:activity", onPresenceActivity);
+      activeSocket.on("presence:visibility", onPresenceVisibility);
       activeSocket.on("disconnect", onDisconnect);
       activeSocket.on("error", onError);
       logger.debug("client_connected");
       return () => {
         unregisterTyping();
+        // Lifecycle.remove runs before an explicit server disconnect, and after
+        // connected=false for a transport loss. Confirmed revocations also
+        // synchronously mark the manager contribution as ineligible for grace.
+        presenceDisposed = true; unregisterPresence(!activeSocket.connected && !presenceExplicitDisconnect);
         activeSocket.off("conversation:typing-start", onTypingStart);
         activeSocket.off("conversation:typing-stop", onTypingStop);
+        activeSocket.off("presence:subscribe", onPresenceSubscribe);
+        activeSocket.off("presence:activity", onPresenceActivity);
+        activeSocket.off("presence:visibility", onPresenceVisibility);
         activeSocket.off("system:ping", onPing);
         activeSocket.off("disconnect", onDisconnect);
         activeSocket.off("error", onError);
@@ -107,5 +144,5 @@ export function createSocketServer<Events extends EventContract<Events> = Server
     });
   });
 
-  return { io, connections, typing };
+  return { io, connections, typing, presence };
 }

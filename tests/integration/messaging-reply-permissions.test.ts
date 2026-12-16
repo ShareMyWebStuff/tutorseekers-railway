@@ -4,7 +4,8 @@ import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { test } from "node:test";
 import { io, type Socket } from "socket.io-client";
-import type { ClientToServerEvents, ServerToClientEvents } from "../../shared/realtime/index.js";
+import type { ClientToServerEvents, PresencePreference, ServerToClientEvents } from "../../shared/realtime/index.js";
+import { isPresencePreference } from "../../shared/realtime/index.js";
 import type { DatabaseRealtimeEvent } from "../../shared/realtime/database-event-types.js";
 import { parseDatabaseRealtimeNotification } from "../../shared/realtime/database-events.js";
 import { publishRealtimeEvent } from "../../shared/server/realtime-event-publisher.js";
@@ -15,6 +16,7 @@ import { createAuthenticationStore } from "../../realtime/src/database.js";
 import { createNotificationListener } from "../../realtime/src/notifications/listener.js";
 import { createMessagingRepository } from "../../src/lib/messaging/repository.js";
 import { createMessagingViews } from "../../src/lib/messaging/views.js";
+import { createAccountPrivacyRepository } from "../../src/lib/account-privacy/repository.js";
 import { linkGuardian, messagingActorFor, messagingFixture, seedMessagingMember, waitForMessagingCondition, type MessagingMemberFixture } from "../messaging-test-helpers.js";
 
 const origin = "http://localhost:3000";
@@ -27,7 +29,7 @@ test("permission changes reach only affected current devices across real realtim
   const { pool } = fixture;
   const cleanup: (() => void | Promise<void>)[] = [];
   t.after(async () => { try { for (const close of cleanup.reverse()) await close(); } finally { await fixture.close(); } });
-  const repository = createMessagingRepository(pool), views = createMessagingViews(pool);
+  const repository = createMessagingRepository(pool), views = createMessagingViews(pool), privacy = createAccountPrivacyRepository(pool);
   const instances = await Promise.all([0, 1].map(async () => {
     const seen = new Map<string, DatabaseRealtimeEvent>();
     const service = createRealtimeServer({ ...loadRealtimeConfig({ DATABASE_URL: fixture.connectionString, REALTIME_ALLOWED_ORIGINS: origin, REALTIME_LOG_LEVEL: "error" }), port: 0 }, logger, {
@@ -43,16 +45,30 @@ test("permission changes reach only affected current devices across real realtim
     const address = service.httpServer.address(); assert(address && typeof address !== "string");
     return { service, seen, port: address.port };
   }));
-  const browsers: { socket: Browser; events: { name: string; payload: unknown }[] }[] = [];
-  const connect = async (member: MessagingMemberFixture, instance = 0) => {
+  const browsers: { socket: Browser; events: { name: string; payload: unknown }[]; ownPreferences: PresencePreference[] }[] = [];
+  const connect = async (member: MessagingMemberFixture, instance = 0, expectedEligible = true) => {
+    const initialPrivacy = await privacy.get(await messagingActorFor(member));
+    assert.equal(initialPrivacy.eligible, expectedEligible);
+    assert.equal(initialPrivacy.shareOnlinePresence, false);
+    assert.equal(initialPrivacy.version, "0");
+    const expectedPreference: PresencePreference = { version: 1, eligible: initialPrivacy.eligible,
+      shareOnlinePresence: initialPrivacy.shareOnlinePresence, preferenceVersion: initialPrivacy.version };
     const ticket = createRealtimeTicket();
     await pool.query('INSERT INTO realtime_auth_ticket ("ticketHash","sessionId","expiresAt") VALUES ($1,$2,clock_timestamp()+interval \'1 minute\')', [ticket.ticketHash, member.sessionId]);
     const socket: Browser = io(`http://127.0.0.1:${instances[instance].port}`, { autoConnect: false, reconnection: false, transports: ["websocket"], extraHeaders: { Origin: origin }, auth: { ticket: ticket.ticket } });
     const events: { name: string; payload: unknown }[] = [];
-    socket.onAny((name, payload) => events.push({ name, payload }));
+    const ownPreferences: PresencePreference[] = [];
+    socket.onAny((name, payload: unknown) => {
+      if (name === "presence:preference") {
+        assert(isPresencePreference(payload), "A private own-preference packet violated its exact contract.");
+        assert.deepEqual(payload, expectedPreference, "A private preference did not match this socket member's authoritative account settings.");
+        ownPreferences.push(payload);
+      } else events.push({ name, payload });
+    });
     cleanup.push(() => { socket.close(); socket.removeAllListeners(); socket.io.removeAllListeners(); });
     await new Promise<void>((done, reject) => { const timer = setTimeout(() => reject(new Error("A permission test socket did not authenticate.")), 3_000); socket.once("connect", () => { clearTimeout(timer); done(); }); socket.once("connect_error", (error) => { clearTimeout(timer); reject(error); }); socket.connect(); });
-    const browser = { socket, events }; browsers.push(browser); return browser;
+    await waitForMessagingCondition(() => ownPreferences.length > 0, "The authenticated member did not receive their authoritative own preference.", 3_000);
+    const browser = { socket, events, ownPreferences }; browsers.push(browser); return browser;
   };
   const barrier = async () => {
     const marker = await publishRealtimeEvent(pool, { type: "message.created", conversationId: randomUUID(), messageId: randomUUID() });
@@ -146,7 +162,7 @@ test("permission changes reach only affected current devices across real realtim
   await t.test("supervised guardian and block changes still revoke and restore all required participants", async () => {
     const child = await seedMessagingMember(pool, { ageCategory: "under_18" }), guardian = await seedMessagingMember(pool, { role: "parent_guardian" });
     const relationship = await linkGuardian(pool, guardian, child), childActor = await messagingActorFor(child);
-    const childTab = await connect(child), guardianTab = await connect(guardian, 1);
+    const childTab = await connect(child, 0, false), guardianTab = await connect(guardian, 1);
     const supervised = await repository.createConversation(childActor, { tutorUserId: tutor.userId, studentUserId: child.userId, guardianUserId: guardian.userId, subject: "Supervised permission fixture", initialMessage: "Fictional supervised history" });
     await barrier();
     for (const restore of [false, true]) {
@@ -192,6 +208,8 @@ test("migration010 upgrades populated009 databases without changing persisted me
   await pool.query(await readFile(resolve(__dirname, "../../db/migrations/011_messaging_read_access_generations.sql"), "utf8"));
   assert.equal(await store.readiness(), false, "Current readiness also requires migration012.");
   await pool.query(await readFile(resolve(__dirname, "../../db/migrations/012_messaging_durable_recovery.sql"), "utf8"));
+  assert.equal(await store.readiness(), false, "Current readiness also requires migration013.");
+  await pool.query(await readFile(resolve(__dirname, "../../db/migrations/013_account_presence_privacy.sql"), "utf8"));
   assert.equal(await store.readiness(), true);
   for (const [table, trigger] of [["user_block", "messaging_block_reply_permission_changed"], ["conversation", "messaging_conversation_reply_permission_changed"]]) {
     await pool.query(`ALTER TABLE ${table} DISABLE TRIGGER ${trigger}`); assert.equal(await store.readiness(), false);

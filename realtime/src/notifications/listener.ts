@@ -148,6 +148,7 @@ export function createNotificationListener(options: NotificationListenerOptions)
     if (!owns(context)) return;
     state = "unavailable";
     current = undefined;
+    options.onUnavailable?.();
     generation++;
     clearTimers();
     log("warn", context.phase === "subscribing" ? "listener_subscription_failed" : "listener_connection_lost");

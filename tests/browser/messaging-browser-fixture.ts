@@ -22,6 +22,8 @@ import type { ServerToClientEvents } from "../../shared/realtime/index.js";
 import type { DatabaseRealtimeEvent } from "../../shared/realtime/database-event-types.js";
 import { parseDatabaseRealtimeNotification } from "../../shared/realtime/database-events.js";
 import { isConversationTypingChanged } from "../../shared/realtime/typing-events.js";
+import { isPresenceChanged, isPresencePreference, isPresenceRemoved, isPresenceSnapshot } from "../../shared/realtime/presence-events.js";
+import type { PresenceClock } from "../../realtime/src/presence/presence-manager.js";
 import { waitForAccountPageReady } from "./account-page-readiness.js";
 import { cleanupBrowserFixture, withBrowserCleanup } from "./browser-test-cleanup.js";
 import { launchNativeVisibilityBrowser } from "./native-visibility-browser.js";
@@ -36,6 +38,7 @@ export type MessagingBrowserFixtureOptions = Readonly<{
   filterNotification?(event: DatabaseRealtimeEvent): boolean;
   configureRealtimeStore?(store: AuthenticationStore): AuthenticationStore;
   nativeVisibility?: boolean;
+  presenceClock?: PresenceClock;
 }>;
 
 export function localOrigin(name: string) {
@@ -143,6 +146,7 @@ export async function fixture(t: TestContext, options: MessagingBrowserFixtureOp
     const config = loadRealtimeConfig({ NODE_ENV: "test", DATABASE_URL: database.connectionString, REALTIME_PORT: realtime.port, REALTIME_ALLOWED_ORIGINS: web.origin, REALTIME_SESSION_CHECK_INTERVAL_SECONDS: "60", REALTIME_DB_POOL_MAX: "4", REALTIME_LOG_LEVEL: "error" });
     service = createRealtimeServer(config, logger, {
       store: options.configureRealtimeStore?.(createAuthenticationStore(config, logger)),
+      presenceClock: options.presenceClock,
       notificationListenerFactory: filterNotification ? (listenerOptions) => createNotificationListener({
         ...listenerOptions,
         onNotification(notification) {
@@ -168,7 +172,11 @@ export async function fixture(t: TestContext, options: MessagingBrowserFixtureOp
         event === "message:created" && keys === "conversationId,messageId,sequence,version" && uuid(record?.conversationId) && uuid(record?.messageId) && sequence(record?.sequence) ||
         event === "conversation:read-position-changed" && keys === "conversationId,sequence,version" && uuid(record?.conversationId) && sequence(record?.sequence) ||
         event === "conversation:changed" && keys === "conversationId,version" && (record?.conversationId === null || uuid(record?.conversationId)) ||
-        event === "conversation:typing-changed" && isConversationTypingChanged(value)
+        event === "conversation:typing-changed" && isConversationTypingChanged(value) ||
+        event === "presence:snapshot" && isPresenceSnapshot(value) ||
+        event === "presence:changed" && isPresenceChanged(value) ||
+        event === "presence:removed" && isPresenceRemoved(value) ||
+        event === "presence:preference" && isPresencePreference(value)
       );
     }));
     await service.listen();

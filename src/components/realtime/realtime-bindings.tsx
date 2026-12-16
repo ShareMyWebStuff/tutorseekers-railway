@@ -5,6 +5,7 @@ import type { ServerToClientEvents } from "../../../shared/realtime";
 import type { RealtimeAuthentication, RealtimeController } from "../../lib/realtime/connection-controller";
 import type { RealtimeConnectionState } from "../../lib/realtime/connection-state";
 import type { RealtimeEventMap, RealtimeEventName } from "../../lib/realtime/client";
+import type { PresencePublication } from "../../lib/realtime/client";
 import type { AuthInvalidationAction } from "./auth-invalidation";
 
 export type RealtimeProviderAuthentication = RealtimeAuthentication;
@@ -18,6 +19,7 @@ type RealtimeFacade<Events extends RealtimeEventMap<Events>> = Pick<RealtimeReac
   getServerSnapshot(): RealtimeProviderSnapshot;
   notifyAuthenticationChanged(): void;
   publishTyping(conversationId: string, isTyping: boolean): boolean;
+  publishPresence(value: PresencePublication): boolean;
 };
 
 export function createRealtimeBindings<Events extends RealtimeEventMap<Events>>() {
@@ -42,6 +44,7 @@ export function createRealtimeBindings<Events extends RealtimeEventMap<Events>>(
       recoverAfterSignOutFailure() { onAuthInvalidation?.("revalidate"); return controller.recoverAfterSignOutFailure(); },
       notifyAuthenticationChanged: () => onAuthInvalidation?.("revalidate"),
       publishTyping: (conversationId, isTyping) => controller.publishTyping?.(conversationId, isTyping) === true,
+      publishPresence: (value) => controller.publishPresence?.(value) === true,
     }), [controller, onAuthInvalidation]);
 
     useEffect(() => {
@@ -97,7 +100,13 @@ export function createRealtimeBindings<Events extends RealtimeEventMap<Events>>(
     return useMemo(() => (conversationId: string, isTyping: boolean) => value.getScope() === scope && value.publishTyping(conversationId, isTyping), [value, scope]);
   }
 
-  return { Provider, useRealtime, useRealtimeStatus, useRealtimeEvent, useRealtimeAuthLifecycle, useTypingPublisher };
+  function usePresencePublisher() {
+    const value = useFacade();
+    const scope = useSyncExternalStore(value.subscribeScope, value.getScope, () => 0);
+    return useMemo(() => (publication: PresencePublication) => value.getScope() === scope && value.publishPresence(publication), [value, scope]);
+  }
+
+  return { Provider, useRealtime, useRealtimeStatus, useRealtimeEvent, useRealtimeAuthLifecycle, useTypingPublisher, usePresencePublisher };
 }
 
 const bindings = createRealtimeBindings<ServerToClientEvents>();
@@ -107,3 +116,4 @@ export const useRealtimeStatus = bindings.useRealtimeStatus;
 export const useRealtimeEvent = bindings.useRealtimeEvent;
 export const useRealtimeAuthLifecycle = bindings.useRealtimeAuthLifecycle;
 export const useTypingPublisher = bindings.useTypingPublisher;
+export const usePresencePublisher = bindings.usePresencePublisher;
