@@ -4,6 +4,7 @@ import { getAuth, isGoogleConfigured } from "@/lib/auth";
 import { roleLabels } from "@/lib/roles";
 import { AccountActions, AccountForm } from "./account-controls";
 import { PrivacySettings } from "../../components/presence/privacy-settings";
+import { NotificationSettings } from "../../components/push/notification-settings";
 
 export const metadata = { title: "Your account | TutorSeekers" };
 
@@ -34,6 +35,7 @@ async function Account({ searchParams }: { searchParams: AccountSearchParams }) 
         <div><dt className="text-sm">Account ID</dt><dd className="break-all font-mono text-sm">{session.user.id}</dd></div>
       </dl>
       <PrivacySettings key={session.user.id} accountUserId={session.user.id} />
+      <NotificationSettings key={`notifications:${session.user.id}`} accountUserId={session.user.id} />
       <AccountActions key={`${session.user.id}:${errorCode ?? ""}`} googleEnabled={googleEnabled}
         googleConnected={accounts.some((account) => account.providerId === "google")} errorCode={errorCode} />
     </>

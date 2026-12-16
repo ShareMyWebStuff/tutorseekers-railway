@@ -13,6 +13,8 @@ import { publishRealtimeEvent } from "../../../shared/server/realtime-event-publ
 import type { MessagingReceiptWitness } from "../../../shared/messaging-receipts";
 import type { ReceiptProofCodec } from "./receipt-proof";
 import { applyShareableRead, lockReceiptScope, validateReceiptWitnesses } from "./receipts";
+import { enqueuePushNotificationIntents } from "../../../shared/server/push-outbox";
+import { DEFAULT_PUSH_POLICY, pushPolicy, type PushPolicy } from "../../../shared/server/push-config";
 
 function exactFields(value: unknown, allowed: readonly string[]): void {
   if (!value || typeof value !== "object" || Array.isArray(value) ||
@@ -41,7 +43,14 @@ async function persistedConversation(client: PoolClient, conversationId: string,
 
 // Server-only entry points require an opaque actor created from Better Auth.
 // No method accepts a browser-supplied current-user ID, role or eligibility flag.
-export function createMessagingRepository(pool: Pick<Pool, "connect">, options: { receiptProofCodec?: ReceiptProofCodec } = {}) {
+export function createMessagingRepository(pool: Pick<Pool, "connect">, options: { receiptProofCodec?: ReceiptProofCodec; pushNotifications?: Readonly<{ enabled: boolean; policy?: PushPolicy }> } = {}) {
+  let push = options.pushNotifications;
+  if (!push && process.env.WEB_PUSH_ENABLED === "true") {
+    try { push = { enabled: true, policy: pushPolicy() }; } catch { /* Optional misconfiguration cannot disable ordinary messaging. */ }
+  }
+  const enqueuePush = async (client: PoolClient, message: StoredMessage) => {
+    if (push?.enabled && message.senderUserId) await enqueuePushNotificationIntents(client, { ...message, senderUserId: message.senderUserId }, push.policy ?? DEFAULT_PUSH_POLICY);
+  };
   return Object.freeze({
     async createConversation(actor: TrustedMessagingActor, input: StartConversationInput) {
       exactFields(input, ["subject", "tutorUserId", "studentUserId", "guardianUserId", "initialMessage", "clientMessageId"]);
@@ -70,6 +79,7 @@ export function createMessagingRepository(pool: Pick<Pool, "connect">, options: 
         }
         const conversationId = await insertConversation(client, normalized.subject, context.conversationType, own.identityId, context.participants);
         const message = await insertMessage(client, conversationId, own.identityId, normalized.initialMessage, normalized.clientMessageId);
+        await enqueuePush(client, message);
         await publishRealtimeEvent(client, { type: "message.created", conversationId, messageId: message.id });
         return Object.freeze({ conversation: await persistedConversation(client, conversationId, own.identityId), message, idempotent: false });
       });
@@ -91,6 +101,7 @@ export function createMessagingRepository(pool: Pick<Pool, "connect">, options: 
           }
         }
         const message = await insertMessage(client, conversationId, own.identityId, body, clientMessageId);
+        await enqueuePush(client, message);
         await restoreArchivedConversationParticipants(client, conversationId, context.participants.map((participant) => participant.identityId));
         await publishRealtimeEvent(client, { type: "message.created", conversationId, messageId: message.id });
         return Object.freeze({ message, idempotent: false });

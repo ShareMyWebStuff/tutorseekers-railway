@@ -192,7 +192,13 @@ export function useConversations(api: MessagingClient, folder: MessagingFolder, 
     if (!active.current) return;
     const previous = changes.current.get(id);
     if (previous?.lastReadSequence !== undefined && compareSequence(lastReadSequence, previous.lastReadSequence) < 0) return;
-    if (previous?.summary && compareSequence(lastReadSequence, previous.summary.conversation.lastReadSequence) <= 0) return;
+    if (previous?.summary && compareSequence(lastReadSequence, previous.summary.conversation.lastReadSequence) <= 0) {
+      // The selected summary can learn a committed read before its delayed
+      // acknowledgement. Reapply that authority to a stale inbox row, keeping
+      // any newer incoming unread count already known by the summary.
+      lastReadSequence = previous.summary.conversation.lastReadSequence;
+      unreadCount = previous.summary.conversation.unreadCount;
+    }
     const summary = previous?.summary ? { ...previous.summary, latestSequence: compareSequence(lastReadSequence, previous.summary.latestSequence) > 0 ? lastReadSequence : previous.summary.latestSequence, conversation: { ...previous.summary.conversation, lastReadSequence, unreadCount } } : undefined;
     remember(id, { ...previous, ...(summary ? { summary } : {}), lastReadSequence, unreadCount, readRevision: ++changeRevision.current });
     commit((value) => boundedWindow(value, value.items.flatMap((item) => item.id !== id ? [item] : value.folder === "unread" && unreadCount === "0" ? [] : [{ ...item, unreadCount }]), value.previousCursor ? "older" : "newer"));

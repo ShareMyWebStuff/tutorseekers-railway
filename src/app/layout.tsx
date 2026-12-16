@@ -4,6 +4,7 @@ import { SiteHeader, SiteFooter } from "@/components/site-chrome";
 import { RealtimeProvider } from "@/components/realtime/realtime-provider";
 import { UnreadMessageCountProvider } from "@/components/messaging/unread-count-provider";
 import { PresenceProvider } from "@/components/presence/presence-provider";
+import { PushNotificationsProvider } from "@/components/push/push-provider";
 import "./globals.css";
 
 const geistSans = Geist({
@@ -29,6 +30,7 @@ export default function RootLayout({ children }: LayoutProps<"/">) {
     >
       <body className="flex min-h-dvh flex-col">
         <RealtimeProvider>
+          <PushNotificationsProvider>
           <PresenceProvider>
           <UnreadMessageCountProvider>
             <a href="#main-content" className="sr-only z-50 rounded-md bg-background px-4 py-3 text-foreground focus:not-sr-only focus:fixed focus:top-4 focus:left-4">
@@ -41,6 +43,7 @@ export default function RootLayout({ children }: LayoutProps<"/">) {
             <SiteFooter />
           </UnreadMessageCountProvider>
           </PresenceProvider>
+          </PushNotificationsProvider>
         </RealtimeProvider>
       </body>
     </html>

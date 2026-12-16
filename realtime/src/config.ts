@@ -1,5 +1,6 @@
 import { env as processEnvironment } from "node:process";
 import { readBoundedInteger } from "../../shared/server/realtime-auth-config";
+import { loadPushProcessorConfig, type PushProcessorConfig } from "../../shared/server/push-config";
 
 export type LogLevel = "debug" | "info" | "warn" | "error";
 export type NodeEnvironment = "development" | "test" | "production";
@@ -18,6 +19,7 @@ export type RealtimeConfig = Readonly<{
   listenerRetryMaxMs: number;
   eventConcurrency: number;
   eventQueueMax: number;
+  push?: PushProcessorConfig;
 }>;
 
 export class ConfigurationError extends Error {
@@ -121,5 +123,6 @@ export function loadRealtimeConfig(environment: Readonly<Record<string, string |
     listenerRetryMaxMs: integerSetting(environment, "REALTIME_LISTENER_RETRY_MAX_MS", 30_000, 1_000, 60_000),
     eventConcurrency: integerSetting(environment, "REALTIME_EVENT_CONCURRENCY", 4, 1, 8),
     eventQueueMax: integerSetting(environment, "REALTIME_EVENT_QUEUE_MAX", 1_000, 1, 10_000),
+    ...(environment.WEB_PUSH_ENABLED === undefined ? {} : { push: loadPushProcessorConfig(environment) }),
   });
 }

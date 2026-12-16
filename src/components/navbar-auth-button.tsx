@@ -8,6 +8,7 @@ import { useRealtimeAuthLifecycle } from "@/hooks/use-realtime-auth-lifecycle";
 import { useUnreadMessageCount } from "@/hooks/messaging/use-unread-count";
 import { unreadBadge } from "@/lib/messaging/client/unread-count";
 import { UnreadMessageBadge } from "@/components/messaging/unread-message-badge";
+import { clearPushBeforeAuthenticationChange } from "@/lib/push/client/auth-cleanup";
 
 export function NavbarAuthButton() {
   const realtime = useRealtimeAuthLifecycle();
@@ -21,6 +22,7 @@ export function NavbarAuthButton() {
     setError("");
     realtime.suspendForSignOut();
     try {
+      await clearPushBeforeAuthenticationChange();
       const result = await authClient.signOut();
       if (result.error) throw new Error("Sign-out failed");
       realtime.notifyAuthenticationChanged();

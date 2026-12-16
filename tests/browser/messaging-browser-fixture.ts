@@ -190,7 +190,9 @@ export async function fixture(t: TestContext, options: MessagingBrowserFixtureOp
   await startRealtime();
   const startWeb = async () => {
     if (resources.child?.exitCode === null && resources.child.signalCode === null) return;
-    const child = resources.child = spawn(process.execPath, ["node_modules/next/dist/bin/next", "start", "--hostname", "127.0.0.1", "--port", web.port], { cwd: root, env: { ...process.env, NODE_ENV: "production", DATABASE_URL: database.connectionString, BETTER_AUTH_URL: web.origin, BETTER_AUTH_SECRET: secret, GOOGLE_CLIENT_ID: "", GOOGLE_CLIENT_SECRET: "" }, stdio: ["ignore", "pipe", "pipe"] });
+    const webEnvironment: NodeJS.ProcessEnv = { ...process.env, NODE_ENV: "production", DATABASE_URL: database.connectionString, BETTER_AUTH_URL: web.origin, BETTER_AUTH_SECRET: secret, GOOGLE_CLIENT_ID: "", GOOGLE_CLIENT_SECRET: "" };
+    delete webEnvironment.WEB_PUSH_VAPID_PRIVATE_KEY; delete webEnvironment.WEB_PUSH_VAPID_SUBJECT; delete webEnvironment.WEB_PUSH_DATABASE_URL;
+    const child = resources.child = spawn(process.execPath, ["node_modules/next/dist/bin/next", "start", "--hostname", "127.0.0.1", "--port", web.port], { cwd: root, env: webEnvironment, stdio: ["ignore", "pipe", "pipe"] });
     webChildren.add(child);
     child.stdout?.on("data", () => undefined); child.stderr?.on("data", () => undefined);
     await until(async () => { assert.equal(child?.exitCode, null); try { const response = await fetch(`${web.origin}/help`, { signal: AbortSignal.timeout(1_000) }); await response.arrayBuffer(); return response.ok; } catch { return false; } }, "The production web process did not start.");

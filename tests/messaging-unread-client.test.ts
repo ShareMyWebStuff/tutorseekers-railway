@@ -116,6 +116,70 @@ for (const folder of ["all", "archived"] as const) {
   });
 }
 
+test("an equal-cursor read acknowledgement repairs a stale All row after a read summary was cached in Unread", async (t) => {
+  const item = summary("1"); const view = await fixture(t, [item]);
+  const completeRead = view.inbox.updateRead;
+  const draft = "Keep this authorized unsent reply across the inbox filter change.";
+  await act(async () => { view.drafts.set(item.id, draft); });
+  const composer = view.container.querySelector<HTMLTextAreaElement>('textarea[aria-label="Write a reply"]')!;
+  composer.focus(); composer.setSelectionRange(5, 15);
+  await act(async () => {
+    view.inbox.applySummary({ conversation: { ...item, unreadCount: "0", lastReadSequence: "4", readAccessGeneration: "0", canReply: true }, latestSequence: "4", matchesSearch: true }, view.inbox.key);
+  });
+  assert.equal(view.inbox.items.length, 0);
+  // The current selected summary already learned the committed read. The
+  // delayed All response is the older, authorized snapshot captured before it.
+  view.respond(async () => page([item]));
+  await view.render("all");
+  assert.equal(view.inbox.items.length, 1);
+  assert.equal(view.inbox.items[0].unreadCount, "1");
+  assert(view.container.querySelector('[aria-label="1 unread messages"]'));
+  const requests = view.requests.length;
+  await act(async () => { completeRead(item.id, "0", "4"); });
+  assert.equal(view.inbox.items.length, 1, "A read acknowledgement must retain the conversation in All.");
+  assert.equal(view.inbox.items[0].unreadCount, "0", "The same authoritative cursor must repair the delayed stale All badge.");
+  assert.equal(view.container.querySelector('[aria-label="1 unread messages"]'), null);
+  assert.equal(view.requests.length, requests, "Applying the acknowledgement must not fetch the inbox again.");
+  assert.equal(view.container.querySelector('[aria-label="Selected conversation"]')?.getAttribute("data-conversation"), item.id);
+  assert.equal(view.container.querySelector("textarea"), composer);
+  assert.equal(composer.value, draft);
+  assert.equal(view.window.document.activeElement, composer);
+  assert.equal(composer.selectionStart, 5); assert.equal(composer.selectionEnd, 15);
+  assert.equal(view.window.location.href, view.url);
+});
+
+test("an equal-cursor acknowledgement after a filter change preserves a cached newer incoming unread message", async (t) => {
+  const item = summary("1"); const view = await fixture(t, [item]);
+  const completeRead = view.inbox.updateRead;
+  const draft = "Keep my other authorized draft and the newly incoming unread message.";
+  await act(async () => { view.drafts.set(item.id, draft); });
+  const composer = view.container.querySelector<HTMLTextAreaElement>('textarea[aria-label="Write a reply"]')!;
+  composer.focus(); composer.setSelectionRange(3, 13);
+  await act(async () => {
+    view.inbox.applySummary({ conversation: { ...item, unreadCount: "0", lastReadSequence: "4", readAccessGeneration: "0", canReply: true }, latestSequence: "4", matchesSearch: true }, view.inbox.key);
+  });
+  const incoming = { ...item, unreadCount: "1", lastMessageAt: "2026-12-14T12:01:00Z", preview: { body: "A genuinely newer fictional incoming reply.", isOwn: false, createdAt: "2026-12-14T12:01:00Z" } };
+  await act(async () => {
+    view.inbox.applySummary({ conversation: { ...incoming, lastReadSequence: "4", readAccessGeneration: "0", canReply: true }, latestSequence: "5", matchesSearch: true }, view.inbox.key);
+  });
+  view.respond(async () => page([incoming]));
+  await view.render("all");
+  assert.equal(view.inbox.items[0].unreadCount, "1");
+  const requests = view.requests.length;
+  await act(async () => { completeRead(item.id, "0", "4"); });
+  assert.equal(view.inbox.items.length, 1);
+  assert.equal(view.inbox.items[0].unreadCount, "1", "An old read result must not erase a later incoming message at the same private read cursor.");
+  assert.equal(view.inbox.items[0].preview?.body, incoming.preview.body);
+  assert(view.container.querySelector('[aria-label="1 unread messages"]'));
+  assert.equal(view.requests.length, requests);
+  assert.equal(view.container.querySelector('[aria-label="Selected conversation"]')?.getAttribute("data-conversation"), item.id);
+  assert.equal(view.container.querySelector("textarea"), composer);
+  assert.equal(composer.value, draft);
+  assert.equal(view.window.document.activeElement, composer);
+  assert.equal(composer.selectionStart, 3); assert.equal(composer.selectionEnd, 13);
+  assert.equal(view.window.location.href, view.url);
+});
+
 test("empty loaded unread results preserve the cursor and show continuation until the final page", async (t) => {
   const first = summary(); const second = summary("3"); const view = await fixture(t, [first], "unread", "page-two");
   view.respond(async (options) => { assert.equal(options.cursor, "page-two"); return page([second, second]); });

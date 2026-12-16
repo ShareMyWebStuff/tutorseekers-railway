@@ -18,6 +18,8 @@ TS-RT-010 adds optional **Online**, **Away** and **Offline** indicators for elig
 
 TS-RT-011 adds **Sent**, **Delivered** and optional **Read** feedback for outgoing messages in currently authorised adult direct conversations. Delivered requires acknowledgement of actual full bodies applied by the recipient; online status and socket notification delivery are insufficient. **Send read receipts** defaults to off and is independent of presence. Enabling it cannot disclose earlier private reads. Supervised conversations and ineligible accounts publish no public receipts. The existing private read cursor and unread badge continue to work. See the [receipt guide](docs/messaging.md#message-delivery-and-optional-read-receipts), [handover](docs/ts-rt-011-handover.md) and [benchmark](docs/messaging-receipts-benchmark.md).
 
+TS-RT-012 adds optional **Browser notifications** for trusted eligible adults, with an explicit account opt-in and separate device permission. Notifications contain only generic TutorSeekers wording. An encrypted subscription registry and transactional message outbox feed a bounded processor in the existing realtime process; a separate database pool keeps provider delays independent of Socket.IO authentication and ordinary messaging. The feature defaults to disabled and never infers Delivered or Read from a push. Apply additive migration 015 before enabling it, then configure the separate web/processor variables and narrow processor grants. See the [browser notification guide](docs/browser-push-notifications.md) for configuration, platform limits, ownership, retention, deployment and rollback. Browser matrix and performance results belong to the task handover; no production deployment is implied.
+
 ## Run locally
 
 Use Node.js 24 and start Docker Desktop or Docker Engine with Compose v2. From the repository root, run:
@@ -30,7 +32,7 @@ npm run dev:all
 
 Open http://localhost:3000/account. Setup creates a private `.env` with a random database password and auth secret, starts PostgreSQL 17 with PostGIS, waits for it to accept connections and applies the migrations. Re-running setup preserves the existing environment and database. If you already have a custom `.env`, use `.env.example` for the variable names. Keep the same database password when reusing a volume.
 
-Realtime runs at http://localhost:3001 with process health at http://localhost:3001/health and readiness at http://localhost:3001/ready. It requires `DATABASE_URL` and all pending migrations through 014; readiness checks authentication/messaging/privacy/receipt columns, narrow grants, enabled access/generation/recovery/privacy triggers and a working PostgreSQL notification subscription. It never needs Better Auth or Google secrets. `npm run dev` still starts only Next.js, and `npm run realtime:dev` starts only realtime. Ctrl+C in `dev:all` stops both processes. Existing `.env` values are preserved. On an existing database, run `npm run db:migrate` without resetting data and apply the [restricted realtime grants](docs/realtime.md#database-permissions).
+Realtime runs at http://localhost:3001 with process health at http://localhost:3001/health and readiness at http://localhost:3001/ready. It requires `DATABASE_URL`; readiness checks the authentication/messaging/privacy/receipt foundation through migration 014, narrow grants, enabled access/generation/recovery/privacy triggers and a working PostgreSQL notification subscription. Apply all pending migrations, currently through 015; optional push additionally uses its own processor grants and http://localhost:3001/push/ready without changing Socket.IO readiness. Realtime never needs Better Auth or Google secrets. `npm run dev` still starts only Next.js, and `npm run realtime:dev` starts only realtime. Ctrl+C in `dev:all` stops both processes. Existing `.env` values are preserved. On an existing database, run `npm run db:migrate` without resetting data and apply the [restricted realtime grants](docs/realtime.md#database-permissions).
 
 | Command | Purpose |
 | --- | --- |
@@ -62,6 +64,8 @@ Realtime runs at http://localhost:3001 with process health at http://localhost:3
 | `npm run messaging:benchmark:presence` | Bounded in-memory presence workloads and isolated batched PostgreSQL authorisation measurements |
 | `npm run messaging:test:receipts` | Real authenticated delivery, private/read-sharing races, devices, recovery and responsive receipt checks |
 | `npm run messaging:benchmark:receipts` | Guarded exact-coverage, coalescing, batch-projection, recovery and storage measurements |
+| `npm run messaging:test:push` | Real browser permission, production service worker and authenticated push workflows using a controlled encrypted receiver |
+| `npm run messaging:benchmark:push` | Guarded durable-job, consolidation, retry, lease, cleanup and metadata-query measurements; no external provider delivery |
 
 The named Docker volume `tutorseekers_postgis_data` is mounted at `/var/lib/postgresql/data`. Deleting that volume erases the local accounts and sessions.
 

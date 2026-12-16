@@ -155,6 +155,9 @@ async function fixture(t: TestContext) {
     cwd: repositoryRoot,
     env: {
       ...process.env,
+      WEB_PUSH_VAPID_PRIVATE_KEY: undefined,
+      WEB_PUSH_VAPID_SUBJECT: undefined,
+      WEB_PUSH_DATABASE_URL: undefined,
       NODE_ENV: "production",
       DATABASE_URL: scoped.toString(),
       BETTER_AUTH_URL: web.origin,

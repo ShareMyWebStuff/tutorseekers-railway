@@ -5,7 +5,7 @@ import { once } from "node:events";
 import { mkdir, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { test, type TestContext } from "node:test";
-import { chromium, type Browser, type BrowserContext, type ElementHandle, type Locator, type Page } from "playwright-core";
+import { chromium, type Browser, type BrowserContext, type ElementHandle, type Locator, type Page, type Request, type Response } from "playwright-core";
 import { messagingFixture } from "../messaging-test-helpers.js";
 import { seedLocalMessagingFixture, type LocalMessagingAccountKey } from "../../scripts/lib/local-messaging-fixture.js";
 import { cleanupBrowserFixture, withBrowserCleanup } from "./browser-test-cleanup.js";
@@ -302,7 +302,7 @@ async function selectSubject(page: Page, subject: string) {
   await page.getByRole("button", { name: new RegExp(subject.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")) }).first().click();
   await page.getByRole("heading", { name: subject, exact: true }).waitFor();
 }
-async function holdSuccessfulRead(page: Page, conversationId: string) {
+async function holdSuccessfulRead(page: Page, conversationId: string, trace?: (event: Record<string, unknown>) => void) {
   const pattern = `**/api/messaging/conversations/${conversationId}/read`;
   let release!: () => void;
   const gate = new Promise<void>((resolveGate) => { release = resolveGate; });
@@ -310,24 +310,32 @@ async function holdSuccessfulRead(page: Page, conversationId: string) {
   const observed: { lastReadSequence: string; unreadCount: string }[] = [];
   const statuses: number[] = [];
   let delivered = false;
+  let deliveryFailure: string | null = null;
   await page.route(pattern, async (route) => {
+    const started = performance.now();
+    const input: unknown = route.request().postDataJSON();
+    const sequence = input && typeof input === "object" && "sequence" in input && typeof input.sequence === "string" && /^\d+$/.test(input.sequence) ? input.sequence : null;
+    trace?.({ kind: "route-read-start", sequence });
     const response = await route.fetch();
+    trace?.({ kind: "route-read-headers", sequence, status: response.status(), elapsedMs: performance.now() - started });
     statuses.push(response.status());
     if (response.status() !== 200) return route.fulfill({ response });
     const body: unknown = await response.json();
     assert(body && typeof body === "object" && "lastReadSequence" in body && typeof body.lastReadSequence === "string" && "unreadCount" in body && typeof body.unreadCount === "string");
     observed.push({ lastReadSequence: body.lastReadSequence, unreadCount: body.unreadCount });
+    trace?.({ kind: "route-read-body", sequence, lastReadSequence: body.lastReadSequence, unreadCount: body.unreadCount });
     if (body.unreadCount !== "0") return route.fulfill({ response });
     outcome = { lastReadSequence: body.lastReadSequence, unreadCount: body.unreadCount };
     // Persist the real authorized read first. Delay only delivery so the test
     // can place a draft and keyboard focus before the authoritative UI update.
     await gate;
-    await route.fulfill({ response }).catch(() => undefined);
-    delivered = true;
+    trace?.({ kind: "route-read-released", sequence, elapsedMs: performance.now() - started });
+    await route.fulfill({ response }).then(() => { delivered = true; trace?.({ kind: "route-read-fulfill-resolved", sequence, elapsedMs: performance.now() - started }); }, (error: unknown) => { deliveryFailure = error instanceof Error ? error.name : "Error"; trace?.({ kind: "route-read-fulfill-rejected", sequence, category: deliveryFailure, elapsedMs: performance.now() - started }); });
   });
   return {
     outcome: () => outcome,
     delivered: () => delivered,
+    deliveryFailure: () => deliveryFailure,
     release,
     async wait(description: string) {
       try { await waitUntil(() => outcome !== null, description); }
@@ -594,16 +602,43 @@ test("real messaging browser workflows, privacy, read state and responsive acces
     const firstDraft = "An algebra draft kept only while the messages workspace is open.";
     const secondDraft = "A different mathematics draft that must clear on Dashboard navigation.";
     const composer = student.page.getByRole("textbox", { name: "Write a reply", exact: true });
+    const began = performance.now(); const events: Record<string, unknown>[] = []; const pending = new Set<Promise<void>>();
+    const record = (event: Record<string, unknown>) => { if (events.length < 256) events.push({ atMs: Number((performance.now() - began).toFixed(3)), ...event }); };
+    const responded = (response: Response) => {
+      const path = new URL(response.url()).pathname;
+      const selected = path === `/api/messaging/conversations/${createdConversationId}/summary` ? "first" : path === `/api/messaging/conversations/${environment.conversations.maths}/summary` ? "second" : null;
+      const batch = path === "/api/messaging/draft-access";
+      if (!selected && !batch) return;
+      record({ kind: "permission-headers", selected, batch, status: response.status() });
+      const task = response.json().then((value: unknown) => {
+        if (!value || typeof value !== "object") return;
+        if (selected && "conversation" in value && value.conversation && typeof value.conversation === "object" && "readAccessGeneration" in value.conversation && "canReply" in value.conversation) record({ kind: "permission-body", selected, generation: value.conversation.readAccessGeneration, canReply: value.conversation.canReply });
+        if (batch && "items" in value && Array.isArray(value.items)) for (const item of value.items) if (item && typeof item === "object" && "conversationId" in item && (item.conversationId === createdConversationId || item.conversationId === environment.conversations.maths) && "canRead" in item && "readAccessGeneration" in item) record({ kind: "draft-permission-body", selected: item.conversationId === createdConversationId ? "first" : "second", canRead: item.canRead, generation: item.readAccessGeneration });
+      }).catch((error: unknown) => record({ kind: "permission-body-unavailable", category: error instanceof Error ? error.name : "Error" })).finally(() => pending.delete(task)); pending.add(task);
+    };
+    student.page.on("response", responded);
+    const snapshot = async (phase: string, expected: string, conversationId: string) => {
+      const state = await composer.evaluate((node, input) => { const field = node as HTMLTextAreaElement; return { value: field.value, valueMatches: field.value === input.expected, valueEmpty: field.value === "", editable: !field.readOnly && !field.disabled, readOnly: field.readOnly, disabled: field.disabled, connected: field.isConnected, focused: field === document.activeElement,
+        selectedStillCorrect: new URL(location.href).searchParams.get("conversation") === input.conversationId, checkingAccess: [...document.querySelectorAll('[role="status"]')].some((status) => status.getClientRects().length > 0 && status.textContent?.includes("Checking conversation access")), historyNodes: document.querySelectorAll("[data-message-id]").length }; }, { expected, conversationId });
+      const { value, ...safe } = state; record({ kind: "composer-snapshot", phase, ...safe }); return value;
+    };
+    try {
     await selectSubject(student.page, subject);
     await composer.fill(firstDraft);
+    await snapshot("after-first-fill", firstDraft, createdConversationId);
     await selectSubject(student.page, "GCSE Mathematics tuition");
     await composer.fill(secondDraft);
+    await snapshot("after-second-fill", secondDraft, environment.conversations.maths);
     await student.page.goBack();
     await student.page.getByRole("heading", { name: subject, exact: true }).waitFor();
-    assert.equal(await composer.inputValue(), firstDraft);
+    await snapshot("after-back-heading", firstDraft, createdConversationId);
+    const restoredBack = await editableComposerState(composer);
+    assert.equal(restoredBack.value, firstDraft);
     await student.page.goForward();
     await student.page.getByRole("heading", { name: "GCSE Mathematics tuition", exact: true }).waitFor();
-    assert.equal(await composer.inputValue(), secondDraft);
+    await snapshot("after-forward-heading", secondDraft, environment.conversations.maths);
+    const restoredForward = await editableComposerState(composer);
+    assert.equal(restoredForward.value, secondDraft);
     assert.equal(await student.page.getByRole("heading", { name: "Messages", exact: true, includeHidden: true }).count(), 1);
     assert.equal(await student.page.locator('[aria-label="Selected conversation"]').count(), 1);
     await student.page.locator("header").getByRole("link", { name: "Dashboard", exact: true }).click();
@@ -615,7 +650,12 @@ test("real messaging browser workflows, privacy, read state and responsive acces
     await student.page.locator("header").getByRole("link", { name: /^Messages/ }).click();
     await student.page.waitForURL(`${environment.web.origin}/messages`);
     await selectSubject(student.page, "GCSE Mathematics tuition");
-    assert.equal(await composer.inputValue(), "");
+    const restoredAfterDashboard = await editableComposerState(composer);
+    assert.equal(restoredAfterDashboard.value, "");
+    } finally {
+      student.page.off("response", responded); await Promise.allSettled([...pending]);
+      await writeFile(resolve(root, "dist/messaging-browser/navigation-draft-passive.json"), `${JSON.stringify(events, null, 2)}\n`);
+    }
   });
 
   await scenario("a guardian creates supervised contact and unrelated members cannot retrieve private history", async () => {
@@ -874,6 +914,29 @@ test("real messaging browser workflows, privacy, read state and responsive acces
   });
 
   await scenario("a read acknowledgement received after switching to All updates its real stale inbox snapshot", async () => {
+    const diagnosticStarted = performance.now();
+    const diagnosticEvents: Record<string, unknown>[] = [];
+    let diagnosticPhase = "before-tutor-send";
+    const record = (event: Record<string, unknown>) => { if (diagnosticEvents.length < 512) diagnosticEvents.push({ atMs: Number((performance.now() - diagnosticStarted).toFixed(3)), phase: diagnosticPhase, ...event }); };
+    const ordinal = new Map<Request, number>(); let nextOrdinal = 0;
+    const category = (request: Request) => { const url = new URL(request.url()); return url.pathname === `/api/messaging/conversations/${createdConversationId}/read` ? "read" : url.pathname === `/api/messaging/conversations/${createdConversationId}/summary` ? "summary" : url.pathname === "/api/messaging/conversations" ? "list" : null; };
+    const started = (request: Request) => { const kind = category(request); if (!kind) return; ordinal.set(request, ++nextOrdinal); const url = new URL(request.url()); const input: unknown = kind === "read" ? request.postDataJSON() : null; record({ kind: "request", category: kind, ordinal: ordinal.get(request), folder: kind === "list" && ["all", "unread", "archived"].includes(url.searchParams.get("folder") ?? "") ? url.searchParams.get("folder") : null, sequence: input && typeof input === "object" && "sequence" in input && typeof input.sequence === "string" && /^\d+$/.test(input.sequence) ? input.sequence : null }); };
+    const pending = new Set<Promise<void>>();
+    const responded = (response: Response) => {
+      const request = response.request(), kind = category(request); if (!kind) return;
+      record({ kind: "headers", category: kind, ordinal: ordinal.get(request) ?? 0, status: response.status() });
+      const task = response.json().then((value: unknown) => {
+        if (!value || typeof value !== "object") return;
+        if (kind === "read" && "lastReadSequence" in value && "unreadCount" in value) record({ kind: "body", category: kind, ordinal: ordinal.get(request) ?? 0, lastReadSequence: value.lastReadSequence, unreadCount: value.unreadCount });
+        if (kind === "summary" && "conversation" in value && value.conversation && typeof value.conversation === "object" && "lastReadSequence" in value.conversation && "unreadCount" in value.conversation) record({ kind: "body", category: kind, ordinal: ordinal.get(request) ?? 0, lastReadSequence: value.conversation.lastReadSequence, unreadCount: value.conversation.unreadCount });
+        if (kind === "list" && "items" in value && Array.isArray(value.items)) { const item: unknown = value.items.find((entry: unknown) => entry && typeof entry === "object" && "id" in entry && entry.id === createdConversationId); record({ kind: "body", category: kind, ordinal: ordinal.get(request) ?? 0, selectedPresent: !!item, unreadCount: item && typeof item === "object" && "unreadCount" in item ? item.unreadCount : null }); }
+      }).catch((error: unknown) => { record({ kind: "body-failed", category: kind, ordinal: ordinal.get(request) ?? 0, categoryName: error instanceof Error ? error.name : "Error" }); }).finally(() => pending.delete(task)); pending.add(task);
+    };
+    const finished = (request: Request) => { const kind = category(request); if (kind) record({ kind: "requestfinished", category: kind, ordinal: ordinal.get(request) ?? 0 }); };
+    const failed = (request: Request) => { const kind = category(request); if (kind) record({ kind: "requestfailed", category: kind, ordinal: ordinal.get(request) ?? 0, aborted: /ERR_ABORTED|aborted|cancelled/i.test(request.failure()?.errorText ?? "") }); };
+    student.page.on("request", started); student.page.on("response", responded); student.page.on("requestfinished", finished); student.page.on("requestfailed", failed);
+    const capture = async (phase: string) => { diagnosticPhase = phase; const row = student.page.getByRole("button", { name: new RegExp(subject) }); record({ kind: "snapshot", state: await row.evaluateAll((nodes) => ({ rows: nodes.length, unreadLabels: nodes.flatMap((node) => [...node.querySelectorAll("[aria-label]")].map((element) => element.getAttribute("aria-label")).filter((label) => /^\d+ unread messages$/.test(label ?? ""))), folderAll: document.querySelector('button[aria-pressed="true"]')?.textContent === "All", checkingAccess: [...document.querySelectorAll('[role="status"]')].some((node) => node.getClientRects().length > 0 && node.textContent?.includes("Checking conversation access")) })), database: (await environment.pool.query<{ cursor: string; latest: string }>('SELECT participant."lastReadSequence"::text AS cursor,(SELECT max(sequence)::text FROM message WHERE "conversationId"=$1) AS latest FROM conversation_participant participant JOIN messaging_identity identity ON identity.id=participant."identityId" WHERE participant."conversationId"=$1 AND identity."userId"=$2', [createdConversationId, environment.members.student.userId])).rows[0] }); await writeFile(resolve(root, "dist/messaging-browser/cross-filter-read-passive.json"), `${JSON.stringify(diagnosticEvents, null, 2)}\n`); };
+    try {
     await tutor.page.bringToFront();
     const incoming = "This fresh reply exercises a read acknowledgement crossing an explicit inbox filter change.";
     await tutor.page.getByRole("textbox", { name: "Write a reply", exact: true }).fill(incoming);
@@ -887,7 +950,7 @@ test("real messaging browser workflows, privacy, read state and responsive acces
     const item: unknown = snapshotBody.items.find((value: unknown) => value && typeof value === "object" && "id" in value && value.id === createdConversationId);
     assert(item && typeof item === "object" && "unreadCount" in item && typeof item.unreadCount === "string" && /^[1-9][0-9]*$/.test(item.unreadCount));
     const row = student.page.getByRole("button", { name: new RegExp(subject) });
-    const held = await holdSuccessfulRead(student.page, createdConversationId);
+    const held = await holdSuccessfulRead(student.page, createdConversationId, record);
     const listPattern = "**/api/messaging/conversations?*";
     let allRequests = 0;
     let originalEditor: ElementHandle<HTMLElement | SVGElement> | null = null;
@@ -900,6 +963,7 @@ test("real messaging browser workflows, privacy, read state and responsive acces
       await student.page.getByRole("list", { name: "Conversation messages", exact: true }).getByText(incoming, { exact: true }).waitFor({ state: "attached" });
       await displayMessageHistory(student.page);
       await held.wait("The pending cross-filter read acknowledgement was not intercepted.");
+      await capture("actual-zero-read-held");
       const selectedUrl = student.page.url();
       const composer = student.page.getByRole("textbox", { name: "Write a reply", exact: true });
       originalEditor = await composer.elementHandle(); assert(originalEditor);
@@ -914,11 +978,15 @@ test("real messaging browser workflows, privacy, read state and responsive acces
       });
       await student.page.getByRole("button", { name: "All", exact: true }).click();
       await waitUntil(async () => allRequests === 1 && await row.getByLabel(/^[1-9][0-9]* unread messages$/).count() === 1, "The saved real All snapshot did not arrive before the read acknowledgement.");
+      await capture("stale-all-snapshot-visible");
       assert.equal(student.page.url(), selectedUrl);
       assert.equal(new URL(student.page.url()).searchParams.get("conversation"), createdConversationId);
       held.release();
+      diagnosticPhase = "read-release";
       await waitUntil(() => held.delivered(), "The cross-filter read acknowledgement was not delivered.");
-      await waitUntil(async () => await row.getByLabel(/unread messages$/).count() === 0, "Switching filters discarded the successful read acknowledgement.");
+      await capture("read-route-delivered");
+      try { await waitUntil(async () => await row.getByLabel(/unread messages$/).count() === 0, "Switching filters discarded the successful read acknowledgement."); }
+      finally { await capture("after-original-unread-assertion"); }
       assert.equal(await row.count(), 1, "The fully read conversation was removed from All.");
       assert.equal(allRequests, 1, "Updating the authoritative read result unnecessarily fetched All again.");
       assert.equal(await student.page.getByRole("button", { name: "All", exact: true }).getAttribute("aria-pressed"), "true");
@@ -931,6 +999,11 @@ test("real messaging browser workflows, privacy, read state and responsive acces
       { name: "original cross-filter reply editor", run: () => originalEditor?.dispose() },
       { name: "cross-filter-navigation", run: async () => { await student.page.goto(`${environment.web.origin}/messages?conversation=${createdConversationId}`); await student.page.getByRole("heading", { name: subject, exact: true }).waitFor(); } },
     ]);
+    } finally {
+      student.page.off("request", started); student.page.off("response", responded); student.page.off("requestfinished", finished); student.page.off("requestfailed", failed);
+      await Promise.allSettled([...pending]);
+      await writeFile(resolve(root, "dist/messaging-browser/cross-filter-read-passive.json"), `${JSON.stringify(diagnosticEvents, null, 2)}\n`);
+    }
   });
 
   await scenario("mobile reading keeps the selected conversation open and Back shows the updated Unread list", async () => {

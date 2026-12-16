@@ -6,6 +6,7 @@ import { Button } from "@/components/ui/button";
 import { authClient } from "@/lib/auth-client";
 import { authErrorMessage } from "@/lib/auth-messages";
 import { useRealtimeAuthLifecycle } from "@/hooks/use-realtime-auth-lifecycle";
+import { clearPushBeforeAuthenticationChange } from "@/lib/push/client/auth-cleanup";
 
 const field = "mt-1 block min-h-11 w-full rounded-md border border-input bg-background px-3 py-2 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring disabled:opacity-60";
 const networkError = "We could not reach TutorSeekers. Check your connection and try again.";
@@ -35,6 +36,7 @@ export function AccountForm({ googleEnabled, initialRegister, errorCode }: Accou
     setError("");
     realtime.suspendForSignOut();
     try {
+      await clearPushBeforeAuthenticationChange();
       const registration = { email: submittedEmail, password, name: String(form.get("name")).trim() };
       const result = register
         ? await authClient.signUp.email(registration)
@@ -60,6 +62,7 @@ export function AccountForm({ googleEnabled, initialRegister, errorCode }: Accou
     setError("");
     realtime.suspendForSignOut();
     try {
+      await clearPushBeforeAuthenticationChange();
       const result = await authClient.signIn.social({
         provider: "google",
         callbackURL: "/dashboard",
@@ -162,6 +165,7 @@ export function AccountActions({ googleEnabled, googleConnected, errorCode }: {
     setError("");
     realtime.suspendForSignOut();
     try {
+      await clearPushBeforeAuthenticationChange();
       const result = await authClient.signOut();
       if (result.error) throw new Error();
       realtime.notifyAuthenticationChanged();
