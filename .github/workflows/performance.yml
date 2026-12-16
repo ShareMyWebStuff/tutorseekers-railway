@@ -1,0 +1,81 @@
+name: Controlled performance exercise
+on:
+  workflow_dispatch:
+    inputs:
+      profile:
+        type: choice
+        options: [small, medium, large]
+        default: medium
+      scenario:
+        type: choice
+        options: [baseline, moderate, load, burst, history, recipient, reconnect, sessions, idle, soak, stretch, multi-instance, notifications, plans, resilience]
+        default: baseline
+      users:
+        type: choice
+        options: ['10', '100', '500', '1000', '5000']
+        default: '100'
+      steady_seconds:
+        type: number
+        default: 60
+permissions:
+  contents: read
+concurrency:
+  group: manual-performance-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  isolated-load:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    services:
+      postgres:
+        image: postgis/postgis:17-3.7
+        env:
+          POSTGRES_USER: rt014_ci
+          POSTGRES_PASSWORD: isolated_ci_only
+          POSTGRES_DB: tutorseekers_performance_test
+        ports: ['127.0.0.1:5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U rt014_ci -d tutorseekers_performance_test"
+          --health-interval 5s --health-timeout 3s --health-retries 15
+    env:
+      NODE_ENV: test
+      NEXT_TELEMETRY_DISABLED: '1'
+      NEXT_PUBLIC_REALTIME_URL: http://127.0.0.1:3101
+      PERF_DATABASE_URL: postgresql://rt014_ci:isolated_ci_only@127.0.0.1:5432/tutorseekers_performance_test
+      PERF_PROFILE: ${{ inputs.profile }}
+      PERF_SCENARIO: ${{ inputs.scenario }}
+      PERF_USERS: ${{ inputs.users }}
+      PERF_STEADY_SECONDS: ${{ inputs.steady_seconds }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+        env:
+          NODE_ENV: production
+      - run: npm run realtime:build
+      - name: Seed only this job's private synthetic schema
+        run: node --import tsx benchmarks/performance/cli.ts seed --profile "$PERF_PROFILE" --high-load
+      - name: Run the explicitly selected bounded exercise
+        run: >-
+          node --import tsx benchmarks/performance/cli.ts run
+          --profile "$PERF_PROFILE" --scenario "$PERF_SCENARIO"
+          --users "$PERF_USERS" --max-users "$PERF_USERS" --high-load
+          --steady-seconds "$PERF_STEADY_SECONDS" --prepared-sessions
+          --min-free-mb 512 --max-rss-mb 1536 --enforce-targets --output manual-load
+      - if: always()
+        run: npm run perf:cleanup
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: performance-public-results
+          path: |
+            dist/performance/manual-load/result.json
+            dist/performance/manual-load/summary.md
+          if-no-files-found: ignore
+          retention-days: 14

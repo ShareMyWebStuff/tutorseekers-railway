@@ -161,6 +161,8 @@ test("a generic server disconnect revalidates rather than assuming that the memb
   assert.equal(fixture.controller.getSnapshot().isConnected, false);
   await fixture.clock.advance(500);
   assert.equal(fixture.sockets.length, 2);
+  assert.equal(fixture.requests.length, 2, "Server disconnection must request a fresh single-use ticket.");
+  assert.notEqual(fixture.sockets[0].tickets[0], fixture.sockets[1].tickets[0], "A disconnected socket's ticket must never be reused.");
   fixture.sockets[1].succeed();
   assert.equal(fixture.controller.getSnapshot().isConnected, true);
 });
@@ -173,6 +175,17 @@ test("server revocation followed by confirmed anonymous authentication prevents 
   await fixture.clock.advance(300_000);
   assert.equal(fixture.requests.length, 1);
   assert.equal(fixture.controller.getSnapshot().isConnected, false);
+});
+
+test("a forced slow-transport close obtains a fresh ticket before recovering the same authenticated scope", async (t) => {
+  const fixture = clientFixture(t), socket = await fixture.connect();
+  socket.serverDisconnect("transport close"); await flushWork();
+  await fixture.clock.advance(500);
+  assert.equal(fixture.sockets.length, 2); assert.equal(fixture.requests.length, 2);
+  assert.notEqual(fixture.sockets[0].tickets[0], fixture.sockets[1].tickets[0]);
+  fixture.sockets[1].succeed();
+  assert.equal(fixture.controller.getSnapshot().isConnected, true);
+  assert.equal(fixture.requests[1].identity.userId, fixture.requests[0].identity.userId);
 });
 
 test("repeated invalid socket authentication revalidates the session and never reuses an old ticket", async (t) => {

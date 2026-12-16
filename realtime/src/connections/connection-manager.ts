@@ -5,11 +5,13 @@ import type { AuthenticationStore } from "../auth/store";
 import { createConnectionLifecycle } from "./connection-lifecycle";
 import { getSessionRoom, getUserRoom } from "./rooms";
 import type { AuthenticatedSocket, ConnectionDisconnectReason, EventContract, PrivateEventName, RealtimeSocketServer } from "./types";
+import { admitSocketWrite, discardSocketTransport, privatePacketBytes } from "./slow-consumer";
 
 export function createConnectionManager<Events extends EventContract<Events> = ServerToClientEvents>(io: RealtimeSocketServer<Events>, monitor: ReturnType<typeof createSessionMonitor>, options: { timeoutMs: number; isShuttingDown: () => boolean; logger: Logger; onDisconnect?: () => void; validateSessions: AuthenticationStore["validateSessions"] }) {
   const lifecycle = createConnectionLifecycle<Events>(monitor, options);
   const reasons = new Set<ConnectionDisconnectReason>(["server_request", "session_revoked", "user_revoked", "session_expired", "shutdown", "initialisation_failed"]);
   const operationalReason = (reason: ConnectionDisconnectReason) => reasons.has(reason) ? reason : "server_request";
+  let slowConsumers = 0, unavailableBuffers = 0, lastSlowWarning = -Infinity;
 
   const disconnect = (socket: AuthenticatedSocket<Events>) => {
     const connected = socket.connected;
@@ -39,6 +41,23 @@ export function createConnectionManager<Events extends EventContract<Events> = S
   };
   const countUser = (userId: string) => visit(getUserRoom(userId), (socket) => socket.data.userId === userId, () => 1);
   const countSession = (sessionId: string) => visit(getSessionRoom(sessionId), (socket) => socket.data.sessionId === sessionId, () => 1);
+  const canWrite = (socket: AuthenticatedSocket<Events>, prospectiveBytes: number): boolean => {
+    if (!lifecycle.isReady(socket)) return false;
+    const admission = admitSocketWrite(socket.conn, prospectiveBytes);
+    if (admission.allowed) return true;
+    slowConsumers++; if (admission.reason === "unavailable") unavailableBuffers++;
+    try { disconnect(socket); } catch { /* Independent transport teardown still runs. */ }
+    discardSocketTransport(socket.conn);
+    if (Date.now() - lastSlowWarning >= 30_000) {
+      lastSlowWarning = Date.now();
+      try { options.logger.warn("slow_consumer_disconnected", { category: admission.reason, count: slowConsumers }); } catch { /* Logging cannot retain a slow socket. */ }
+    }
+    return false;
+  };
+  const emit = <Event extends PrivateEventName<Events>>(socket: AuthenticatedSocket<Events>, event: Event, args: Parameters<Events[Event]>): number => {
+    if (!canWrite(socket, privatePacketBytes(event, args))) return 0;
+    socket.emit(event, ...args); return 1;
+  };
 
   return {
     register: lifecycle.register,
@@ -46,6 +65,15 @@ export function createConnectionManager<Events extends EventContract<Events> = S
     isReady: lifecycle.isReady,
     getConnectedUserIds: monitor.getConnectedUserIds,
     remove: lifecycle.remove,
+    getDeliveryDiagnostics: () => Object.freeze({ slowConsumers, unavailableBuffers }),
+    canWriteToSocket(socketId: string, prospectiveBytes: number): boolean {
+      const socket = io.sockets.sockets.get(socketId);
+      return !!socket && canWrite(socket, prospectiveBytes);
+    },
+    emitToSocket<Event extends PrivateEventName<Events>>(socketId: string, event: Event, ...args: Parameters<Events[Event]>): number {
+      const socket = io.sockets.sockets.get(socketId);
+      return socket ? emit(socket, event, args) : 0;
+    },
     hasUserConnections: (userId: string) => countUser(userId) > 0,
     hasSessionConnections: (sessionId: string) => countSession(sessionId) > 0,
     getUserConnectionCount: countUser,
@@ -63,10 +91,10 @@ export function createConnectionManager<Events extends EventContract<Events> = S
       await Promise.all([monitor.revalidateUser(userId), lifecycle.revalidatePending({ userId }, options.validateSessions)]);
     },
     emitToUser<Event extends PrivateEventName<Events>>(userId: string, event: Event, ...args: Parameters<Events[Event]>): number {
-      return visit(getUserRoom(userId), (socket) => socket.data.userId === userId, (socket) => { socket.emit(event, ...args); return 1; });
+      return visit(getUserRoom(userId), (socket) => socket.data.userId === userId, (socket) => emit(socket, event, args));
     },
     emitToSession<Event extends PrivateEventName<Events>>(sessionId: string, event: Event, ...args: Parameters<Events[Event]>): number {
-      return visit(getSessionRoom(sessionId), (socket) => socket.data.sessionId === sessionId, (socket) => { socket.emit(event, ...args); return 1; });
+      return visit(getSessionRoom(sessionId), (socket) => socket.data.sessionId === sessionId, (socket) => emit(socket, event, args));
     },
     disconnectSocket(socketId: string, reason: ConnectionDisconnectReason = "server_request"): number {
       options.onDisconnect?.();

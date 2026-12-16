@@ -2,6 +2,7 @@ import "server-only";
 import { betterAuth } from "better-auth";
 import { Pool } from "pg";
 import { createAuthOptions } from "./auth-options";
+import { getWebObservability, instrumentWebPool } from "../../shared/server/web-observability";
 
 export function isGoogleConfigured() {
   return Boolean(process.env.GOOGLE_CLIENT_ID?.trim() && process.env.GOOGLE_CLIENT_SECRET?.trim());
@@ -45,6 +46,7 @@ export function getAuthDatabasePool(): Pool {
     query_timeout: 6_000,
   });
   pool.on("error", () => console.error("Idle PostgreSQL connection failed."));
+  instrumentWebPool(pool, getWebObservability());
   runtime.tutorSeekersAuthPool = pool;
   return pool;
 }

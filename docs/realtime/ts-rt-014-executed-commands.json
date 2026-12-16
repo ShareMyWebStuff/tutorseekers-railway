@@ -1,0 +1,2650 @@
+{
+  "task": "TS-RT-014",
+  "measuredDate": "2026-12-16",
+  "boundary": "Actual local command argv, exit status and elapsed wall time. Repeated and failed attempts are retained. No environment values, credentials, test records, output bodies or private dataset files are exported. Inline-code commands are omitted pending private review; their status remains visible. This catalog is not a claim that every command passed or that GitHub CI ran.",
+  "commands": [
+    {
+      "label": "baseline-100-v1",
+      "command": [
+        "C:\\Program Files\\nodejs\\node.exe",
+        "--import",
+        "tsx",
+        "benchmarks/performance/cli.ts",
+        "run",
+        "--scenario",
+        "baseline",
+        "--profile",
+        "small",
+        "--run",
+        "a2639b19-332d-41ba-b5f8-bb985fd13844",
+        "--users",
+        "100",
+        "--max-users",
+        "100",
+        "--prepared-sessions",
+        "--ramp-seconds",
+        "10",
+        "--steady-seconds",
+        "60",
+        "--down-seconds",
+        "3",
+        "--messages-per-second",
+        "10",
+        "--output",
+        "baseline/100-v1"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 1,
+      "signal": null,
+      "elapsedMs": 87669.7718,
+      "privateOriginal": "dist/ts-rt-014/baseline-100-v1.command.json"
+    },
+    {
+      "label": "baseline-client-types",
+      "command": [
+        "C:\\Program Files\\nodejs\\node.exe",
+        "C:\\Users\\dave\\AppData\\Roaming\\npm\\node_modules\\npm\\bin\\npm-cli.js",
+        "run",
+        "realtime:client:typecheck"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 0,
+      "signal": null,
+      "elapsedMs": 6855.327799999999,
+      "privateOriginal": "dist/ts-rt-014/baseline-client-types.command.json"
+    },
+    {
+      "label": "baseline-lint",
+      "command": [
+        "C:\\Program Files\\nodejs\\node.exe",
+        "C:\\Users\\dave\\AppData\\Roaming\\npm\\node_modules\\npm\\bin\\npm-cli.js",
+        "run",
+        "lint"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 0,
+      "signal": null,
+      "elapsedMs": 17952.5492,
+      "privateOriginal": "dist/ts-rt-014/baseline-lint.command.json"
+    },
+    {
+      "label": "baseline-messaging-db",
+      "command": [
+        "C:\\Program Files\\nodejs\\node.exe",
+        "C:\\Users\\dave\\AppData\\Roaming\\npm\\node_modules\\npm\\bin\\npm-cli.js",
+        "run",
+        "messaging:test:db"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 0,
+      "signal": null,
+      "elapsedMs": 91545.167,
+      "privateOriginal": "dist/ts-rt-014/baseline-messaging-db.command.json"
+    },
+    {
+      "label": "baseline-messaging-types",
+      "command": [
+        "C:\\Program Files\\nodejs\\node.exe",
+        "C:\\Users\\dave\\AppData\\Roaming\\npm\\node_modules\\npm\\bin\\npm-cli.js",
+        "run",
+        "messaging:typecheck"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 0,
+      "signal": null,
+      "elapsedMs": 10946.947200000002,
+      "privateOriginal": "dist/ts-rt-014/baseline-messaging-types.command.json"
+    },
+    {
+      "label": "baseline-realtime-build",
+      "command": [
+        "C:\\Program Files\\nodejs\\node.exe",
+        "C:\\Users\\dave\\AppData\\Roaming\\npm\\node_modules\\npm\\bin\\npm-cli.js",
+        "run",
+        "realtime:build"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 0,
+      "signal": null,
+      "elapsedMs": 2591.0076999999874,
+      "privateOriginal": "dist/ts-rt-014/baseline-realtime-build.command.json"
+    },
+    {
+      "label": "baseline-realtime-db",
+      "command": [
+        "C:\\Program Files\\nodejs\\node.exe",
+        "C:\\Users\\dave\\AppData\\Roaming\\npm\\node_modules\\npm\\bin\\npm-cli.js",
+        "run",
+        "realtime:test:db"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 0,
+      "signal": null,
+      "elapsedMs": 32524.8431,
+      "privateOriginal": "dist/ts-rt-014/baseline-realtime-db.command.json"
+    },
+    {
+      "label": "baseline-realtime-types",
+      "command": [
+        "C:\\Program Files\\nodejs\\node.exe",
+        "C:\\Users\\dave\\AppData\\Roaming\\npm\\node_modules\\npm\\bin\\npm-cli.js",
+        "run",
+        "realtime:typecheck"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 0,
+      "signal": null,
+      "elapsedMs": 7422.068699999996,
+      "privateOriginal": "dist/ts-rt-014/baseline-realtime-types.command.json"
+    },
+    {
+      "label": "baseline-smoke-v1",
+      "command": [
+        "C:\\Program Files\\nodejs\\node.exe",
+        "--import",
+        "tsx",
+        "benchmarks/performance/cli.ts",
+        "run",
+        "--scenario",
+        "smoke",
+        "--profile",
+        "small",
+        "--run",
+        "a2639b19-332d-41ba-b5f8-bb985fd13844",
+        "--steady-seconds",
+        "10",
+        "--ramp-seconds",
+        "2",
+        "--down-seconds",
+        "1",
+        "--output",
+        "baseline/smoke-v1"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 0,
+      "signal": null,
+      "elapsedMs": 51680.6722,
+      "privateOriginal": "dist/ts-rt-014/baseline-smoke-v1.command.json"
+    },
+    {
+      "label": "baseline-unit",
+      "command": [
+        "C:\\Program Files\\nodejs\\node.exe",
+        "C:\\Users\\dave\\AppData\\Roaming\\npm\\node_modules\\npm\\bin\\npm-cli.js",
+        "test"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 0,
+      "signal": null,
+      "elapsedMs": 33046.074199999995,
+      "privateOriginal": "dist/ts-rt-014/baseline-unit.command.json"
+    },
+    {
+      "label": "baseline-web-build",
+      "command": [
+        "C:\\Program Files\\nodejs\\node.exe",
+        "C:\\Users\\dave\\AppData\\Roaming\\npm\\node_modules\\npm\\bin\\npm-cli.js",
+        "run",
+        "build"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 0,
+      "signal": null,
+      "elapsedMs": 10160.697,
+      "privateOriginal": "dist/ts-rt-014/baseline-web-build.command.json"
+    },
+    {
+      "label": "browser-atomic-guard-lint-v1",
+      "command": [
+        "C:\\Program Files\\nodejs\\node.exe",
+        "node_modules/eslint/bin/eslint.js",
+        "benchmarks/performance/browser.ts",
+        "tests/performance-browser.test.ts"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 1,
+      "signal": null,
+      "elapsedMs": 4735.899200000001,
+      "privateOriginal": "dist/ts-rt-014/browser-atomic-guard-lint-v1.command.json"
+    },
+    {
+      "label": "browser-atomic-guard-lint-v2",
+      "command": [
+        "C:\\Program Files\\nodejs\\node.exe",
+        "node_modules/eslint/bin/eslint.js",
+        "benchmarks/performance/browser.ts",
+        "tests/performance-browser.test.ts"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 0,
+      "signal": null,
+      "elapsedMs": 4605.4921,
+      "privateOriginal": "dist/ts-rt-014/browser-atomic-guard-lint-v2.command.json"
+    },
+    {
+      "label": "browser-atomic-guard-types-v1",
+      "command": [
+        "C:\\Program Files\\nodejs\\node.exe",
+        "node_modules/typescript/bin/tsc",
+        "-p",
+        "tsconfig.performance.json",
+        "--pretty",
+        "false"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 0,
+      "signal": null,
+      "elapsedMs": 5130.1436,
+      "privateOriginal": "dist/ts-rt-014/browser-atomic-guard-types-v1.command.json"
+    },
+    {
+      "label": "browser-atomic-guard-types-v2",
+      "command": [
+        "C:\\Program Files\\nodejs\\node.exe",
+        "node_modules/typescript/bin/tsc",
+        "-p",
+        "tsconfig.performance.json",
+        "--pretty",
+        "false"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 0,
+      "signal": null,
+      "elapsedMs": 5005.802900000001,
+      "privateOriginal": "dist/ts-rt-014/browser-atomic-guard-types-v2.command.json"
+    },
+    {
+      "label": "browser-atomic-guard-unit-v1",
+      "command": [
+        "C:\\Program Files\\nodejs\\node.exe",
+        "--import",
+        "tsx",
+        "--test",
+        "--test-reporter=tap",
+        "tests/performance-browser.test.ts"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 1,
+      "signal": null,
+      "elapsedMs": 4840.4435,
+      "privateOriginal": "dist/ts-rt-014/browser-atomic-guard-unit-v1.command.json"
+    },
+    {
+      "label": "browser-atomic-guard-unit-v2",
+      "command": [
+        "C:\\Program Files\\nodejs\\node.exe",
+        "--import",
+        "tsx",
+        "--test",
+        "--test-reporter=tap",
+        "tests/performance-browser.test.ts"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 0,
+      "signal": null,
+      "elapsedMs": 4717.0102,
+      "privateOriginal": "dist/ts-rt-014/browser-atomic-guard-unit-v2.command.json"
+    },
+    {
+      "label": "browser-diagnostics-lint-v1",
+      "command": [
+        "C:\\Program Files\\nodejs\\node.exe",
+        "node_modules/eslint/bin/eslint.js",
+        "benchmarks/performance/browser.ts"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 0,
+      "signal": null,
+      "elapsedMs": 7126.7132,
+      "privateOriginal": "dist/ts-rt-014/browser-diagnostics-lint-v1.command.json"
+    },
+    {
+      "label": "browser-diagnostics-types-v1",
+      "command": [
+        "C:\\Program Files\\nodejs\\node.exe",
+        "node_modules/typescript/bin/tsc",
+        "-p",
+        "tsconfig.performance.json",
+        "--pretty",
+        "false"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 0,
+      "signal": null,
+      "elapsedMs": 7506.8566,
+      "privateOriginal": "dist/ts-rt-014/browser-diagnostics-types-v1.command.json"
+    },
+    {
+      "label": "c-boundary-fence-lint-v1",
+      "command": [
+        "node",
+        "node_modules/eslint/bin/eslint.js",
+        "benchmarks/performance/notification-scenario.ts",
+        "tests/performance-notification-boundary.test.ts"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 0,
+      "signal": null,
+      "elapsedMs": null,
+      "privateOriginal": "dist/ts-rt-014/c-boundary-fence-lint-v1.command.json"
+    },
+    {
+      "label": "c-boundary-fence-types-v1",
+      "command": [
+        "node",
+        "node_modules/typescript/bin/tsc",
+        "-p",
+        "tsconfig.performance.json"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 0,
+      "signal": null,
+      "elapsedMs": null,
+      "privateOriginal": "dist/ts-rt-014/c-boundary-fence-types-v1.command.json"
+    },
+    {
+      "label": "c-boundary-fence-unit-v1",
+      "command": [
+        "node",
+        "--import",
+        "tsx",
+        "--test",
+        "--test-reporter=tap",
+        "tests/performance-notification-boundary.test.ts"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 0,
+      "signal": null,
+      "elapsedMs": null,
+      "privateOriginal": "dist/ts-rt-014/c-boundary-fence-unit-v1.command.json"
+    },
+    {
+      "label": "c-boundary-focused-v1",
+      "command": [
+        "node",
+        "--import",
+        "tsx",
+        "--test",
+        "--test-reporter=tap",
+        "tests/performance-notification-boundary.test.ts"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 0,
+      "signal": null,
+      "elapsedMs": null,
+      "privateOriginal": "dist/ts-rt-014/c-boundary-focused-v1.command.json"
+    },
+    {
+      "label": "c-boundary-global-types-v1",
+      "command": [
+        "node",
+        "node_modules/typescript/bin/tsc",
+        "--noEmit",
+        "--incremental",
+        "false"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 0,
+      "signal": null,
+      "elapsedMs": null,
+      "privateOriginal": "dist/ts-rt-014/c-boundary-global-types-v1.command.json"
+    },
+    {
+      "label": "c-boundary-lint-v1",
+      "command": [
+        "node",
+        "node_modules/eslint/bin/eslint.js",
+        "benchmarks/performance/notification-scenario.ts",
+        "tests/performance-notification-boundary.test.ts"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 0,
+      "signal": null,
+      "elapsedMs": null,
+      "privateOriginal": "dist/ts-rt-014/c-boundary-lint-v1.command.json"
+    },
+    {
+      "label": "c-boundary-perf-types-v1",
+      "command": [
+        "node",
+        "node_modules/typescript/bin/tsc",
+        "-p",
+        "tsconfig.performance.json"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 0,
+      "signal": null,
+      "elapsedMs": null,
+      "privateOriginal": "dist/ts-rt-014/c-boundary-perf-types-v1.command.json"
+    },
+    {
+      "label": "c-boundary-unit-v1",
+      "command": [
+        "node",
+        "--import",
+        "tsx",
+        "--test",
+        "--test-reporter=tap",
+        "tests/performance-notification-boundary.test.ts",
+        "tests/performance-reliability.test.ts",
+        "tests/performance-verification.test.ts"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 0,
+      "signal": null,
+      "elapsedMs": null,
+      "privateOriginal": "dist/ts-rt-014/c-boundary-unit-v1.command.json"
+    },
+    {
+      "label": "c-browser-global-types-v1",
+      "command": [
+        "node",
+        "node_modules/typescript/bin/tsc",
+        "--noEmit",
+        "--incremental",
+        "false"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 0,
+      "signal": null,
+      "elapsedMs": null,
+      "privateOriginal": "dist/ts-rt-014/c-browser-global-types-v1.command.json"
+    },
+    {
+      "label": "c-browser-lint-v1",
+      "command": [
+        "node",
+        "node_modules/eslint/bin/eslint.js",
+        "benchmarks/performance/browser.ts"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 0,
+      "signal": null,
+      "elapsedMs": null,
+      "privateOriginal": "dist/ts-rt-014/c-browser-lint-v1.command.json"
+    },
+    {
+      "label": "c-browser-perf-types-v1",
+      "command": [
+        "node",
+        "node_modules/typescript/bin/tsc",
+        "-p",
+        "tsconfig.performance.json"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 0,
+      "signal": null,
+      "elapsedMs": null,
+      "privateOriginal": "dist/ts-rt-014/c-browser-perf-types-v1.command.json"
+    },
+    {
+      "label": "c-browser-unit-v1",
+      "command": [
+        "node",
+        "--import",
+        "tsx",
+        "--test",
+        "--test-reporter=tap",
+        "tests/performance-reliability.test.ts"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 0,
+      "signal": null,
+      "elapsedMs": null,
+      "privateOriginal": "dist/ts-rt-014/c-browser-unit-v1.command.json"
+    },
+    {
+      "label": "c-history-global-types-v1",
+      "command": [
+        "node",
+        "node_modules/typescript/bin/tsc",
+        "--noEmit",
+        "--incremental",
+        "false"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 0,
+      "signal": null,
+      "elapsedMs": null,
+      "privateOriginal": "dist/ts-rt-014/c-history-global-types-v1.command.json"
+    },
+    {
+      "label": "c-history-lint-v1",
+      "command": [
+        "node",
+        "node_modules/eslint/bin/eslint.js",
+        "benchmarks/performance/runner.ts",
+        "tests/performance-history.test.ts"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 0,
+      "signal": null,
+      "elapsedMs": null,
+      "privateOriginal": "dist/ts-rt-014/c-history-lint-v1.command.json"
+    },
+    {
+      "label": "c-history-perf-types-v1",
+      "command": [
+        "node",
+        "node_modules/typescript/bin/tsc",
+        "-p",
+        "tsconfig.performance.json"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 0,
+      "signal": null,
+      "elapsedMs": null,
+      "privateOriginal": "dist/ts-rt-014/c-history-perf-types-v1.command.json"
+    },
+    {
+      "label": "c-history-unit-v1",
+      "command": [
+        "node",
+        "--import",
+        "tsx",
+        "--test",
+        "--test-reporter=tap",
+        "tests/performance-history.test.ts",
+        "tests/performance-reliability.test.ts"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 0,
+      "signal": null,
+      "elapsedMs": null,
+      "privateOriginal": "dist/ts-rt-014/c-history-unit-v1.command.json"
+    },
+    {
+      "label": "c-report-lint-v1",
+      "command": [
+        "node",
+        "node_modules/eslint/bin/eslint.js",
+        "benchmarks/performance/report.ts",
+        "benchmarks/performance/config.ts",
+        "tests/performance-report.test.ts"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 0,
+      "signal": null,
+      "elapsedMs": null,
+      "privateOriginal": "dist/ts-rt-014/c-report-lint-v1.command.json"
+    },
+    {
+      "label": "c-report-lint-v2",
+      "command": [
+        "node",
+        "node_modules/eslint/bin/eslint.js",
+        "benchmarks/performance/report.ts",
+        "benchmarks/performance/config.ts",
+        "tests/performance-report.test.ts"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 0,
+      "signal": null,
+      "elapsedMs": null,
+      "privateOriginal": "dist/ts-rt-014/c-report-lint-v2.command.json"
+    },
+    {
+      "label": "c-report-types-v1",
+      "command": [
+        "node",
+        "node_modules/typescript/bin/tsc",
+        "--noEmit",
+        "--strict",
+        "--skipLibCheck",
+        "--target",
+        "ES2022",
+        "--module",
+        "ESNext",
+        "--moduleResolution",
+        "Bundler",
+        "--esModuleInterop",
+        "benchmarks/performance/report.ts",
+        "benchmarks/performance/config.ts",
+        "tests/performance-report.test.ts"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 0,
+      "signal": null,
+      "elapsedMs": null,
+      "privateOriginal": "dist/ts-rt-014/c-report-types-v1.command.json"
+    },
+    {
+      "label": "c-report-types-v2",
+      "command": [
+        "node",
+        "node_modules/typescript/bin/tsc",
+        "--noEmit",
+        "--strict",
+        "--skipLibCheck",
+        "--target",
+        "ES2022",
+        "--module",
+        "ESNext",
+        "--moduleResolution",
+        "Bundler",
+        "--esModuleInterop",
+        "benchmarks/performance/report.ts",
+        "benchmarks/performance/config.ts",
+        "tests/performance-report.test.ts"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 0,
+      "signal": null,
+      "elapsedMs": null,
+      "privateOriginal": "dist/ts-rt-014/c-report-types-v2.command.json"
+    },
+    {
+      "label": "c-report-unit-v1",
+      "command": [
+        "node",
+        "--import",
+        "tsx",
+        "--test",
+        "--test-reporter=tap",
+        "tests/performance-report.test.ts",
+        "tests/performance-framework.test.ts"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 0,
+      "signal": null,
+      "elapsedMs": null,
+      "privateOriginal": "dist/ts-rt-014/c-report-unit-v1.command.json"
+    },
+    {
+      "label": "c-report-unit-v2",
+      "command": [
+        "node",
+        "--import",
+        "tsx",
+        "--test",
+        "--test-reporter=tap",
+        "tests/performance-report.test.ts",
+        "tests/performance-framework.test.ts"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 0,
+      "signal": null,
+      "elapsedMs": null,
+      "privateOriginal": "dist/ts-rt-014/c-report-unit-v2.command.json"
+    },
+    {
+      "label": "c-reviewed-lint-v1",
+      "command": [
+        "C:\\Program Files\\nodejs\\node.exe",
+        "node_modules/eslint/bin/eslint.js",
+        "benchmarks/performance/client.ts",
+        "benchmarks/performance/reliability.ts",
+        "benchmarks/performance/notification-load.ts",
+        "benchmarks/performance/notification-scenario.ts",
+        "benchmarks/performance/runner.ts",
+        "benchmarks/performance/browser.ts",
+        "benchmarks/performance/metrics.ts",
+        "tests/performance-reliability.test.ts"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 0,
+      "signal": null,
+      "elapsedMs": 5555.9196,
+      "privateOriginal": "dist/ts-rt-014/c-reviewed-lint-v1.command.json"
+    },
+    {
+      "label": "c-reviewed-types-v1",
+      "command": [
+        "C:\\Program Files\\nodejs\\node.exe",
+        "node_modules/typescript/bin/tsc",
+        "--noEmit",
+        "--strict",
+        "--skipLibCheck",
+        "--target",
+        "ES2022",
+        "--module",
+        "ESNext",
+        "--moduleResolution",
+        "Bundler",
+        "--esModuleInterop",
+        "benchmarks/performance/client.ts",
+        "benchmarks/performance/reliability.ts",
+        "benchmarks/performance/notification-load.ts",
+        "benchmarks/performance/notification-scenario.ts",
+        "benchmarks/performance/runner.ts",
+        "benchmarks/performance/browser.ts",
+        "benchmarks/performance/metrics.ts",
+        "tests/performance-reliability.test.ts"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 0,
+      "signal": null,
+      "elapsedMs": 4907.5751,
+      "privateOriginal": "dist/ts-rt-014/c-reviewed-types-v1.command.json"
+    },
+    {
+      "label": "c-reviewed-unit-v1",
+      "command": [
+        "C:\\Program Files\\nodejs\\node.exe",
+        "--import",
+        "tsx",
+        "--test",
+        "--test-reporter=tap",
+        "tests/performance-reliability.test.ts"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 0,
+      "signal": null,
+      "elapsedMs": 3035.0788,
+      "privateOriginal": "dist/ts-rt-014/c-reviewed-unit-v1.command.json"
+    },
+    {
+      "label": "c-stream-focused-v1",
+      "command": [
+        "node",
+        "--import",
+        "tsx",
+        "--test",
+        "--test-reporter=tap",
+        "tests/performance-verification.test.ts"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 0,
+      "signal": null,
+      "elapsedMs": null,
+      "privateOriginal": "dist/ts-rt-014/c-stream-focused-v1.command.json"
+    },
+    {
+      "label": "c-stream-global-types-v1",
+      "command": [
+        "node",
+        "node_modules/typescript/bin/tsc",
+        "--noEmit",
+        "--incremental",
+        "false"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 0,
+      "signal": null,
+      "elapsedMs": null,
+      "privateOriginal": "dist/ts-rt-014/c-stream-global-types-v1.command.json"
+    },
+    {
+      "label": "c-stream-lint-v1",
+      "command": [
+        "node",
+        "node_modules/eslint/bin/eslint.js",
+        "benchmarks/performance/runner.ts",
+        "benchmarks/performance/client.ts",
+        "benchmarks/performance/reliability.ts",
+        "benchmarks/performance/notification-load.ts",
+        "tests/performance-verification.test.ts"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 0,
+      "signal": null,
+      "elapsedMs": null,
+      "privateOriginal": "dist/ts-rt-014/c-stream-lint-v1.command.json"
+    },
+    {
+      "label": "c-stream-perf-types-v1",
+      "command": [
+        "node",
+        "node_modules/typescript/bin/tsc",
+        "-p",
+        "tsconfig.performance.json"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 0,
+      "signal": null,
+      "elapsedMs": null,
+      "privateOriginal": "dist/ts-rt-014/c-stream-perf-types-v1.command.json"
+    },
+    {
+      "label": "c-stream-unit-v1",
+      "command": [
+        "node",
+        "--import",
+        "tsx",
+        "--test",
+        "--test-reporter=tap",
+        "tests/performance-verification.test.ts",
+        "tests/performance-reliability.test.ts",
+        "tests/performance-history.test.ts"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 0,
+      "signal": null,
+      "elapsedMs": null,
+      "privateOriginal": "dist/ts-rt-014/c-stream-unit-v1.command.json"
+    },
+    {
+      "label": "candidate-100-v1",
+      "command": [
+        "C:\\Program Files\\nodejs\\node.exe",
+        "--import",
+        "tsx",
+        "benchmarks/performance/cli.ts",
+        "run",
+        "--scenario",
+        "baseline",
+        "--profile",
+        "small",
+        "--run",
+        "32ac7ec2-e31b-4213-818a-f5fd6b43858f",
+        "--users",
+        "100",
+        "--max-users",
+        "100",
+        "--prepared-sessions",
+        "--ramp-seconds",
+        "10",
+        "--steady-seconds",
+        "60",
+        "--down-seconds",
+        "3",
+        "--messages-per-second",
+        "10",
+        "--output",
+        "candidate/100-v1"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 0,
+      "signal": null,
+      "elapsedMs": 88352.2552,
+      "privateOriginal": "dist/ts-rt-014/candidate-100-v1.command.json"
+    },
+    {
+      "label": "candidate-500-cpu8-v1",
+      "command": [
+        "C:\\Program Files\\nodejs\\node.exe",
+        "--import",
+        "tsx",
+        "benchmarks/performance/cli.ts",
+        "run",
+        "--scenario",
+        "moderate",
+        "--profile",
+        "medium",
+        "--run",
+        "61864480-d3c3-4dac-9e7b-58e98b41007e",
+        "--users",
+        "500",
+        "--max-users",
+        "500",
+        "--high-load",
+        "--prepared-sessions",
+        "--enforce-targets",
+        "--ramp-seconds",
+        "30",
+        "--steady-seconds",
+        "120",
+        "--down-seconds",
+        "5",
+        "--messages-per-second",
+        "25",
+        "--output",
+        "candidate/500-cpu8-v1"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 1,
+      "signal": null,
+      "elapsedMs": 189073.56160000002,
+      "privateOriginal": "dist/ts-rt-014/candidate-500-cpu8-v1.command.json"
+    },
+    {
+      "label": "candidate-500-v1",
+      "command": [
+        "C:\\Program Files\\nodejs\\node.exe",
+        "--import",
+        "tsx",
+        "benchmarks/performance/cli.ts",
+        "run",
+        "--scenario",
+        "moderate",
+        "--profile",
+        "medium",
+        "--run",
+        "61864480-d3c3-4dac-9e7b-58e98b41007e",
+        "--users",
+        "500",
+        "--max-users",
+        "500",
+        "--high-load",
+        "--prepared-sessions",
+        "--enforce-targets",
+        "--ramp-seconds",
+        "30",
+        "--steady-seconds",
+        "120",
+        "--down-seconds",
+        "5",
+        "--messages-per-second",
+        "25",
+        "--output",
+        "candidate/500-v1"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 1,
+      "signal": null,
+      "elapsedMs": 194320.0988,
+      "privateOriginal": "dist/ts-rt-014/candidate-500-v1.command.json"
+    },
+    {
+      "label": "candidate-browser-v1",
+      "command": [
+        "C:\\Program Files\\nodejs\\node.exe",
+        "--import",
+        "tsx",
+        "benchmarks/performance/cli.ts",
+        "run",
+        "--scenario",
+        "browser",
+        "--profile",
+        "medium",
+        "--run",
+        "61864480-d3c3-4dac-9e7b-58e98b41007e",
+        "--prepared-sessions",
+        "--ramp-seconds",
+        "2",
+        "--down-seconds",
+        "1",
+        "--output",
+        "candidate/browser-v1"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 1,
+      "signal": null,
+      "elapsedMs": 15269.794000000002,
+      "privateOriginal": "dist/ts-rt-014/candidate-browser-v1.command.json"
+    },
+    {
+      "label": "candidate-browser-v2",
+      "command": [
+        "C:\\Program Files\\nodejs\\node.exe",
+        "--import",
+        "tsx",
+        "benchmarks/performance/cli.ts",
+        "run",
+        "--scenario",
+        "browser",
+        "--profile",
+        "medium",
+        "--run",
+        "61864480-d3c3-4dac-9e7b-58e98b41007e",
+        "--prepared-sessions",
+        "--ramp-seconds",
+        "2",
+        "--down-seconds",
+        "1",
+        "--output",
+        "candidate/browser-v2"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 1,
+      "signal": null,
+      "elapsedMs": 15167.5368,
+      "privateOriginal": "dist/ts-rt-014/candidate-browser-v2.command.json"
+    },
+    {
+      "label": "candidate-browser-v3",
+      "command": [
+        "C:\\Program Files\\nodejs\\node.exe",
+        "--import",
+        "tsx",
+        "benchmarks/performance/cli.ts",
+        "run",
+        "--scenario",
+        "browser",
+        "--profile",
+        "medium",
+        "--run",
+        "61864480-d3c3-4dac-9e7b-58e98b41007e",
+        "--prepared-sessions",
+        "--ramp-seconds",
+        "2",
+        "--down-seconds",
+        "1",
+        "--output",
+        "candidate/browser-v3"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 0,
+      "signal": null,
+      "elapsedMs": 22686.591999999997,
+      "privateOriginal": "dist/ts-rt-014/candidate-browser-v3.command.json"
+    },
+    {
+      "label": "candidate-burst-v1",
+      "command": [
+        "C:\\Program Files\\nodejs\\node.exe",
+        "--import",
+        "tsx",
+        "benchmarks/performance/cli.ts",
+        "run",
+        "--scenario",
+        "burst",
+        "--profile",
+        "medium",
+        "--run",
+        "61864480-d3c3-4dac-9e7b-58e98b41007e",
+        "--prepared-sessions",
+        "--users",
+        "200",
+        "--max-users",
+        "200",
+        "--high-load",
+        "--ramp-seconds",
+        "10",
+        "--down-seconds",
+        "2",
+        "--steady-seconds",
+        "15",
+        "--messages-per-second",
+        "200",
+        "--enforce-targets",
+        "--output",
+        "candidate/burst-v1"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 1,
+      "signal": null,
+      "elapsedMs": 86587.5252,
+      "privateOriginal": "dist/ts-rt-014/candidate-burst-v1.command.json"
+    },
+    {
+      "label": "candidate-history-v1",
+      "command": [
+        "C:\\Program Files\\nodejs\\node.exe",
+        "--import",
+        "tsx",
+        "benchmarks/performance/cli.ts",
+        "run",
+        "--scenario",
+        "history",
+        "--profile",
+        "medium",
+        "--run",
+        "61864480-d3c3-4dac-9e7b-58e98b41007e",
+        "--prepared-sessions",
+        "--ramp-seconds",
+        "2",
+        "--down-seconds",
+        "1",
+        "--output",
+        "candidate/history-v1"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 1,
+      "signal": null,
+      "elapsedMs": 82029.7514,
+      "privateOriginal": "dist/ts-rt-014/candidate-history-v1.command.json"
+    },
+    {
+      "label": "candidate-history-v2",
+      "command": [
+        "C:\\Program Files\\nodejs\\node.exe",
+        "--import",
+        "tsx",
+        "benchmarks/performance/cli.ts",
+        "run",
+        "--scenario",
+        "history",
+        "--profile",
+        "medium",
+        "--run",
+        "61864480-d3c3-4dac-9e7b-58e98b41007e",
+        "--prepared-sessions",
+        "--ramp-seconds",
+        "2",
+        "--down-seconds",
+        "1",
+        "--output",
+        "candidate/history-v2"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 0,
+      "signal": null,
+      "elapsedMs": 83968.64360000001,
+      "privateOriginal": "dist/ts-rt-014/candidate-history-v2.command.json"
+    },
+    {
+      "label": "candidate-idle-1000-v1",
+      "command": [
+        "C:\\Program Files\\nodejs\\node.exe",
+        "--import",
+        "tsx",
+        "benchmarks/performance/cli.ts",
+        "run",
+        "--scenario",
+        "idle",
+        "--profile",
+        "medium",
+        "--run",
+        "61864480-d3c3-4dac-9e7b-58e98b41007e",
+        "--users",
+        "1000",
+        "--max-users",
+        "1000",
+        "--high-load",
+        "--prepared-sessions",
+        "--enforce-targets",
+        "--ramp-seconds",
+        "60",
+        "--steady-seconds",
+        "60",
+        "--connection-seconds",
+        "60",
+        "--down-seconds",
+        "5",
+        "--messages-per-second",
+        "0",
+        "--output",
+        "candidate/idle-1000-v1"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 0,
+      "signal": null,
+      "elapsedMs": 190436.1742,
+      "privateOriginal": "dist/ts-rt-014/candidate-idle-1000-v1.command.json"
+    },
+    {
+      "label": "candidate-medium-plans-v1",
+      "command": [
+        "C:\\Program Files\\nodejs\\node.exe",
+        "--import",
+        "tsx",
+        "benchmarks/performance/cli.ts",
+        "plans",
+        "--profile",
+        "medium",
+        "--run",
+        "61864480-d3c3-4dac-9e7b-58e98b41007e",
+        "--prepared-sessions",
+        "--output",
+        "candidate/medium-plans-v1"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 0,
+      "signal": null,
+      "elapsedMs": 8989.8034,
+      "privateOriginal": "dist/ts-rt-014/candidate-medium-plans-v1.command.json"
+    },
+    {
+      "label": "candidate-multi-instance-v1",
+      "command": [
+        "C:\\Program Files\\nodejs\\node.exe",
+        "--import",
+        "tsx",
+        "benchmarks/performance/cli.ts",
+        "run",
+        "--scenario",
+        "multi-instance",
+        "--profile",
+        "small",
+        "--run",
+        "32ac7ec2-e31b-4213-818a-f5fd6b43858f",
+        "--prepared-sessions",
+        "--ramp-seconds",
+        "2",
+        "--down-seconds",
+        "1",
+        "--output",
+        "candidate/multi-instance-v1"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 0,
+      "signal": null,
+      "elapsedMs": 15156.190300000002,
+      "privateOriginal": "dist/ts-rt-014/candidate-multi-instance-v1.command.json"
+    },
+    {
+      "label": "candidate-notifications-1000-v1",
+      "command": [
+        "C:\\Program Files\\nodejs\\node.exe",
+        "--import",
+        "tsx",
+        "benchmarks/performance/cli.ts",
+        "run",
+        "--scenario",
+        "notifications",
+        "--profile",
+        "medium",
+        "--run",
+        "736b1eed-005d-4f30-b075-36b16d68c27d",
+        "--prepared-sessions",
+        "--output",
+        "candidate/notifications-1000-v1"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 1,
+      "signal": null,
+      "elapsedMs": 187497.2865,
+      "privateOriginal": "dist/ts-rt-014/candidate-notifications-1000-v1.command.json"
+    },
+    {
+      "label": "candidate-notifications-1000-v2",
+      "command": [
+        "C:\\Program Files\\nodejs\\node.exe",
+        "--import",
+        "tsx",
+        "benchmarks/performance/cli.ts",
+        "run",
+        "--scenario",
+        "notifications",
+        "--profile",
+        "medium",
+        "--run",
+        "be29c6c2-f820-4c6e-9ab8-76175505da0a",
+        "--prepared-sessions",
+        "--output",
+        "candidate/notifications-1000-v2"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 0,
+      "signal": null,
+      "elapsedMs": 255046.4096,
+      "privateOriginal": "dist/ts-rt-014/candidate-notifications-1000-v2.command.json"
+    },
+    {
+      "label": "candidate-realtime-build-v2",
+      "command": [
+        "C:\\Program Files\\nodejs\\node.exe",
+        "C:\\Users\\dave\\AppData\\Roaming\\npm\\node_modules\\npm\\bin\\npm-cli.js",
+        "run",
+        "realtime:build"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 0,
+      "signal": null,
+      "elapsedMs": 8953.642899999999,
+      "privateOriginal": "dist/ts-rt-014/candidate-realtime-build-v2.command.json"
+    },
+    {
+      "label": "candidate-recipient-v1",
+      "command": [
+        "C:\\Program Files\\nodejs\\node.exe",
+        "--import",
+        "tsx",
+        "benchmarks/performance/cli.ts",
+        "run",
+        "--scenario",
+        "recipient",
+        "--profile",
+        "medium",
+        "--run",
+        "61864480-d3c3-4dac-9e7b-58e98b41007e",
+        "--prepared-sessions",
+        "--users",
+        "100",
+        "--max-users",
+        "100",
+        "--high-load",
+        "--ramp-seconds",
+        "10",
+        "--down-seconds",
+        "2",
+        "--steady-seconds",
+        "60",
+        "--messages-per-second",
+        "20",
+        "--enforce-targets",
+        "--output",
+        "candidate/recipient-v1"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 1,
+      "signal": null,
+      "elapsedMs": 94380.698,
+      "privateOriginal": "dist/ts-rt-014/candidate-recipient-v1.command.json"
+    },
+    {
+      "label": "candidate-resilience-v1",
+      "command": [
+        "C:\\Program Files\\nodejs\\node.exe",
+        "--import",
+        "tsx",
+        "benchmarks/performance/cli.ts",
+        "run",
+        "--scenario",
+        "resilience",
+        "--profile",
+        "small",
+        "--run",
+        "32ac7ec2-e31b-4213-818a-f5fd6b43858f",
+        "--prepared-sessions",
+        "--ramp-seconds",
+        "2",
+        "--down-seconds",
+        "1",
+        "--output",
+        "candidate/resilience-v1",
+        "--allow-chaos"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 1,
+      "signal": null,
+      "elapsedMs": 14146.9421,
+      "privateOriginal": "dist/ts-rt-014/candidate-resilience-v1.command.json"
+    },
+    {
+      "label": "candidate-resilience-v2",
+      "command": [
+        "C:\\Program Files\\nodejs\\node.exe",
+        "--import",
+        "tsx",
+        "benchmarks/performance/cli.ts",
+        "run",
+        "--scenario",
+        "resilience",
+        "--profile",
+        "small",
+        "--run",
+        "32ac7ec2-e31b-4213-818a-f5fd6b43858f",
+        "--prepared-sessions",
+        "--ramp-seconds",
+        "2",
+        "--down-seconds",
+        "1",
+        "--allow-chaos",
+        "--output",
+        "candidate/resilience-v2"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 0,
+      "signal": null,
+      "elapsedMs": 16995.733600000003,
+      "privateOriginal": "dist/ts-rt-014/candidate-resilience-v2.command.json"
+    },
+    {
+      "label": "candidate-seed-small-v1",
+      "command": [
+        "C:\\Program Files\\nodejs\\node.exe",
+        "--import",
+        "tsx",
+        "benchmarks/performance/cli.ts",
+        "seed",
+        "--profile",
+        "small"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 0,
+      "signal": null,
+      "elapsedMs": 11748.2253,
+      "privateOriginal": "dist/ts-rt-014/candidate-seed-small-v1.command.json"
+    },
+    {
+      "label": "candidate-sessions-v1",
+      "command": [
+        "C:\\Program Files\\nodejs\\node.exe",
+        "--import",
+        "tsx",
+        "benchmarks/performance/cli.ts",
+        "run",
+        "--scenario",
+        "sessions",
+        "--profile",
+        "small",
+        "--run",
+        "32ac7ec2-e31b-4213-818a-f5fd6b43858f",
+        "--prepared-sessions",
+        "--ramp-seconds",
+        "2",
+        "--down-seconds",
+        "1",
+        "--output",
+        "candidate/sessions-v1"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 0,
+      "signal": null,
+      "elapsedMs": 13007.821299999996,
+      "privateOriginal": "dist/ts-rt-014/candidate-sessions-v1.command.json"
+    },
+    {
+      "label": "candidate-smoke-v1",
+      "command": [
+        "C:\\Program Files\\nodejs\\node.exe",
+        "--import",
+        "tsx",
+        "benchmarks/performance/cli.ts",
+        "run",
+        "--scenario",
+        "smoke",
+        "--profile",
+        "small",
+        "--run",
+        "32ac7ec2-e31b-4213-818a-f5fd6b43858f",
+        "--steady-seconds",
+        "10",
+        "--ramp-seconds",
+        "2",
+        "--down-seconds",
+        "1",
+        "--output",
+        "candidate/smoke-v1"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 1,
+      "signal": null,
+      "elapsedMs": 54007.2827,
+      "privateOriginal": "dist/ts-rt-014/candidate-smoke-v1.command.json"
+    },
+    {
+      "label": "candidate-soak-v1",
+      "command": [
+        "C:\\Program Files\\nodejs\\node.exe",
+        "--import",
+        "tsx",
+        "benchmarks/performance/cli.ts",
+        "run",
+        "--scenario",
+        "soak",
+        "--profile",
+        "medium",
+        "--run",
+        "61864480-d3c3-4dac-9e7b-58e98b41007e",
+        "--prepared-sessions",
+        "--users",
+        "100",
+        "--max-users",
+        "100",
+        "--high-load",
+        "--ramp-seconds",
+        "10",
+        "--down-seconds",
+        "2",
+        "--steady-seconds",
+        "300",
+        "--messages-per-second",
+        "10",
+        "--enforce-targets",
+        "--output",
+        "candidate/soak-v1"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 1,
+      "signal": null,
+      "elapsedMs": 327166.7814,
+      "privateOriginal": "dist/ts-rt-014/candidate-soak-v1.command.json"
+    },
+    {
+      "label": "candidate-target-1000-v1",
+      "command": [
+        "C:\\Program Files\\nodejs\\node.exe",
+        "--import",
+        "tsx",
+        "benchmarks/performance/cli.ts",
+        "run",
+        "--scenario",
+        "load",
+        "--profile",
+        "medium",
+        "--run",
+        "61864480-d3c3-4dac-9e7b-58e98b41007e",
+        "--users",
+        "1000",
+        "--max-users",
+        "1000",
+        "--high-load",
+        "--prepared-sessions",
+        "--enforce-targets",
+        "--ramp-seconds",
+        "60",
+        "--steady-seconds",
+        "900",
+        "--down-seconds",
+        "5",
+        "--messages-per-second",
+        "50",
+        "--output",
+        "candidate/target-1000-v1"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 1,
+      "signal": null,
+      "elapsedMs": 1000684.7163,
+      "privateOriginal": "dist/ts-rt-014/candidate-target-1000-v1.command.json"
+    },
+    {
+      "label": "candidate-web-build-v1",
+      "command": [
+        "C:\\Program Files\\nodejs\\node.exe",
+        "C:\\Users\\dave\\AppData\\Roaming\\npm\\node_modules\\npm\\bin\\npm-cli.js",
+        "run",
+        "build"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 1,
+      "signal": null,
+      "elapsedMs": 14322.9869,
+      "privateOriginal": "dist/ts-rt-014/candidate-web-build-v1.command.json"
+    },
+    {
+      "label": "candidate-web-build-v2",
+      "command": [
+        "C:\\Program Files\\nodejs\\node.exe",
+        "C:\\Users\\dave\\AppData\\Roaming\\npm\\node_modules\\npm\\bin\\npm-cli.js",
+        "run",
+        "build"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 0,
+      "signal": null,
+      "elapsedMs": 33829.5462,
+      "privateOriginal": "dist/ts-rt-014/candidate-web-build-v2.command.json"
+    },
+    {
+      "label": "candidate-worker-control-small-v2",
+      "command": [
+        "C:\\Program Files\\nodejs\\node.exe",
+        "--import",
+        "tsx",
+        "benchmarks/performance/cli.ts",
+        "run",
+        "--scenario",
+        "notifications",
+        "--profile",
+        "small",
+        "--run",
+        "02bedf17-5cfb-4d32-be92-71605fed27a6",
+        "--prepared-sessions",
+        "--output",
+        "candidate/worker-control-small-v2"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 0,
+      "signal": null,
+      "elapsedMs": 20250.551,
+      "privateOriginal": "dist/ts-rt-014/candidate-worker-control-small-v2.command.json"
+    },
+    {
+      "label": "candidate-worker-fence-small-v3",
+      "command": [
+        "C:\\Program Files\\nodejs\\node.exe",
+        "--import",
+        "tsx",
+        "benchmarks/performance/cli.ts",
+        "run",
+        "--scenario",
+        "notifications",
+        "--profile",
+        "small",
+        "--run",
+        "faf5ac26-3b89-4b49-80d2-808bf99499ce",
+        "--prepared-sessions",
+        "--ramp-seconds",
+        "2",
+        "--down-seconds",
+        "1",
+        "--output",
+        "candidate/worker-fence-small-v3"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 0,
+      "signal": null,
+      "elapsedMs": 18687.2016,
+      "privateOriginal": "dist/ts-rt-014/candidate-worker-fence-small-v3.command.json"
+    },
+    {
+      "label": "cli-diagnostic-lint-v1",
+      "command": [
+        "C:\\Program Files\\nodejs\\node.exe",
+        "node_modules/eslint/bin/eslint.js",
+        "benchmarks/performance/cli.ts"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 0,
+      "signal": null,
+      "elapsedMs": 4451.463699999999,
+      "privateOriginal": "dist/ts-rt-014/cli-diagnostic-lint-v1.command.json"
+    },
+    {
+      "label": "cli-diagnostic-types-v1",
+      "command": [
+        "C:\\Program Files\\nodejs\\node.exe",
+        "C:\\Users\\dave\\AppData\\Roaming\\npm\\node_modules\\npm\\bin\\npm-cli.js",
+        "run",
+        "perf:typecheck"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 0,
+      "signal": null,
+      "elapsedMs": 5123.8943,
+      "privateOriginal": "dist/ts-rt-014/cli-diagnostic-types-v1.command.json"
+    },
+    {
+      "label": "cpu-resource-adjustment-v2",
+      "command": [
+        "C:\\Program Files\\nodejs\\node.exe",
+        "--import",
+        "tsx",
+        "dist/ts-rt-014/adjust-test-cpu.ts"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 0,
+      "signal": null,
+      "elapsedMs": 1668.972,
+      "privateOriginal": "dist/ts-rt-014/cpu-resource-adjustment-v2.command.json"
+    },
+    {
+      "label": "final-client-types-v1",
+      "command": [
+        "C:\\Program Files\\nodejs\\node.exe",
+        "C:\\Users\\dave\\AppData\\Roaming\\npm\\node_modules\\npm\\bin\\npm-cli.js",
+        "run",
+        "realtime:client:typecheck"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 0,
+      "signal": null,
+      "elapsedMs": 14148.877100000002,
+      "privateOriginal": "dist/ts-rt-014/final-client-types-v1.command.json"
+    },
+    {
+      "label": "final-current-client-types-v1",
+      "command": [
+        "C:\\Program Files\\nodejs\\node.exe",
+        "C:\\Users\\dave\\AppData\\Roaming\\npm\\node_modules\\npm\\bin\\npm-cli.js",
+        "run",
+        "realtime:client:typecheck"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 0,
+      "signal": null,
+      "elapsedMs": 6381.611600000004,
+      "privateOriginal": "dist/ts-rt-014/final-current-client-types-v1.command.json"
+    },
+    {
+      "label": "final-current-global-types-v1",
+      "command": [
+        "C:\\Program Files\\nodejs\\node.exe",
+        "node_modules/typescript/lib/tsc.js",
+        "--noEmit",
+        "--incremental",
+        "false"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 0,
+      "signal": null,
+      "elapsedMs": 7576.929100000001,
+      "privateOriginal": "dist/ts-rt-014/final-current-global-types-v1.command.json"
+    },
+    {
+      "label": "final-current-lint-v1",
+      "command": [
+        "C:\\Program Files\\nodejs\\node.exe",
+        "C:\\Users\\dave\\AppData\\Roaming\\npm\\node_modules\\npm\\bin\\npm-cli.js",
+        "run",
+        "lint"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 0,
+      "signal": null,
+      "elapsedMs": 16713.5507,
+      "privateOriginal": "dist/ts-rt-014/final-current-lint-v1.command.json"
+    },
+    {
+      "label": "final-current-messaging-types-v1",
+      "command": [
+        "C:\\Program Files\\nodejs\\node.exe",
+        "C:\\Users\\dave\\AppData\\Roaming\\npm\\node_modules\\npm\\bin\\npm-cli.js",
+        "run",
+        "messaging:typecheck"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 0,
+      "signal": null,
+      "elapsedMs": 8904.441600000006,
+      "privateOriginal": "dist/ts-rt-014/final-current-messaging-types-v1.command.json"
+    },
+    {
+      "label": "final-current-perf-types-v1",
+      "command": [
+        "C:\\Program Files\\nodejs\\node.exe",
+        "C:\\Users\\dave\\AppData\\Roaming\\npm\\node_modules\\npm\\bin\\npm-cli.js",
+        "run",
+        "perf:typecheck"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 0,
+      "signal": null,
+      "elapsedMs": 4803.158200000005,
+      "privateOriginal": "dist/ts-rt-014/final-current-perf-types-v1.command.json"
+    },
+    {
+      "label": "final-current-realtime-types-v1",
+      "command": [
+        "C:\\Program Files\\nodejs\\node.exe",
+        "C:\\Users\\dave\\AppData\\Roaming\\npm\\node_modules\\npm\\bin\\npm-cli.js",
+        "run",
+        "realtime:typecheck"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 0,
+      "signal": null,
+      "elapsedMs": 6724.447199999995,
+      "privateOriginal": "dist/ts-rt-014/final-current-realtime-types-v1.command.json"
+    },
+    {
+      "label": "final-current-unit-v1",
+      "command": [
+        "C:\\Program Files\\nodejs\\node.exe",
+        "C:\\Users\\dave\\AppData\\Roaming\\npm\\node_modules\\npm\\bin\\npm-cli.js",
+        "test"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 1,
+      "signal": null,
+      "elapsedMs": 31404.259100000003,
+      "privateOriginal": "dist/ts-rt-014/final-current-unit-v1.command.json"
+    },
+    {
+      "label": "final-current-unit-v2",
+      "command": [
+        "C:\\Program Files\\nodejs\\node.exe",
+        "C:\\Users\\dave\\AppData\\Roaming\\npm\\node_modules\\npm\\bin\\npm-cli.js",
+        "test"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 0,
+      "signal": null,
+      "elapsedMs": 33459.3635,
+      "privateOriginal": "dist/ts-rt-014/final-current-unit-v2.command.json"
+    },
+    {
+      "label": "final-lint-v1",
+      "command": [
+        "C:\\Program Files\\nodejs\\node.exe",
+        "C:\\Users\\dave\\AppData\\Roaming\\npm\\node_modules\\npm\\bin\\npm-cli.js",
+        "run",
+        "lint"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 0,
+      "signal": null,
+      "elapsedMs": 45590.5241,
+      "privateOriginal": "dist/ts-rt-014/final-lint-v1.command.json"
+    },
+    {
+      "label": "final-messaging-db-v1",
+      "command": [
+        "C:\\Program Files\\nodejs\\node.exe",
+        "C:\\Users\\dave\\AppData\\Roaming\\npm\\node_modules\\npm\\bin\\npm-cli.js",
+        "run",
+        "messaging:test:db"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 1,
+      "signal": null,
+      "elapsedMs": 327673.3348,
+      "privateOriginal": "dist/ts-rt-014/final-messaging-db-v1.command.json"
+    },
+    {
+      "label": "final-messaging-db-v2",
+      "command": [
+        "C:\\Program Files\\nodejs\\node.exe",
+        "--import",
+        "tsx",
+        "--test",
+        "--test-concurrency=1",
+        "tests/integration/messaging-*.test.ts"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 0,
+      "signal": null,
+      "elapsedMs": 181224.1228,
+      "privateOriginal": "dist/ts-rt-014/final-messaging-db-v2.command.json"
+    },
+    {
+      "label": "final-perf-types-v1",
+      "command": [
+        "C:\\Program Files\\nodejs\\node.exe",
+        "C:\\Users\\dave\\AppData\\Roaming\\npm\\node_modules\\npm\\bin\\npm-cli.js",
+        "run",
+        "perf:typecheck"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 0,
+      "signal": null,
+      "elapsedMs": 8487.4023,
+      "privateOriginal": "dist/ts-rt-014/final-perf-types-v1.command.json"
+    },
+    {
+      "label": "final-performance-report-v1",
+      "command": [
+        "C:\\Program Files\\nodejs\\node.exe",
+        "--import",
+        "tsx",
+        "benchmarks/performance/report.ts",
+        "--output",
+        "reports/ts-rt-014-final-v1"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 0,
+      "signal": null,
+      "elapsedMs": 406.2604,
+      "privateOriginal": "dist/ts-rt-014/final-performance-report-v1.command.json"
+    },
+    {
+      "label": "final-realtime-db-v2",
+      "command": [
+        "C:\\Program Files\\nodejs\\node.exe",
+        "--import",
+        "tsx",
+        "--test",
+        "--test-concurrency=1",
+        "tests/integration/realtime-*.test.ts"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 0,
+      "signal": null,
+      "elapsedMs": 30722.052599999995,
+      "privateOriginal": "dist/ts-rt-014/final-realtime-db-v2.command.json"
+    },
+    {
+      "label": "final-realtime-types-v1",
+      "command": [
+        "C:\\Program Files\\nodejs\\node.exe",
+        "C:\\Users\\dave\\AppData\\Roaming\\npm\\node_modules\\npm\\bin\\npm-cli.js",
+        "run",
+        "realtime:typecheck"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 0,
+      "signal": null,
+      "elapsedMs": 14072.3826,
+      "privateOriginal": "dist/ts-rt-014/final-realtime-types-v1.command.json"
+    },
+    {
+      "label": "final-static-checks-v1",
+      "command": [
+        "C:\\Program Files\\nodejs\\node.exe",
+        "--import",
+        "tsx",
+        "dist/ts-rt-014/final-static-checks.ts"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 0,
+      "signal": null,
+      "elapsedMs": 1822.501,
+      "privateOriginal": "dist/ts-rt-014/final-static-checks-v1.command.json"
+    },
+    {
+      "label": "final-teardown-v1",
+      "command": [
+        "C:\\Program Files\\nodejs\\node.exe",
+        "--import",
+        "tsx",
+        "dist/ts-rt-014/final-teardown.ts"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 0,
+      "signal": null,
+      "elapsedMs": 5083.3586,
+      "privateOriginal": "dist/ts-rt-014/final-teardown-v1.command.json"
+    },
+    {
+      "label": "final-unit-v1",
+      "command": [
+        "C:\\Program Files\\nodejs\\node.exe",
+        "C:\\Users\\dave\\AppData\\Roaming\\npm\\node_modules\\npm\\bin\\npm-cli.js",
+        "test"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 0,
+      "signal": null,
+      "elapsedMs": 52599.5928,
+      "privateOriginal": "dist/ts-rt-014/final-unit-v1.command.json"
+    },
+    {
+      "label": "framework-final-v1",
+      "command": [
+        "C:\\Program Files\\nodejs\\node.exe",
+        "--import",
+        "tsx",
+        "--test",
+        "tests/performance-framework.test.ts"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 0,
+      "signal": null,
+      "elapsedMs": 665.3659,
+      "privateOriginal": "dist/ts-rt-014/framework-final-v1.command.json"
+    },
+    {
+      "label": "history-snapshot-diagnosis-v1",
+      "command": [
+        "C:\\Program Files\\nodejs\\node.exe",
+        "--import",
+        "tsx",
+        "dist/ts-rt-014/history-snapshot-diagnosis.ts"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 0,
+      "signal": null,
+      "elapsedMs": 753.2909999999999,
+      "privateOriginal": "dist/ts-rt-014/history-snapshot-diagnosis-v1.command.json"
+    },
+    {
+      "label": "integrated-cli-lint-v2",
+      "command": [
+        "C:\\Program Files\\nodejs\\node.exe",
+        "node_modules/eslint/bin/eslint.js",
+        "benchmarks/performance/cli.ts"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 0,
+      "signal": null,
+      "elapsedMs": 5396.5218,
+      "privateOriginal": "dist/ts-rt-014/integrated-cli-lint-v2.command.json"
+    },
+    {
+      "label": "integrated-perf-types-v2",
+      "command": [
+        "C:\\Program Files\\nodejs\\node.exe",
+        "C:\\Users\\dave\\AppData\\Roaming\\npm\\node_modules\\npm\\bin\\npm-cli.js",
+        "run",
+        "perf:typecheck"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 0,
+      "signal": null,
+      "elapsedMs": 6101.9292000000005,
+      "privateOriginal": "dist/ts-rt-014/integrated-perf-types-v2.command.json"
+    },
+    {
+      "label": "notification-small-v1",
+      "command": [
+        "C:\\Program Files\\nodejs\\node.exe",
+        "--import",
+        "tsx",
+        "dist/ts-rt-014/notification-small-check.ts"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 1,
+      "signal": null,
+      "elapsedMs": 15624.5777,
+      "privateOriginal": "dist/ts-rt-014/notification-small-v1.command.json"
+    },
+    {
+      "label": "notification-small-v2",
+      "command": [
+        "C:\\Program Files\\nodejs\\node.exe",
+        "--import",
+        "tsx",
+        "dist/ts-rt-014/notification-small-check-v2.ts"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 0,
+      "signal": null,
+      "elapsedMs": 26299.6039,
+      "privateOriginal": "dist/ts-rt-014/notification-small-v2.command.json"
+    },
+    {
+      "label": "notification1000-readonly-diagnostic-v1",
+      "command": [
+        "node",
+        "dist/ts-rt-014/notification1000-readonly-diagnostic-v1.cjs"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 0,
+      "signal": null,
+      "elapsedMs": null,
+      "privateOriginal": "dist/ts-rt-014/notification1000-readonly-diagnostic-v1.command.json"
+    },
+    {
+      "label": "observability-lint-v1",
+      "command": [
+        "C:\\Program Files\\nodejs\\node.exe",
+        "node_modules/eslint/bin/eslint.js",
+        "realtime/src/observability.ts",
+        "realtime/src/server.ts",
+        "realtime/src/database.ts",
+        "realtime/src/auth/store.ts",
+        "tests/realtime-observability.test.ts"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 0,
+      "signal": null,
+      "elapsedMs": 5812.9586,
+      "privateOriginal": "dist/ts-rt-014/observability-lint-v1.command.json"
+    },
+    {
+      "label": "observability-slow-consumer-lint-v1",
+      "command": [
+        "C:\\Program Files\\nodejs\\node.exe",
+        "node_modules/eslint/bin/eslint.js",
+        "realtime/src/observability.ts",
+        "realtime/src/server.ts",
+        "realtime/src/database.ts",
+        "realtime/src/auth/store.ts",
+        "realtime/src/connections/slow-consumer.ts",
+        "realtime/src/connections/connection-manager.ts",
+        "realtime/src/socket.ts",
+        "tests/realtime-observability.test.ts",
+        "tests/realtime-slow-consumer.test.ts",
+        "tests/realtime-client-auth.test.ts"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 0,
+      "signal": null,
+      "elapsedMs": 5619.2739,
+      "privateOriginal": "dist/ts-rt-014/observability-slow-consumer-lint-v1.command.json"
+    },
+    {
+      "label": "observability-slow-consumer-lint-v2",
+      "command": [
+        "C:\\Program Files\\nodejs\\node.exe",
+        "node_modules/eslint/bin/eslint.js",
+        "realtime/src/observability.ts",
+        "realtime/src/server.ts",
+        "realtime/src/database.ts",
+        "realtime/src/auth/store.ts",
+        "realtime/src/connections/slow-consumer.ts",
+        "realtime/src/connections/connection-manager.ts",
+        "realtime/src/socket.ts",
+        "tests/realtime-observability.test.ts",
+        "tests/realtime-slow-consumer.test.ts",
+        "tests/realtime-client-auth.test.ts"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 0,
+      "signal": null,
+      "elapsedMs": 5493.4371,
+      "privateOriginal": "dist/ts-rt-014/observability-slow-consumer-lint-v2.command.json"
+    },
+    {
+      "label": "observability-slow-consumer-types-v1",
+      "command": [
+        "C:\\Program Files\\nodejs\\node.exe",
+        "C:\\Users\\dave\\AppData\\Roaming\\npm\\node_modules\\npm\\bin\\npm-cli.js",
+        "run",
+        "realtime:typecheck"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 2,
+      "signal": null,
+      "elapsedMs": 3224.05,
+      "privateOriginal": "dist/ts-rt-014/observability-slow-consumer-types-v1.command.json"
+    },
+    {
+      "label": "observability-slow-consumer-types-v2",
+      "command": [
+        "C:\\Program Files\\nodejs\\node.exe",
+        "C:\\Users\\dave\\AppData\\Roaming\\npm\\node_modules\\npm\\bin\\npm-cli.js",
+        "run",
+        "realtime:typecheck"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 2,
+      "signal": null,
+      "elapsedMs": 2736.6221,
+      "privateOriginal": "dist/ts-rt-014/observability-slow-consumer-types-v2.command.json"
+    },
+    {
+      "label": "observability-slow-consumer-types-v3",
+      "command": [
+        "C:\\Program Files\\nodejs\\node.exe",
+        "C:\\Users\\dave\\AppData\\Roaming\\npm\\node_modules\\npm\\bin\\npm-cli.js",
+        "run",
+        "realtime:typecheck"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 0,
+      "signal": null,
+      "elapsedMs": 7218.8254,
+      "privateOriginal": "dist/ts-rt-014/observability-slow-consumer-types-v3.command.json"
+    },
+    {
+      "label": "observability-slow-consumer-unit-v1",
+      "command": [
+        "C:\\Program Files\\nodejs\\node.exe",
+        "--import",
+        "tsx",
+        "--test",
+        "--test-reporter=tap",
+        "tests/realtime-observability.test.ts",
+        "tests/realtime-slow-consumer.test.ts",
+        "tests/realtime-client-auth.test.ts",
+        "tests/realtime-delivery.test.ts"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 0,
+      "signal": null,
+      "elapsedMs": 1721.0593999999999,
+      "privateOriginal": "dist/ts-rt-014/observability-slow-consumer-unit-v1.command.json"
+    },
+    {
+      "label": "observability-types-v1",
+      "command": [
+        "C:\\Program Files\\nodejs\\node.exe",
+        "C:\\Users\\dave\\AppData\\Roaming\\npm\\node_modules\\npm\\bin\\npm-cli.js",
+        "run",
+        "realtime:typecheck"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 0,
+      "signal": null,
+      "elapsedMs": 8347.0998,
+      "privateOriginal": "dist/ts-rt-014/observability-types-v1.command.json"
+    },
+    {
+      "label": "observability-unit-v1",
+      "command": [
+        "C:\\Program Files\\nodejs\\node.exe",
+        "--import",
+        "tsx",
+        "--test",
+        "--test-reporter=tap",
+        "tests/realtime-observability.test.ts"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 0,
+      "signal": null,
+      "elapsedMs": 681.4482,
+      "privateOriginal": "dist/ts-rt-014/observability-unit-v1.command.json"
+    },
+    {
+      "label": "perf-framework-lint-v1",
+      "command": [
+        "C:\\Program Files\\nodejs\\node.exe",
+        "node_modules/eslint/bin/eslint.js",
+        "benchmarks/performance/config.ts",
+        "benchmarks/performance/safety.ts",
+        "benchmarks/performance/cli.ts",
+        "benchmarks/performance/report.ts",
+        "tests/performance-framework.test.ts"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 0,
+      "signal": null,
+      "elapsedMs": 5006.7229,
+      "privateOriginal": "dist/ts-rt-014/perf-framework-lint-v1.command.json"
+    },
+    {
+      "label": "perf-typecheck-v1",
+      "command": [
+        "C:\\Program Files\\nodejs\\node.exe",
+        "C:\\Users\\dave\\AppData\\Roaming\\npm\\node_modules\\npm\\bin\\npm-cli.js",
+        "run",
+        "perf:typecheck"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 0,
+      "signal": null,
+      "elapsedMs": 5560.161599999999,
+      "privateOriginal": "dist/ts-rt-014/perf-typecheck-v1.command.json"
+    },
+    {
+      "label": "performance-database-quota-global-types-v1",
+      "command": [
+        "C:\\Program Files\\nodejs\\node.exe",
+        "node_modules/typescript/bin/tsc",
+        "-p",
+        "tsconfig.json",
+        "--noEmit",
+        "--incremental",
+        "false",
+        "--pretty",
+        "false"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 0,
+      "signal": null,
+      "elapsedMs": 13531.523399999998,
+      "privateOriginal": "dist/ts-rt-014/performance-database-quota-global-types-v1.command.json"
+    },
+    {
+      "label": "performance-database-quota-lint-v1",
+      "command": [
+        "C:\\Program Files\\nodejs\\node.exe",
+        "node_modules/eslint/bin/eslint.js",
+        "benchmarks/performance/context.ts",
+        "tests/performance-runtime.test.ts"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 0,
+      "signal": null,
+      "elapsedMs": 10145.3359,
+      "privateOriginal": "dist/ts-rt-014/performance-database-quota-lint-v1.command.json"
+    },
+    {
+      "label": "performance-database-quota-perf-types-v1",
+      "command": [
+        "C:\\Program Files\\nodejs\\node.exe",
+        "node_modules/typescript/bin/tsc",
+        "-p",
+        "tsconfig.performance.json",
+        "--pretty",
+        "false"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 0,
+      "signal": null,
+      "elapsedMs": 9907.3459,
+      "privateOriginal": "dist/ts-rt-014/performance-database-quota-perf-types-v1.command.json"
+    },
+    {
+      "label": "performance-database-quota-unit-v1",
+      "command": [
+        "C:\\Program Files\\nodejs\\node.exe",
+        "--import",
+        "tsx",
+        "--test",
+        "--test-reporter=tap",
+        "tests/performance-runtime.test.ts"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 0,
+      "signal": null,
+      "elapsedMs": 1366.1381999999999,
+      "privateOriginal": "dist/ts-rt-014/performance-database-quota-unit-v1.command.json"
+    },
+    {
+      "label": "performance-runtime-lint-v1",
+      "command": [
+        "C:\\Program Files\\nodejs\\node.exe",
+        "node_modules/eslint/bin/eslint.js",
+        "benchmarks/performance/context.ts",
+        "benchmarks/performance/service-child.ts",
+        "benchmarks/performance/runtime-manifest.ts",
+        "tests/performance-runtime.test.ts"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 1,
+      "signal": null,
+      "elapsedMs": 5186.2366999999995,
+      "privateOriginal": "dist/ts-rt-014/performance-runtime-lint-v1.command.json"
+    },
+    {
+      "label": "performance-runtime-lint-v2",
+      "command": [
+        "C:\\Program Files\\nodejs\\node.exe",
+        "node_modules/eslint/bin/eslint.js",
+        "benchmarks/performance/context.ts",
+        "benchmarks/performance/service-child.ts",
+        "benchmarks/performance/runtime-manifest.ts",
+        "tests/performance-runtime.test.ts"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 0,
+      "signal": null,
+      "elapsedMs": 4198.1294,
+      "privateOriginal": "dist/ts-rt-014/performance-runtime-lint-v2.command.json"
+    },
+    {
+      "label": "performance-runtime-types-v1",
+      "command": [
+        "C:\\Program Files\\nodejs\\node.exe",
+        "node_modules/typescript/bin/tsc",
+        "-p",
+        "tsconfig.performance.json",
+        "--pretty",
+        "false"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 0,
+      "signal": null,
+      "elapsedMs": 5099.9987,
+      "privateOriginal": "dist/ts-rt-014/performance-runtime-types-v1.command.json"
+    },
+    {
+      "label": "performance-runtime-unit-v1",
+      "command": [
+        "C:\\Program Files\\nodejs\\node.exe",
+        "--import",
+        "tsx",
+        "--test",
+        "--test-reporter=tap",
+        "tests/performance-runtime.test.ts"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 0,
+      "signal": null,
+      "elapsedMs": 1069.9265,
+      "privateOriginal": "dist/ts-rt-014/performance-runtime-unit-v1.command.json"
+    },
+    {
+      "label": "performance-telemetry-lint-v1",
+      "command": [
+        "C:\\Program Files\\nodejs\\node.exe",
+        "node_modules/eslint/bin/eslint.js",
+        "benchmarks/performance/context.ts",
+        "benchmarks/performance/telemetry.ts",
+        "tests/performance-telemetry.test.ts"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 0,
+      "signal": null,
+      "elapsedMs": 5391.098199999999,
+      "privateOriginal": "dist/ts-rt-014/performance-telemetry-lint-v1.command.json"
+    },
+    {
+      "label": "performance-telemetry-types-v1",
+      "command": [
+        "C:\\Program Files\\nodejs\\node.exe",
+        "node_modules/typescript/bin/tsc",
+        "-p",
+        "tsconfig.performance.json",
+        "--pretty",
+        "false"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 0,
+      "signal": null,
+      "elapsedMs": 5508.2176,
+      "privateOriginal": "dist/ts-rt-014/performance-telemetry-types-v1.command.json"
+    },
+    {
+      "label": "performance-telemetry-unit-v1",
+      "command": [
+        "C:\\Program Files\\nodejs\\node.exe",
+        "--import",
+        "tsx",
+        "--test",
+        "--test-reporter=tap",
+        "tests/performance-runtime.test.ts",
+        "tests/performance-telemetry.test.ts"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 0,
+      "signal": null,
+      "elapsedMs": 1072.994,
+      "privateOriginal": "dist/ts-rt-014/performance-telemetry-unit-v1.command.json"
+    },
+    {
+      "label": "performance-web-shutdown-lint-v1",
+      "command": [
+        "C:\\Program Files\\nodejs\\node.exe",
+        "node_modules/eslint/bin/eslint.js",
+        "benchmarks/performance/context.ts",
+        "benchmarks/performance/service-child.ts",
+        "tests/performance-runtime.test.ts"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 0,
+      "signal": null,
+      "elapsedMs": 5879.4610999999995,
+      "privateOriginal": "dist/ts-rt-014/performance-web-shutdown-lint-v1.command.json"
+    },
+    {
+      "label": "performance-web-shutdown-lint-v2",
+      "command": [
+        "C:\\Program Files\\nodejs\\node.exe",
+        "node_modules/eslint/bin/eslint.js",
+        "benchmarks/performance/context.ts",
+        "benchmarks/performance/service-child.ts",
+        "tests/performance-runtime.test.ts"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 0,
+      "signal": null,
+      "elapsedMs": 5356.6467999999995,
+      "privateOriginal": "dist/ts-rt-014/performance-web-shutdown-lint-v2.command.json"
+    },
+    {
+      "label": "performance-web-shutdown-types-v1",
+      "command": [
+        "C:\\Program Files\\nodejs\\node.exe",
+        "node_modules/typescript/bin/tsc",
+        "-p",
+        "tsconfig.performance.json",
+        "--pretty",
+        "false"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 2,
+      "signal": null,
+      "elapsedMs": 6050.8519,
+      "privateOriginal": "dist/ts-rt-014/performance-web-shutdown-types-v1.command.json"
+    },
+    {
+      "label": "performance-web-shutdown-types-v2",
+      "command": [
+        "C:\\Program Files\\nodejs\\node.exe",
+        "node_modules/typescript/bin/tsc",
+        "-p",
+        "tsconfig.performance.json",
+        "--pretty",
+        "false"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 0,
+      "signal": null,
+      "elapsedMs": 5539.276800000001,
+      "privateOriginal": "dist/ts-rt-014/performance-web-shutdown-types-v2.command.json"
+    },
+    {
+      "label": "performance-web-shutdown-unit-v1",
+      "command": [
+        "C:\\Program Files\\nodejs\\node.exe",
+        "--import",
+        "tsx",
+        "--test",
+        "--test-reporter=tap",
+        "tests/performance-runtime.test.ts",
+        "tests/performance-telemetry.test.ts"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 0,
+      "signal": null,
+      "elapsedMs": 1142.6841,
+      "privateOriginal": "dist/ts-rt-014/performance-web-shutdown-unit-v1.command.json"
+    },
+    {
+      "label": "post-target-unread-v1",
+      "command": [
+        "C:\\Program Files\\nodejs\\node.exe",
+        "--import",
+        "tsx",
+        "dist/ts-rt-014/post-target-unread.ts"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 0,
+      "signal": null,
+      "elapsedMs": 67363.1218,
+      "privateOriginal": "dist/ts-rt-014/post-target-unread-v1.command.json"
+    },
+    {
+      "label": "runtime-route-cache-lint-v1",
+      "command": [
+        "C:\\Program Files\\nodejs\\node.exe",
+        "node_modules/eslint/bin/eslint.js",
+        "benchmarks/performance/runtime-manifest.ts",
+        "tests/performance-runtime.test.ts"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 0,
+      "signal": null,
+      "elapsedMs": 4402.854,
+      "privateOriginal": "dist/ts-rt-014/runtime-route-cache-lint-v1.command.json"
+    },
+    {
+      "label": "runtime-route-cache-unit-v1",
+      "command": [
+        "C:\\Program Files\\nodejs\\node.exe",
+        "--import",
+        "tsx",
+        "--test",
+        "tests/performance-runtime.test.ts"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 0,
+      "signal": null,
+      "elapsedMs": 934.7152,
+      "privateOriginal": "dist/ts-rt-014/runtime-route-cache-unit-v1.command.json"
+    },
+    {
+      "label": "seed-medium-v1",
+      "command": [
+        "C:\\Program Files\\nodejs\\node.exe",
+        "--import",
+        "tsx",
+        "dist/ts-rt-014/seed-medium.ts"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 1,
+      "signal": null,
+      "elapsedMs": 309.5823,
+      "privateOriginal": "dist/ts-rt-014/seed-medium-v1.command.json"
+    },
+    {
+      "label": "seed-medium-v2",
+      "command": [
+        "C:\\Program Files\\nodejs\\node.exe",
+        "--import",
+        "tsx",
+        "dist/ts-rt-014/seed-medium.ts"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 1,
+      "signal": null,
+      "elapsedMs": 149218.7887,
+      "privateOriginal": "dist/ts-rt-014/seed-medium-v2.command.json"
+    },
+    {
+      "label": "seed-medium-v3",
+      "command": [
+        "C:\\Program Files\\nodejs\\node.exe",
+        "--import",
+        "tsx",
+        "dist/ts-rt-014/seed-medium.ts"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 0,
+      "signal": null,
+      "elapsedMs": 629348.7479000001,
+      "privateOriginal": "dist/ts-rt-014/seed-medium-v3.command.json"
+    },
+    {
+      "label": "seed-worker-control-small-v1",
+      "command": [
+        "C:\\Program Files\\nodejs\\node.exe",
+        "--import",
+        "tsx",
+        "dist/ts-rt-014/seed-worker-control-small.ts"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 0,
+      "signal": null,
+      "elapsedMs": 8928.7022,
+      "privateOriginal": "dist/ts-rt-014/seed-worker-control-small-v1.command.json"
+    },
+    {
+      "label": "seed-worker-fence-small-v1",
+      "command": [
+        "C:\\Program Files\\nodejs\\node.exe",
+        "--import",
+        "tsx",
+        "benchmarks/performance/cli.ts",
+        "seed",
+        "--profile",
+        "small",
+        "--seed",
+        "ts-rt-014-held-fence-v1"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 0,
+      "signal": null,
+      "elapsedMs": 10810.182499999999,
+      "privateOriginal": "dist/ts-rt-014/seed-worker-fence-small-v1.command.json"
+    },
+    {
+      "label": "seed-workers-medium-v1",
+      "command": [
+        "C:\\Program Files\\nodejs\\node.exe",
+        "--import",
+        "tsx",
+        "dist/ts-rt-014/seed-workers-medium.ts"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 0,
+      "signal": null,
+      "elapsedMs": 512496.63550000003,
+      "privateOriginal": "dist/ts-rt-014/seed-workers-medium-v1.command.json"
+    },
+    {
+      "label": "seed-workers-medium-v2",
+      "command": [
+        "C:\\Program Files\\nodejs\\node.exe",
+        "--import",
+        "tsx",
+        "dist/ts-rt-014/seed-workers-medium-v2.ts"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 0,
+      "signal": null,
+      "elapsedMs": 506404.726,
+      "privateOriginal": "dist/ts-rt-014/seed-workers-medium-v2.command.json"
+    },
+    {
+      "label": "slow-consumer-auth-unit-v2",
+      "command": [
+        "C:\\Program Files\\nodejs\\node.exe",
+        "--import",
+        "tsx",
+        "--test",
+        "--test-reporter=tap",
+        "tests/realtime-client-auth.test.ts"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 0,
+      "signal": null,
+      "elapsedMs": 706.3487,
+      "privateOriginal": "dist/ts-rt-014/slow-consumer-auth-unit-v2.command.json"
+    },
+    {
+      "label": "slow-consumer-client-types-v1",
+      "command": [
+        "C:\\Program Files\\nodejs\\node.exe",
+        "C:\\Users\\dave\\AppData\\Roaming\\npm\\node_modules\\npm\\bin\\npm-cli.js",
+        "run",
+        "realtime:client:typecheck"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 0,
+      "signal": null,
+      "elapsedMs": 7980.7841,
+      "privateOriginal": "dist/ts-rt-014/slow-consumer-client-types-v1.command.json"
+    },
+    {
+      "label": "transaction-lint-v1",
+      "command": [
+        "C:\\Program Files\\nodejs\\node.exe",
+        "node_modules/eslint/bin/eslint.js",
+        "src/lib/messaging/transactions.ts",
+        "tests/integration/messaging-transaction-settings.test.ts"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 0,
+      "signal": null,
+      "elapsedMs": 4640.0443,
+      "privateOriginal": "dist/ts-rt-014/transaction-lint-v1.command.json"
+    },
+    {
+      "label": "transaction-settings-db-v1",
+      "command": [
+        "C:\\Program Files\\nodejs\\node.exe",
+        "--import",
+        "tsx",
+        "--test",
+        "tests/integration/messaging-transaction-settings.test.ts"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 0,
+      "signal": null,
+      "elapsedMs": 925.5672999999999,
+      "privateOriginal": "dist/ts-rt-014/transaction-settings-db-v1.command.json"
+    },
+    {
+      "label": "transaction-types-v1",
+      "command": [
+        "C:\\Program Files\\nodejs\\node.exe",
+        "C:\\Users\\dave\\AppData\\Roaming\\npm\\node_modules\\npm\\bin\\npm-cli.js",
+        "run",
+        "messaging:typecheck"
+      ],
+      "commandPublication": "exact-argv",
+      "exitCode": 0,
+      "signal": null,
+      "elapsedMs": 10409.0582,
+      "privateOriginal": "dist/ts-rt-014/transaction-types-v1.command.json"
+    }
+  ]
+}

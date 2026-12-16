@@ -56,12 +56,12 @@ export function createSocketServer<Events extends EventContract<Events> = Server
     isHealthy: () => !isShuttingDown() && typingHealthy(),
     hasConnections: connections.hasUserConnections,
     emit(socketId, event, payload) {
-      const target = io.sockets.sockets.get(socketId);
-      if (!target || !connections.isReady(target)) return;
       // Presence subscriptions are connection-owned. Protected user rooms still
       // own authentication; no new room or client-selected identity is created.
-      const emit = target.emit as (...args: unknown[]) => boolean;
-      emit.call(target, event, payload);
+      // The fixed presence map is the same production contract; generic test
+      // server maps may extend it, which TypeScript cannot infer here.
+      const emit = connections.emitToSocket as unknown as Parameters<typeof createPresenceManager>[0]["emit"];
+      emit(socketId, event, payload);
     },
   });
 
@@ -98,7 +98,7 @@ export function createSocketServer<Events extends EventContract<Events> = Server
       const onPing = (acknowledge: (response: PingAcknowledgement) => void) => {
         if (!connections.isReady(activeSocket)) { connections.disconnectSocket(activeSocket.id, "session_expired"); return; }
         // TypeScript contracts do not validate untrusted runtime packets.
-        if (typeof acknowledge === "function") acknowledge({ success: true, timestamp: Date.now() });
+        if (typeof acknowledge === "function" && connections.canWriteToSocket(activeSocket.id, 128)) acknowledge({ success: true, timestamp: Date.now() });
       };
       let presenceExplicitDisconnect = false;
       const onDisconnect = (reason: string) => { presenceExplicitDisconnect = reason === "server namespace disconnect"; logger.debug("client_disconnected"); };

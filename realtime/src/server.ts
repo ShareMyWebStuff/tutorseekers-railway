@@ -24,6 +24,7 @@ import { parseDatabaseRealtimeNotification } from "../../shared/realtime/databas
 import type { PresenceClock } from "./presence/presence-manager";
 import { createPushRuntime } from "./push/runtime";
 import { createEmailRuntime, type EmailRuntime } from "./email/runtime";
+import { createRealtimeObservability, type ObservationOptions } from "./observability";
 
 export function createRealtimeServer<Events extends EventContract<Events> = ServerToClientEvents>(config: RealtimeConfig, logger: Logger = createLogger(config.logLevel), options: {
   shutdownTimeoutMs?: number;
@@ -32,6 +33,7 @@ export function createRealtimeServer<Events extends EventContract<Events> = Serv
   notificationHandlers?: (connections: ConnectionManager<Events>) => Partial<DatabaseEventHandlers>;
   presenceClock?: PresenceClock;
   emailRuntimeFactory?: typeof createEmailRuntime;
+  observability?: ObservationOptions;
 } = {}) {
   const shutdownTimeoutMs = options.shutdownTimeoutMs ?? 5_000;
   if (!Number.isSafeInteger(shutdownTimeoutMs) || shutdownTimeoutMs < 1) {
@@ -115,10 +117,23 @@ export function createRealtimeServer<Events extends EventContract<Events> = Serv
     onSubscribed: () => { typing.invalidateAll(); presence.invalidateAll(); dispatcher.reconcile(); },
     onUnavailable: () => { typing.invalidateAll(); presence.invalidateAll(); },
   });
+  const observability = createRealtimeObservability(logger, {
+    network: () => ({ sockets: io.sockets.sockets.size, transports: io.engine.clientsCount, tcpConnections: connections.size }),
+    delivery: connectionManager.getDeliveryDiagnostics,
+    pool: () => store.getPoolDiagnostics?.(),
+    sessions: monitor.getDiagnostics,
+    listener: listener.getDiagnostics,
+    dispatcher: dispatcher.getDiagnostics,
+    typing: typing.getDiagnostics,
+    presence: presence.getDiagnostics,
+    push: () => push?.diagnostics,
+    email: () => email?.diagnostics,
+  }, options.observability);
 
   function close(): Promise<void> {
     if (shutdown) return shutdown;
     shuttingDown = true;
+    observability.stop();
     logger.info("shutdown_initiated");
     const listenerStopped = listener.stop();
     const dispatcherStopped = dispatcher.stop();
@@ -151,6 +166,7 @@ export function createRealtimeServer<Events extends EventContract<Events> = Serv
     notifications: { listener, dispatcher },
     push,
     email,
+    observability,
     get isShuttingDown() { return shuttingDown; },
     listen(): Promise<void> {
       if (shuttingDown) return Promise.reject(new Error("Cannot start a shutting-down realtime server."));
@@ -164,7 +180,7 @@ export function createRealtimeServer<Events extends EventContract<Events> = Serv
         const onListening = () => {
           httpServer.off("error", onError);
           started = true;
-          if (!shuttingDown) { cleanup.start(); syncCleanup.start(); listener.start(); push?.start(); email?.start(); }
+          if (!shuttingDown) { cleanup.start(); syncCleanup.start(); listener.start(); push?.start(); email?.start(); observability.start(); }
           const address = httpServer.address();
           logger.info("service_listening", { host: "0.0.0.0", port: typeof address === "object" && address ? address.port : config.port });
           resolve();

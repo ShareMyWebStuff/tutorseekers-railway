@@ -110,6 +110,7 @@ export function createAuthenticationStore(config: RealtimeConfig, logger: Logger
   pool.on("error", () => logger.error("database_pool_error"));
   let closing: Promise<void> | undefined;
   return {
+    getPoolDiagnostics: () => Object.freeze({ total: pool.totalCount, idle: pool.idleCount, waiting: pool.waitingCount, max: config.dbPoolMax }),
     messaging: createMessagingNotificationStore(pool),
     consumeTicket: (ticketHash) => consumeTicket(pool, ticketHash),
     validateSessions: (sessionIds) => validateSessions(pool, sessionIds),

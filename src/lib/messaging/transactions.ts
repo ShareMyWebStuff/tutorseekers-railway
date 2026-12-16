@@ -15,9 +15,9 @@ export async function withMessagingTransaction<Result>(pool: Pick<Pool, "connect
     catch { throw new MessagingError("UNAVAILABLE"); }
     try {
       await client.query("BEGIN ISOLATION LEVEL READ COMMITTED");
-      await client.query("SET LOCAL statement_timeout='5000ms'");
-      await client.query("SET LOCAL lock_timeout='2000ms'");
-      await client.query("SET LOCAL idle_in_transaction_session_timeout='10000ms'");
+      // Preserve transaction-local limits while avoiding two driver round trips
+      // on every policy-checked operation. The settings and values are static.
+      await client.query("SELECT set_config('statement_timeout','5000ms',true),set_config('lock_timeout','2000ms',true),set_config('idle_in_transaction_session_timeout','10000ms',true)");
       // User-before-session matches native account deletion's FK lock order.
       const account = await client.query<{ activeBan: boolean }>('SELECT (banned IS TRUE AND ("banExpires" IS NULL OR "banExpires">clock_timestamp())) AS "activeBan" FROM "user" WHERE id=$1 FOR SHARE', [identity.userId]);
       if (!account.rowCount) throw new MessagingError("AUTHENTICATION_REQUIRED");

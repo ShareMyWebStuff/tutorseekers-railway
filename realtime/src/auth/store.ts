@@ -8,6 +8,7 @@ export interface Queryable {
 
 export interface AuthenticationStore {
   readonly messaging?: MessagingNotificationStore;
+  getPoolDiagnostics?(): Readonly<{ total: number; idle: number; waiting: number; max: number }>;
   consumeTicket(ticketHash: string): Promise<SocketData | null>;
   validateSessions(sessionIds: readonly string[]): Promise<ReadonlyMap<string, SocketData>>;
   cleanupExpiredTickets(batchSize: number): Promise<void>;
