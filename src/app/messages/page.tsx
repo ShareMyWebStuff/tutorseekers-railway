@@ -13,7 +13,7 @@ async function Messages() {
     headers: requestHeaders,
     query: { disableCookieCache: true },
   });
-  if (!session) redirect("/account");
+  if (!session) redirect("/account?returnTo=messages");
 
   return <MessagesWorkspace />;
 }

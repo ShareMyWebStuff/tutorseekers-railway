@@ -1,6 +1,7 @@
 import { env as processEnvironment } from "node:process";
 import { readBoundedInteger } from "../../shared/server/realtime-auth-config";
 import { loadPushProcessorConfig, type PushProcessorConfig } from "../../shared/server/push-config";
+import { loadEmailProcessorConfig, type EmailProcessorConfig } from "../../shared/server/email-config";
 
 export type LogLevel = "debug" | "info" | "warn" | "error";
 export type NodeEnvironment = "development" | "test" | "production";
@@ -20,6 +21,7 @@ export type RealtimeConfig = Readonly<{
   eventConcurrency: number;
   eventQueueMax: number;
   push?: PushProcessorConfig;
+  email?: EmailProcessorConfig;
 }>;
 
 export class ConfigurationError extends Error {
@@ -124,5 +126,6 @@ export function loadRealtimeConfig(environment: Readonly<Record<string, string |
     eventConcurrency: integerSetting(environment, "REALTIME_EVENT_CONCURRENCY", 4, 1, 8),
     eventQueueMax: integerSetting(environment, "REALTIME_EVENT_QUEUE_MAX", 1_000, 1, 10_000),
     ...(environment.WEB_PUSH_ENABLED === undefined ? {} : { push: loadPushProcessorConfig(environment) }),
+    ...(environment.EMAIL_NOTIFICATIONS_ENABLED === undefined ? {} : { email: loadEmailProcessorConfig(environment) }),
   });
 }

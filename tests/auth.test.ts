@@ -4,6 +4,7 @@ import { test } from "node:test";
 import { betterAuth } from "better-auth";
 import { memoryAdapter } from "better-auth/adapters/memory";
 import { createAuthOptions } from "../src/lib/auth-options";
+import { accountEntryPath, accountReturnDestination } from "../shared/auth-return";
 
 // These tests simulate Google's token/profile responses, not a real Google login.
 // Every request still goes through Better Auth's actual HTTP handler, database
@@ -157,6 +158,28 @@ test("one Google authentication creates a Tutor and automatically signs in", asy
   assert.equal(signedIn?.user.role, "tutor");
   assert.equal(harness.exchanges.length, 1);
   assert.equal((await harness.request("/list-accounts", jar)).status, 200);
+});
+
+for (const target of ["messages", "notifications"] as const) {
+  test(`Google authentication preserves the fixed ${target} notification destination through real OAuth state`, async () => {
+    const harness = await createHarness(), jar: CookieJar = new Map();
+    const url = await harness.start(jar, { callbackURL: accountReturnDestination(target), errorCallbackURL: accountEntryPath(false, target) });
+    const response = await harness.finish(url, jar, { id: `notification-${target}`, email: `notification-${target}@example.test` });
+    assert.equal(response.status, 302);
+    assert.equal(new URL(response.headers.get("location")!, origin).href, new URL(accountReturnDestination(target), origin).href);
+    assert.equal((await harness.session(jar))?.user.role, "tutor");
+    assert.equal(harness.exchanges.length, 1);
+  });
+}
+
+test("a cancelled Google notification sign-in preserves its allowlisted retry destination", async () => {
+  const harness = await createHarness(), jar: CookieJar = new Map();
+  const url = await harness.start(jar, { callbackURL: accountReturnDestination("messages"), errorCallbackURL: accountEntryPath(false, "messages") });
+  const response = await harness.finish(url, jar, { id: "notification-cancelled", email: "notification-cancelled@example.test" }, "access_denied");
+  assert.equal(response.status, 302);
+  const destination = new URL(response.headers.get("location")!, origin);
+  assert.equal(destination.origin, origin); assert.equal(destination.pathname, "/account"); assert.equal(destination.searchParams.get("returnTo"), "messages");
+  assert.equal(await harness.session(jar), null); assert.equal(harness.db.user.length, 0);
 });
 
 test("email registration creates a Tutor and automatically signs in without another step", async () => {

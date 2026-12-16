@@ -192,6 +192,8 @@ export async function fixture(t: TestContext, options: MessagingBrowserFixtureOp
     if (resources.child?.exitCode === null && resources.child.signalCode === null) return;
     const webEnvironment: NodeJS.ProcessEnv = { ...process.env, NODE_ENV: "production", DATABASE_URL: database.connectionString, BETTER_AUTH_URL: web.origin, BETTER_AUTH_SECRET: secret, GOOGLE_CLIENT_ID: "", GOOGLE_CLIENT_SECRET: "" };
     delete webEnvironment.WEB_PUSH_VAPID_PRIVATE_KEY; delete webEnvironment.WEB_PUSH_VAPID_SUBJECT; delete webEnvironment.WEB_PUSH_DATABASE_URL;
+    delete webEnvironment.RESEND_API_KEY; delete webEnvironment.RESEND_WEBHOOK_SECRET; delete webEnvironment.EMAIL_FROM;
+    delete webEnvironment.EMAIL_NOTIFICATION_ADDRESS_HASH_KEY; delete webEnvironment.EMAIL_NOTIFICATION_DATABASE_URL;
     const child = resources.child = spawn(process.execPath, ["node_modules/next/dist/bin/next", "start", "--hostname", "127.0.0.1", "--port", web.port], { cwd: root, env: webEnvironment, stdio: ["ignore", "pipe", "pipe"] });
     webChildren.add(child);
     child.stdout?.on("data", () => undefined); child.stderr?.on("data", () => undefined);
@@ -223,7 +225,7 @@ export async function fixture(t: TestContext, options: MessagingBrowserFixtureOp
     const completed = observeSignOut(page);
     await withBrowserCleanup(async () => { await page.locator("header").getByRole("button", { name: "Sign Out", exact: true }).click(); await completed(); }, [{ name: "actual live sign-out completion", run: () => completed() }]);
   };
-  const authenticate = async (page: Page, key: LocalMessagingAccountKey) => {
+  const authenticate = async (page: Page, key: LocalMessagingAccountKey, options: { destination?: "/dashboard" | "/messages" | "/account#notifications-heading" } = {}) => {
     const ready = await waitForAccountPageReady(page, web);
     assert.equal(await ready.submit.innerText(), "Sign in with email", "Live authentication requires the visible sign-in form.");
     try { await ready.email.fill(seeded.members[key].email); await ready.password.fill(password); }
@@ -237,7 +239,7 @@ export async function fixture(t: TestContext, options: MessagingBrowserFixtureOp
       const delay = Number(response.headers()["retry-after"] ?? "10");
       await page.waitForTimeout(Math.max(1_000, Math.min(15_000, Number.isFinite(delay) ? delay * 1_000 : 10_000)));
     }
-    await page.waitForURL(`${web.origin}/dashboard`, { waitUntil: "domcontentloaded" }); await requireAccount(page, key);
+    await page.waitForURL(new URL(options.destination ?? "/dashboard", web).href, { waitUntil: "domcontentloaded" }); await requireAccount(page, key);
   };
   const restoreAccount = async (page: Page, key: LocalMessagingAccountKey) => {
     assert(!page.isClosed() && new URL(page.url()).origin === web.origin, "The live authentication cleanup cannot recover an unavailable or unexpected-origin page.");

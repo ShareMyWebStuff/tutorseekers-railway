@@ -85,7 +85,9 @@ export async function launchNativeVisibilityBrowser(executablePath: string): Pro
     { name: "native visibility owned profile", run: async () => { verifyProfile(); await rm(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); } },
   ]);
   try {
-    child = spawn(executablePath, ["--headless=new", "--remote-debugging-port=0", "--remote-debugging-address=127.0.0.1", `--user-data-dir=${profile}`, "--no-first-run", "--no-default-browser-check", "--disable-background-networking", "about:blank"], { windowsHide: true, stdio: "ignore" });
+    // Match Playwright's default for this owned local test browser: the managed
+    // Windows environment denies GPU sandbox startup and crashes without it.
+    child = spawn(executablePath, ["--headless=new", "--no-sandbox", "--remote-debugging-port=0", "--remote-debugging-address=127.0.0.1", `--user-data-dir=${profile}`, "--no-first-run", "--no-default-browser-check", "--disable-background-networking", "about:blank"], { windowsHide: true, stdio: "ignore" });
     child.once("error", () => { childFailed = true; });
     await waitUntil(async () => {
       if (childFailed || exited(child!)) throw new Error("The owned native visibility browser could not launch.");

@@ -1,0 +1,20 @@
+export type AccountReturnToken = "messages" | "notifications";
+
+// Only explicit local destinations are supported. This value never becomes a
+// free-form callback URL, even when supplied through an email or cached page.
+export function accountReturnToken(value: unknown): AccountReturnToken | undefined {
+  return value === "messages" || value === "notifications" ? value : undefined;
+}
+
+export function accountReturnDestination(value: unknown): "/dashboard" | "/messages" | "/account#notifications-heading" {
+  const target = accountReturnToken(value);
+  return target === "messages" ? "/messages" : target === "notifications" ? "/account#notifications-heading" : "/dashboard";
+}
+
+export function accountEntryPath(register: boolean, value: unknown): string {
+  const query = new URLSearchParams();
+  if (register) query.set("mode", "register");
+  const target = accountReturnToken(value);
+  if (target) query.set("returnTo", target);
+  return query.size ? `/account?${query}` : "/account";
+}

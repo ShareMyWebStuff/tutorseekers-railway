@@ -1,6 +1,6 @@
 # Realtime service
 
-TS-RT-001 introduced the independent Socket.IO process. TS-RT-002 authenticates connections with short-lived, single-use Better Auth tickets. TS-RT-003 adds protected user/session rooms and monitored sessions. TS-RT-004 adds the persistent browser provider and typed hooks. TS-RT-005 adds transactional PostgreSQL notifications and authoritative access invalidation. TS-RT-006 delivers live unread totals. TS-RT-007 adds incoming conversation history and personal metadata synchronization through minimal signals followed by authorized HTTP reads. TS-RT-008 adds durable messaging recovery, TS-RT-009 ephemeral typing, TS-RT-010 optional adult presence and TS-RT-011 delivery/optional read receipts. TS-RT-012 adds an optional bounded browser-push processor within this process, with an isolated pool and readiness endpoint. Only authenticated connections can use `system:ping`.
+TS-RT-001 introduced the independent Socket.IO process. TS-RT-002 authenticates connections with short-lived, single-use Better Auth tickets. TS-RT-003 adds protected user/session rooms and monitored sessions. TS-RT-004 adds the persistent browser provider and typed hooks. TS-RT-005 adds transactional PostgreSQL notifications and authoritative access invalidation. TS-RT-006 delivers live unread totals. TS-RT-007 adds incoming conversation history and personal metadata synchronization through minimal signals followed by authorized HTTP reads. TS-RT-008 adds durable messaging recovery, TS-RT-009 ephemeral typing, TS-RT-010 optional adult presence and TS-RT-011 delivery/optional read receipts. TS-RT-012 adds an optional bounded browser-push processor within this process, with an isolated pool and readiness endpoint. TS-RT-013 adds a separate optional unread-email processor and pool within the same lifecycle. Only authenticated connections can use `system:ping`.
 
 ## Architecture
 
@@ -54,6 +54,7 @@ shared/server/realtime-event-publisher.ts # parameterized transactional pg_notif
 shared/realtime/database-event*.ts    # strict internal database contract; distinct from browser events
 realtime/src/database.ts             # bounded authentication/messaging pg pool
 realtime/src/push/runtime.ts         # optional push processor and separate bounded pool
+realtime/src/email/runtime.ts        # optional unread-email processor and its separate bounded pool
 realtime/src/notifications/           # dedicated pg Client, parser boundary, bounded dispatcher and handlers
 realtime/src/auth/                   # redemption, middleware, monitoring, cleanup
 realtime/src/auth/expiry-queue.ts     # indexed minimum heap for trusted expiry
@@ -81,7 +82,7 @@ npm run setup:local
 npm run dev:all
 ```
 
-Setup creates `.env` only when missing, preserves existing values, starts local PostgreSQL and applies pending migrations without resetting data. Existing installations need all pending migrations, currently through 015: `npm run db:up` followed by `npm run db:migrate`, plus the narrow messaging, recovery-maintenance and privacy/receipt grants for restricted realtime principals. Optional push remains disabled until explicitly configured and uses the [separate processor grants](browser-push-notifications.md#migration-roles-and-deployment). Never replace a working `.env` or reset an existing database to install this ticket.
+Setup creates `.env` only when missing, preserves existing values, starts local PostgreSQL and applies pending migrations without resetting data. Existing installations need all pending migrations, currently through 016 for the full web application: `npm run db:up` followed by `npm run db:migrate`, plus the narrow messaging, recovery-maintenance and privacy/receipt grants for restricted realtime principals. Optional push and email remain disabled until explicitly configured and use their separate [push](browser-push-notifications.md#migration-roles-and-deployment) and [email](message-email-notifications.md) processor grants. Never replace a working `.env` or reset an existing database to install a notification channel.
 
 | Command | Behavior |
 | --- | --- |
@@ -531,6 +532,8 @@ curl http://localhost:3001/ready
 
 `GET /push/ready` independently returns 200 for an operational enabled processor, or 503 with generic `disabled`/`unavailable` state. A healthy `/ready` does not prove push configuration or provider delivery, and push failure does not change ordinary Socket.IO readiness. The optional processor polls durable work every five seconds by default, performs bounded maintenance, and shares the existing start/stop lifecycle. Shutdown cancels its timer and physical requests and closes its separate pool; it does not add another executable, broker, listener or client socket.
 
+`GET /email/ready` separately returns 200 for an operational enabled email processor, or 503 with generic `disabled`/`unavailable` state. Missing optional credentials, provider faults and email backlog do not redefine ordinary `/ready` or Socket.IO authentication. The existing process starts the bounded email sweep once and closes its own requests, timer and pool during the same bounded shutdown. Its account consent, source coverage, retry state and readiness remain independent of push. See the [email lifecycle and configuration](message-email-notifications.md).
+
 Logs contain structured operational events, not cookies, raw tickets, complete hashes, credentials, headers, query strings, payloads or user records. Connection/authentication diagnostics use debug level; infrastructure failures are generic. No database exception text is returned to clients.
 
 Look for `listener_starting`, `listener_subscribed`, `listener_connection_lost`, `listener_subscription_failed`, `listener_reconnection_scheduled` and `listener_stopped`. Repetitive listener/dispatcher warnings are rate-limited. Debug diagnostics report reconciliation start/completion; internal listener/dispatcher snapshots expose only lifecycle state, retry/queue counts and aggregate processing counters. They are not public debugging endpoints and expose no users, sessions, connection strings or database payloads.
@@ -541,13 +544,15 @@ SIGINT/SIGTERM stop new authentication and event admission, mark readiness unava
 
 Both services use repository root `/`, the existing npm lockfile and Node.js 24. Keep web build `npm run build`, start `npm start`, existing variables, and Pre-deploy Command `npm run db:migrate`. Deployment order is:
 
-1. Apply all pending migrations through 015 and the narrow messaging/recovery-maintenance/privacy/receipt grants for realtime and any separately restricted web writer; when enabling push, also apply its separate processor/web grants. Do not reset data or edit previous migrations.
+1. Apply all pending migrations through 016 and the narrow messaging/recovery-maintenance/privacy/receipt grants for realtime and any separately restricted web writer; when enabling push or email, also apply that channel's separate processor/web grants. Do not reset data or edit previous migrations.
 2. Deploy the updated existing realtime service.
 3. Verify `listener_subscribed` and HTTP 200 from `/ready`.
 4. Deploy updated web code if required, retaining the existing auth/public realtime URL configuration.
 5. Verify authentication, a test session revocation, account access invalidation, presence opt-in/opt-out and receipt delivery/read-consent boundaries using disposable test accounts.
 
 For optional push, initially keep `WEB_PUSH_ENABLED=false`, migrate/grant first, configure matching web/processor keys, deploy both services and then explicitly enable it. Check `/push/ready` separately and use controlled fictional accounts to verify opt-in, current-device removal and account-wide withdrawal. Provider acceptance is not proof of OS display. Roll back by disabling push and stopping its processing; preserve migration 015 and saved privacy/receipt data. This guide describes deployment steps only; no live Railway setting or deployment is changed by the task.
+
+For optional email, keep `EMAIL_NOTIFICATIONS_ENABLED=false` until migration 016, the channel grants, verified Resend sending domain, worker credentials and signed webhooks are ready. Use the existing `npm run realtime:build` / `npm run realtime:start` commands; no additional Railway service is required. Configure runtime variables on their documented web/worker owners and check `/email/ready` independently. Use capture providers for automated tests. Disable email before rolling back compatible binaries, preserving saved preferences, source coverage and acceptance history. Follow the [email deployment, DNS and webhook procedure](message-email-notifications.md); these instructions do not perform a deployment or send real mail.
 
 Configure `tutorseekers-realtime` separately:
 
@@ -715,6 +720,12 @@ Deploy 014 and grants, then realtime and readiness, then web. No new environment
 TS-RT-012 uses the existing realtime process as a bounded durable-job processor, without adding a browser Socket.IO connection or changing unread/read semantics. Message transactions enqueue only eligible subscribed unread recipients. Dispatch revalidates the current session, subscription generation, explicit account consent and complete canonical SEND arrangement; a direct block suppresses push even when historical messages remain readable. Payloads contain opaque notification/generation UUIDs and a plural flag, never a sender, body, subject, conversation ID or unread count. Native permission and device ownership remain separate from the account preference.
 
 The [browser notification guide](browser-push-notifications.md) covers exact APIs, platform limits, encrypted credentials, endpoint/DNS restrictions, retries, retention, key rotation, grants and non-destructive rollback. Missing optional configuration disables only push. Its separate pool, bounded physical concurrency and retry deadlines keep provider latency outside the authentication/messaging query pool. One realtime replica remains the supported initial deployment; durable claim leases do not resolve Socket.IO polling affinity or distributed-room routing.
+
+## Optional unread-message email
+
+TS-RT-013 uses durable, recipient-level PostgreSQL batches and a separate two-connection email pool in the existing realtime process. Account consent defaults off and requires current trusted adult eligibility plus a verified address. The default delay is 15 minutes, with a 60-minute minimum interval and three recipient notifications in a rolling 24 hours. Current private unread state, canonical SEND permission, membership, blocks, consent generation and address suppression are rechecked before delivery. Signed-out recipients and users without browser push can receive eligible mail; presence or successful push never replaces the unread check.
+
+Message transactions create only new eligible source intents; no provider call runs inside a transaction and historical unread messages are not backfilled. Fixed batch membership, leases, stable Resend idempotency keys, finite retries and conservative unknown-acceptance reservations coordinate concurrent email workers without changing ordinary message/read/recovery owners. Email worker scaling does not remove the existing Socket.IO room/affinity constraints. The [email operational guide](message-email-notifications.md) documents authoritative address access, exact separate grants, generic templates, signed bounce/complaint correlation, local capture and retention; the [TS-RT-013 handover](ts-rt-013-handover.md) records executed validation and remaining external configuration. No real delivery or production deployment is claimed here.
 
 ## Next tickets and scaling
 

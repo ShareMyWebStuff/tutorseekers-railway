@@ -7,6 +7,7 @@ import { authClient } from "@/lib/auth-client";
 import { authErrorMessage } from "@/lib/auth-messages";
 import { useRealtimeAuthLifecycle } from "@/hooks/use-realtime-auth-lifecycle";
 import { clearPushBeforeAuthenticationChange } from "@/lib/push/client/auth-cleanup";
+import { accountEntryPath, accountReturnDestination, type AccountReturnToken } from "../../../shared/auth-return";
 
 const field = "mt-1 block min-h-11 w-full rounded-md border border-input bg-background px-3 py-2 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring disabled:opacity-60";
 const networkError = "We could not reach TutorSeekers. Check your connection and try again.";
@@ -15,9 +16,10 @@ type AccountFormProps = {
   googleEnabled: boolean;
   initialRegister: boolean;
   errorCode?: string;
+  returnTo?: AccountReturnToken;
 };
 
-export function AccountForm({ googleEnabled, initialRegister, errorCode }: AccountFormProps) {
+export function AccountForm({ googleEnabled, initialRegister, errorCode, returnTo }: AccountFormProps) {
   const realtime = useRealtimeAuthLifecycle();
   const router = useRouter();
   const register = initialRegister;
@@ -47,7 +49,7 @@ export function AccountForm({ googleEnabled, initialRegister, errorCode }: Accou
       } else {
         realtime.notifyAuthenticationChanged();
         // Start a fresh authenticated document instead of restoring a cached redirect.
-        window.location.replace("/dashboard");
+        window.location.replace(accountReturnDestination(returnTo));
       }
     } catch {
       await realtime.recoverAfterSignOutFailure().catch(() => undefined);
@@ -65,8 +67,8 @@ export function AccountForm({ googleEnabled, initialRegister, errorCode }: Accou
       await clearPushBeforeAuthenticationChange();
       const result = await authClient.signIn.social({
         provider: "google",
-        callbackURL: "/dashboard",
-        errorCallbackURL: register ? "/account?mode=register" : "/account",
+        callbackURL: accountReturnDestination(returnTo),
+        errorCallbackURL: accountEntryPath(register, returnTo),
       });
       if (result.error || !result.data?.url) {
         await realtime.recoverAfterSignOutFailure().catch(() => undefined);
@@ -85,7 +87,7 @@ export function AccountForm({ googleEnabled, initialRegister, errorCode }: Accou
   function changeMode() {
     setError("");
     startModeTransition(() => {
-      router.replace(register ? "/account" : "/account?mode=register", { scroll: false });
+      router.replace(accountEntryPath(!register, returnTo), { scroll: false });
     });
   }
 

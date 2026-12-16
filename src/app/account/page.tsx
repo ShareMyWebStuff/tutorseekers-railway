@@ -5,6 +5,7 @@ import { roleLabels } from "@/lib/roles";
 import { AccountActions, AccountForm } from "./account-controls";
 import { PrivacySettings } from "../../components/presence/privacy-settings";
 import { NotificationSettings } from "../../components/push/notification-settings";
+import { accountReturnToken } from "../../../shared/auth-return";
 
 export const metadata = { title: "Your account | TutorSeekers" };
 
@@ -21,7 +22,7 @@ async function Account({ searchParams }: { searchParams: AccountSearchParams }) 
   const googleEnabled = isGoogleConfigured();
   const register = query.mode === "register";
   if (!session) return <AccountForm googleEnabled={googleEnabled}
-    initialRegister={register} errorCode={errorCode} />;
+    initialRegister={register} errorCode={errorCode} returnTo={accountReturnToken(query.returnTo)} />;
 
   const accounts = googleEnabled ? await auth.api.listUserAccounts({ headers: requestHeaders }) : [];
 
@@ -35,7 +36,7 @@ async function Account({ searchParams }: { searchParams: AccountSearchParams }) 
         <div><dt className="text-sm">Account ID</dt><dd className="break-all font-mono text-sm">{session.user.id}</dd></div>
       </dl>
       <PrivacySettings key={session.user.id} accountUserId={session.user.id} />
-      <NotificationSettings key={`notifications:${session.user.id}`} accountUserId={session.user.id} />
+      <NotificationSettings key={`notifications:${session.user.id}`} accountUserId={session.user.id} accountSessionId={session.session.id} />
       <AccountActions key={`${session.user.id}:${errorCode ?? ""}`} googleEnabled={googleEnabled}
         googleConnected={accounts.some((account) => account.providerId === "google")} errorCode={errorCode} />
     </>

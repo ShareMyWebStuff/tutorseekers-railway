@@ -41,7 +41,8 @@
     "messaging:test:receipts": "node --import tsx --test --test-reporter=tap tests/browser/messaging-receipts-browser.test.ts",
     "messaging:benchmark:receipts": "node --expose-gc --import tsx benchmarks/messaging-receipts.ts",
     "messaging:test:push": "node --import tsx --test --test-reporter=tap tests/browser/messaging-push-browser.test.ts",
-    "messaging:benchmark:push": "node --expose-gc --import tsx benchmarks/messaging-push.ts"
+    "messaging:benchmark:push": "node --expose-gc --import tsx benchmarks/messaging-push.ts",
+    "messaging:test:email": "node --import tsx --test --test-reporter=tap tests/browser/messaging-email-browser.test.ts"
   },
   "dependencies": {
     "better-auth": "^1.7.30",
@@ -54,6 +55,7 @@
     "radix-ui": "^1.8.4",
     "react": "19.3.1",
     "react-dom": "19.3.1",
+    "resend": "6.45.0",
     "server-only": "^0.0.1",
     "shadcn": "^4.24.1",
     "socket.io": "^4.8.4",

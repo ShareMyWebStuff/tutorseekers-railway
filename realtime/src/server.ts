@@ -23,6 +23,7 @@ import { createDatabaseEventHandlers, invalidateConnectedUnreadCounts, type Data
 import { parseDatabaseRealtimeNotification } from "../../shared/realtime/database-events";
 import type { PresenceClock } from "./presence/presence-manager";
 import { createPushRuntime } from "./push/runtime";
+import { createEmailRuntime, type EmailRuntime } from "./email/runtime";
 
 export function createRealtimeServer<Events extends EventContract<Events> = ServerToClientEvents>(config: RealtimeConfig, logger: Logger = createLogger(config.logLevel), options: {
   shutdownTimeoutMs?: number;
@@ -30,6 +31,7 @@ export function createRealtimeServer<Events extends EventContract<Events> = Serv
   notificationListenerFactory?: (options: NotificationListenerOptions) => NotificationListener;
   notificationHandlers?: (connections: ConnectionManager<Events>) => Partial<DatabaseEventHandlers>;
   presenceClock?: PresenceClock;
+  emailRuntimeFactory?: typeof createEmailRuntime;
 } = {}) {
   const shutdownTimeoutMs = options.shutdownTimeoutMs ?? 5_000;
   if (!Number.isSafeInteger(shutdownTimeoutMs) || shutdownTimeoutMs < 1) {
@@ -47,6 +49,11 @@ export function createRealtimeServer<Events extends EventContract<Events> = Serv
   const syncCleanup = createMessagingSyncCleanup(store, { logger });
   const push = config.push?.enabled ? createPushRuntime(config.push, logger) : undefined;
   if (config.push && !config.push.enabled && config.push.reason === "configuration") logger.warn("push_configuration_unavailable", { category: "configuration" });
+  let email: EmailRuntime | undefined;
+  if (config.email?.enabled) {
+    try { email = (options.emailRuntimeFactory ?? createEmailRuntime)(config.email, logger); }
+    catch { logger.warn("email_configuration_unavailable", { category: "configuration" }); }
+  } else if (config.email?.reason === "configuration") logger.warn("email_configuration_unavailable", { category: "configuration" });
   const isReady = createReadinessCheck(store, () => started && !shuttingDown && listener.isListening());
   const httpServer = createServer({ requestTimeout: 15_000, headersTimeout: 10_000, keepAliveTimeout: 5_000 }, (request, response) => {
     if (request.method === "GET" && request.url?.split("?", 1)[0] === "/ready") {
@@ -61,6 +68,11 @@ export function createRealtimeServer<Events extends EventContract<Events> = Serv
       const ready = !!push?.diagnostics.ready && !shuttingDown;
       response.writeHead(ready ? 200 : 503, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" });
       response.end(JSON.stringify({ status: ready ? "ready" : push ? "unavailable" : "disabled", service: "tutorseekers-push" })); return;
+    }
+    if (request.method === "GET" && request.url?.split("?", 1)[0] === "/email/ready") {
+      const ready = !!email?.diagnostics.ready && !shuttingDown;
+      response.writeHead(ready ? 200 : 503, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" });
+      response.end(JSON.stringify({ status: ready ? "ready" : email ? "unavailable" : "disabled", service: "tutorseekers-email" })); return;
     }
     handleHealthRequest(request, response, shuttingDown);
   });
@@ -118,13 +130,13 @@ export function createRealtimeServer<Events extends EventContract<Events> = Serv
     typing.stop();
     presence.stop();
     connectionManager.stop();
-    const stopped = Promise.allSettled([listenerStopped, dispatcherStopped, authenticator.stop(), monitorStopped, cleanup.stop(), syncCleanup.stop(), push?.close(), store.close()]);
+    const stopped = Promise.allSettled([listenerStopped, dispatcherStopped, authenticator.stop(), monitorStopped, cleanup.stop(), syncCleanup.stop(), push?.close(), email?.close(), store.close()]);
     shutdown = (async () => {
       await startup?.catch(() => undefined);
       await closeRealtimeResources(httpServer, io, connections, shutdownTimeoutMs, logger, async () => {
         const results = await stopped;
         if (results.some((result) => result.status === "rejected")) throw new Error("Realtime background cleanup failed.");
-      }, () => { listener.forceStop(); push?.forceClose(); store.forceClose?.(); });
+      }, () => { listener.forceStop(); push?.forceClose(); email?.forceClose(); store.forceClose?.(); });
       logger.info("shutdown_completed");
     })();
     return shutdown;
@@ -138,6 +150,7 @@ export function createRealtimeServer<Events extends EventContract<Events> = Serv
     presence,
     notifications: { listener, dispatcher },
     push,
+    email,
     get isShuttingDown() { return shuttingDown; },
     listen(): Promise<void> {
       if (shuttingDown) return Promise.reject(new Error("Cannot start a shutting-down realtime server."));
@@ -151,7 +164,7 @@ export function createRealtimeServer<Events extends EventContract<Events> = Serv
         const onListening = () => {
           httpServer.off("error", onError);
           started = true;
-          if (!shuttingDown) { cleanup.start(); syncCleanup.start(); listener.start(); push?.start(); }
+          if (!shuttingDown) { cleanup.start(); syncCleanup.start(); listener.start(); push?.start(); email?.start(); }
           const address = httpServer.address();
           logger.info("service_listening", { host: "0.0.0.0", port: typeof address === "object" && address ? address.port : config.port });
           resolve();

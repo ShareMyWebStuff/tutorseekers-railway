@@ -15,6 +15,8 @@ import type { ReceiptProofCodec } from "./receipt-proof";
 import { applyShareableRead, lockReceiptScope, validateReceiptWitnesses } from "./receipts";
 import { enqueuePushNotificationIntents } from "../../../shared/server/push-outbox";
 import { DEFAULT_PUSH_POLICY, pushPolicy, type PushPolicy } from "../../../shared/server/push-config";
+import { DEFAULT_EMAIL_POLICY, emailNotificationPolicy, type EmailNotificationPolicy } from "../../../shared/server/email-config";
+import { enqueueEmailNotificationIntents } from "../../../shared/server/email-outbox";
 
 function exactFields(value: unknown, allowed: readonly string[]): void {
   if (!value || typeof value !== "object" || Array.isArray(value) ||
@@ -43,13 +45,20 @@ async function persistedConversation(client: PoolClient, conversationId: string,
 
 // Server-only entry points require an opaque actor created from Better Auth.
 // No method accepts a browser-supplied current-user ID, role or eligibility flag.
-export function createMessagingRepository(pool: Pick<Pool, "connect">, options: { receiptProofCodec?: ReceiptProofCodec; pushNotifications?: Readonly<{ enabled: boolean; policy?: PushPolicy }> } = {}) {
+export function createMessagingRepository(pool: Pick<Pool, "connect">, options: { receiptProofCodec?: ReceiptProofCodec; pushNotifications?: Readonly<{ enabled: boolean; policy?: PushPolicy }>; emailNotifications?: Readonly<{ enabled: boolean; policy?: EmailNotificationPolicy; now?: () => number }> } = {}) {
   let push = options.pushNotifications;
   if (!push && process.env.WEB_PUSH_ENABLED === "true") {
     try { push = { enabled: true, policy: pushPolicy() }; } catch { /* Optional misconfiguration cannot disable ordinary messaging. */ }
   }
   const enqueuePush = async (client: PoolClient, message: StoredMessage) => {
     if (push?.enabled && message.senderUserId) await enqueuePushNotificationIntents(client, { ...message, senderUserId: message.senderUserId }, push.policy ?? DEFAULT_PUSH_POLICY);
+  };
+  let email = options.emailNotifications;
+  if (!email && process.env.EMAIL_NOTIFICATIONS_ENABLED === "true") {
+    try { email = { enabled: true, policy: emailNotificationPolicy() }; } catch { /* Optional configuration cannot disable ordinary messaging. */ }
+  }
+  const enqueueEmail = async (client: PoolClient, message: StoredMessage) => {
+    if (email?.enabled && message.senderUserId) await enqueueEmailNotificationIntents(client, { ...message, senderUserId: message.senderUserId }, email.policy ?? DEFAULT_EMAIL_POLICY, email.now?.());
   };
   return Object.freeze({
     async createConversation(actor: TrustedMessagingActor, input: StartConversationInput) {
@@ -80,6 +89,7 @@ export function createMessagingRepository(pool: Pick<Pool, "connect">, options: 
         const conversationId = await insertConversation(client, normalized.subject, context.conversationType, own.identityId, context.participants);
         const message = await insertMessage(client, conversationId, own.identityId, normalized.initialMessage, normalized.clientMessageId);
         await enqueuePush(client, message);
+        await enqueueEmail(client, message);
         await publishRealtimeEvent(client, { type: "message.created", conversationId, messageId: message.id });
         return Object.freeze({ conversation: await persistedConversation(client, conversationId, own.identityId), message, idempotent: false });
       });
@@ -102,6 +112,7 @@ export function createMessagingRepository(pool: Pick<Pool, "connect">, options: 
         }
         const message = await insertMessage(client, conversationId, own.identityId, body, clientMessageId);
         await enqueuePush(client, message);
+        await enqueueEmail(client, message);
         await restoreArchivedConversationParticipants(client, conversationId, context.participants.map((participant) => participant.identityId));
         await publishRealtimeEvent(client, { type: "message.created", conversationId, messageId: message.id });
         return Object.freeze({ message, idempotent: false });

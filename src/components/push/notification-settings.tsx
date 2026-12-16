@@ -2,8 +2,9 @@
 
 import { Button } from "../ui/button";
 import { usePushNotifications } from "./push-provider";
+import { EmailNotificationSettings } from "../email/notification-settings";
 
-export function NotificationSettings({ accountUserId }: { accountUserId: string }) {
+export function NotificationSettings({ accountUserId, accountSessionId }: { accountUserId: string; accountSessionId?: string }) {
   const { controller, state } = usePushNotifications(accountUserId);
   const status = state?.status;
   const busy = !!state?.operation;
@@ -28,5 +29,6 @@ export function NotificationSettings({ accountUserId }: { accountUserId: string 
     {!busy && state?.message && <p role="status" className="text-sm text-muted-foreground">{state.message}</p>}
     {state?.error && <p role="alert" className="text-sm text-destructive">{state.error}</p>}
     {available && !busy && <Button type="button" variant="link" className="min-h-11 h-auto whitespace-normal px-0 text-left" onClick={() => void controller?.refresh(true)}>Refresh notification settings</Button>}
+    {accountSessionId && <EmailNotificationSettings accountUserId={accountUserId} accountSessionId={accountSessionId} />}
   </section>;
 }

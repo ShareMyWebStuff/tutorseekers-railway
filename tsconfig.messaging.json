@@ -16,6 +16,7 @@
     "benchmarks/messaging-receipts.ts",
     "benchmarks/messaging-push.ts",
     "tests/browser/messaging-push-browser.test.ts",
+    "tests/browser/messaging-email-browser.test.ts",
     "tests/browser/messaging-receipts-browser.test.ts",
     "tests/browser/messaging-presence-browser.test.ts",
     "scripts/seed-local-messaging.ts",
