@@ -17,6 +17,8 @@ export function createEventDispatcher(options: { handlers: DatabaseEventHandlers
   let stopPromise: Promise<void> | undefined;
   let completeStop: (() => void) | undefined;
   const counters = { received: 0, processed: 0, rejected: 0, handlerFailures: 0, saturated: 0, reconciliations: 0 };
+  const permissionCritical = (event: DatabaseRealtimeEvent) => event.type === "session.revoked" || event.type === "user.access_changed" ||
+    event.type === "conversation.capabilities_changed" || event.type === "presence.preference_changed" || event.type === "receipts.preference_changed";
 
   const warn = (event: string, reason?: string) => {
     const previous = warnings.get(event) ?? -Infinity;
@@ -33,6 +35,8 @@ export function createEventDispatcher(options: { handlers: DatabaseEventHandlers
       case "conversation.archive_changed": await options.handlers["conversation.archive_changed"]?.(event); break;
       case "conversation.capabilities_changed": await options.handlers["conversation.capabilities_changed"]?.(event); break;
       case "presence.preference_changed": await options.handlers["presence.preference_changed"]?.(event); break;
+      case "receipts.preference_changed": await options.handlers["receipts.preference_changed"]?.(event); break;
+      case "message.receipts_changed": await options.handlers["message.receipts_changed"]?.(event); break;
     }
     counters.processed++;
   };
@@ -52,7 +56,11 @@ export function createEventDispatcher(options: { handlers: DatabaseEventHandlers
       } else {
         let entry: [string, DatabaseRealtimeEvent] | undefined;
         for (const candidate of queue) {
-          if (!runningKeys.has(candidate[0])) { entry = candidate; break; }
+          if (runningKeys.has(candidate[0])) continue;
+          entry ??= candidate;
+          // Optional receipt bursts cannot queue known privacy or session
+          // withdrawal behind every ordinary metadata change.
+          if (permissionCritical(candidate[1])) { entry = candidate; break; }
         }
         if (!entry) break;
         key = entry[0];
@@ -75,6 +83,7 @@ export function createEventDispatcher(options: { handlers: DatabaseEventHandlers
   const enqueue = (event: DatabaseRealtimeEvent): boolean => {
     if (!accepting) return false;
     const key = event.type === "session.revoked" ? `session:${event.sessionId}` : event.type === "user.access_changed" ? `user:${event.userId}` : event.type === "presence.preference_changed" ? `presence-preference:${event.userId}` :
+      event.type === "receipts.preference_changed" ? `receipt-preference:${event.userId}` : event.type === "message.receipts_changed" ? `receipts:${event.conversationId}:${event.userId}` :
       event.type === "message.created" ? `message-created:${event.messageId}` : event.type === "message.read" ? `message-read:${event.conversationId}:${event.userId}` : event.type === "conversation.archive_changed" ? `archive:${event.conversationId}:${event.userId}` : `capabilities:${event.conversationId}`;
     if (!queue.has(key) && queue.size >= options.queueMax) {
       counters.saturated++;

@@ -55,6 +55,13 @@ async function waitUntil(condition: () => boolean | Promise<boolean>, descriptio
   }
 }
 
+function sanitizedServiceOutcome(value: unknown, depth = 0): Record<string, unknown> {
+  if (depth > 4) return { category: "nested-limit" };
+  const category = value instanceof Error && ["Error", "AssertionError", "TimeoutError", "AbortError", "TypeError", "AggregateError"].includes(value.name) ? value.name : "unknown-error";
+  const cleanupPhase = value instanceof Error ? /^(restart-realtime-service|realtime-service-[0-9]+|browser|web-process|fixture-pool|fixture-schema|admin-pool):/.exec(value.message)?.[1] : undefined;
+  return { category, ...(cleanupPhase ? { cleanupPhase } : {}), ...(value instanceof AggregateError ? { causes: (value.errors as unknown[]).slice(0, 8).map((cause) => sanitizedServiceOutcome(cause, depth + 1)) } : {}) };
+}
+
 async function stopChild(child: ChildProcess | undefined): Promise<void> {
   if (!child || child.exitCode !== null) return;
   const exited = once(child, "exit");
@@ -101,7 +108,7 @@ async function fixture(t: TestContext) {
 
   await admin.query(`CREATE SCHEMA "${schema}"`);
   await admin.query("CREATE EXTENSION IF NOT EXISTS postgis WITH SCHEMA public");
-  for (const name of ["001_auth.sql", "002_account_onboarding.sql", "003_default_tutor_accounts.sql", "004_realtime_auth_tickets.sql", "005_realtime_notifications.sql", "006_messaging_foundations.sql", "007_messaging_api_limits.sql", "008_unread_refresh_rate_limit.sql", "009_messaging_unread_access_notifications.sql", "010_messaging_reply_permission_notifications.sql", "011_messaging_read_access_generations.sql", "012_messaging_durable_recovery.sql", "013_account_presence_privacy.sql"]) {
+    for (const name of ["001_auth.sql", "002_account_onboarding.sql", "003_default_tutor_accounts.sql", "004_realtime_auth_tickets.sql", "005_realtime_notifications.sql", "006_messaging_foundations.sql", "007_messaging_api_limits.sql", "008_unread_refresh_rate_limit.sql", "009_messaging_unread_access_notifications.sql", "010_messaging_reply_permission_notifications.sql", "011_messaging_read_access_generations.sql", "012_messaging_durable_recovery.sql", "013_account_presence_privacy.sql", "014_messaging_receipts.sql"]) {
     await pool.query(await readFile(resolve(repositoryRoot, "db/migrations", name), "utf8"));
   }
   const startRealtime = async () => {
@@ -352,6 +359,34 @@ test("real browser authenticated realtime lifecycle", { timeout: 150_000 }, asyn
     assert(deviceSocket);
     return { primaryIds: new Set(sockets.filter((socket) => socket.data.sessionId === primarySessionId).map((socket) => socket.id)), deviceId: deviceSocket.id };
   };
+  const stableServiceOutagePrerequisite = async (phase: string) => {
+    await establishedConnections(phase);
+    const frames = () => Promise.all([page, secondTab, device].map((ownedPage) => ownedPage.evaluate(() => new Promise<void>((resolveFrame) => requestAnimationFrame(() => requestAnimationFrame(() => resolveFrame()))))));
+    await frames();
+    let stableSince: number | null = null;
+    let cohort: string[] = [];
+    // The unchanged production retry policy retires accumulated failures only
+    // after 10 seconds of a healthy connection. Establish that real state before
+    // the next deliberate complete outage; recovery still has its original 15 seconds.
+    await waitForState(`${phase}-stable`, () => {
+      const current = environment.service(); const sockets = accountSockets();
+      const healthy = !current.isShuttingDown && current.httpServer.listening && current.notifications.listener.isListening() &&
+        current.connections.getUserConnectionCount(account.userId) === 3 && sockets.length === 3 &&
+        sockets.filter((socket) => socket.data.sessionId === primarySessionId).length === 2 &&
+        sockets.filter((socket) => socket.data.sessionId === deviceSessionId).length === 1 &&
+        sockets.every((socket) => socket.conn.transport.name === "websocket") && sockets.some((socket) => socket.id === independentSocketId);
+      if (!healthy) { cohort = []; stableSince = null; return false; }
+      const ids = sockets.map((socket) => socket.id).sort();
+      if (stableSince === null || ids.some((id, index) => id !== cohort[index])) { cohort = ids; stableSince = performance.now(); }
+      return performance.now() - stableSince >= 10_000;
+    }, "The same three authenticated WebSockets did not remain healthy for the existing ten-second retry-stability interval before the deliberate service outage.");
+    await frames();
+    const sockets = accountSockets();
+    assert(sockets.length === 3 && sockets.every((socket) => cohort.includes(socket.id) && socket.conn.transport.name === "websocket") && sockets.filter((socket) => socket.data.sessionId === primarySessionId).length === 2 && sockets.filter((socket) => socket.data.sessionId === deviceSessionId).length === 1 && !environment.service().isShuttingDown && environment.service().httpServer.listening && environment.service().notifications.listener.isListening(), "The authenticated connection cohort changed while its native stability timers completed.");
+    const deviceSocket = sockets.find((socket) => socket.data.sessionId === deviceSessionId); assert(deviceSocket);
+    t.diagnostic(JSON.stringify({ phase, prerequisite: "unchanged-production-retry-stability", requiredStableMs: 10_000, observedStableMs: Math.round(performance.now() - stableSince!), sameAuthenticatedWebSockets: 3, independentlyAuthenticatedSessions: 2, nativeFramesCompleted: true }));
+    return { primaryIds: new Set(sockets.filter((socket) => socket.data.sessionId === primarySessionId).map((socket) => socket.id)), deviceId: deviceSocket.id };
+  };
   const offlineConnections = async (phase: string, previous: { primaryIds: ReadonlySet<string>; deviceId: string }) => {
     await waitForState(phase, async () => {
       const pages = await browserLifecycle(primary);
@@ -382,7 +417,7 @@ test("real browser authenticated realtime lifecycle", { timeout: 150_000 }, asyn
   }, [{ name: "restart-realtime-service", run: async () => {
     await environment.restartRealtime();
     await serviceRecovery("service-cleanup-recovery", previous);
-  } }]);
+  } }]).catch((error: unknown) => { t.diagnostic(JSON.stringify({ phase: "protected-service-outcome", ...sanitizedServiceOutcome(error) })); throw error; });
   const serviceRecovery = async (phase: string, previous: { primaryIds: ReadonlySet<string>; deviceId: string }) => {
     const recovered = await establishedConnections(phase, new Set([...previous.primaryIds, previous.deviceId]), false);
     independentSocketId = recovered.deviceId;
@@ -496,7 +531,7 @@ test("real browser authenticated realtime lifecycle", { timeout: 150_000 }, asyn
   });
 
   await scenario("the website remains functional during realtime downtime and connections recover", async () => {
-    const previous = await establishedConnections("service-downtime-readiness");
+    const previous = await stableServiceOutagePrerequisite("service-downtime-readiness");
     const before = primaryStatistics.ticketRequests + secondaryStatistics.ticketRequests;
     await withStoppedService(previous, async () => {
       await page.getByRole("link", { name: "About us", exact: true }).click();
@@ -508,7 +543,7 @@ test("real browser authenticated realtime lifecycle", { timeout: 150_000 }, asyn
   });
 
   await scenario("an assertion failing during realtime downtime preserves the failure and restores all authenticated connections", async () => {
-    const previous = await establishedConnections("forced-service-downtime-readiness");
+    const previous = await stableServiceOutagePrerequisite("forced-service-downtime-readiness");
     const expectedFailure = new assert.AssertionError({ message: "Controlled realtime downtime assertion" });
     await assert.rejects(withStoppedService(previous, async () => {
       assert.equal(environment.service().connections.getUserConnectionCount(account.userId), 0);

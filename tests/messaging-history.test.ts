@@ -5,6 +5,7 @@ import { Activity, act, createElement } from "react";
 import { JSDOM } from "jsdom";
 import type { MessagingConversation, MessagingMessage } from "../shared/messaging.js";
 import { MessageHistory } from "../src/components/messaging/message-history.js";
+import type { MessagingReceiptWitness } from "../shared/messaging-receipts.js";
 
 type Rectangle = { left: number; top: number; width: number; height: number };
 type MessageBounds = { start: Rectangle; end: Rectangle };
@@ -47,9 +48,11 @@ async function historyFixture(t: TestContext, sequences: readonly string[] = ["1
   const conversation: MessagingConversation = { id, subject: "Fictional history geometry", conversationType: "direct", status: "active", participants: [], preview: null, lastMessageAt: "2026-12-14T12:00:00.000000Z", unreadCount: String(sequences.length), archived: false, canReply: true, lastReadSequence: "0", readAccessGeneration: "0" };
   const messages: MessagingMessage[] = sequences.map((sequence) => ({ id: randomUUID(), conversationId: id, sequence, body: "A fictional incoming message", createdAt: "2026-12-14T12:00:00.000000Z", sender: { userId: "fictional-tutor", name: "Fictional Tutor", role: "tutor", isCurrentUser: false } }));
   const reads: string[] = [];
+  const readProofs: (readonly MessagingReceiptWitness[])[] = [];
+  let receiptProofs: ReadonlyMap<string, MessagingReceiptWitness> = new Map();
   const noop = () => undefined;
   const render = async (mode: "visible" | "hidden" = "visible") => {
-    const history = createElement(MessageHistory, { conversation, messages, nextCursor: null, direction: "older", readReady: true, loadingPage: false, pageError: null, onLoadPage: noop, onRefresh: noop, onRead: async (sequence) => { reads.push(sequence); return { lastReadSequence: sequence, unreadCount: "0" }; } });
+    const history = createElement(MessageHistory, { conversation, messages, receiptProofs, nextCursor: null, direction: "older", readReady: true, loadingPage: false, pageError: null, onLoadPage: noop, onRefresh: noop, onRead: async (sequence, proofs) => { reads.push(sequence); readProofs.push(proofs ?? []); return { lastReadSequence: sequence, unreadCount: "0" }; } });
     // Activity's type requires children in its props for createElement.
     // eslint-disable-next-line react/no-children-prop
     await act(async () => root.render(createElement(Activity, { mode, children: history })));
@@ -61,12 +64,40 @@ async function historyFixture(t: TestContext, sequences: readonly string[] = ["1
     for (const [key, descriptor] of previous) { if (descriptor) Object.defineProperty(globalThis, key, descriptor); else Reflect.deleteProperty(globalThis, key); }
   });
   return {
-    container, window: dom.window, bounds, reads, render, unmount,
+    container, window: dom.window, bounds, reads, readProofs, render, unmount,
+    proof: (sequence: string, value: MessagingReceiptWitness) => { receiptProofs = new Map([...receiptProofs, [messages.find((message) => message.sequence === sequence)!.id, value]]); },
     visibility: (value: "visible" | "hidden") => { visibility = value; dom.window.document.dispatchEvent(new dom.window.Event("visibilitychange")); },
     measure: () => { dom.window.dispatchEvent(new dom.window.Event("scroll")); for (const observer of observers) observer.intersect(); },
     tick: async (milliseconds: number) => { await act(async () => { t.mock.timers.tick(milliseconds); await Promise.resolve(); }); },
   };
 }
+
+test("an OFF witness captured at the first visible sentinel cannot be upgraded before the second sentinel", async (t) => {
+  const view = await historyFixture(t, ["1"]);
+  const off = { proof: "original-off-generation", fromSequence: "1", toSequence: "1" };
+  view.proof("1", off); view.bounds.set("1", { start: point(20, 20), end: point(20, 250) }); await view.render(); view.measure();
+  await view.tick(500); assert.deepEqual(view.reads, []);
+  view.proof("1", { ...off, proof: "newly-enabled-generation" }); await view.render();
+  view.bounds.set("1", { start: point(20, 20), end: point(20, 60) }); view.measure(); await view.tick(450);
+  assert.deepEqual(view.reads, ["1"]); assert.deepEqual(view.readProofs, [[off]]);
+});
+
+test("a later proof cannot replace evidence already captured by the450ms read timer", async (t) => {
+  const view = await historyFixture(t, ["1"]);
+  const original = { proof: "first-on-generation", fromSequence: "1", toSequence: "1" };
+  view.proof("1", original); await view.render(); view.measure(); await view.tick(200);
+  view.proof("1", { ...original, proof: "after-off-and-on-generation" }); await view.render(); view.measure(); await view.tick(450);
+  assert.deepEqual(view.reads, ["1"]); assert.deepEqual(view.readProofs, [[original]]);
+});
+
+test("studying a long loaded message retains its same-consent witness after a long elapsed interval", async (t) => {
+  const view = await historyFixture(t, ["1"]);
+  const original = { proof: "same-current-consent-session", fromSequence: "1", toSequence: "1" };
+  view.proof("1", original); view.bounds.set("1", { start: point(20, 20), end: point(20, 250) }); await view.render(); view.measure();
+  await view.tick(600_000); assert.deepEqual(view.reads, []);
+  view.bounds.set("1", { start: point(20, 20), end: point(20, 60) }); view.measure(); await view.tick(450);
+  assert.deepEqual(view.reads, ["1"]); assert.deepEqual(view.readProofs, [[original]]);
+});
 
 for (const hiddenBy of ["aria-hidden", "inert", "document"] as const) {
   test(`incoming messages under ${hiddenBy} cannot advance until presented visibly`, async (t) => {

@@ -15,8 +15,9 @@ import { createSelectedDraftAccessGate } from "../../lib/messaging/client/select
 import { useMessagingRecovery } from "../../components/messaging/recovery-bindings";
 import type { RecoveryWork } from "../../lib/messaging/client/messaging-recovery-controller";
 import { compareSequence } from "../../lib/messaging/client/formatting";
+import type { useMessageReceipts } from "./use-message-receipts";
 
-type Props = { api: MessagingClient; selectedId: string | null; inbox: ReturnType<typeof useConversations>; history: ReturnType<typeof useConversation>; drafts?: ReturnType<typeof useMessageDrafts>; onBeforeDraftCheck?(ids: readonly string[]): void; onDraftDiscarded?(id: string): void; onError(error: unknown): void; onLostAccess?(id: string): void; onUnavailable?(): void; onRecovered?(): void };
+type Props = { api: MessagingClient; selectedId: string | null; inbox: ReturnType<typeof useConversations>; history: ReturnType<typeof useConversation>; receipts?: ReturnType<typeof useMessageReceipts>; drafts?: ReturnType<typeof useMessageDrafts>; onBeforeDraftCheck?(ids: readonly string[]): void; onDraftDiscarded?(id: string): void; onError(error: unknown): void; onLostAccess?(id: string): void; onUnavailable?(): void; onRecovered?(): void };
 type SelectionScope = { controller: AbortController };
 type PermissionRefresh = { id: string; api: MessagingClient; signal: AbortSignal; pending: boolean; promise: Promise<void> };
 function useOwnedCoordinator(conversation: Parameters<typeof createMessagingRealtimeController>[0]["conversation"], workspace: Parameters<typeof createMessagingRealtimeController>[0]["workspace"], selectedId: () => string | null, draftAccess: (signal: AbortSignal) => Promise<void>) {
@@ -161,9 +162,17 @@ export function useMessagingRealtime(props: Props) {
   const checkRecoveryAccess = useCallback((full = false) => { markSelectedReadPending(); revalidateDrafts(); const owner = latest.current; if (full) owner.inbox.refresh(); if (owner.selectedId) controller.invalidateConversation(owner.selectedId, undefined, false); }, [controller, markSelectedReadPending, revalidateDrafts]);
   const applyRecovery = useCallback(async (work: RecoveryWork, signal: AbortSignal) => {
     const owner = latest.current;
-    const ids = [...new Set(work.changes.flatMap((change) => change.conversationId ? [change.conversationId] : []))];
-    const full = work.full || work.changes.some((change) => change.conversationId === null) || ids.length > 20;
+    const conversationChanges = work.changes.filter((change) => change.type === "conversation.changed");
+    const receiptIds = [...new Set(work.changes.filter((change) => change.type === "receipts.changed").map((change) => change.conversationId!))];
+    const ids = [...new Set(conversationChanges.flatMap((change) => change.conversationId ? [change.conversationId] : []))];
+    const full = work.full || conversationChanges.some((change) => change.conversationId === null) || ids.length > 20;
     if (signal.aborted || latest.current.api !== owner.api) throw new DOMException("Recovery cancelled", "AbortError");
+    if (!full && !conversationChanges.length) {
+      owner.receipts?.invalidate(receiptIds, true);
+      await owner.receipts?.reconcile(receiptIds, signal);
+      return;
+    }
+    owner.receipts?.invalidate(full ? undefined : [...new Set([...ids, ...receiptIds])], true);
     if (full || owner.selectedId && ids.includes(owner.selectedId)) markSelectedReadPending();
     const drafts = draftValidation.invalidate(full ? undefined : ids);
     const selectedIds = full ? latest.current.selectedId ? [latest.current.selectedId] : [] : ids;
@@ -171,6 +180,7 @@ export function useMessagingRealtime(props: Props) {
     const snapshot = full ? latest.current.history.ensureSnapshot(signal).catch((error: unknown) => { if (!unavailableError(error)) throw error; }) : Promise.resolve();
     // Snapshot/list ownership never serializes an eligible selected access check.
     await Promise.all([list, snapshot, controller.reconcileAndWait({ conversationIds: selectedIds, drafts }, signal)]);
+    await latest.current.receipts?.reconcile(full ? undefined : [...new Set([...ids, ...receiptIds])], signal);
     if (full && !signal.aborted && latest.current.api === owner.api && latest.current.inbox.hasAvailableSnapshot()) latest.current.onRecovered?.();
   }, [controller, draftValidation, markSelectedReadPending]);
   useLayoutEffect(() => {

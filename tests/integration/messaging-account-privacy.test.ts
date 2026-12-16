@@ -245,12 +245,13 @@ test("migration013 upgrades populated012 additively and current readiness verifi
   const snapshot = async () => JSON.stringify(await Promise.all(["user", "session", "messaging_identity", "messaging_profile", "conversation", "conversation_participant", "message", "guardian_student", "user_block", "messaging_sync_state", "messaging_sync_change"].map(async (table) => (await f.pool.query(`SELECT jsonb_agg(to_jsonb(row) ORDER BY to_jsonb(row)::text) AS rows FROM "${table}" row`)).rows[0].rows)));
   const before = await snapshot(), authStore = createAuthenticationStore(loadRealtimeConfig({ DATABASE_URL: f.connectionString }), logger); t.after(() => authStore.close());
   assert.equal(await authStore.readiness(), false);
-  await f.pool.query(await readFile(resolve(migrationDirectory, "013_account_presence_privacy.sql"), "utf8")); assert.equal(await snapshot(), before); assert.equal(await authStore.readiness(), true);
+  await f.pool.query(await readFile(resolve(migrationDirectory, "013_account_presence_privacy.sql"), "utf8")); assert.equal(await snapshot(), before); assert.equal(await authStore.readiness(), false, "Current readiness also requires migration014.");
   const preference = createAccountPrivacyRepository(f.pool); assert.deepEqual(await preference.get(await messagingActorFor(student)), { eligible: true, shareOnlinePresence: false, version: "0" });
+  const columns = (await f.pool.query<{ column_name: string }>("SELECT column_name FROM information_schema.columns WHERE table_schema=$1 AND table_name='account_presence_preference' ORDER BY ordinal_position", [f.schema])).rows.map((row) => row.column_name);
+  assert.deepEqual(columns, ["userId", "shareOnlinePresence", "version"]);
+  await f.pool.query(await readFile(resolve(migrationDirectory, "014_messaging_receipts.sql"), "utf8")); assert.equal(await authStore.readiness(), true);
   for (const trigger of ["account_presence_preference_guard", "account_presence_preference_changed"]) {
     await f.pool.query(`ALTER TABLE account_presence_preference DISABLE TRIGGER ${trigger}`); assert.equal(await authStore.readiness(), false);
     await f.pool.query(`ALTER TABLE account_presence_preference ENABLE TRIGGER ${trigger}`); assert.equal(await authStore.readiness(), true);
   }
-  const columns = (await f.pool.query<{ column_name: string }>("SELECT column_name FROM information_schema.columns WHERE table_schema=$1 AND table_name='account_presence_preference' ORDER BY ordinal_position", [f.schema])).rows.map((row) => row.column_name);
-  assert.deepEqual(columns, ["userId", "shareOnlinePresence", "version"]);
 });

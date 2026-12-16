@@ -68,7 +68,7 @@ async function fixture(t: TestContext) {
   try {
     await migrationClient.query("BEGIN");
     try {
-      for (const name of ["004_realtime_auth_tickets.sql", "005_realtime_notifications.sql", "006_messaging_foundations.sql", "007_messaging_api_limits.sql", "008_unread_refresh_rate_limit.sql", "009_messaging_unread_access_notifications.sql", "010_messaging_reply_permission_notifications.sql", "011_messaging_read_access_generations.sql", "012_messaging_durable_recovery.sql", "013_account_presence_privacy.sql"]) {
+      for (const name of ["004_realtime_auth_tickets.sql", "005_realtime_notifications.sql", "006_messaging_foundations.sql", "007_messaging_api_limits.sql", "008_unread_refresh_rate_limit.sql", "009_messaging_unread_access_notifications.sql", "010_messaging_reply_permission_notifications.sql", "011_messaging_read_access_generations.sql", "012_messaging_durable_recovery.sql", "013_account_presence_privacy.sql", "014_messaging_receipts.sql"]) {
         await migrationClient.query(await readFile(resolve(__dirname, "../../db/migrations", name), "utf8"));
       }
       await migrationClient.query("COMMIT");
@@ -343,14 +343,15 @@ test("real PostgreSQL realtime authentication, concurrency and integrity", { tim
     await pool.query(`GRANT SELECT ("ticketHash", "sessionId", "expiresAt"), DELETE ON "realtime_auth_ticket" TO "${role}"`);
     await pool.query(`GRANT SELECT ("sessionId", "windowExpiresAt"), DELETE ON "realtime_ticket_rate_limit" TO "${role}"`);
     await pool.query(`GRANT SELECT (id,"conversationId","senderIdentityId",sequence) ON message TO "${role}"`);
-    await pool.query(`GRANT SELECT (id,status,"conversationType","createdByIdentityId") ON conversation TO "${role}"`);
+    await pool.query(`GRANT SELECT (id,status,"conversationType","createdByIdentityId","receiptPolicyGeneration") ON conversation TO "${role}"`);
     await pool.query(`GRANT SELECT ("conversationId","identityId","participantType",status,"leftAt","lastReadSequence") ON conversation_participant TO "${role}"`);
     await pool.query(`GRANT SELECT (id,"userId") ON messaging_identity TO "${role}"`);
     await pool.query(`GRANT SELECT ("userId","ageCategory","tutorVerificationStatus","messagingStatus") ON messaging_profile TO "${role}"`);
     await pool.query(`GRANT SELECT ("guardianIdentityId","studentIdentityId",status,"verifiedAt","revokedAt") ON guardian_student TO "${role}"`);
     await pool.query(`GRANT SELECT ("blockerIdentityId","blockedIdentityId") ON user_block TO "${role}"`);
     await pool.query(`GRANT SELECT ON messaging_sync_state,messaging_sync_change TO "${role}"`);
-    await pool.query(`GRANT SELECT ("userId","shareOnlinePresence",version) ON account_presence_preference TO "${role}"`);
+    await pool.query(`GRANT SELECT ("userId","shareOnlinePresence","sendReadReceipts",version) ON account_presence_preference TO "${role}"`);
+    await pool.query(`GRANT SELECT ("conversationId","identityId","policyGeneration","deliveredRanges") ON conversation_receipt TO "${role}"`);
     await pool.query(`GRANT UPDATE ("retainedThrough") ON messaging_sync_state TO "${role}"`);
     await pool.query(`GRANT DELETE ON messaging_sync_change TO "${role}"`);
     await pool.query(`GRANT EXECUTE ON FUNCTION messaging_cleanup_sync_changes(text,integer) TO "${role}"`);

@@ -100,7 +100,10 @@ export function createMessagingRecoveryController(options: Options) {
         pages++; changes += page.changes.length; duplicates += page.changes.length - new Set(page.changes.map((change) => change.conversationId)).size; hasMore = page.hasMore; fullSnapshot ||= snapshot;
         const initial = !initialized;
         if (snapshot || page.changes.length) {
-          await Promise.all([options.counts(initial, abort.signal), consumer?.apply({ full: snapshot, initial, changes: page.changes }, abort.signal)]);
+          // Receipt-only pages reconcile metadata in their independent lane;
+          // they must not refresh unread counts or treat a receipt as activity.
+          const messageChanges = page.changes.some((change) => change.type === "conversation.changed");
+          await Promise.all([snapshot || messageChanges ? options.counts(initial, abort.signal) : Promise.resolve(), consumer?.apply({ full: snapshot, initial, changes: page.changes }, abort.signal)]);
         }
         if (!current()) return;
         if (revision !== consumerRevision) { full = true; dirty = true; break; }

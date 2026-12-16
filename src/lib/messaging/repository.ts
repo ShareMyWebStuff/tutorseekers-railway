@@ -10,6 +10,9 @@ import { selectConversationUnreadCount, selectUnreadCounts } from "./unread";
 import { advanceParticipantRead, restoreArchivedConversationParticipants, setParticipantArchive } from "./participants";
 import { insertBlock, lockBlockingIdentities, removeBlock } from "./blocking";
 import { publishRealtimeEvent } from "../../../shared/server/realtime-event-publisher";
+import type { MessagingReceiptWitness } from "../../../shared/messaging-receipts";
+import type { ReceiptProofCodec } from "./receipt-proof";
+import { applyShareableRead, lockReceiptScope, validateReceiptWitnesses } from "./receipts";
 
 function exactFields(value: unknown, allowed: readonly string[]): void {
   if (!value || typeof value !== "object" || Array.isArray(value) ||
@@ -38,7 +41,7 @@ async function persistedConversation(client: PoolClient, conversationId: string,
 
 // Server-only entry points require an opaque actor created from Better Auth.
 // No method accepts a browser-supplied current-user ID, role or eligibility flag.
-export function createMessagingRepository(pool: Pick<Pool, "connect">) {
+export function createMessagingRepository(pool: Pick<Pool, "connect">, options: { receiptProofCodec?: ReceiptProofCodec } = {}) {
   return Object.freeze({
     async createConversation(actor: TrustedMessagingActor, input: StartConversationInput) {
       exactFields(input, ["subject", "tutorUserId", "studentUserId", "guardianUserId", "initialMessage", "clientMessageId"]);
@@ -138,15 +141,18 @@ export function createMessagingRepository(pool: Pick<Pool, "connect">) {
       });
     },
 
-    async advanceReadPosition(actor: TrustedMessagingActor, input: Readonly<{ conversationId: string; sequence: string }>): Promise<string> {
-      exactFields(input, ["conversationId", "sequence"]);
+    async advanceReadPosition(actor: TrustedMessagingActor, input: Readonly<{ conversationId: string; sequence: string; proofs?: readonly MessagingReceiptWitness[] }>): Promise<string> {
+      exactFields(input, ["conversationId", "sequence", "proofs"]);
       const conversationId = validateUuid(input.conversationId);
       const sequence = validateSequence(input.sequence);
+      const proofs = input.proofs === undefined ? undefined : validateReceiptWitnesses(input.proofs);
       return withMessagingTransaction(pool, actor, async (client, identity) => {
         const context = await authorizeConversation(client, identity, conversationId, "updateRead");
         const own = currentParticipant(context);
+        const scope = proofs && options.receiptProofCodec ? await lockReceiptScope(client, identity, context) : undefined;
         const position = await advanceParticipantRead(client, conversationId, own.identityId, sequence);
         if (position === null) throw new MessagingError("INVALID_INPUT");
+        if (scope && proofs && options.receiptProofCodec) await applyShareableRead(client, identity, context, scope, own.lastReadSequence, position, proofs, options.receiptProofCodec);
         if (BigInt(position) > BigInt(own.lastReadSequence)) await publishRealtimeEvent(client, { type: "message.read", conversationId, userId: identity.userId, sequence: position });
         return position;
       });

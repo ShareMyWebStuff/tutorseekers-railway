@@ -10,16 +10,18 @@ import { canSendMessage } from "./permissions";
 import { conversationAccessSql } from "./access-sql";
 import { MessagingError, type ConversationCursor, type MessagingActorIdentity } from "./types";
 import { validateConversationCursor, validateSequence, validateUserId, validateUuid } from "./validation";
+import type { ReceiptProofCodec } from "./receipt-proof";
+import { issueMessageReceiptProof } from "./receipts";
 
-export type MessagingRateAction = "browse" | "recipients" | "create" | "send" | "read" | "archive" | "unread" | "draft-access" | "sync";
-export const messagingRateLimits: Readonly<Record<MessagingRateAction, number>> = Object.freeze({ browse: 180, recipients: 60, create: 10, send: 30, read: 120, archive: 60, unread: 600, "draft-access": 180, sync: 120 });
+export type MessagingRateAction = "browse" | "recipients" | "create" | "send" | "read" | "archive" | "unread" | "draft-access" | "sync" | "delivery" | "receipts";
+export const messagingRateLimits: Readonly<Record<MessagingRateAction, number>> = Object.freeze({ browse: 180, recipients: 60, create: 10, send: 30, read: 120, archive: 60, unread: 600, "draft-access": 180, sync: 120, delivery: 180, receipts: 180 });
 type RateResult = Readonly<{ allowed: boolean; retryAfter: number }>;
 type LinkedMember = Readonly<{ userId: string; name: string }>;
 type SummaryRow = {
   id: string; subject: string; conversationType: "direct" | "supervised"; status: "active" | "closed" | "restricted";
   participants: unknown; preview: unknown; lastMessageAt: string | null; unreadCount: string; archived: boolean; lastReadSequence: string; readAccessGeneration: string;
 };
-type MessageRow = { id: string; conversationId: string; sequence: string; body: string; createdAt: string; userId: string | null; name: string; role: unknown };
+type MessageRow = { id: string; conversationId: string; sequence: string; body: string; createdAt: string; userId: string | null; name: string; role: unknown; clientMessageId: string | null };
 
 const utc = (column: string) => `to_char(${column} AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`;
 const activeAccount = (alias: string) => `(${alias}.banned IS DISTINCT FROM TRUE OR ${alias}."banExpires"<=clock_timestamp())`;
@@ -32,17 +34,19 @@ function participant(value: unknown): MessagingParticipant {
   return Object.freeze({ userId: typeof value.userId === "string" ? value.userId : null, name: typeof value.name === "string" ? value.name : "Unavailable member",
     role: isAccountRole(value.role) ? value.role : null, isCurrentUser: value.isCurrentUser === true });
 }
-function summary(row: SummaryRow): MessagingConversationSummary {
+function summary(row: SummaryRow, includeReceipts = false): MessagingConversationSummary {
   if (!Array.isArray(row.participants)) throw new MessagingError("UNAVAILABLE");
   const preview = record(row.preview) && typeof row.preview.body === "string" && typeof row.preview.createdAt === "string"
-    ? { body: row.preview.body, isOwn: row.preview.isOwn === true, createdAt: row.preview.createdAt } : null;
+    ? { body: row.preview.body, isOwn: row.preview.isOwn === true, createdAt: row.preview.createdAt,
+      ...(includeReceipts && typeof row.preview.messageId === "string" && typeof row.preview.sequence === "string" ? { messageId: row.preview.messageId, sequence: row.preview.sequence } : {}) } : null;
   return Object.freeze({ id: row.id, subject: row.subject, conversationType: row.conversationType, status: row.status,
     participants: Object.freeze(row.participants.map(participant)), preview, lastMessageAt: row.lastMessageAt,
     unreadCount: row.unreadCount, archived: row.archived });
 }
-function message(row: MessageRow, userId: string): MessagingMessage {
+function message(row: MessageRow, userId: string, includeReceipts = false): MessagingMessage {
   return Object.freeze({ id: row.id, conversationId: row.conversationId, sequence: row.sequence, body: row.body, createdAt: row.createdAt,
-    sender: Object.freeze({ userId: row.userId, name: row.name, role: isAccountRole(row.role) ? row.role : null, isCurrentUser: row.userId === userId }) });
+    sender: Object.freeze({ userId: row.userId, name: row.name, role: isAccountRole(row.role) ? row.role : null, isCurrentUser: row.userId === userId }),
+    ...(includeReceipts && row.userId === userId && row.clientMessageId ? { clientMessageId: row.clientMessageId } : {}) });
 }
 
 function encodeCursor(value: unknown): string { return Buffer.from(JSON.stringify(value)).toString("base64url"); }
@@ -98,11 +102,11 @@ const summaryColumns = `c.id,c.subject,c."conversationType",c.status,${utc('c."l
   (SELECT count(*)::text FROM message unread WHERE unread."conversationId"=c.id AND unread.sequence>own."lastReadSequence" AND unread."senderIdentityId"<>viewer.id) AS "unreadCount",
   (SELECT jsonb_agg(jsonb_build_object('userId',u.id,'name',left(coalesce(nullif(trim(u.name),''),'Unavailable member'),120),'role',u.role,'isCurrentUser',coalesce(u.id=$1,false)) ORDER BY p."participantType",u.name,p."identityId")
     FROM conversation_participant p JOIN messaging_identity i ON i.id=p."identityId" LEFT JOIN "user" u ON u.id=i."userId" WHERE p."conversationId"=c.id) AS participants,
-  (SELECT jsonb_build_object('body',left(m.body,180),'isOwn',m."senderIdentityId"=viewer.id,'createdAt',${utc('m."createdAt"')}) FROM message m WHERE m."conversationId"=c.id ORDER BY m.sequence DESC LIMIT 1) AS preview`;
+  (SELECT jsonb_build_object('body',left(m.body,180),'isOwn',m."senderIdentityId"=viewer.id,'createdAt',${utc('m."createdAt"')},'messageId',m.id,'sequence',m.sequence::text) FROM message m WHERE m."conversationId"=c.id ORDER BY m.sequence DESC LIMIT 1) AS preview`;
 const summaryFrom = `FROM messaging_identity viewer JOIN conversation_participant own ON own."identityId"=viewer.id JOIN conversation c ON c.id=own."conversationId"`;
 const searchPredicate = `($3='' OR c.subject ILIKE $4 OR EXISTS(SELECT 1 FROM conversation_participant p JOIN messaging_identity i ON i.id=p."identityId" JOIN "user" participant ON participant.id=i."userId" WHERE p."conversationId"=c.id AND participant.name ILIKE $4))`;
 
-async function conversationSummary(client: PoolClient, identity: MessagingActorIdentity, id: string, search: string): Promise<MessagingConversationSummaryResponse> {
+async function conversationSummary(client: PoolClient, identity: MessagingActorIdentity, id: string, search: string, includeReceipts = false): Promise<MessagingConversationSummaryResponse> {
   const context = await authorizeConversation(client, identity, id, "read");
   const result = await client.query<SummaryRow & { matchesSearch: boolean; latestSequence: string }>(`SELECT ${summaryColumns},
     ${searchPredicate} AS "matchesSearch",
@@ -110,13 +114,13 @@ async function conversationSummary(client: PoolClient, identity: MessagingActorI
     ${summaryFrom} WHERE viewer."userId"=$1 AND c.id=$2 AND ${conversationAccessSql("$1")}`, [identity.userId, id, search, pattern(search)]);
   const row = result.rows[0];
   if (!row) throw new MessagingError("NOT_AUTHORIZED", "NOT_A_PARTICIPANT");
-  return Object.freeze({ conversation: Object.freeze({ ...summary(row), canReply: canSendMessage(context).allowed, lastReadSequence: row.lastReadSequence, readAccessGeneration: row.readAccessGeneration }), matchesSearch: row.matchesSearch, latestSequence: row.latestSequence });
+  return Object.freeze({ conversation: Object.freeze({ ...summary(row, includeReceipts), canReply: canSendMessage(context).allowed, lastReadSequence: row.lastReadSequence, readAccessGeneration: row.readAccessGeneration }), matchesSearch: row.matchesSearch, latestSequence: row.latestSequence });
 }
 
-const messageColumns = `m.id,m."conversationId",m.sequence::text,m.body,${utc('m."createdAt"')} AS "createdAt",u.id AS "userId",left(coalesce(nullif(trim(u.name),''),'Unavailable member'),120) AS name,u.role`;
+const messageColumns = `m.id,m."conversationId",m.sequence::text,m.body,${utc('m."createdAt"')} AS "createdAt",u.id AS "userId",left(coalesce(nullif(trim(u.name),''),'Unavailable member'),120) AS name,u.role,m."clientMessageId"`;
 const messageFrom = `FROM message m JOIN messaging_identity sender ON sender.id=m."senderIdentityId" LEFT JOIN "user" u ON u.id=sender."userId"`;
 
-export function createMessagingViews(pool: Pick<Pool, "connect">) {
+export function createMessagingViews(pool: Pick<Pool, "connect">, options: { receiptProofCodec?: ReceiptProofCodec } = {}) {
   return Object.freeze({
     capabilities: (actor: TrustedMessagingActor) => withMessagingTransaction(pool, actor, capabilities),
     draftAccess(actor: TrustedMessagingActor, conversationIds: readonly string[]): Promise<MessagingDraftAccessResponse> {
@@ -151,7 +155,7 @@ export function createMessagingViews(pool: Pick<Pool, "connect">) {
         return result.rows[0];
       });
     },
-    listConversations(actor: TrustedMessagingActor, input: { search: string; folder: MessagingFolder; limit: number; cursor?: string; direction?: "older" | "newer"; inclusive?: boolean }) {
+    listConversations(actor: TrustedMessagingActor, input: { search: string; folder: MessagingFolder; limit: number; cursor?: string; direction?: "older" | "newer"; inclusive?: boolean; includeReceipts?: boolean }) {
       const cursor = parseMessagingConversationCursor(input.cursor);
       const direction = input.direction ?? "older";
       if (!["older", "newer"].includes(direction) || direction === "newer" && !cursor) throw new MessagingError("INVALID_INPUT");
@@ -171,27 +175,28 @@ export function createMessagingViews(pool: Pick<Pool, "connect">) {
         const first = rows[0];
         const last = rows.at(-1);
         const more = result.rows.length > input.limit;
-        return { items: rows.map(summary), nextCursor: last?.lastMessageAt && (newer ? !!cursor : more) ? encodeMessagingConversationCursor({ lastMessageAt: last.lastMessageAt, id: last.id }) : newer && !last ? input.cursor ?? null : null,
+        return { items: rows.map((row) => summary(row, input.includeReceipts)), nextCursor: last?.lastMessageAt && (newer ? !!cursor : more) ? encodeMessagingConversationCursor({ lastMessageAt: last.lastMessageAt, id: last.id }) : newer && !last ? input.cursor ?? null : null,
           previousCursor: first?.lastMessageAt && (newer ? more : !!cursor) ? encodeMessagingConversationCursor({ lastMessageAt: first.lastMessageAt, id: first.id }) : !newer && !first ? input.cursor ?? null : null,
           capabilities: await capabilities(client, identity) };
       });
     },
-    getConversation: (actor: TrustedMessagingActor, id: string): Promise<MessagingConversation> => withMessagingTransaction(pool, actor, async (client, identity) => (await conversationSummary(client, identity, validateUuid(id), "")).conversation),
-    getConversationSummary: (actor: TrustedMessagingActor, id: string, search: string) => withMessagingTransaction(pool, actor, (client, identity) => conversationSummary(client, identity, validateUuid(id), search)),
-    listMessages(actor: TrustedMessagingActor, id: string, input: { limit: number; beforeSequence?: string; afterSequence?: string }): Promise<MessagingPage<MessagingMessage>> {
+    getConversation: (actor: TrustedMessagingActor, id: string, includeReceipts = false): Promise<MessagingConversation> => withMessagingTransaction(pool, actor, async (client, identity) => (await conversationSummary(client, identity, validateUuid(id), "", includeReceipts)).conversation),
+    getConversationSummary: (actor: TrustedMessagingActor, id: string, search: string, includeReceipts = false) => withMessagingTransaction(pool, actor, (client, identity) => conversationSummary(client, identity, validateUuid(id), search, includeReceipts)),
+    listMessages(actor: TrustedMessagingActor, id: string, input: { limit: number; beforeSequence?: string; afterSequence?: string; includeReceipts?: boolean }): Promise<MessagingPage<MessagingMessage>> {
       const conversationId = validateUuid(id);
       const before = input.beforeSequence === undefined ? undefined : validateSequence(input.beforeSequence, false);
       const after = input.afterSequence === undefined ? undefined : validateSequence(input.afterSequence);
       if (before !== undefined && after !== undefined) throw new MessagingError("INVALID_INPUT");
       return withMessagingTransaction(pool, actor, async (client, identity) => {
-        await authorizeConversation(client, identity, conversationId, "read");
+        const context = await authorizeConversation(client, identity, conversationId, "read");
         const result = await client.query<MessageRow>(`SELECT ${messageColumns} ${messageFrom}
           WHERE m."conversationId"=$1 AND ($2::bigint IS NULL OR m.sequence<$2::bigint) AND ($3::bigint IS NULL OR m.sequence>$3::bigint)
           ORDER BY m.sequence ${after === undefined ? "DESC" : "ASC"} LIMIT $4`, [conversationId, before ?? null, after ?? null, input.limit + 1]);
         const rows = result.rows.slice(0, input.limit);
         const nextCursor = result.rows.length > input.limit ? rows.at(-1)?.sequence ?? null : null;
         if (after === undefined) rows.reverse();
-        return { items: rows.map((row) => message(row, identity.userId)), nextCursor };
+        const receiptProof = input.includeReceipts && options.receiptProofCodec ? await issueMessageReceiptProof(client, identity, context, rows.map((row) => row.sequence), options.receiptProofCodec) : undefined;
+        return { items: rows.map((row) => message(row, identity.userId, input.includeReceipts)), nextCursor, ...(receiptProof ? { receiptProof } : {}) };
       });
     },
     savedMessage(actor: TrustedMessagingActor, conversationId: string, messageId: string): Promise<MessagingMessage> {

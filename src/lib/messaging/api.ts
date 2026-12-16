@@ -5,14 +5,17 @@ import { createMessagingViews, messagingRateLimits, type MessagingRateAction } f
 import { MessagingError } from "./types";
 import { validateUuid } from "./validation";
 import { messagingExpectedSessionHeader, messagingExpectedUserHeader, type MessagingApiErrorCode, type MessagingApiErrorResponse, type MessagingCreateInput, type MessagingFolder } from "../../../shared/messaging";
-import { messagingSyncCursorHeader } from "../../../shared/messaging-sync";
+import { messagingSyncCursorHeader, messagingSyncVersionHeader } from "../../../shared/messaging-sync";
 import type { createMessagingRecovery } from "./recovery";
+import { messagingReceiptsHeader, messagingReceiptsVersion, type MessagingReceiptsInput } from "../../../shared/messaging-receipts";
+import { validateReceiptWitnesses, type createMessagingReceipts } from "./receipts";
 
 export type MessagingApiService = Readonly<{
   actor: TrustedMessagingActor;
   repository: ReturnType<typeof createMessagingRepository>;
   views: ReturnType<typeof createMessagingViews>;
   recovery?: ReturnType<typeof createMessagingRecovery>;
+  receipts?: ReturnType<typeof createMessagingReceipts>;
 }>;
 type Dependencies = Readonly<{
   getService(headers: Headers): Promise<MessagingApiService>;
@@ -81,6 +84,11 @@ function object(value: unknown, allowed: readonly string[], required: readonly s
   return value as Record<string, unknown>;
 }
 function requiredString(value: unknown): string { return typeof value === "string" ? value : invalid(); }
+function negotiatedReceipts(request: Request): boolean {
+  const version = request.headers.get(messagingReceiptsHeader);
+  if (version !== null && version !== messagingReceiptsVersion) invalid();
+  return version === messagingReceiptsVersion;
+}
 
 async function readBody(request: Request): Promise<unknown> {
   const length = request.headers.get("content-length");
@@ -156,12 +164,14 @@ export function createMessagingApi(dependencies: Dependencies) {
     sync: run("GET", async (request) => {
       const parameters = query(request, ["limit"]);
       const cursor = request.headers.get(messagingSyncCursorHeader);
+      const version = request.headers.get(messagingSyncVersionHeader);
+      if (version !== null && version !== "2") return invalid();
       if (cursor !== null && (cursor.length === 0 || cursor.length > 2048)) return invalid();
       const pageSize = limit(parameters, 100, 200);
       const service = await authenticated(request);
       await rate(service, "sync");
       if (!service.recovery) throw new MessagingError("UNAVAILABLE");
-      return json(await service.recovery.read(service.actor, { limit: pageSize, ...(cursor === null ? {} : { cursor }) }));
+      return json(await service.recovery.read(service.actor, { limit: pageSize, ...(cursor === null ? {} : { cursor }), ...(version === "2" ? { version: 2 } : {}) }));
     }),
     draftAccess: run("POST", async (request) => {
       mutation(request); query(request, []);
@@ -182,6 +192,7 @@ export function createMessagingApi(dependencies: Dependencies) {
         studentUserId: parameters.get("studentUserId") ?? undefined, guardianUserId: parameters.get("guardianUserId") ?? undefined }));
     }),
     conversations: run("GET", async (request) => {
+      const includeReceipts = negotiatedReceipts(request);
       const parameters = query(request, ["cursor", "limit", "folder", "direction", "inclusive"]);
       const term = search(request);
       const folder = parameters.get("folder") ?? "all";
@@ -192,7 +203,7 @@ export function createMessagingApi(dependencies: Dependencies) {
       if (inclusive !== null && !["true", "false"].includes(inclusive) || inclusive === "true" && !parameters.get("cursor")) invalid();
       const service = await authenticated(request);
       await rate(service, "browse");
-      return json(await service.views.listConversations(service.actor, { search: term, folder: folder as MessagingFolder, limit: limit(parameters, 30, 100), cursor: parameters.get("cursor") ?? undefined, ...(direction === "newer" ? { direction: "newer" } : {}), ...(inclusive === "true" ? { inclusive: true } : {}) }));
+      return json(await service.views.listConversations(service.actor, { search: term, folder: folder as MessagingFolder, limit: limit(parameters, 30, 100), cursor: parameters.get("cursor") ?? undefined, ...(direction === "newer" ? { direction: "newer" } : {}), ...(inclusive === "true" ? { inclusive: true } : {}), ...(includeReceipts ? { includeReceipts: true } : {}) }));
     }),
     createConversation: run("POST", async (request) => {
       mutation(request); query(request, []);
@@ -207,20 +218,23 @@ export function createMessagingApi(dependencies: Dependencies) {
       return json({ conversation, message, idempotent: saved.idempotent }, saved.idempotent ? 200 : 201);
     }),
     conversation: (request: Request, id: string) => run("GET", async (incoming) => {
+      const includeReceipts = negotiatedReceipts(incoming);
       query(incoming, []); validateUuid(id);
       const service = await authenticated(incoming); await rate(service, "browse");
-      return json({ conversation: await service.views.getConversation(service.actor, id) });
+      return json({ conversation: await service.views.getConversation(service.actor, id, includeReceipts) });
     })(request),
     summary: (request: Request, id: string) => run("GET", async (incoming) => {
+      const includeReceipts = negotiatedReceipts(incoming);
       query(incoming, []); validateUuid(id);
       const term = search(incoming);
       const service = await authenticated(incoming); await rate(service, "browse");
-      return json(await service.views.getConversationSummary(service.actor, id, term));
+      return json(await service.views.getConversationSummary(service.actor, id, term, includeReceipts));
     })(request),
     messages: (request: Request, id: string) => run("GET", async (incoming) => {
+      const includeReceipts = negotiatedReceipts(incoming);
       const parameters = query(incoming, ["beforeSequence", "afterSequence", "limit"]); validateUuid(id);
       const service = await authenticated(incoming); await rate(service, "browse");
-      return json(await service.views.listMessages(service.actor, id, { limit: limit(parameters, 50, 100), beforeSequence: parameters.get("beforeSequence") ?? undefined, afterSequence: parameters.get("afterSequence") ?? undefined }));
+      return json(await service.views.listMessages(service.actor, id, { limit: limit(parameters, 50, 100), beforeSequence: parameters.get("beforeSequence") ?? undefined, afterSequence: parameters.get("afterSequence") ?? undefined, ...(includeReceipts ? { includeReceipts: true } : {}) }));
     })(request),
     sendMessage: (request: Request, id: string) => run("POST", async (incoming) => {
       mutation(incoming); query(incoming, []); validateUuid(id);
@@ -232,11 +246,31 @@ export function createMessagingApi(dependencies: Dependencies) {
     read: (request: Request, id: string) => run("PATCH", async (incoming) => {
       mutation(incoming); query(incoming, []); validateUuid(id);
       const service = await authenticated(incoming); await rate(service, "read");
-      const body = object(await readBody(incoming), ["sequence"], ["sequence"]);
-      await service.repository.advanceReadPosition(service.actor, { conversationId: id, sequence: requiredString(body.sequence) });
+      const body = object(await readBody(incoming), ["sequence", "proofs"], ["sequence"]);
+      const proofs = body.proofs === undefined ? undefined : validateReceiptWitnesses(body.proofs);
+      await service.repository.advanceReadPosition(service.actor, { conversationId: id, sequence: requiredString(body.sequence), ...(proofs ? { proofs } : {}) });
       const conversation = await service.views.getConversation(service.actor, id);
       return json({ lastReadSequence: conversation.lastReadSequence, unreadCount: conversation.unreadCount });
     })(request),
+    delivery: (request: Request, id: string) => run("PATCH", async (incoming) => {
+      mutation(incoming); query(incoming, []); validateUuid(id);
+      const service = await authenticated(incoming); await rate(service, "delivery");
+      const body = object(await readBody(incoming), ["proofs"], ["proofs"]);
+      const proofs = validateReceiptWitnesses(body.proofs);
+      if (!service.receipts) throw new MessagingError("UNAVAILABLE");
+      return json(await service.receipts.acknowledge(service.actor, id, proofs));
+    })(request),
+    receipts: run("POST", async (request) => {
+      mutation(request); query(request, []);
+      const service = await authenticated(request); await rate(service, "receipts");
+      const body = object(await readBody(request), ["conversationIds", "window"], ["conversationIds"]);
+      if (!Array.isArray(body.conversationIds) || body.conversationIds.length > 50 || new Set(body.conversationIds).size !== body.conversationIds.length) return invalid();
+      const conversationIds = body.conversationIds.map(validateUuid);
+      const window = body.window === undefined ? undefined : object(body.window, ["conversationId", "fromSequence", "toSequence"], ["conversationId", "fromSequence", "toSequence"]);
+      const input: MessagingReceiptsInput = { conversationIds, ...(window ? { window: { conversationId: requiredString(window.conversationId), fromSequence: requiredString(window.fromSequence), toSequence: requiredString(window.toSequence) } } : {}) };
+      if (!service.receipts) throw new MessagingError("UNAVAILABLE");
+      return json(await service.receipts.projection(service.actor, input));
+    }),
     archive: (request: Request, id: string) => run("PATCH", async (incoming) => {
       mutation(incoming); query(incoming, []); validateUuid(id);
       const service = await authenticated(incoming); await rate(service, "archive");

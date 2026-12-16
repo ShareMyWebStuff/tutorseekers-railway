@@ -1,6 +1,6 @@
 import type { Pool, PoolClient } from "pg";
-import type { AccountPrivacy, AccountPrivacyUpdate } from "../../../shared/account-privacy";
-import { isAccountPrivacyUpdate, isAccountPrivacyVersion } from "../../../shared/account-privacy";
+import type { AccountPrivacy, AccountPrivacyUpdate, AccountPrivacyV2, AccountPrivacyUpdateV2 } from "../../../shared/account-privacy";
+import { isAccountPrivacyUpdate, isAccountPrivacyUpdateV2, isAccountPrivacyVersion } from "../../../shared/account-privacy";
 import { presencePublisherEligibilitySql } from "../../../shared/server/presence-eligibility";
 import { getMessagingActorIdentity, type TrustedMessagingActor } from "../messaging/actor";
 import { assertMessagingSession } from "../messaging/transactions";
@@ -10,8 +10,9 @@ export type AccountPrivacyErrorCode = "AUTHENTICATION_REQUIRED" | "FORBIDDEN" | 
 export class AccountPrivacyError extends Error {
   constructor(readonly status: number, readonly code: AccountPrivacyErrorCode, readonly retryAfter?: number) { super("Account privacy request failed."); }
 }
-type State = { eligible: boolean; savedShare: boolean; version: string };
+type State = { eligible: boolean; savedShare: boolean; version: string; savedRead?: boolean };
 const publicState = (state: State): AccountPrivacy => Object.freeze({ eligible: state.eligible, shareOnlinePresence: state.eligible && state.savedShare, version: state.version });
+const publicStateV2 = (state: State): AccountPrivacyV2 => Object.freeze({ ...publicState(state), sendReadReceipts: state.eligible && state.savedRead === true });
 export type AccountPrivacyRateAction = "privacy-read" | "privacy-write";
 export const accountPrivacyRateLimits: Readonly<Record<AccountPrivacyRateAction, number>> = Object.freeze({ "privacy-read": 120, "privacy-write": 30 });
 
@@ -43,32 +44,49 @@ export function createAccountPrivacyRepository(pool: Pick<Pool, "connect">) {
       } finally { client.release(); }
     }
   }
-  const load = async (client: PoolClient, userId: string): Promise<State> => {
+  const load = async (client: PoolClient, userId: string, v2 = false): Promise<State> => {
     const result = await client.query<State>(`SELECT COALESCE(${presencePublisherEligibilitySql()},false) AS eligible,
       COALESCE(preference."shareOnlinePresence",false) AS "savedShare",COALESCE(preference.version,0)::text AS version
+      ${v2 ? ',COALESCE(preference."sendReadReceipts",false) AS "savedRead"' : ""}
       FROM "user" account LEFT JOIN messaging_profile profile ON profile."userId"=account.id
       LEFT JOIN account_presence_preference preference ON preference."userId"=account.id WHERE account.id=$1`, [userId]);
     const state = result.rows[0];
     if (!state || typeof state.eligible !== "boolean" || typeof state.savedShare !== "boolean" || !isAccountPrivacyVersion(state.version)) throw new AccountPrivacyError(503, "UNAVAILABLE");
     return state;
   };
+  const updateValues = (actor: TrustedMessagingActor, input: AccountPrivacyUpdateV2, v2: boolean) => transaction(actor, true, async (client, identity) => {
+    await client.query('SELECT "userId" FROM messaging_profile WHERE "userId"=$1 FOR SHARE', [identity.userId]);
+    const state = await load(client, identity.userId, v2);
+    if (state.version !== input.version) throw new AccountPrivacyError(409, "PREFERENCE_CONFLICT");
+    if ((input.shareOnlinePresence === true || input.sendReadReceipts === true) && !state.eligible) throw new AccountPrivacyError(403, "FORBIDDEN");
+    if ((input.shareOnlinePresence === undefined || state.savedShare === input.shareOnlinePresence) && (input.sendReadReceipts === undefined || state.savedRead === input.sendReadReceipts)) return state;
+    if (v2) {
+      const saved = await client.query<{ savedShare: boolean; savedRead: boolean; version: string }>(`INSERT INTO account_presence_preference ("userId","shareOnlinePresence","sendReadReceipts") VALUES ($1,$2,$3)
+        ON CONFLICT ("userId") DO UPDATE SET
+          "shareOnlinePresence"=CASE WHEN $5::boolean THEN EXCLUDED."shareOnlinePresence" ELSE account_presence_preference."shareOnlinePresence" END,
+          "sendReadReceipts"=CASE WHEN $6::boolean THEN EXCLUDED."sendReadReceipts" ELSE account_presence_preference."sendReadReceipts" END
+        WHERE account_presence_preference.version=$4::bigint
+        RETURNING "shareOnlinePresence" AS "savedShare","sendReadReceipts" AS "savedRead",version::text`,
+      [identity.userId, input.shareOnlinePresence ?? false, input.sendReadReceipts ?? false, input.version, input.shareOnlinePresence !== undefined, input.sendReadReceipts !== undefined]);
+      if (!saved.rows[0]) throw new AccountPrivacyError(409, "PREFERENCE_CONFLICT");
+      return { ...state, ...saved.rows[0] };
+    }
+    const saved = await client.query<{ savedShare: boolean; version: string }>(`INSERT INTO account_presence_preference ("userId","shareOnlinePresence") VALUES ($1,$2)
+      ON CONFLICT ("userId") DO UPDATE SET "shareOnlinePresence"=EXCLUDED."shareOnlinePresence"
+      WHERE account_presence_preference.version=$3::bigint RETURNING "shareOnlinePresence" AS "savedShare",version::text`, [identity.userId, input.shareOnlinePresence, input.version]);
+    if (!saved.rows[0]) throw new AccountPrivacyError(409, "PREFERENCE_CONFLICT");
+    return { ...state, ...saved.rows[0] };
+  });
   return {
     get: (actor: TrustedMessagingActor): Promise<AccountPrivacy> => transaction(actor, false, async (client, identity) => publicState(await load(client, identity.userId))),
-    update(actor: TrustedMessagingActor, input: AccountPrivacyUpdate): Promise<AccountPrivacy> {
+    getV2: (actor: TrustedMessagingActor): Promise<AccountPrivacyV2> => transaction(actor, false, async (client, identity) => publicStateV2(await load(client, identity.userId, true))),
+    async update(actor: TrustedMessagingActor, input: AccountPrivacyUpdate): Promise<AccountPrivacy> {
       if (!isAccountPrivacyUpdate(input)) throw new AccountPrivacyError(400, "INVALID_INPUT");
-      return transaction(actor, true, async (client, identity) => {
-        // Match existing user-before-profile permission writer lock order.
-        await client.query('SELECT "userId" FROM messaging_profile WHERE "userId"=$1 FOR SHARE', [identity.userId]);
-        const state = await load(client, identity.userId);
-        if (state.version !== input.version) throw new AccountPrivacyError(409, "PREFERENCE_CONFLICT");
-        if (input.shareOnlinePresence && !state.eligible) throw new AccountPrivacyError(403, "FORBIDDEN");
-        if (state.savedShare === input.shareOnlinePresence) return publicState(state);
-        const saved = await client.query<{ savedShare: boolean; version: string }>(`INSERT INTO account_presence_preference ("userId","shareOnlinePresence") VALUES ($1,$2)
-          ON CONFLICT ("userId") DO UPDATE SET "shareOnlinePresence"=EXCLUDED."shareOnlinePresence"
-          WHERE account_presence_preference.version=$3::bigint RETURNING "shareOnlinePresence" AS "savedShare",version::text`, [identity.userId, input.shareOnlinePresence, input.version]);
-        if (!saved.rows[0]) throw new AccountPrivacyError(409, "PREFERENCE_CONFLICT");
-        return publicState({ ...state, ...saved.rows[0] });
-      });
+      return publicState(await updateValues(actor, input, false));
+    },
+    async updateV2(actor: TrustedMessagingActor, input: AccountPrivacyUpdateV2): Promise<AccountPrivacyV2> {
+      if (!isAccountPrivacyUpdateV2(input)) throw new AccountPrivacyError(400, "INVALID_INPUT");
+      return publicStateV2(await updateValues(actor, input, true));
     },
     rateLimit(actor: TrustedMessagingActor, action: AccountPrivacyRateAction, limit = accountPrivacyRateLimits[action]) {
       if (!Object.hasOwn(accountPrivacyRateLimits, action) || !Number.isSafeInteger(limit) || limit < 1 || limit > 10_000) throw new AccountPrivacyError(400, "INVALID_INPUT");

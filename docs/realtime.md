@@ -80,7 +80,7 @@ npm run setup:local
 npm run dev:all
 ```
 
-Setup creates `.env` only when missing, preserves existing values, starts local PostgreSQL and applies pending migrations without resetting data. Existing installations need all pending migrations through 013: `npm run db:up` followed by `npm run db:migrate`, plus the narrow messaging, recovery-maintenance and presence-preference grants for restricted realtime principals. Never replace a working `.env` or reset an existing database to install this ticket.
+Setup creates `.env` only when missing, preserves existing values, starts local PostgreSQL and applies pending migrations without resetting data. Existing installations need all pending migrations through 014: `npm run db:up` followed by `npm run db:migrate`, plus the narrow messaging, recovery-maintenance and privacy/receipt grants for restricted realtime principals. Never replace a working `.env` or reset an existing database to install this ticket.
 
 | Command | Behavior |
 | --- | --- |
@@ -357,7 +357,7 @@ sequenceDiagram
 
 PostgreSQL registers `LISTEN` for a database session and removes that registration when the session ends. The service completes `LISTEN` before inspecting current authenticated state, following PostgreSQL's documented subscription/reconciliation order. [PostgreSQL LISTEN](https://www.postgresql.org/docs/17/sql-listen.html)
 
-The internal database contract is separate from `ServerToClientEvents`. Version 1 permits exactly six shapes:
+The internal database contract is separate from `ServerToClientEvents`. Version 1 permits exactly nine shapes:
 
 ```ts
 type DatabaseRealtimeEvent =
@@ -373,7 +373,13 @@ type DatabaseRealtimeEvent =
   | { version: 1; eventId: string; type: "conversation.archive_changed";
       occurredAt: string; conversationId: string; userId: string }
   | { version: 1; eventId: string; type: "conversation.capabilities_changed";
-      occurredAt: string; conversationId: string };
+      occurredAt: string; conversationId: string }
+  | { version: 1; eventId: string; type: "presence.preference_changed";
+      occurredAt: string; userId: string }
+  | { version: 1; eventId: string; type: "receipts.preference_changed";
+      occurredAt: string; userId: string }
+  | { version: 1; eventId: string; type: "message.receipts_changed";
+      occurredAt: string; conversationId: string; userId: string };
 ```
 
 Runtime validation requires a UUID event ID, canonical UTC ISO timestamp with millisecond precision, a supported type/version, exact permitted keys and opaque internal identifiers of at most 512 characters without whitespace/control characters. Messaging conversation/message IDs must be UUIDs; a read sequence is an exact nonnegative decimal string within the signed-int64 range, never a JavaScript number. The publisher and parser both enforce a 2,048-byte UTF-8 envelope limit. Arrays, extra fields, tokens, subjects, message bodies, arbitrary room/event names, unsupported versions/types and malformed payloads are rejected. Invalid input never selects executable code or reaches a browser. Only sanitized rejection categories and bounded operational counters are retained; raw payloads and identifiers are not logged.
@@ -451,7 +457,7 @@ GRANT SELECT ("sessionId", "windowExpiresAt"), DELETE
   ON TABLE public.realtime_ticket_rate_limit TO realtime_service;
 GRANT SELECT ("id", "conversationId", "senderIdentityId", "sequence")
   ON TABLE public.message TO realtime_service;
-GRANT SELECT ("id", "status", "conversationType", "createdByIdentityId")
+GRANT SELECT ("id", "status", "conversationType", "createdByIdentityId", "receiptPolicyGeneration")
   ON TABLE public.conversation TO realtime_service;
 GRANT SELECT ("conversationId", "identityId", "participantType", "status", "leftAt", "lastReadSequence")
   ON TABLE public.conversation_participant TO realtime_service;
@@ -462,9 +468,12 @@ GRANT SELECT ("guardianIdentityId", "studentIdentityId", "status", "verifiedAt",
   ON TABLE public.guardian_student TO realtime_service;
 GRANT SELECT ("blockerIdentityId", "blockedIdentityId")
   ON TABLE public.user_block TO realtime_service;
--- Migration 013: preference metadata only; presence activity is never written.
-GRANT SELECT ("userId", "shareOnlinePresence", version)
+-- Migrations 013/014: preference metadata only; presence activity is never written.
+GRANT SELECT ("userId", "shareOnlinePresence", "sendReadReceipts", version)
   ON TABLE public.account_presence_preference TO realtime_service;
+-- Migration 014: delivery evidence needed for current recipient validation.
+GRANT SELECT ("conversationId", "identityId", "policyGeneration", "deliveredRanges")
+  ON TABLE public.conversation_receipt TO realtime_service;
 -- Migration 012: content-free recovery retention on the existing pool.
 GRANT SELECT ON TABLE public.messaging_sync_state, public.messaging_sync_change
   TO realtime_service;
@@ -475,9 +484,24 @@ GRANT EXECUTE ON FUNCTION public.messaging_cleanup_sync_changes(text, integer)
   TO realtime_service;
 ```
 
-No message body, conversation subject, member name/email, session token, full account access or business messaging writes are needed by realtime. Only the listed eligibility enums, protected membership/ownership columns and presence preference/version are selected. Realtime does not insert or update presence preferences or activity. Recovery cleanup can delete journal metadata and advance its retention floor; it cannot change the version counter or insert journal records. Authentication ticket deletion remains separate from messaging reads. Readiness probes all required columns without returning records or modifying data; apply these grants to an existing restricted realtime principal before deployment. Review inherited/public privileges as well as explicit grants, and never use the database owner as the restricted service. Real PostgreSQL tests verify narrow grants and deny sensitive reads/writes. See [PostgreSQL GRANT](https://www.postgresql.org/docs/17/sql-grant.html) for column privileges.
+No message body, conversation subject, member name/email, session token, full account access or business messaging writes are needed by realtime. Only the listed eligibility enums, protected membership/ownership columns, preference flags/version and current delivery coverage are selected. Receipt routing does not need `readRanges`, `readReceiptGeneration` or `receiptRevision`. Realtime does not insert or update preferences, receipts or activity. Recovery cleanup can delete journal metadata and advance its retention floor; it cannot change the version counter or insert journal records. Authentication ticket deletion remains separate from messaging reads. Readiness probes all required columns without returning records or modifying data; apply these grants to an existing restricted realtime principal before deployment. Review inherited/public privileges as well as explicit grants, and never use the database owner as the restricted service. Real PostgreSQL tests verify narrow grants and deny sensitive reads/writes. See [PostgreSQL GRANT](https://www.postgresql.org/docs/17/sql-grant.html) for column privileges.
 
-For migration 013, a separately restricted **web writer** also needs SELECT, INSERT and UPDATE on `public.account_presence_preference`; DELETE is unnecessary. Its existing user/session/profile and API-rate-limit grants remain required. The normal migration-owner web principal already has these rights. Keep these writes and the web credentials separate from the realtime principal's three-column SELECT grant.
+For migrations 013/014, a separately restricted **web writer** needs SELECT, INSERT and UPDATE on `public.account_presence_preference`; DELETE is unnecessary. Its existing user/session/profile and API-rate-limit grants remain required. Migration 014 additionally needs the following rights, alongside existing conversation writes and recovery grants. Substitute your existing web role:
+
+```sql
+GRANT SELECT, INSERT, UPDATE ON TABLE public.conversation_receipt TO web_service;
+GRANT SELECT ("receiptPolicyGeneration", "receiptRevision"),
+  UPDATE ("receiptPolicyGeneration", "receiptRevision")
+  ON TABLE public.conversation TO web_service;
+GRANT EXECUTE ON FUNCTION public.messaging_receipt_range_count(int8multirange)
+  TO web_service;
+GRANT EXECUTE ON FUNCTION public.messaging_append_sync_change_kind(text, text[], uuid, text)
+  TO web_service;
+GRANT EXECUTE ON FUNCTION public.messaging_append_receipt_sync_change(text, text[], uuid)
+  TO web_service;
+```
+
+These explicit EXECUTE grants matter when PUBLIC/default function privileges have been revoked: the preserved three-argument recovery wrapper now invokes the new typed append helper. Functions use caller privileges and a fixed `pg_catalog` search path, without `SECURITY DEFINER`. Existing `messaging_append_sync_change(text,text[],uuid)` and `messaging_record_sync_change()` execution rights remain required. Recovery metadata still needs only state SELECT/INSERT/UPDATE and journal SELECT/INSERT/DELETE; journal UPDATE and state DELETE are unnecessary. A normal migration-owner web principal already has these rights. Keep web writers separate from realtime's read-only receipt columns; do not grant realtime receipt writes or the web proof secret.
 
 The listener can reuse this restricted principal. A separate listener-only principal needs database `CONNECT` and permission for the ordinary `LISTEN`/liveness commands; it needs no table read/write privileges. PostgreSQL channels do not provide per-member authorization and notifications can be observed by other database users, so channel access is never trusted as an authorization boundary. Keep payloads minimal and validate every signal against application data. [PostgreSQL NOTIFY](https://www.postgresql.org/docs/17/sql-notify.html)
 
@@ -498,7 +522,7 @@ curl http://localhost:3001/health
 curl http://localhost:3001/ready
 ```
 
-`GET /health` remains a lightweight process check returning HTTP 200 and operational JSON (`status`, `service`, `uptime`, `timestamp`), independent of PostgreSQL. `GET /ready` returns 200 only after startup, outside shutdown, when required authentication/messaging/presence columns, narrow permissions, enabled migration 005/009/010/011/012 access, ownership and recovery triggers, migration 013's `account_presence_preference_guard` and `account_presence_preference_changed` triggers, and the dedicated `LISTEN` subscription are available; otherwise it returns 503 with a generic body. Recovery readiness also checks journal SELECT, floor UPDATE, journal DELETE and cleanup EXECUTE privileges. Presence readiness checks SELECT on the three preference columns. Readiness probes remain coalesced and cached for two seconds, while current listener/shutdown state is checked outside that cache. Listener loss cannot leave stale cached HTTP 200 readiness. Unknown routes return 404. Shutdown marks both endpoints unavailable where a request can still be served.
+`GET /health` remains a lightweight process check returning HTTP 200 and operational JSON (`status`, `service`, `uptime`, `timestamp`), independent of PostgreSQL. `GET /ready` returns 200 only after startup, outside shutdown, when required authentication/messaging/privacy/receipt columns, narrow permissions, enabled migration 005/009/010/011/012 access, ownership and recovery triggers, migration 013's privacy guards, migration 014's receipt preference/policy triggers, and the dedicated `LISTEN` subscription are available; otherwise it returns 503 with a generic body. Recovery readiness also checks journal SELECT, floor UPDATE, journal DELETE and cleanup EXECUTE privileges. Preference/receipt readiness uses only the columns listed above. Readiness probes remain coalesced and cached for two seconds, while current listener/shutdown state is checked outside that cache. Listener loss cannot leave stale cached HTTP 200 readiness. Unknown routes return 404. Shutdown marks both endpoints unavailable where a request can still be served.
 
 Logs contain structured operational events, not cookies, raw tickets, complete hashes, credentials, headers, query strings, payloads or user records. Connection/authentication diagnostics use debug level; infrastructure failures are generic. No database exception text is returned to clients.
 
@@ -510,11 +534,11 @@ SIGINT/SIGTERM stop new authentication and event admission, mark readiness unava
 
 Both services use repository root `/`, the existing npm lockfile and Node.js 24. Keep web build `npm run build`, start `npm start`, existing variables, and Pre-deploy Command `npm run db:migrate`. Deployment order is:
 
-1. Apply all pending migrations through 013 and the narrow messaging/recovery-maintenance/presence-preference grants for the realtime principal; do not reset data or edit previous migrations.
+1. Apply all pending migrations through 014 and the narrow messaging/recovery-maintenance/privacy/receipt grants for realtime and any separately restricted web writer; do not reset data or edit previous migrations.
 2. Deploy the updated existing realtime service.
 3. Verify `listener_subscribed` and HTTP 200 from `/ready`.
 4. Deploy updated web code if required, retaining the existing auth/public realtime URL configuration.
-5. Verify authentication, a test session revocation, account access invalidation and presence opt-in/opt-out using disposable test accounts.
+5. Verify authentication, a test session revocation, account access invalidation, presence opt-in/opt-out and receipt delivery/read-consent boundaries using disposable test accounts.
 
 Configure `tutorseekers-realtime` separately:
 
@@ -612,7 +636,7 @@ In DevTools Network, filter by `realtime/ticket` and `socket.io`. Verify a no-bo
 | Ticket endpoint 403 | Exact `BETTER_AUTH_URL` Origin, same-origin request, active ban or unsupported role. |
 | Ticket endpoint 429 | Respect `Retry-After`; tabs share one session allowance. |
 | `AUTH_INVALID` | Obtain a fresh ticket; it may have expired or a previous attempt consumed it. |
-| `AUTH_UNAVAILABLE` / readiness 503 | Database reachability, migrations through 013, enabled access/generation/ownership/recovery/privacy triggers, required authentication/messaging/recovery/presence preference grants and bounded pool capacity. |
+| `AUTH_UNAVAILABLE` / readiness 503 | Database reachability, migrations through 014, enabled access/generation/ownership/recovery/privacy/receipt triggers, required narrow grants and bounded pool capacity. |
 | Health 200 but readiness 503 | Check authentication readiness and `listener_subscribed`; the process can remain healthy during a listener/database interruption. |
 | Listener repeatedly reconnects | Verify its private URL reaches the same database through a direct/session-preserving connection, database connection budget, firewall and TLS requirements. |
 | Committed invalidation appears delayed | Verify migration 005 triggers are enabled, listener is subscribed, dispatcher is not saturated and the relevant authoritative validation can complete; periodic checks remain the fallback. |
@@ -661,12 +685,24 @@ One batched current metadata query resolves the owner, sessions, preferences and
 
 The manager caps registered sources at 20,000, retained accounts at 40,000, conversation subscription edges and authorised target edges at 100,000 each, and internal relationship dependency edges at 200,000. Permission work has eight physical slots, 256 waiting operations and a 2.2-second logical deadline; a timed-out adapter retains its physical slot until settlement. One indexed expiry heap and shared timer process at most 500 due entries per callback. Accounts without sources or watchers expire after 90 seconds. Participants and recipient sockets are deduplicated, so multiple contributing devices do not duplicate a participant indicator. Unchanged aggregate status/preference versions are memoized to avoid repeated audience traversal; changed public status still goes only to current authorised subscribers, while private policy hints go only to that owner's devices. These are resource bounds, not measured production-user capacity.
 
-Migration `013_account_presence_privacy.sql` stores only `userId`, explicit `shareOnlinePresence` and its concurrency `version`. An absent row means false/version 0; no bulk opt-in or activity backfill occurs. The guard prevents resetting a live account's marker by deletion or ownership changes, and meaningful preference changes increment the version and emit one minimal transactional invalidation. Activity, visibility, subscriptions and status transitions create no PostgreSQL write, NOTIFY, recovery position, unread change or activity history. Apply 013 and the [three-column preference SELECT grant](#database-permissions) before deploying realtime, verify both new triggers and `/ready`, then deploy web. Keep the additive preference table and existing saved choices during binary rollback; do not rewrite applied migrations or reset data.
+Migration `013_account_presence_privacy.sql` introduced only `userId`, explicit `shareOnlinePresence` and its concurrency `version`. An absent row means false/version 0; no bulk opt-in or activity backfill occurs. The guard prevents resetting a live account's marker by deletion or ownership changes, and meaningful preference changes increment the version and emit one minimal transactional invalidation. Activity, visibility, subscriptions and status transitions create no PostgreSQL write, NOTIFY, recovery position, unread change or activity history. The presence lookup itself uses its original three preference columns; current deployments also require migration 014 and the [current privacy/receipt grants](#database-permissions) before realtime readiness, followed by web. Keep the additive preference table and existing saved choices during binary rollback; do not rewrite applied migrations or reset data.
 
 The authenticated [account privacy HTTP API](messaging.md#optional-online-presence) provides explicit GET/PATCH settings with version-conflict handling. Ordinary global presence initialization uses the own private preference event on the existing socket and needs no initial HTTP request. Opening account Privacy fetches authoritative settings; stale updates refresh before any explicit retry. No production environment variable, dependency, second socket, service or browser storage is added. Run `npm run messaging:test:presence` against the guarded fixture and matching production build, and `npm run messaging:benchmark:presence` for isolated cost measurements. The [TS-RT-010 handover](ts-rt-010-handover.md) records executed validation status; the [presence benchmark](messaging-presence-benchmark.md) distinguishes measured workloads from capacity limits.
 
+## Message receipt invalidation
+
+TS-RT-011 reuses the existing socket, protected user rooms, PostgreSQL listener and bounded dispatcher. Committed full-body delivery acknowledgements and shareable reads publish `message.receipts_changed {conversationId,userId}` inside the same transaction as exact coverage. The `userId` is the receiving owner; the realtime store revalidates the current adult direct send arrangement and persisted current-policy delivery evidence before targeting the counterpart's devices. Read-consent changes publish `receipts.preference_changed {userId}`. Internal envelopes include the existing version/event metadata, never message bodies, subjects, private cursors, read times or coverage ranges.
+
+The browser receives only `conversation:receipts-changed {version:1,conversationId,reset}`. Ordinary targeted changes use a UUID; a generic withdrawal may use `conversationId:null` only with `reset:true`. The separate private `receipts:preference` hint contains `version:1`, effective `eligible`/`sendReadReceipts` and `preferenceVersion`; it is emitted on relevant preference changes, not every connection or renewal. The existing `presence:preference` payload stays exactly unchanged. Receipt invalidations trigger bounded metadata projections, not message-body downloads, normal inbox reconciliation, unread-count refreshes or draft checks.
+
+Migration 014 stores one bounded `conversation_receipt` row per receiving membership, with delivered/read multiranges and current policy/disclosure generations. Public projections intersect coverage with the requesting viewer's actual outgoing messages. Genuine mixed-body delivery and fully verified receiver-own read gaps can provide neutral internal compression; own-only claims cannot mutate receipts, and missing/unwitnessed peer positions cannot be bridged. Read-gap checks are limited to 512 candidates of at most 100 positions each. Current communication permission requires an eligible adult direct pair; supervised or historically readable-only conversations cannot disclose public receipts. Relevant account/profile/membership/block/status DML retires old proof/coverage through a targeted policy generation. Read/archive updates do not advance that generation. Receipt changes reuse the existing per-recipient durable journal with kind `receipts`; `X-Messaging-Sync-Version:2` exposes `receipts.changed`, while default version 1 receives the compatible coarse conversation invalidation. No new replay table, broker or service is added.
+
+The web signs full-body coverage with a domain-separated key derived from the existing stable `BETTER_AUTH_SECRET`. Proofs bind user/session through an HMAC, conversation, exact body sequences, read-access generation, receipt policy and read-consent generation. They remain valid for long study sessions under that same current authority; there is no arbitrary proof TTL or attention/reading-time claim. Every acknowledgement rechecks the current session and policy. A sequence-only legacy read is private. A fresh enabled proof can disclose only actual private-cursor advancement intersected with its proved coverage; disabled or old-generation witnesses never disclose earlier reads. See the [HTTP and privacy contract](messaging.md#message-delivery-and-optional-read-receipts).
+
+Deploy 014 and grants, then realtime and readiness, then web. No new environment variable, dependency, replica, socket, browser storage or Railway setting is required. Keep one realtime replica and the existing transport constraints. During rolling client upgrades, default privacy GET/PATCH and presence packets retain their exact old shapes; legacy clients do not acknowledge delivery or make public reads. A receipt without confirmed current evidence stays Sent/unknown rather than being inferred from presence. On binary rollback, keep 014, its table/columns, consent generations, recovery entries and grants; do not drop data, reset private cursors or rewrite older migrations. Updated clients require a compatible web API for optional receipt features. TS-RT-012 is not implemented by this ticket. See the [receipt handover](ts-rt-011-handover.md) and [benchmark](messaging-receipts-benchmark.md).
+
 ## Next tickets and scaling
 
-TS-RT-003 supplies protected rooms, TS-RT-004 the persistent provider/hooks, TS-RT-005 transactional notifications, TS-RT-006 live aggregate unread counts and TS-RT-007 live incoming conversation updates. TS-RT-008 adds durable missed-change detection and bounded current-state recovery; TS-RT-009 adds ephemeral authorised typing and TS-RT-010 opt-in adult presence. PostgreSQL remains authoritative and `LISTEN/NOTIFY` remains a transient change signal; neither typing nor presence activity enters durable recovery.
+TS-RT-003 supplies protected rooms, TS-RT-004 the persistent provider/hooks, TS-RT-005 transactional notifications, TS-RT-006 live aggregate unread counts and TS-RT-007 live incoming conversation updates. TS-RT-008 adds durable missed-change detection and bounded current-state recovery; TS-RT-009 adds ephemeral authorised typing, TS-RT-010 opt-in adult presence and TS-RT-011 exact delivery/optional read receipts. PostgreSQL remains authoritative and `LISTEN/NOTIFY` remains a transient change signal; neither typing nor presence activity enters durable recovery.
 
 Keep one realtime replica initially. Multiple instances need a compatible Socket.IO adapter and careful transport routing; an adapter alone does not provide HTTP polling session affinity. Railway's current [scaling documentation](https://docs.railway.com/deployments/scaling) says sticky sessions are unsupported. Resolve that constraint before adding replicas with polling. Future work may add admission/rate controls, while privileged business operations must always authorize their own current data.

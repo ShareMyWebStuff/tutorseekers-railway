@@ -5,6 +5,26 @@ import { createMessagingRecoveryController, type RecoveryClock, type RecoveryWor
 import { MessagingClientError } from "../src/lib/messaging/client/errors.js";
 
 async function flush() { for (let index = 0; index < 50; index++) await Promise.resolve(); }
+
+test("receipt-only recovery waits for metadata application without refreshing unread counts", async () => {
+  const time = clock(); const held = deferred<void>(); const cursors: (string | undefined)[] = [];
+  let receiptPending = false; let counts = 0; let receiptApplications = 0;
+  const controller = createMessagingRecoveryController({ clock: time.value, random: () => 0.5,
+    load: async (cursor) => {
+      cursors.push(cursor);
+      if (cursor === undefined) return head();
+      if (receiptPending) { receiptPending = false; return { version: 2, nextCursor: "receipt-applied", hasMore: false, requiresFullSync: false, changes: [{ type: "receipts.changed", conversationId: "31000000-0000-4000-8000-000000000001" }] }; }
+      return empty(cursor);
+    }, counts: async () => { counts++; } });
+  controller.registerWorkspace({ checkAccess() {}, async apply(work) {
+    if (!work.full) { assert.deepEqual(work.changes.map((change) => change.type), ["receipts.changed"]); receiptApplications++; await held.promise; }
+  } });
+  controller.start(); await time.tick(150);
+  assert.equal(counts, 1); receiptPending = true; controller.invalidate(); await time.tick(1000);
+  assert.equal(receiptApplications, 1); assert.equal(counts, 1); assert(!cursors.includes("receipt-applied"));
+  held.resolve(); await flush(); assert.equal(cursors.at(-1), "receipt-applied"); assert.equal(counts, 1);
+  controller.stop(); assert.equal(time.timers.size, 0);
+});
 function deferred<Value>() { let resolve!: (value: Value) => void; let reject!: (error: unknown) => void; const promise = new Promise<Value>((done, fail) => { resolve = done; reject = fail; }); return { promise, resolve, reject }; }
 function clock() {
   let now = 1_000_000; let last = 0; const timers = new Map<number, { at: number; callback(): void }>();

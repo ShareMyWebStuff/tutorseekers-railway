@@ -6,7 +6,8 @@ import { isUnreadResponse } from "./unread-count";
 import type { MessagingUnreadResponse } from "../../../../shared/messaging";
 import type { MessagingConversationSummaryResponse, MessagingDraftAccessResponse } from "../../../../shared/messaging";
 import { isUnreadCount } from "./unread-count";
-import { isMessagingSyncResponse, type MessagingSyncResponse } from "../../../../shared/messaging-sync";
+import { isMessagingSyncResponse, messagingSyncVersionHeader, type MessagingSyncResponse } from "../../../../shared/messaging-sync";
+import { isMessagingDeliveryResponse, isMessagingReceiptSequence, isMessagingReceiptWitness, isMessagingReceiptsResponse, messagingReceiptsHeader, messagingReceiptsVersion, type MessagingDeliveryResponse, type MessagingReceiptWitness, type MessagingReceiptsInput, type MessagingReceiptsResponse } from "../../../../shared/messaging-receipts";
 
 export type MessagingClientIdentity = Readonly<{ userId: string; sessionId: string }>;
 const object = (value: unknown): value is Record<string, unknown> => !!value && typeof value === "object" && !Array.isArray(value);
@@ -18,18 +19,18 @@ const participant = (value: unknown): value is MessagingParticipant => object(va
 const capabilities = (value: unknown): value is MessagingCapabilities => object(value) && typeof value.canStart === "boolean" && ["adult", "guardian", "minor", "reply-only", "unavailable"].includes(String(value.mode)) && Array.isArray(value.linkedStudents) && value.linkedStudents.every((item) => object(item) && text(item.userId) && text(item.name)) && Array.isArray(value.guardians) && value.guardians.every((item) => object(item) && text(item.userId) && text(item.name)) && nullableText(value.message);
 const summary = (value: unknown): boolean => object(value) && text(value.id) && text(value.subject) && ["direct", "supervised"].includes(String(value.conversationType)) && ["active", "closed", "restricted"].includes(String(value.status)) && Array.isArray(value.participants) && value.participants.every(participant) && (value.preview === null || object(value.preview) && text(value.preview.body) && typeof value.preview.isOwn === "boolean" && timestamp(value.preview.createdAt)) && (value.lastMessageAt === null || timestamp(value.lastMessageAt)) && decimal(value.unreadCount) && typeof value.archived === "boolean";
 const conversation = (value: unknown): value is MessagingConversation => summary(value) && object(value) && typeof value.canReply === "boolean" && decimal(value.lastReadSequence) && isUnreadCount(value.readAccessGeneration);
-const message = (value: unknown): value is MessagingMessage => object(value) && text(value.id) && text(value.conversationId) && isUnreadCount(value.sequence) && value.sequence !== "0" && text(value.body) && timestamp(value.createdAt) && participant(value.sender);
+const message = (value: unknown): value is MessagingMessage => object(value) && text(value.id) && text(value.conversationId) && isUnreadCount(value.sequence) && value.sequence !== "0" && text(value.body) && timestamp(value.createdAt) && participant(value.sender) && (value.clientMessageId === undefined || value.sender.isCurrentUser && text(value.clientMessageId) && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(value.clientMessageId));
 const page = (value: unknown, validator: (item: unknown) => boolean): boolean => object(value) && Array.isArray(value.items) && value.items.length <= 101 && value.items.every(validator) && nullableText(value.nextCursor);
 
 function retryAfter(value: string | null): number {
   return parseRetryAfterMs(value);
 }
 export function createMessagingClient(identity: MessagingClientIdentity) {
-  type Action = "browse" | "unread" | "recipients" | "create" | "send" | "read" | "archive" | "draft-access" | "sync";
+  type Action = "browse" | "unread" | "recipients" | "create" | "send" | "read" | "archive" | "draft-access" | "sync" | "delivery" | "receipts";
   const retryDeadlines = new Map<Action, number>();
   async function request<Result>(path: string, validate: (value: unknown) => boolean, options: { signal?: AbortSignal; method?: "GET" | "POST" | "PATCH"; body?: unknown; search?: string; syncCursor?: string } = {}): Promise<Result> {
     if (options.signal?.aborted) throw new DOMException("Request cancelled", "AbortError");
-    const action: Action = path.startsWith("sync?") ? "sync" : path === "draft-access" ? "draft-access" : path === "unread-count" ? "unread" : path.startsWith("recipients?") ? "recipients" : options.method === "POST" ? path === "conversations" ? "create" : "send" : options.method === "PATCH" ? path.endsWith("/read") ? "read" : "archive" : "browse";
+    const action: Action = path.startsWith("sync?") ? "sync" : path === "receipts" ? "receipts" : path.endsWith("/delivery") ? "delivery" : path === "draft-access" ? "draft-access" : path === "unread-count" ? "unread" : path.startsWith("recipients?") ? "recipients" : options.method === "POST" ? path === "conversations" ? "create" : "send" : options.method === "PATCH" ? path.endsWith("/read") ? "read" : "archive" : "browse";
     const remaining = (retryDeadlines.get(action) ?? 0) - Date.now();
     if (remaining > 0) throw new MessagingClientError(429, remaining);
     retryDeadlines.delete(action);
@@ -44,12 +45,14 @@ export function createMessagingClient(identity: MessagingClientIdentity) {
     const receive = async (): Promise<Result> => {
       if (signal.aborted) throw new DOMException("Request cancelled", "AbortError");
       const response = await fetch(`/api/messaging/${path}`, { method: options.method ?? "GET", credentials: "same-origin", cache: "no-store", signal,
-        headers: { [messagingExpectedUserHeader]: identity.userId, [messagingExpectedSessionHeader]: identity.sessionId, ...(options.body === undefined ? {} : { "Content-Type": "application/json" }), ...(options.search ? { "X-Messaging-Search": encodeURIComponent(options.search) } : {}), ...(options.syncCursor ? { "X-Messaging-Sync-Cursor": options.syncCursor } : {}) },
+        headers: { [messagingExpectedUserHeader]: identity.userId, [messagingExpectedSessionHeader]: identity.sessionId, [messagingReceiptsHeader]: messagingReceiptsVersion, ...(path.startsWith("sync?") ? { [messagingSyncVersionHeader]: "2" } : {}), ...(options.body === undefined ? {} : { "Content-Type": "application/json" }), ...(options.search ? { "X-Messaging-Search": encodeURIComponent(options.search) } : {}), ...(options.syncCursor ? { "X-Messaging-Sync-Cursor": options.syncCursor } : {}) },
         ...(options.body === undefined ? {} : { body: JSON.stringify(options.body) }) });
       if (signal.aborted) throw new DOMException("Request cancelled", "AbortError");
       if (!response.ok) {
         const delay = response.status === 429 ? retryAfter(response.headers.get("retry-after")) : 0;
         if (response.status === 429) retryDeadlines.set(action, Math.max(retryDeadlines.get(action) ?? 0, Date.now() + delay));
+        try { await response.body?.cancel(); } catch { /* Preserve the HTTP error if its unread transport has already failed. */ }
+        if (signal.aborted) throw new DOMException("Request cancelled", "AbortError");
         throw new MessagingClientError(response.status, delay);
       }
       const data: unknown = await response.json();
@@ -89,7 +92,7 @@ export function createMessagingClient(identity: MessagingClientIdentity) {
     summary: (id: string, options: { search: string; signal?: AbortSignal }) => request<MessagingConversationSummaryResponse>(`conversations/${encodeURIComponent(id)}/summary`, (value) => object(value) && conversation(value.conversation) && value.conversation.id === id && typeof value.matchesSearch === "boolean" && isUnreadCount(value.latestSequence), { signal: options.signal, search: options.search }),
     messages: (id: string, options: { beforeSequence?: string; afterSequence?: string; signal?: AbortSignal } = {}) => {
       const query = new URLSearchParams({ limit: "50", ...(options.beforeSequence ? { beforeSequence: options.beforeSequence } : {}), ...(options.afterSequence === undefined ? {} : { afterSequence: options.afterSequence }) });
-      return request<MessagingPage<MessagingMessage>>(`conversations/${encodeURIComponent(id)}/messages?${query}`, (value) => page(value, message) && object(value) && Array.isArray(value.items) && value.items.every((item) => message(item) && item.conversationId === id), { signal: options.signal });
+      return request<MessagingPage<MessagingMessage> & { receiptProof?: MessagingReceiptWitness | null }>(`conversations/${encodeURIComponent(id)}/messages?${query}`, (value) => page(value, message) && object(value) && Array.isArray(value.items) && value.items.every((item) => message(item) && item.conversationId === id) && (value.receiptProof === undefined || value.receiptProof === null || isMessagingReceiptWitness(value.receiptProof)), { signal: options.signal });
     },
     recipients: (options: { search: string; studentUserId?: string; guardianUserId?: string; cursor?: string; signal?: AbortSignal }) => {
       const query = new URLSearchParams({ limit: "10", ...(options.studentUserId ? { studentUserId: options.studentUserId } : {}), ...(options.guardianUserId ? { guardianUserId: options.guardianUserId } : {}), ...(options.cursor ? { cursor: options.cursor } : {}) });
@@ -97,7 +100,19 @@ export function createMessagingClient(identity: MessagingClientIdentity) {
     },
     create: (body: MessagingCreateInput, signal?: AbortSignal) => request<MessagingCreateResponse>("conversations", (value) => object(value) && conversation(value.conversation) && message(value.message) && typeof value.idempotent === "boolean", { method: "POST", body, signal }),
     send: (id: string, body: { body: string; clientMessageId: string }, signal?: AbortSignal) => request<MessagingSendResponse>(`conversations/${encodeURIComponent(id)}/messages`, (value) => object(value) && message(value.message) && typeof value.idempotent === "boolean", { method: "POST", body, signal }),
-    read: (id: string, sequence: string, signal?: AbortSignal) => request<MessagingReadResponse>(`conversations/${encodeURIComponent(id)}/read`, (value) => object(value) && decimal(value.lastReadSequence) && decimal(value.unreadCount), { method: "PATCH", body: { sequence }, signal }),
+    read: (id: string, sequence: string, signal?: AbortSignal, proofs?: readonly MessagingReceiptWitness[]) => {
+      if (proofs && (proofs.length > 8 || !proofs.every(isMessagingReceiptWitness))) return Promise.reject(new MessagingClientError(400));
+      return request<MessagingReadResponse>(`conversations/${encodeURIComponent(id)}/read`, (value) => object(value) && decimal(value.lastReadSequence) && decimal(value.unreadCount), { method: "PATCH", body: { sequence, ...(proofs?.length ? { proofs } : {}) }, signal });
+    },
+    delivery: (id: string, proofs: readonly MessagingReceiptWitness[], signal?: AbortSignal) => {
+      if (!proofs.length || proofs.length > 8 || !proofs.every(isMessagingReceiptWitness)) return Promise.reject(new MessagingClientError(400));
+      return request<MessagingDeliveryResponse>(`conversations/${encodeURIComponent(id)}/delivery`, isMessagingDeliveryResponse, { method: "PATCH", body: { proofs }, signal });
+    },
+    receipts: (input: MessagingReceiptsInput, signal?: AbortSignal) => {
+      const ids = [...new Set(input.conversationIds)];
+      if (!ids.length || ids.length > 50 || ids.some((id) => !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(id)) || input.window && (!ids.includes(input.window.conversationId) || !isMessagingReceiptSequence(input.window.fromSequence) || !isMessagingReceiptSequence(input.window.toSequence) || BigInt(input.window.toSequence) < BigInt(input.window.fromSequence) || BigInt(input.window.toSequence) - BigInt(input.window.fromSequence) >= BigInt(300))) return Promise.reject(new MessagingClientError(400));
+      return request<MessagingReceiptsResponse>("receipts", (value) => isMessagingReceiptsResponse(value) && value.items.length === ids.length && value.items.every((item) => ids.includes(item.conversationId)), { method: "POST", body: { ...input, conversationIds: ids }, signal });
+    },
     archive: (id: string, archived: boolean, signal?: AbortSignal) => request<{ archived: boolean }>(`conversations/${encodeURIComponent(id)}/archive`, (value) => object(value) && typeof value.archived === "boolean", { method: "PATCH", body: { archived }, signal }),
   };
 }

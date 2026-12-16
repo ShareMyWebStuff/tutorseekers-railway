@@ -39,6 +39,7 @@ const readinessQuery = `
     has_function_privilege(current_user, 'messaging_cleanup_sync_changes(text,integer)', 'EXECUTE') AND
     EXISTS (SELECT 1 FROM pg_catalog.pg_trigger WHERE tgrelid='account_presence_preference'::regclass AND tgname='account_presence_preference_guard' AND tgenabled IN ('O','A')) AND
     EXISTS (SELECT 1 FROM pg_catalog.pg_trigger WHERE tgrelid='account_presence_preference'::regclass AND tgname='account_presence_preference_changed' AND tgenabled IN ('O','A')) AND
+    EXISTS (SELECT 1 FROM pg_catalog.pg_trigger WHERE tgrelid='account_presence_preference'::regclass AND tgname='messaging_receipt_preference_changed' AND tgenabled IN ('O','A')) AND
     NOT EXISTS (
       SELECT 1 FROM (VALUES
         ('message','messaging_message_sync_changed'),
@@ -48,13 +49,23 @@ const readinessQuery = `
         ('user_block','messaging_block_sync_changed'),
         ('conversation','messaging_conversation_sync_changed'),
         ('"user"','messaging_user_sync_changed'),
-        ('"user"','messaging_user_sync_before_delete')
+        ('"user"','messaging_user_sync_before_delete'),
+        ('conversation','messaging_receipt_conversation_policy'),
+        ('messaging_profile','messaging_receipt_profile_policy'),
+        ('"user"','messaging_receipt_user_policy'),
+        ('"user"','messaging_receipt_user_delete_policy'),
+        ('messaging_identity','messaging_receipt_identity_policy'),
+        ('conversation_participant','messaging_receipt_participant_policy'),
+        ('user_block','messaging_receipt_block_policy')
       ) required(relation,trigger_name)
       WHERE NOT EXISTS (SELECT 1 FROM pg_catalog.pg_trigger WHERE tgrelid=to_regclass(required.relation) AND tgname=required.trigger_name AND tgenabled IN ('O','A'))
     ) AS permitted,
     EXISTS (SELECT 1 FROM messaging_sync_state WHERE false AND "userId"='' AND version>=0 AND "retainedThrough">=0) AS sync_state_probe,
     EXISTS (SELECT 1 FROM messaging_sync_change WHERE false AND "userId"='' AND version>0 AND kind='' AND "conversationId" IS NULL AND "createdAt"<now()) AS sync_change_probe,
     EXISTS (SELECT 1 FROM account_presence_preference WHERE false AND "userId"='' AND "shareOnlinePresence" IS TRUE AND version>=0) AS presence_preference_probe,
+    EXISTS (SELECT 1 FROM account_presence_preference WHERE false AND "userId"='' AND "sendReadReceipts" IS TRUE) AS receipt_preference_probe,
+    EXISTS (SELECT 1 FROM conversation_receipt WHERE false AND "conversationId" IS NOT NULL AND "identityId" IS NOT NULL AND "policyGeneration">=0 AND isempty("deliveredRanges")) AS receipt_probe,
+    EXISTS (SELECT 1 FROM conversation WHERE false AND id IS NOT NULL AND "receiptPolicyGeneration">=0) AS receipt_policy_probe,
     EXISTS (SELECT 1 FROM realtime_auth_ticket WHERE false AND "ticketHash" = '' AND "sessionId" = '' AND "expiresAt" > now()) AS ticket_probe,
     EXISTS (SELECT 1 FROM realtime_ticket_rate_limit WHERE false AND "sessionId" = '' AND "windowExpiresAt" > now()) AS rate_probe,
     EXISTS (SELECT 1 FROM "session" WHERE false AND "id" = '' AND "userId" = '' AND "expiresAt" > now()) AS session_probe,

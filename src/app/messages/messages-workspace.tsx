@@ -23,6 +23,9 @@ import { useMessagingRealtime } from "../../hooks/messaging/use-messaging-realti
 import { useConversationTyping } from "../../hooks/messaging/use-conversation-typing";
 import { useConversationPresence } from "../../hooks/messaging/use-conversation-presence";
 import { useMessagingRecovery } from "../../components/messaging/recovery-bindings";
+import { useAppliedMessageReceipts, useMessageReceipts } from "../../hooks/messaging/use-message-receipts";
+import { submissionFailure } from "../../lib/messaging/client/submission-status";
+import type { MessagingReceiptWitness } from "../../../shared/messaging-receipts";
 import { ConversationList } from "../../components/messaging/conversation-list";
 import { MessageHistory } from "../../components/messaging/message-history";
 import { NewMessageDialog } from "../../components/messaging/new-message-dialog";
@@ -105,7 +108,7 @@ export function WorkspaceSession({ session, onAuthenticationLost }: { session: M
   const [announcement, setAnnouncement] = useState("");
   const [unavailableNotice, setUnavailableNotice] = useState(false);
   const [workspaceDenied, setWorkspaceDenied] = useState(false);
-  const [sendError, setSendError] = useState<{ id: string; text: string } | null>(null);
+  const [sendError, setSendError] = useState<{ id: string; text: string; clientMessageId?: string } | null>(null);
   const [sendingId, setSendingId] = useState<string | null>(null);
   const [replyCheckingId, setReplyCheckingId] = useState<string | null>(null);
   const [ownSentMessage, setOwnSentMessage] = useState<{ conversationId: string; messageId: string } | null>(null);
@@ -150,8 +153,11 @@ export function WorkspaceSession({ session, onAuthenticationLost }: { session: M
     }
   }, [cancel, clearDraft, discardDraftOperations, navigate, refreshInbox, refreshUnreadCount, removeConversation]);
   const history = useConversation(api, selectedId, errorHandler, lostAccess, recovery.boundaryReady);
+  const receipts = useMessageReceipts({ api, selectedId, inbox, history, onError: errorHandler });
   const recovered = useCallback(() => setWorkspaceDenied(false), []);
-  const messagingRealtime = useMessagingRealtime({ api, selectedId, inbox, history, drafts, onBeforeDraftCheck: captureDraftSelection, onDraftDiscarded: discardDraftOperations, onLostAccess: lostAccess, onError: errorHandler, onUnavailable: revokeAll, onRecovered: recovered });
+  const messagingRealtime = useMessagingRealtime({ api, selectedId, inbox, history, receipts, drafts, onBeforeDraftCheck: captureDraftSelection, onDraftDiscarded: discardDraftOperations, onLostAccess: lostAccess, onError: errorHandler, onUnavailable: revokeAll, onRecovered: recovered });
+  useAppliedMessageReceipts(receipts, history, selectedId, workspaceDenied || messagingRealtime.historyAccessMasked || messagingRealtime.pendingDraftAccess);
+  useLayoutEffect(() => { if (history.id === selectedId && !history.unavailable) for (const message of history.messages) if (message.sender.isCurrentUser && message.clientMessageId) drafts.completeSubmission(message.conversationId, message.clientMessageId, message.body); }, [drafts, history.id, history.messages, history.unavailable, selectedId]);
   const typing = useConversationTyping({ owner: api, conversationId: selectedId,
     participants: history.conversation?.id === selectedId ? history.conversation.participants : [],
     permitted: !!selectedId && history.conversation?.id === selectedId && history.conversation.canReply && !workspaceDenied && !history.unavailable &&
@@ -184,7 +190,7 @@ export function WorkspaceSession({ session, onAuthenticationLost }: { session: M
           try { await messagingRealtime.refreshConversationPermissions(id); }
           catch (failure) { if (!isAbort(failure)) errorHandler(failure); }
           finally { setReplyCheckingId(null); }
-        } else { setSendError({ id, text: safeErrorMessage(error) }); if (error instanceof MessagingClientError && error.status === 429) cooldown.begin(error.retryAfterMs); }
+        } else { const failure = submissionFailure(error); setSendError({ id, clientMessageId: submission.clientMessageId, text: failure.status === "unconfirmed" ? failure.label : `${failure.label} ${safeErrorMessage(error)}` }); if (error instanceof MessagingClientError && error.status === 429) cooldown.begin(error.retryAfterMs); }
       }
     } finally { sending.current = false; sendingConversation.current = null; setSendingId(null); }
   };
@@ -203,11 +209,11 @@ export function WorkspaceSession({ session, onAuthenticationLost }: { session: M
   };
   const updateInboxRead = inbox.updateRead;
   const updateHistoryRead = history.updateRead;
-  const read = useCallback(async (sequence: string) => {
+  const read = useCallback(async (sequence: string, proofs?: readonly MessagingReceiptWitness[]) => {
     if (!selectedId || messagingRealtime.historyAccessMasked) return null;
     const id = selectedId;
     try {
-      const response = await request("read", (signal) => api.read(id, sequence, signal));
+      const response = await request("read", (signal) => api.read(id, sequence, signal, proofs));
       refreshUnreadCount();
       updateInboxRead(id, response.unreadCount, response.lastReadSequence);
       if (selected.current !== id) return null;
@@ -240,24 +246,25 @@ export function WorkspaceSession({ session, onAuthenticationLost }: { session: M
   const name = conversation ? participantNames(conversation.participants) : "";
   const capabilities = inbox.capabilities;
   const historyAccessMasked = messagingRealtime.historyAccessMasked;
+  const sendConfirmed = !!sendError?.clientMessageId && history.messages.some((message) => message.sender.isCurrentUser && message.clientMessageId === sendError.clientMessageId);
   const visibleInboxItems = historyAccessMasked ? inbox.items.map((item) => item.id === selectedId ? { ...item, subject: "Checking conversation access…", participants: [], preview: null } : item) : inbox.items;
   if (workspaceDenied) return <div className="mx-auto w-full max-w-[1450px] px-4 py-6 sm:px-6"><h1 className="text-2xl font-semibold tracking-tight sm:text-3xl">Messages</h1><div className="mt-5 flex min-h-72 flex-col items-center justify-center gap-4 rounded-xl border border-border bg-white p-6 text-center"><p role="status" className="text-sm">Messaging access changed. Refresh your messages to check availability.</p><Button type="button" variant="outline" className="min-h-11 px-4" onClick={() => { setWorkspaceDenied(false); refresh(); }}>Refresh messages</Button></div></div>;
-  return <div className="mx-auto flex h-[calc(100dvh-11rem)] min-h-[34rem] w-full max-w-[1450px] flex-col px-3 py-5 sm:h-[calc(100dvh-7rem)] sm:min-h-[36rem] sm:px-6 sm:py-6">
-    <div className="mb-5 flex flex-wrap items-center justify-between gap-3"><h1 className="text-2xl font-semibold tracking-tight sm:text-3xl">Messages</h1>{capabilities ? <NewMessageDialog key={capabilityIdentity(capabilities)} api={api} capabilities={capabilities} user={session.user} onCreated={onCreated} onError={errorHandler} onUnavailable={revokeAll} /> : <Button type="button" disabled className="min-h-11 px-4">New message</Button>}</div>
+  return <div className="mx-auto flex h-[calc(100dvh-11rem)] min-h-[34rem] w-full max-w-[1450px] flex-col px-3 py-2 sm:h-[calc(100dvh-7rem)] sm:min-h-[36rem] sm:px-6 sm:py-6">
+    <div className="mb-3 flex flex-wrap items-center justify-between gap-3 sm:mb-5"><h1 className="text-2xl font-semibold tracking-tight sm:text-3xl">Messages</h1>{capabilities ? <NewMessageDialog key={capabilityIdentity(capabilities)} api={api} capabilities={capabilities} user={session.user} onCreated={onCreated} onError={errorHandler} onUnavailable={revokeAll} /> : <Button type="button" disabled className="min-h-11 px-4">New message</Button>}</div>
     <RecoveryStatus key={recovery.status} status={recovery.status} onRetry={refresh} />
     {capabilities?.message && <p className="mb-4 max-w-3xl text-sm leading-relaxed text-muted-foreground">{capabilities.message}</p>}
     {unavailableNotice && <p role="status" className="mb-4 rounded-lg border border-border bg-white px-4 py-3 text-sm">This conversation is no longer available.</p>}
     <div className="grid min-h-0 max-h-[62rem] min-w-0 flex-1 overflow-hidden rounded-xl border border-border bg-white shadow-[0_1px_3px_rgb(11_43_66_/_0.04)] lg:grid-cols-[minmax(300px,34%)_minmax(0,1fr)]">
-      <div className={`min-h-0 min-w-0 flex-col border-border lg:border-r ${selectedId ? "hidden lg:flex" : "flex"}`}><ConversationList items={visibleInboxItems} selectedId={selectedId} folder={folder} search={search} onFolder={setFolder} onSearch={setSearch} onSelect={navigate} onRefresh={refresh} loading={inbox.loading} loadingMore={inbox.loadingMore} loadingNewer={inbox.loadingNewer} nextCursor={inbox.nextCursor} previousCursor={inbox.previousCursor} onLoadMore={() => void inbox.loadMore()} onLoadNewer={() => void inbox.loadNewer()} error={inbox.error} onVisiblePresence={onVisiblePresence} /></div>
+      <div className={`min-h-0 min-w-0 flex-col border-border lg:border-r ${selectedId ? "hidden lg:flex" : "flex"}`}><ConversationList items={visibleInboxItems} selectedId={selectedId} folder={folder} search={search} onFolder={setFolder} onSearch={setSearch} onSelect={navigate} onRefresh={refresh} loading={inbox.loading} loadingMore={inbox.loadingMore} loadingNewer={inbox.loadingNewer} nextCursor={inbox.nextCursor} previousCursor={inbox.previousCursor} onLoadMore={() => void inbox.loadMore()} onLoadNewer={() => void inbox.loadNewer()} error={inbox.error} onVisiblePresence={onVisiblePresence} receiptFor={receipts.get} /></div>
       <section aria-label="Selected conversation" className={`min-h-0 min-w-0 flex-col ${selectedId ? "flex" : "hidden lg:flex"}`}>
         {!selectedId ? <EmptyState title="Select a conversation">Choose a conversation to read and reply to messages.</EmptyState> : <>
           <div className="shrink-0 border-b border-border px-4 py-2 lg:hidden"><Button type="button" variant="ghost" onClick={() => navigate(null)} className="min-h-11 gap-2 px-1"><ArrowLeft aria-hidden="true" className="size-4" />Back to messages</Button></div>
           {history.loading && !conversation ? <MessagingSkeleton history /> : history.unavailable ? <EmptyState title="Conversation unavailable">This conversation is no longer available. Return to your messages to choose another conversation.</EmptyState> : history.error && !conversation ? <div className="flex flex-1 flex-col items-center justify-center gap-4 p-6 text-center" role="alert"><p className="text-sm">{history.error}</p><Button type="button" variant="outline" className="min-h-11 px-4" onClick={history.refresh}>Retry conversation</Button></div> : conversation ? <>
             <header className="flex shrink-0 items-start gap-2 border-b border-border px-3 py-3 sm:gap-3 sm:px-6 sm:py-4"><span className="hidden sm:block"><MemberAvatar name={historyAccessMasked ? "Conversation" : name} /></span><div className="min-w-0 flex-1"><h2 ref={heading} tabIndex={0} className="max-h-12 overflow-y-auto overscroll-contain rounded-sm break-words pr-1 text-base font-semibold leading-snug outline-none [overflow-wrap:anywhere] focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 sm:max-h-24 sm:text-lg">{historyAccessMasked ? "Conversation" : conversation.subject}</h2>{!historyAccessMasked && <p className="mt-1 break-words text-xs text-muted-foreground">{conversation.participants.map((participant, index) => <span key={participant.userId ?? index}>{index > 0 && " · "}{participant.isCurrentUser ? "You" : participant.name} ({roleLabel(participant.role)}){!participant.isCurrentUser && <PresenceIndicator conversationId={conversation.id} participantId={participant.userId} name={participant.name} enabled={conversation.canReply && !pendingDraftAccess && !historyAccessMasked} />}</span>)}</p>}{!historyAccessMasked && conversation.conversationType === "supervised" && <p className="mt-2 inline-flex items-center gap-1.5 rounded-full bg-ink-navy/6 px-2 py-1 text-[10px] font-semibold"><ShieldCheck aria-hidden="true" className="size-3" />Supervised conversation</p>}</div><Button type="button" variant="ghost" onClick={refresh} disabled={history.loading} aria-label="Refresh conversation" className="size-11 shrink-0"><RefreshCw aria-hidden="true" className={`size-4 ${history.loading ? "animate-spin motion-reduce:animate-none" : ""}`} /></Button><DropdownMenu.Root><DropdownMenu.Trigger asChild><Button type="button" variant="ghost" aria-label="Conversation options" className="size-11 shrink-0" disabled={archiving || historyAccessMasked}><MoreHorizontal aria-hidden="true" className="size-5" /></Button></DropdownMenu.Trigger><DropdownMenu.Portal><DropdownMenu.Content sideOffset={5} align="end" className="z-40 min-w-48 rounded-lg border border-border bg-white p-1.5 shadow-lg"><DropdownMenu.Item onSelect={() => void archive()} className="flex min-h-11 cursor-pointer items-center gap-2 rounded-md px-3 text-sm outline-none focus:bg-muted">{conversation.archived ? <RotateCcw aria-hidden="true" className="size-4" /> : <Archive aria-hidden="true" className="size-4" />}{conversation.archived ? "Restore conversation" : "Archive conversation"}</DropdownMenu.Item></DropdownMenu.Content></DropdownMenu.Portal></DropdownMenu.Root></header>
             {history.error && <p role="alert" className="border-b border-border bg-warm-ivory px-4 py-2 text-sm">{history.error}</p>}
-            <MessageHistory key={`history:${conversation.id}`} conversation={conversation} messages={history.messages} accessPending={historyAccessMasked} nextCursor={history.nextCursor} direction={history.direction} readReady={history.readReady} loadingPage={history.loadingPage} pageError={history.pageError} onLoadPage={(firstUnread) => void history.loadPage(firstUnread)} onRefresh={history.refresh} onRead={read} hasNewer={history.hasNewer} onJumpToLatest={history.jumpToLatest} onFollowingLatestChanged={history.setFollowingLatest} ownSentMessageId={ownSentMessage?.conversationId === conversation.id ? ownSentMessage.messageId : null} />
+            <MessageHistory key={`history:${conversation.id}`} conversation={conversation} messages={history.messages} accessPending={historyAccessMasked} nextCursor={history.nextCursor} direction={history.direction} readReady={history.readReady} loadingPage={history.loadingPage} pageError={history.pageError} onLoadPage={(firstUnread) => void history.loadPage(firstUnread)} onRefresh={history.refresh} onRead={read} hasNewer={history.hasNewer} onJumpToLatest={history.jumpToLatest} onFollowingLatestChanged={history.setFollowingLatest} ownSentMessageId={ownSentMessage?.conversationId === conversation.id ? ownSentMessage.messageId : null} receiptProofs={history.receiptEvidence.byMessage} receipts={conversation.conversationType === "direct" ? receipts.get(conversation.id) : undefined} />
             <TypingIndicator wording={typing.wording} />
-            {conversation.canReply && replyCheckingId !== conversation.id ? <ReplyComposer key={`reply:${conversation.id}`} body={visibleDraft} pendingAccess={pendingDraftAccess} onChange={(body) => drafts.set(conversation.id, body, conversation.readAccessGeneration)} onTypingInput={typing.input} onStopTyping={typing.stop} onSend={send} sending={!!sendingId} error={sendError?.id === conversation.id ? sendError.text : null} cooldown={cooldown.blocked} /> : <p role="status" className="shrink-0 border-t border-border bg-white px-5 py-4 text-sm text-muted-foreground">{replyCheckingId === conversation.id ? "Checking reply availability…" : "You can no longer reply to this conversation."}</p>}
+            {conversation.canReply && replyCheckingId !== conversation.id ? <ReplyComposer key={`reply:${conversation.id}`} body={visibleDraft} pendingAccess={pendingDraftAccess} onChange={(body) => drafts.set(conversation.id, body, conversation.readAccessGeneration)} onTypingInput={typing.input} onStopTyping={typing.stop} onSend={send} sending={!!sendingId} error={sendError?.id === conversation.id && !sendConfirmed ? sendError.text : null} cooldown={cooldown.blocked} /> : <p role="status" className="shrink-0 border-t border-border bg-white px-5 py-4 text-sm text-muted-foreground">{replyCheckingId === conversation.id ? "Checking reply availability…" : "You can no longer reply to this conversation."}</p>}
           </> : null}
         </>}
       </section>

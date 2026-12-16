@@ -5,15 +5,17 @@ import type { TrustedMessagingActor } from "./actor";
 import { createMessagingSyncCursorCodec } from "./sync-cursor";
 import { withMessagingTransaction } from "./transactions";
 import { MessagingError } from "./types";
+import { receiptConversationEligibilitySql } from "../../../shared/server/receipt-eligibility";
 
 export type MessagingRecoveryDiagnostic = Readonly<{ event: "messaging_sync_full_reconciliation"; reason: "initial" | "invalid_cursor" | "expired_cursor" | "journal_gap" | "policy_deadline" }>;
 
 export function createMessagingRecovery(pool: Pick<Pool, "connect">, options: Readonly<{ secret: string; diagnostic?(event: MessagingRecoveryDiagnostic): void }>) {
   const codec = createMessagingSyncCursorCodec(options.secret);
   return Object.freeze({
-    read(actor: TrustedMessagingActor, input: Readonly<{ cursor?: string; limit?: number }> = {}): Promise<MessagingSyncResponse> {
+    read(actor: TrustedMessagingActor, input: Readonly<{ cursor?: string; limit?: number; version?: 2 }> = {}): Promise<MessagingSyncResponse> {
       const limit = input.limit ?? 100;
-      if (!Number.isSafeInteger(limit) || limit < 1 || limit > 200 || input.cursor !== undefined && (typeof input.cursor !== "string" || input.cursor.length > 2048)) throw new MessagingError("INVALID_INPUT");
+      if (!Number.isSafeInteger(limit) || limit < 1 || limit > 200 || input.version !== undefined && input.version !== 2 || input.cursor !== undefined && (typeof input.cursor !== "string" || input.cursor.length > 2048)) throw new MessagingError("INVALID_INPUT");
+      const version = input.version ?? 1;
       return withMessagingTransaction(pool, actor, async (client, identity) => {
         // The writer and cleaner both lock this same per-recipient head before
         // changing the journal. SHARE holds a stable floor/page until commit.
@@ -39,7 +41,7 @@ export function createMessagingRecovery(pool: Pick<Pool, "connect">, options: Re
           return result.rows[0]?.recheckAt == null ? undefined : BigInt(result.rows[0].recheckAt);
         };
         const full = async (reason: MessagingRecoveryDiagnostic["reason"]): Promise<MessagingSyncResponse> => {
-          const response: MessagingSyncResponse = { version: 1, nextCursor: codec.encode(identity, { position: head, upper: null, recheckAt: await deadline() }), hasMore: false, requiresFullSync: true, changes: [] };
+          const response: MessagingSyncResponse = { version, nextCursor: codec.encode(identity, { position: head, upper: null, recheckAt: await deadline() }), hasMore: false, requiresFullSync: true, changes: [] };
           try { options.diagnostic?.({ event: "messaging_sync_full_reconciliation", reason }); } catch { /* Diagnostics cannot authorize or interrupt recovery. */ }
           return response;
         };
@@ -53,20 +55,25 @@ export function createMessagingRecovery(pool: Pick<Pool, "connect">, options: Re
         const rows = page.rows.slice(0, limit);
         let position = decoded.position;
         for (const row of rows) {
-          if (BigInt(row.version) !== position + BigInt(1) || !["conversation", "workspace"].includes(row.kind) || (row.kind === "conversation" && row.conversationId === null)) return full("journal_gap");
+          if (BigInt(row.version) !== position + BigInt(1) || !["conversation", "workspace", "receipts"].includes(row.kind) || (row.kind !== "workspace" && row.conversationId === null)) return full("journal_gap");
           position++;
         }
         const hasMore = page.rows.length > limit;
         if (!hasMore && position !== upper) return full("journal_gap");
         const ids = [...new Set(rows.flatMap((row) => row.conversationId === null ? [] : [row.conversationId]))];
         const allowed = ids.length ? new Set((await client.query<{ id: string }>(`SELECT c.id FROM conversation c WHERE c.id=ANY($2::uuid[]) AND ${conversationAccessSql("$1", "c")}`, [identity.userId, ids])).rows.map((row) => row.id)) : new Set<string>();
-        const generic = rows.some((row) => row.conversationId === null || !allowed.has(row.conversationId));
-        const changes: MessagingSyncChange[] = generic ? [{ type: "conversation.changed", conversationId: null }] : ids.map((conversationId) => ({ type: "conversation.changed", conversationId }));
+        const receiptIds = [...new Set(rows.filter((row) => row.kind === "receipts" && row.conversationId !== null).map((row) => row.conversationId!))];
+        const receiptAllowed = version === 2 && receiptIds.length ? new Set((await client.query<{ id: string }>(`SELECT c.id FROM conversation c WHERE c.id=ANY($2::uuid[]) AND ${receiptConversationEligibilitySql("$1", "c")}`, [identity.userId, receiptIds])).rows.map((row) => row.id)) : new Set<string>();
+        const generic = rows.some((row) => row.conversationId === null || !allowed.has(row.conversationId) || version === 2 && row.kind === "receipts" && !receiptAllowed.has(row.conversationId));
+        const changes: MessagingSyncChange[] = generic ? [{ type: "conversation.changed", conversationId: null }] : [...new Map(rows.map((row) => {
+          const change: MessagingSyncChange = { type: version === 2 && row.kind === "receipts" ? "receipts.changed" : "conversation.changed", conversationId: row.conversationId! };
+          return [`${change.type}:${change.conversationId}`, change] as const;
+        })).values()];
         const futureDeadline = rows.length ? await deadline() : decoded.recheckAt;
         // An existing deadline can pass after the head read but before this
         // query. Retain it until a full snapshot actually repairs all views.
         const recheckAt = decoded.recheckAt === undefined ? futureDeadline : futureDeadline === undefined || decoded.recheckAt < futureDeadline ? decoded.recheckAt : futureDeadline;
-        return { version: 1, nextCursor: codec.encode(identity, { position, upper: hasMore ? upper : null, recheckAt }), hasMore, requiresFullSync: false, changes };
+        return { version, nextCursor: codec.encode(identity, { position, upper: hasMore ? upper : null, recheckAt }), hasMore, requiresFullSync: false, changes };
       });
     },
   });

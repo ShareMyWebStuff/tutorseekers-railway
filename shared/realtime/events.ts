@@ -1,6 +1,7 @@
 import type { PingAcknowledgement } from "./types";
 import type { ConversationTypingChanged, ConversationTypingInput } from "./typing-events";
 import type { PresenceSubscribe, PresenceActivity, PresenceVisibility, PresenceSnapshot, PresenceChanged, PresenceRemoved, PresencePreference } from "./presence-events";
+import type { ConversationReceiptsChanged, ReceiptPreference } from "./receipt-events";
 
 export interface ClientToServerEvents {
   "system:ping": (acknowledge: (response: PingAcknowledgement) => void) => void;
@@ -17,6 +18,8 @@ export type ConversationReadPositionChangedEvent = Readonly<{ version: 1; conver
 export type ConversationChangedEvent = Readonly<{ version: 1; conversationId: string | null }>;
 
 export interface ServerToClientEvents {
+  "conversation:receipts-changed": (payload: ConversationReceiptsChanged) => void;
+  "receipts:preference": (payload: ReceiptPreference) => void;
   "message:unread-count-changed": (payload: UnreadCountChanged) => void;
   "message:created": (payload: MessageCreatedEvent) => void;
   "conversation:read-position-changed": (payload: ConversationReadPositionChangedEvent) => void;

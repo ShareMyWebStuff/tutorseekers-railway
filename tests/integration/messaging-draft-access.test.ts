@@ -208,7 +208,9 @@ test("migration011 upgrades populated010 data and fails readiness when generatio
   await pool.query(await readFile(resolve(__dirname, "../../db/migrations/012_messaging_durable_recovery.sql"), "utf8"));
   assert.deepEqual(await snapshot(), before); assert.equal(await store.readiness(), false, "Current readiness also requires migration013.");
   await pool.query(await readFile(resolve(__dirname, "../../db/migrations/013_account_presence_privacy.sql"), "utf8"));
-  assert.deepEqual(await snapshot(), before); assert.equal(await store.readiness(), true);
+  assert.deepEqual(await snapshot(), before); assert.equal(await store.readiness(), false, "Current readiness also requires migration014.");
+  await pool.query(await readFile(resolve(__dirname, "../../db/migrations/014_messaging_receipts.sql"), "utf8"));
+  assert.equal(await store.readiness(), true);
   assert.equal((await createMessagingViews(pool).getConversation(actor, id)).readAccessGeneration, "0");
   for (const [table, trigger] of [["messaging_profile", "messaging_profile_access_owner_guard"], ["user_block", "messaging_block_access_owner_guard"], ["messaging_profile", "messaging_profile_read_generation"], ["messaging_identity", "messaging_identity_read_generation"], ["conversation_participant", "messaging_participant_read_generation"], ["guardian_student", "messaging_guardian_read_generation"], ["user_block", "messaging_block_read_generation"], ["conversation", "messaging_conversation_read_generation"], ['"user"', "messaging_user_read_generation"]]) {
     await pool.query(`ALTER TABLE ${table} DISABLE TRIGGER ${trigger}`); assert.equal(await store.readiness(), false);

@@ -10,6 +10,8 @@ export const databaseEventFields = Object.freeze({
   "conversation.archive_changed": ["conversationId", "userId"],
   "conversation.capabilities_changed": ["conversationId"],
   "presence.preference_changed": ["userId"],
+  "receipts.preference_changed": ["userId"],
+  "message.receipts_changed": ["conversationId", "userId"],
 } as const);
 
 const envelopeKeys = ["version", "eventId", "occurredAt", "type"];
@@ -52,6 +54,9 @@ export function validateDatabaseRealtimeEvent(value: unknown): DatabaseRealtimeE
     case "session.revoked": return isIdentifier(value.sessionId) ? Object.freeze({ ...envelope, type: "session.revoked", sessionId: value.sessionId }) : null;
     case "user.access_changed": return isIdentifier(value.userId) ? Object.freeze({ ...envelope, type: "user.access_changed", userId: value.userId }) : null;
     case "presence.preference_changed": return isIdentifier(value.userId) ? Object.freeze({ ...envelope, type: "presence.preference_changed", userId: value.userId }) : null;
+    case "receipts.preference_changed": return isIdentifier(value.userId) ? Object.freeze({ ...envelope, type: "receipts.preference_changed", userId: value.userId }) : null;
+    case "message.receipts_changed": return typeof value.conversationId === "string" && uuid.test(value.conversationId) && isIdentifier(value.userId)
+      ? Object.freeze({ ...envelope, type: "message.receipts_changed", conversationId: value.conversationId, userId: value.userId }) : null;
     case "message.created": return typeof value.conversationId === "string" && uuid.test(value.conversationId) && typeof value.messageId === "string" && uuid.test(value.messageId)
       ? Object.freeze({ ...envelope, type: "message.created", conversationId: value.conversationId, messageId: value.messageId }) : null;
     case "message.read": return typeof value.conversationId === "string" && uuid.test(value.conversationId) && isIdentifier(value.userId) &&

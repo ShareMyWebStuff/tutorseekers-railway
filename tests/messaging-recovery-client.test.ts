@@ -18,7 +18,7 @@ test("sync uses a private cursor header, current ownership, no-store and bounded
 
 test("malformed recovery pages are rejected before their cursor or changes reach state", async (t) => {
   const api = createMessagingClient({ userId: "member", sessionId: "session" });
-  for (const value of [{ ...response, version: 2 }, { ...response, extra: true }, { ...response, nextCursor: "" }, { ...response, requiresFullSync: true, hasMore: true }, { ...response, changes: [{ type: "conversation.changed", conversationId: "wrong" }] }, { ...response, changes: Array.from({ length: 201 }, () => ({ type: "conversation.changed", conversationId: null })) }]) {
+  for (const value of [{ ...response, version: 3 }, { ...response, extra: true }, { ...response, nextCursor: "" }, { ...response, requiresFullSync: true, hasMore: true }, { ...response, changes: [{ type: "conversation.changed", conversationId: "wrong" }] }, { ...response, changes: Array.from({ length: 201 }, () => ({ type: "conversation.changed", conversationId: null })) }]) {
     t.mock.method(globalThis, "fetch", async () => Response.json(value)); await assert.rejects(api.sync(), (error: unknown) => error instanceof MessagingClientError && error.status === 503);
   }
 });

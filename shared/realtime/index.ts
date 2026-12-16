@@ -6,3 +6,5 @@ export type { ConversationTypingInput, ConversationTypingChanged } from "./typin
 export { typingTiming, isConversationTypingInput, isConversationTypingChanged } from "./typing-events";
 export type { PresenceStatus, PresenceSubscribe, PresenceActivity, PresenceVisibility, PresenceParticipant, PresenceConversation, PresenceSnapshot, PresenceChanged, PresenceRemoved, PresencePreference } from "./presence-events";
 export { presenceTiming, presenceLimits, isPresenceSubscribe, isPresenceActivity, isPresenceVisibility, isPresenceSnapshot, isPresenceChanged, isPresenceRemoved, isPresencePreference } from "./presence-events";
+export type { ConversationReceiptsChanged, ReceiptPreference } from "./receipt-events";
+export { isConversationReceiptsChanged, isReceiptPreference } from "./receipt-events";

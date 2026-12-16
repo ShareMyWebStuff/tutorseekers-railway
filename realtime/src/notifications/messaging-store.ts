@@ -6,6 +6,8 @@ import type { TypingPermissionState } from "../messaging/typing-manager";
 import { presencePublisherEligibilitySql } from "../../../shared/server/presence-eligibility";
 import { isAccountPrivacyVersion } from "../../../shared/account-privacy";
 import type { AccountRole } from "../../../shared/account-roles";
+import { receiptConversationEligibilitySql } from "../../../shared/server/receipt-eligibility";
+import type { ReceiptPreference } from "../../../shared/realtime/receipt-events";
 
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const validUser = (value: string) => value.length > 0 && value.length <= 512 && !/[\s\p{C}]/u.test(value);
@@ -60,6 +62,56 @@ export function createMessagingNotificationStore(database: Queryable) {
     return row && isPositiveMessagingSequence(row.sequence) ? Object.freeze({ conversationId, userId: row.userId, sequence: row.sequence }) : null;
   };
   return {
+    async receiptChangeRecipients(conversationId: string, userId: string): Promise<readonly string[]> {
+      if (!uuid.test(conversationId) || !validUser(userId)) return [];
+      const result = await database.query<{ userId: string }>(`
+        SELECT peer_identity."userId" AS "userId" FROM conversation c
+        JOIN conversation_participant owner ON owner."conversationId"=c.id
+        JOIN messaging_identity owner_identity ON owner_identity.id=owner."identityId" AND owner_identity."userId"=$2
+        JOIN conversation_receipt receipt ON receipt."conversationId"=c.id AND receipt."identityId"=owner."identityId"
+        JOIN conversation_participant peer ON peer."conversationId"=c.id AND peer."identityId"<>owner."identityId"
+        JOIN messaging_identity peer_identity ON peer_identity.id=peer."identityId"
+        WHERE c.id=$1 AND receipt."policyGeneration"=c."receiptPolicyGeneration"
+          AND NOT isempty(receipt."deliveredRanges") AND ${receiptConversationEligibilitySql("$2", "c")}
+        ORDER BY peer_identity."userId" LIMIT 1`, [conversationId, userId]);
+      return result.rows.map((row) => row.userId).filter(validUser);
+    },
+    async receiptResetRecipients(conversationId: string): Promise<readonly string[]> {
+      if (!uuid.test(conversationId)) return [];
+      const result = await database.query<{ userId: string }>(`
+        SELECT identity."userId" AS "userId" FROM conversation c
+        JOIN conversation_participant participant ON participant."conversationId"=c.id
+        JOIN messaging_identity identity ON identity.id=participant."identityId"
+        WHERE c.id=$1 AND c."conversationType"='direct' AND participant.status='active' AND participant."leftAt" IS NULL AND identity."userId" IS NOT NULL
+          AND EXISTS (SELECT 1 FROM conversation_receipt receipt WHERE receipt."conversationId"=c.id)
+        ORDER BY identity."userId" LIMIT 2`, [conversationId]);
+      // Revocation notifications disclose no conversation or activity. Current
+      // active members must clear old metadata even when SEND is now denied.
+      return result.rows.map((row) => row.userId).filter(validUser);
+    },
+    async receiptRelatedUserIds(userId: string, connectedUserIds: readonly string[]): Promise<readonly string[]> {
+      if (!validUser(userId) || !connectedUserIds.length || connectedUserIds.some((id) => !validUser(id))) return [];
+      const result = await database.query<{ userId: string }>(`
+        SELECT DISTINCT peer_identity."userId" AS "userId" FROM messaging_identity own_identity
+        JOIN conversation_participant own ON own."identityId"=own_identity.id AND own.status='active' AND own."leftAt" IS NULL
+        JOIN conversation c ON c.id=own."conversationId" AND c."conversationType"='direct'
+        JOIN conversation_participant peer ON peer."conversationId"=c.id AND peer."identityId"<>own."identityId" AND peer.status='active' AND peer."leftAt" IS NULL
+        JOIN messaging_identity peer_identity ON peer_identity.id=peer."identityId"
+        WHERE own_identity."userId"=$1 AND peer_identity."userId"=ANY($2::text[])
+          AND EXISTS (SELECT 1 FROM conversation_receipt receipt WHERE receipt."conversationId"=c.id)
+        ORDER BY peer_identity."userId"`, [userId, [...connectedUserIds]]);
+      return result.rows.map((row) => row.userId).filter(validUser);
+    },
+    async receiptPreferenceState(userId: string): Promise<ReceiptPreference | null> {
+      if (!validUser(userId)) return null;
+      const result = await database.query<{ eligible: boolean; enabled: boolean; preferenceVersion: string }>(`
+        SELECT COALESCE(${presencePublisherEligibilitySql("account", "profile")},false) AS eligible,
+          COALESCE(preference."sendReadReceipts",false) AS enabled,COALESCE(preference.version,0)::text AS "preferenceVersion"
+        FROM "user" account LEFT JOIN messaging_profile profile ON profile."userId"=account.id
+        LEFT JOIN account_presence_preference preference ON preference."userId"=account.id WHERE account.id=$1`, [userId]);
+      const row = result.rows[0];
+      return row && isAccountPrivacyVersion(row.preferenceVersion) ? Object.freeze({ version: 1, eligible: row.eligible, sendReadReceipts: row.eligible && row.enabled, preferenceVersion: row.preferenceVersion }) : null;
+    },
     async presenceState(conversationIds: readonly string[], userId: string, sessionId: string): Promise<PresencePermissionState | null> {
       if (!Array.isArray(conversationIds) || conversationIds.length > 50 || conversationIds.some((id) => typeof id !== "string" || !uuid.test(id)) || !validUser(userId) || !validUser(sessionId)) return null;
       const ids = [...new Set(conversationIds)], startedAt = Date.now();
@@ -164,4 +216,5 @@ export function createMessagingNotificationStore(database: Queryable) {
   };
 }
 
-export type MessagingNotificationStore = Omit<ReturnType<typeof createMessagingNotificationStore>, "typingState" | "presenceState"> & Partial<Pick<ReturnType<typeof createMessagingNotificationStore>, "typingState" | "presenceState">>;
+type OptionalNotificationMethods = "typingState" | "presenceState" | "receiptChangeRecipients" | "receiptResetRecipients" | "receiptRelatedUserIds" | "receiptPreferenceState";
+export type MessagingNotificationStore = Omit<ReturnType<typeof createMessagingNotificationStore>, OptionalNotificationMethods> & Partial<Pick<ReturnType<typeof createMessagingNotificationStore>, OptionalNotificationMethods>>;

@@ -42,9 +42,28 @@ export async function invalidateConnectedUnreadCounts<Events extends EventContra
 }
 
 export function createDatabaseEventHandlers<Events extends EventContract<Events>>(connections: ConnectionManager<Events>, messaging?: MessagingNotificationStore): DatabaseEventHandlers {
+  const reset = async (users: readonly string[]) => {
+    for (let index = 0; index < users.length; index++) {
+      emitPrivate(connections, users[index], "conversation:receipts-changed", { version: 1, conversationId: null, reset: true });
+      if (index % 100 === 99) await setImmediate();
+    }
+  };
+  const resetRelated = async (userId: string) => {
+    if (messaging?.receiptRelatedUserIds) await reset(await messaging.receiptRelatedUserIds(userId, connections.getConnectedUserIds()));
+  };
   return {
     "session.revoked": (event) => connections.revalidateSession(event.sessionId),
-    "user.access_changed": async (event) => { await connections.revalidateUser(event.userId); if (messaging) { invalidateUnread(connections, event.userId); emitPrivate(connections, event.userId, "conversation:changed", workspaceInvalidation); } },
+    "user.access_changed": async (event) => { await connections.revalidateUser(event.userId); if (messaging) { invalidateUnread(connections, event.userId); emitPrivate(connections, event.userId, "conversation:changed", workspaceInvalidation); await resetRelated(event.userId); } },
+    "message.receipts_changed": async (event) => {
+      const users = await messaging?.receiptChangeRecipients?.(event.conversationId, event.userId);
+      for (const userId of users ?? []) emitPrivate(connections, userId, "conversation:receipts-changed", { version: 1, conversationId: event.conversationId, reset: false });
+    },
+    "receipts.preference_changed": async (event) => {
+      // Clear former public metadata before obtaining any replacement state.
+      await resetRelated(event.userId);
+      const own = await messaging?.receiptPreferenceState?.(event.userId);
+      if (own) emitPrivate(connections, event.userId, "receipts:preference", own);
+    },
     "message.created": async (event) => {
       if (!messaging) return;
       const current = await messaging.messageCreatedState(event.conversationId, event.messageId);
@@ -69,6 +88,7 @@ export function createDatabaseEventHandlers<Events extends EventContract<Events>
     "conversation.capabilities_changed": async (event) => {
       const users = await messaging?.conversationCapabilityRecipients(event.conversationId);
       for (const userId of users ?? []) emitPrivate(connections, userId, "conversation:changed", { version: 1, conversationId: event.conversationId });
+      if (messaging?.receiptResetRecipients) await reset(await messaging.receiptResetRecipients(event.conversationId));
     },
   };
 }

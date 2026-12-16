@@ -825,13 +825,16 @@ test("real live messaging across authenticated tabs, devices, notifications and 
 
   for (const filter of ["search", "folder"] as const) await t.test(`a delayed selected summary survives an unrelated inbox ${filter} change`, async () => {
     await inboxReady(student.page); const current = await scenario(`incoming during ${filter}`); await choose(student.page, current.id, current.subject);
-    const held = await holdResponses(student.page, `**/api/messaging/conversations/${current.id}/summary`, 200, emptySearch);
     const draft = `Keep this ${filter} draft, its caret and keyboard focus while a selected refresh is pending.`;
+    const keepDraft = await draftSelection(student.page, draft);
+    const composer = student.page.getByRole("textbox", { name: "Write a reply", exact: true });
+    const editorId = await composer.getAttribute("id"); assert(editorId);
+    const held = await holdResponses(student.page, `**/api/messaging/conversations/${current.id}/summary`, 200, emptySearch);
     await withBrowserCleanup(async () => {
       const body = `An incoming reply survives the pending ${filter} transition without manual refresh.`;
       await trustedSend(current.id, body); await held.wait();
       await changeFilter(student.page, filter, "unrelated search value");
-      const keepDraft = await draftSelection(student.page, draft); const selectedUrl = student.page.url();
+      assert.equal(await composer.getAttribute("id"), editorId); await composer.focus(); const selectedUrl = student.page.url();
       held.release(); await historyList(student.page).getByText(body, { exact: true }).waitFor({ state: "attached" });
       await keepDraft(); assert.equal(student.page.url(), selectedUrl); assert.equal(new URL(selectedUrl).searchParams.get("conversation"), current.id);
       if (filter === "search") { assert.equal(await student.page.getByRole("searchbox", { name: "Search messages", exact: true }).inputValue(), "unrelated search value"); assert.equal(await conversationRow(student.page, current.id).count(), 0); }
@@ -987,6 +990,21 @@ test("real live messaging across authenticated tabs, devices, notifications and 
   });
 
   await t.test("closing and reopening a readable direct conversation updates reply permissions on every device", async () => {
+    const inactive = [...new Set([...studentPages, peer.page, tutor.page])].map((page) => ({ page, recovery: observeRecoveryRequests(page), mounted: new URL(page.url()).pathname === "/messages" }));
+    await withBrowserCleanup(async () => {
+      for (const entry of inactive) {
+        if (new URL(entry.page.url()).pathname !== "/dashboard") { await entry.page.locator("header").getByRole("link", { name: "Dashboard", exact: true }).click(); await entry.page.waitForURL(`${environment.web.origin}/dashboard`); }
+        if (entry.mounted) await until(() => { const last = entry.recovery.pages.at(-1)?.response; return entry.recovery.statistics.requests > 0 && entry.recovery.active() === 0 && entry.recovery.parsing() === 0 && !!last && !last.requiresFullSync && !last.hasMore && last.changes.length === 0; }, "An inactive inbox did not settle its actual unregister recovery before the closure fixture.");
+      }
+    }, inactive.map((entry, index) => ({ name: `closure prerequisite recovery observer ${index + 1}`, run: () => entry.recovery.dispose() })));
+    const quotaEvidence = await Promise.all([environment.members.student.userId, environment.members.tutor.userId].map(async (userId, index) => {
+      const quota = async () => (await environment.pool.query<{ used: number; remainingSeconds: number; expired: boolean }>(`SELECT "requestCount" AS used,GREATEST(0,ceil(extract(epoch FROM ("windowExpiresAt"-clock_timestamp()))))::int AS "remainingSeconds","windowExpiresAt"<=clock_timestamp() AS expired FROM messaging_api_rate_limit WHERE "userId"=$1 AND action='browse'`, [userId])).rows[0];
+      const before = await quota();
+      if (before && !before.expired) await until(async () => (await quota())?.expired === true, "The prior scenarios' real browse quota window did not expire before the closure fixture.", 65_000);
+      const after = await quota();
+      return { account: index === 0 ? "student" : "tutor", beforeUsed: before?.used ?? 0, beforeRemainingSeconds: before?.remainingSeconds ?? 0, naturallyExpired: !after || after.expired };
+    }));
+    console.log("Sanitized closure quota readiness:", { accounts: quotaEvidence, inactiveMessageWorkspaces: inactive.length });
     await inboxReady(student.page); await inboxReady(peer.page); await inboxReady(tutor.page); const current = await scenario("closed conversation devices");
     const closurePages = [student.page, peer.page, tutor.page]; const closureStarted = performance.now(); let closurePhase = "before-close";
     const closureEvidence: Record<string, unknown>[] = []; const closurePending = new Set<Promise<void>>();

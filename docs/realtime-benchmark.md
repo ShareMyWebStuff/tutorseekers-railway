@@ -1,5 +1,7 @@
 # Session monitor benchmark
 
+The separate [TS-RT-011 receipt benchmark](messaging-receipts-benchmark.md) measures actual body-proof delivery/read operations, the client acknowledgement coalescer, bounded set-based projections, compact coverage storage and existing-journal receipt recovery. Its eight collected workloads distinguish actual PostgreSQL statement/notification observations from simulated batching time and arithmetic scale estimates. Receipt evidence and capacity are separate from the session scheduler below.
+
 The separate [TS-RT-010 presence benchmark](messaging-presence-benchmark.md) measures the actual bounded presence manager, subscription/recipient aggregation, expiry and cleanup, batched PostgreSQL authorization and ordinary-activity query cost. It distinguishes registered sources, opted-in adults and authorized subscriptions; its local results are not production capacity claims. Presence remains separate from the session-monitor measurements below.
 
 The separate [TS-RT-009 typing benchmark](messaging-typing-benchmark.md) measures the actual ephemeral activity manager, bounded permission admission, multi-socket aggregation, expiry/disconnect cleanup and isolated PostgreSQL permission-query cost. Its simulated concurrent typists are distinct from registered accounts and from proven end-to-end production capacity.

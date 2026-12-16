@@ -51,8 +51,9 @@ test("every encrypted cursor component and identity binding fails closed on tamp
 test("the shared sync response validator rejects private fields, malformed identifiers and unsafe page flags", () => {
   const base = { version: 1, nextCursor: "v1.opaque", hasMore: false, requiresFullSync: false, changes: [] };
   assert(isMessagingSyncResponse(base));
+  assert(isMessagingSyncResponse({ ...base, version: 2 }));
   assert(isMessagingSyncResponse({ ...base, changes: [{ type: "conversation.changed", conversationId: randomUUID() }, { type: "conversation.changed", conversationId: null }] }));
-  const invalid: unknown[] = [null, [], { ...base, userId: identity.userId }, { ...base, nextCursor: "" }, { ...base, nextCursor: " ".repeat(20) }, { ...base, version: 2 }, { ...base, hasMore: "true" }, { ...base, changes: new Array(201).fill({ type: "conversation.changed", conversationId: null }) }, { ...base, changes: [{ type: "message.created", conversationId: randomUUID() }] }, { ...base, changes: [{ type: "conversation.changed", conversationId: "private" }] }, { ...base, changes: [{ type: "conversation.changed", conversationId: null, body: "private" }] }, { ...base, requiresFullSync: true, hasMore: true }, { ...base, requiresFullSync: true, changes: [{ type: "conversation.changed", conversationId: null }] }];
+  const invalid: unknown[] = [null, [], { ...base, userId: identity.userId }, { ...base, nextCursor: "" }, { ...base, nextCursor: " ".repeat(20) }, { ...base, version: 3 }, { ...base, hasMore: "true" }, { ...base, changes: new Array(201).fill({ type: "conversation.changed", conversationId: null }) }, { ...base, changes: [{ type: "message.created", conversationId: randomUUID() }] }, { ...base, changes: [{ type: "conversation.changed", conversationId: "private" }] }, { ...base, changes: [{ type: "conversation.changed", conversationId: null, body: "private" }] }, { ...base, requiresFullSync: true, hasMore: true }, { ...base, requiresFullSync: true, changes: [{ type: "conversation.changed", conversationId: null }] }];
   for (const value of invalid) assert.equal(isMessagingSyncResponse(value), false);
 });
 

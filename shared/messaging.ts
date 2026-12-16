@@ -1,4 +1,5 @@
 import type { AccountRole } from "./account-roles";
+import type { MessagingReceiptWitness } from "./messaging-receipts";
 
 // Explicit browser DTOs. Protected messaging identities, eligibility records,
 // cookies and guardian verification evidence never cross this boundary.
@@ -21,7 +22,7 @@ export type MessagingConversationSummary = Readonly<{
   conversationType: "direct" | "supervised";
   status: "active" | "closed" | "restricted";
   participants: readonly MessagingParticipant[];
-  preview: Readonly<{ body: string; isOwn: boolean; createdAt: string }> | null;
+  preview: Readonly<{ body: string; isOwn: boolean; createdAt: string; messageId?: string; sequence?: string }> | null;
   lastMessageAt: string | null;
   unreadCount: string;
   archived: boolean;
@@ -40,10 +41,11 @@ export type MessagingMessage = Readonly<{
   body: string;
   createdAt: string;
   sender: MessagingParticipant;
+  clientMessageId?: string;
 }>;
 export type MessagingRecipient = Readonly<{ userId: string; name: string; role: "tutor" }>;
 export type MessagingFolder = "all" | "unread" | "archived";
-export type MessagingPage<Item> = Readonly<{ items: readonly Item[]; nextCursor: string | null }>;
+export type MessagingPage<Item> = Readonly<{ items: readonly Item[]; nextCursor: string | null; receiptProof?: MessagingReceiptWitness }>;
 export type MessagingConversationsResponse = MessagingPage<MessagingConversationSummary> & Readonly<{ capabilities: MessagingCapabilities; previousCursor?: string | null }>;
 export type MessagingRecipientsResponse = MessagingPage<MessagingRecipient> & Readonly<{ capabilities: MessagingCapabilities }>;
 export type MessagingCreateInput = Readonly<{

@@ -210,6 +210,8 @@ test("migration010 upgrades populated009 databases without changing persisted me
   await pool.query(await readFile(resolve(__dirname, "../../db/migrations/012_messaging_durable_recovery.sql"), "utf8"));
   assert.equal(await store.readiness(), false, "Current readiness also requires migration013.");
   await pool.query(await readFile(resolve(__dirname, "../../db/migrations/013_account_presence_privacy.sql"), "utf8"));
+  assert.equal(await store.readiness(), false, "Current readiness also requires migration014.");
+  await pool.query(await readFile(resolve(__dirname, "../../db/migrations/014_messaging_receipts.sql"), "utf8"));
   assert.equal(await store.readiness(), true);
   for (const [table, trigger] of [["user_block", "messaging_block_reply_permission_changed"], ["conversation", "messaging_conversation_reply_permission_changed"]]) {
     await pool.query(`ALTER TABLE ${table} DISABLE TRIGGER ${trigger}`); assert.equal(await store.readiness(), false);

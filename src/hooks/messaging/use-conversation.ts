@@ -8,9 +8,11 @@ import { compareSequence, mergeMessages } from "../../lib/messaging/client/forma
 import { advanceLoadedBoundary, historyWindowLimit, mergeHistoryWindow } from "../../lib/messaging/client/live-state";
 import { useRequestScope } from "./use-request-scope";
 import { waitForOwnedPromise } from "../../lib/messaging/client/request-ownership";
+import { emptyReceiptEvidence, retainReceiptEvidence, type ReceiptEvidence } from "../../lib/messaging/client/receipt-evidence";
+import type { MessagingReceiptWitness } from "../../../shared/messaging-receipts";
 
-type State = { id: string | null; conversation: MessagingConversation | null; messages: readonly MessagingMessage[]; nextCursor: string | null; direction: "older" | "newer"; anchoredUnread: boolean; loading: boolean; loadingPage: boolean; error: string | null; pageError: string | null; unavailable: boolean; boundary: string; latestKnown: string; hasNewer: boolean; windowVersion: number };
-const empty = (id: string | null): State => ({ id, conversation: null, messages: [], nextCursor: null, direction: "older", anchoredUnread: false, loading: !!id, loadingPage: false, error: null, pageError: null, unavailable: false, boundary: "0", latestKnown: "0", hasNewer: false, windowVersion: 0 });
+type State = { id: string | null; conversation: MessagingConversation | null; messages: readonly MessagingMessage[]; receiptEvidence: ReceiptEvidence; nextCursor: string | null; direction: "older" | "newer"; anchoredUnread: boolean; loading: boolean; loadingPage: boolean; error: string | null; pageError: string | null; unavailable: boolean; boundary: string; latestKnown: string; hasNewer: boolean; windowVersion: number };
+const empty = (id: string | null): State => ({ id, conversation: null, messages: [], receiptEvidence: emptyReceiptEvidence(), nextCursor: null, direction: "older", anchoredUnread: false, loading: !!id, loadingPage: false, error: null, pageError: null, unavailable: false, boundary: "0", latestKnown: "0", hasNewer: false, windowVersion: 0 });
 const greater = (first: string, second: string) => compareSequence(first, second) >= 0 ? first : second;
 
 export function useConversation(api: MessagingClient, id: string | null, onError: (error: unknown) => void, onLostAccess: (id: string) => void, enabled = true) {
@@ -27,7 +29,7 @@ export function useConversation(api: MessagingClient, id: string | null, onError
   const locals = useRef(new Map<string, MessagingMessage>());
   const [state, setState] = useState<State>(() => empty(id));
   const current = useRef(state);
-  const commit = useCallback((update: (value: State) => State) => { const next = update(current.current); current.current = next; setState(next); }, []);
+  const commit = useCallback((update: (value: State) => State, page?: { items: readonly MessagingMessage[]; receiptProof?: MessagingReceiptWitness | null }) => { let next = update(current.current); if (page || next.messages !== current.current.messages) next = { ...next, receiptEvidence: retainReceiptEvidence(next.receiptEvidence, next.messages, page) }; current.current = next; setState(next); }, []);
   const releaseIdle = useCallback(() => { const waiting = idle.current; idle.current = null; waiting?.resolve(); }, []);
   const waitForIdle = useCallback(async (signal?: AbortSignal) => {
     if (!idle.current) { let resolve!: () => void; const promise = new Promise<void>((done) => { resolve = done; }); idle.current = { promise, resolve }; }
@@ -70,7 +72,7 @@ export function useConversation(api: MessagingClient, id: string | null, onError
         const read = previous && compareSequence(previous.lastReadSequence, detail.conversation.lastReadSequence) > 0 ? previous : compareSequence(detail.conversation.lastReadSequence, metadata.lastReadSequence) > 0 ? detail.conversation : metadata;
         const conversation = { ...metadata, lastReadSequence: read.lastReadSequence, unreadCount: read.unreadCount };
         return { ...empty(id), conversation, messages: mergeMessages(loaded, [...locals.current.values()]).slice(-historyWindowLimit), nextCursor: history.nextCursor, loading: false, boundary, latestKnown: greater(boundary, value.id === id ? value.latestKnown : "0"), hasNewer: compareSequence(value.id === id ? value.latestKnown : "0", boundary) > 0, windowVersion: value.windowVersion + 1 };
-      });
+      }, history);
     } catch (error) { if (generation.current === expected) fail(error, id); throw error; }
     finally { if (generation.current === expected) { busy.current = null; releaseIdle(); } }
   }, [api, cancelHistory, commit, confirmLocals, fail, id, releaseIdle, request]);
@@ -110,7 +112,7 @@ export function useConversation(api: MessagingClient, id: string | null, onError
         commit((value) => {
           const trimmed = result.messages[0]?.sequence !== value.messages[0]?.sequence && result.messages.length >= historyWindowLimit;
           return { ...value, messages: result.messages, boundary, latestKnown: greater(value.latestKnown, boundary), nextCursor: value.direction === "newer" ? response.nextCursor : trimmed ? result.messages[0]?.sequence ?? value.nextCursor : value.nextCursor, hasNewer: response.nextCursor !== null || compareSequence(value.latestKnown, boundary) > 0, pageError: null };
-        });
+        }, response);
         continuation = loaded.length > 0 && (response.nextCursor !== null || compareSequence(current.current.latestKnown, boundary) > 0);
         if (!response.nextCursor || !loaded.length) break;
       }
@@ -143,7 +145,7 @@ export function useConversation(api: MessagingClient, id: string | null, onError
         const droppedUnread = direction === "newer" && merged.slice(0, Math.max(0, merged.length - historyWindowLimit)).some((message) => compareSequence(message.sequence, value.conversation!.lastReadSequence) > 0);
         latestWindow.current = !firstUnread && latestWindow.current && compareSequence(boundary, value.boundary) >= 0;
         return { ...value, messages, boundary, nextCursor: response.nextCursor, direction, anchoredUnread: direction === "newer" && !droppedUnread, loadingPage: false, hasNewer: direction === "newer" && response.nextCursor !== null || compareSequence(value.latestKnown, boundary) > 0 };
-      });
+      }, response);
     } catch (error) { if (generation.current === expected) fail(error, id, true); }
     finally { if (generation.current === expected) { busy.current = null; releaseIdle(); } }
   }, [api, commit, confirmLocals, fail, id, releaseIdle, request]);
@@ -186,8 +188,15 @@ export function useConversation(api: MessagingClient, id: string | null, onError
     });
   }, [commit]);
   const setFollowingLatest = useCallback((value: boolean) => { followingLatest.current = value; }, []);
+  const getReceiptWindow = useCallback(() => {
+    const value = current.current;
+    if (value.id !== currentId.current || !value.conversation || value.conversation.conversationType !== "direct" || value.unavailable || value.loading || !value.messages.length) return undefined;
+    const first = BigInt(value.messages[0].sequence), last = BigInt(value.messages.at(-1)!.sequence);
+    const from = last - first < BigInt(300) ? first : followingLatest.current ? last - BigInt(299) : first;
+    return { conversationId: value.conversation.id, fromSequence: String(from), toSequence: String(last - from < BigInt(300) ? last : from + BigInt(299)) };
+  }, []);
   const effective = state.id === id ? state : empty(id);
   const first = effective.messages[0];
   const readReady = effective.anchoredUnread || effective.direction === "older" && (!effective.nextCursor || !!first && compareSequence(first.sequence, String(BigInt(effective.conversation?.lastReadSequence ?? "0") + BigInt(1))) <= 0);
-  return { ...effective, refresh, jumpToLatest, reconcile, reconcileRecovery, ensureSnapshot, applyConversation, setFollowingLatest, loadPage, updateRead, append, revoke, getAccessVersion, updateReadAccessGeneration, readReady };
+  return { ...effective, refresh, jumpToLatest, reconcile, reconcileRecovery, ensureSnapshot, applyConversation, setFollowingLatest, loadPage, updateRead, append, revoke, getAccessVersion, updateReadAccessGeneration, readReady, getReceiptWindow };
 }

@@ -10,7 +10,7 @@ import { chromium, type Browser, type BrowserContext, type Locator, type Page, t
 import { messagingFixture } from "../messaging-test-helpers.js";
 import { seedLocalMessagingFixture, type LocalMessagingAccountKey } from "../../scripts/lib/local-messaging-fixture.js";
 import { createAuthOptions } from "../../src/lib/auth-options.js";
-import { createMessagingActorResolver } from "../../src/lib/messaging/actor.js";
+import { createMessagingActorResolver, getMessagingActorIdentity } from "../../src/lib/messaging/actor.js";
 import { createRealtimeServer } from "../../realtime/src/server.js";
 import { createAuthenticationStore } from "../../realtime/src/database.js";
 import type { AuthenticationStore } from "../../realtime/src/auth/store.js";
@@ -23,7 +23,9 @@ import type { DatabaseRealtimeEvent } from "../../shared/realtime/database-event
 import { parseDatabaseRealtimeNotification } from "../../shared/realtime/database-events.js";
 import { isConversationTypingChanged } from "../../shared/realtime/typing-events.js";
 import { isPresenceChanged, isPresencePreference, isPresenceRemoved, isPresenceSnapshot } from "../../shared/realtime/presence-events.js";
+import { isConversationReceiptsChanged, isReceiptPreference } from "../../shared/realtime/receipt-events.js";
 import type { PresenceClock } from "../../realtime/src/presence/presence-manager.js";
+import { receiptConversationEligibilitySql } from "../../shared/server/receipt-eligibility.js";
 import { waitForAccountPageReady } from "./account-page-readiness.js";
 import { cleanupBrowserFixture, withBrowserCleanup } from "./browser-test-cleanup.js";
 import { launchNativeVisibilityBrowser } from "./native-visibility-browser.js";
@@ -176,7 +178,9 @@ export async function fixture(t: TestContext, options: MessagingBrowserFixtureOp
         event === "presence:snapshot" && isPresenceSnapshot(value) ||
         event === "presence:changed" && isPresenceChanged(value) ||
         event === "presence:removed" && isPresenceRemoved(value) ||
-        event === "presence:preference" && isPresencePreference(value)
+        event === "presence:preference" && isPresencePreference(value) ||
+        event === "conversation:receipts-changed" && isConversationReceiptsChanged(value) ||
+        event === "receipts:preference" && isReceiptPreference(value)
       );
     }));
     await service.listen();
@@ -277,6 +281,38 @@ export async function displayHistory(page: Page, newest: string) {
     if (await history.evaluate((node) => { const ended = node.scrollTop + node.clientHeight >= node.scrollHeight - 2; node.scrollTop += Math.max(80, node.clientHeight * 0.5); return ended; })) return;
   }
   assert.fail("The fictional message history could not be displayed completely.");
+}
+/** Fresh direct-conversation SETUP only, before any quiet-period fingerprint.
+ * The browser's actual retained body IDs are mapped to their persisted author;
+ * previews, sockets, outgoing copies and unreceived sequence gaps never count.
+ */
+export async function settleInitialAppliedDelivery(environment: Awaited<ReturnType<typeof fixture>>, member: { page: Page; context: BrowserContext }, conversationId: string) {
+  assert.equal(new URL(member.page.url()).searchParams.get("conversation"), conversationId);
+  const appliedIds = await historyList(member.page).locator("li[data-message-id]").evaluateAll((nodes) => nodes.map((node) => (node as HTMLElement).dataset.messageId!));
+  assert(appliedIds.length > 0 && appliedIds.length <= 300 && new Set(appliedIds).size === appliedIds.length && appliedIds.every((id) => /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(id)), "Initial delivery setup did not observe a bounded actual body window.");
+  const identity = getMessagingActorIdentity(await environment.actor(member.context));
+  let incoming = 0; let available = false;
+  await until(async () => {
+    const result = await environment.pool.query<{ available: boolean; mapped: number; incoming: number; uncovered: number; erroneouslyCovered: number }>(`WITH own AS (
+        SELECT id FROM messaging_identity WHERE "userId"=$1
+      ), scope AS (
+        SELECT c.id,c."receiptPolicyGeneration",(${receiptConversationEligibilitySql("$1", "c")}) IS TRUE AND EXISTS(SELECT 1 FROM "session" WHERE id=$4 AND "userId"=$1 AND "expiresAt">clock_timestamp()) AS available
+        FROM conversation c WHERE c.id=$2
+      ), bodies AS (
+        SELECT m.id,m.sequence,m."senderIdentityId"=(SELECT id FROM own) AS own
+        FROM message m WHERE m."conversationId"=$2 AND m.id=ANY($3::uuid[])
+      ) SELECT scope.available,(SELECT count(*)::integer FROM bodies) AS mapped,
+        (SELECT count(*)::integer FROM bodies WHERE NOT own) AS incoming,
+        (SELECT count(*)::integer FROM bodies WHERE NOT own AND NOT(COALESCE(receipt."policyGeneration"=scope."receiptPolicyGeneration" AND receipt."deliveredRanges" @> bodies.sequence,false))) AS uncovered,
+        (SELECT count(*)::integer FROM message m WHERE m."conversationId"=scope.id AND m."senderIdentityId"<>(SELECT id FROM own) AND NOT(m.id=ANY($3::uuid[]))
+          AND receipt."policyGeneration"=scope."receiptPolicyGeneration" AND receipt."deliveredRanges" @> m.sequence) AS "erroneouslyCovered"
+      FROM scope LEFT JOIN conversation_receipt receipt ON receipt."conversationId"=scope.id AND receipt."identityId"=(SELECT id FROM own)`, [identity.userId, conversationId, appliedIds, identity.sessionId]);
+    const row = result.rows[0]; assert(row && row.mapped === appliedIds.length, "Initial delivery setup used a body outside the current authoritative conversation.");
+    available = row.available; incoming = row.incoming;
+    assert.equal(row.erroneouslyCovered, 0, "Initial delivery progress invented coverage for an incoming body outside the applied window.");
+    return !available || row.uncovered === 0;
+  }, "The actual initial incoming body application did not finish its current-policy delivery acknowledgement.");
+  return { available, appliedIncomingBodies: incoming, acknowledged: available && incoming > 0 };
 }
 export const historyList = (page: Page) => page.getByRole("list", { name: "Conversation messages", exact: true });
 export const historyRegion = (page: Page) => page.locator('[aria-label="Message history"]');

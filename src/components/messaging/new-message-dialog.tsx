@@ -5,6 +5,7 @@ import { ShieldCheck, SquarePen } from "lucide-react";
 import type { MessagingCapabilities, MessagingCreateResponse, MessagingRecipient } from "../../../shared/messaging";
 import type { MessagingClient } from "../../lib/messaging/client/api";
 import { isAbort, MessagingClientError, safeErrorMessage, unavailableError } from "../../lib/messaging/client/errors";
+import { submissionFailure } from "../../lib/messaging/client/submission-status";
 import { capabilityIdentity } from "../../lib/messaging/client/capabilities";
 import { characterCount } from "../../lib/messaging/client/formatting";
 import { useRequestScope } from "../../hooks/messaging/use-request-scope";
@@ -64,7 +65,7 @@ export function NewMessageDialog({ api, capabilities, user, onCreated, onError, 
       const result = await request("create", (signal) => api.create({ tutorUserId: recipient.userId, ...(studentId ? { studentUserId: studentId } : {}), ...(guardianId ? { guardianUserId: guardianId } : {}), subject: subject.trim(), initialMessage: body, clientMessageId: logical.current!.id }, signal));
       clear(); setOpen(false); onCreated(result);
     } catch (error) {
-      if (!isAbort(error)) { onError(error); if (unavailableError(error)) { onUnavailable(); return; } setFailure(safeErrorMessage(error)); if (error instanceof MessagingClientError && error.status === 429) cooldown.begin(error.retryAfterMs); }
+      if (!isAbort(error)) { onError(error); if (unavailableError(error)) { onUnavailable(); return; } const failure = submissionFailure(error); setFailure(failure.status === "unconfirmed" ? failure.label.replace("Send reply", "Send message") : safeErrorMessage(error)); if (error instanceof MessagingClientError && error.status === 429) cooldown.begin(error.retryAfterMs); }
     } finally { busy.current = false; setSending(false); }
   }
   return <Dialog open={open} onOpenChange={(value) => { if (value) { setOpen(true); setDiscard(false); } else close(); }}><DialogTrigger asChild><Button type="button" disabled={!capabilities.canStart} className="min-h-11 gap-2 px-4 font-semibold"><SquarePen aria-hidden="true" className="size-4" />New message</Button></DialogTrigger><DialogContent onOpenAutoFocus={(event) => { event.preventDefault(); if (!readyForRecipient) guardianRef.current?.focus(); else recipientRef.current?.focus(); }} onInteractOutside={(event) => { event.preventDefault(); close(); }} onEscapeKeyDown={(event) => { event.preventDefault(); if (event.target instanceof HTMLElement && event.target.getAttribute("role") === "combobox" && event.target.getAttribute("aria-expanded") === "true") return; close(); }}>

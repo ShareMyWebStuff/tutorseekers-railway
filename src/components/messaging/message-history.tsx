@@ -8,6 +8,10 @@ import { contiguousDisplayedSequence } from "../../lib/messaging/client/read-pro
 import { captureHistoryViewport, preserveHistoryViewport, type HistoryViewport } from "../../lib/messaging/client/history-viewport";
 import { Button } from "../ui/button";
 import { Progress } from "./common";
+import { MessageReceiptStatus } from "./message-receipt-status";
+import { outgoingReceiptStatus } from "../../lib/messaging/client/receipt-status";
+import { boundedObservedRead, observeReadWitness } from "../../lib/messaging/client/receipt-evidence";
+import type { MessagingConversationReceipts, MessagingReceiptWitness } from "../../../shared/messaging-receipts";
 
 function visibleBounds(element: HTMLElement | null) {
   if (!element || document.visibilityState !== "visible" || element.closest('[aria-hidden="true"], [inert]')) return null;
@@ -19,15 +23,17 @@ function visibleBounds(element: HTMLElement | null) {
   return bounds.bottom > bounds.top && bounds.right > bounds.left ? bounds : null;
 }
 
-export function MessageHistory({ conversation, messages, nextCursor, direction, readReady, loadingPage, pageError, onLoadPage, onRefresh, onRead, hasNewer = false, onJumpToLatest, onFollowingLatestChanged, ownSentMessageId, accessPending = false }: {
+export function MessageHistory({ conversation, messages, nextCursor, direction, readReady, loadingPage, pageError, onLoadPage, onRefresh, onRead, hasNewer = false, onJumpToLatest, onFollowingLatestChanged, ownSentMessageId, accessPending = false, receiptProofs, receipts }: {
   conversation: MessagingConversation; messages: readonly MessagingMessage[]; nextCursor: string | null; direction: "older" | "newer"; readReady: boolean; loadingPage: boolean; pageError: string | null;
-  onLoadPage(firstUnread?: boolean): void; onRefresh(): void; onRead(sequence: string): Promise<MessagingReadResponse | null>;
+  onLoadPage(firstUnread?: boolean): void; onRefresh(): void; onRead(sequence: string, proofs?: readonly MessagingReceiptWitness[]): Promise<MessagingReadResponse | null>;
   hasNewer?: boolean; onJumpToLatest?(): Promise<void> | void; onFollowingLatestChanged?(following: boolean): void; ownSentMessageId?: string | null;
   accessPending?: boolean;
+  receiptProofs?: ReadonlyMap<string, MessagingReceiptWitness>; receipts?: MessagingConversationReceipts;
 }) {
   const root = useRef<HTMLDivElement>(null);
   const seen = useRef(new Set<string>());
   const points = useRef(new Map<string, { start: boolean; end: boolean }>());
+  const observedWitnesses = useRef(new Map<string, MessagingReceiptWitness | null>());
   const readTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const lastRequested = useRef(conversation.lastReadSequence);
   const [firstRead] = useState(conversation.lastReadSequence);
@@ -103,13 +109,14 @@ export function MessageHistory({ conversation, messages, nextCursor, direction, 
   };
   const requestRead = useCallback(() => {
     if (protectedHistory.current || !visibleBounds(root.current)) return;
-    const sequence = contiguousDisplayedSequence(messages, conversation.lastReadSequence, seen.current, readReady);
+    const displayed = contiguousDisplayedSequence(messages, conversation.lastReadSequence, seen.current, readReady);
+    const { sequence, proofs } = boundedObservedRead(messages, observedWitnesses.current, conversation.lastReadSequence, displayed);
     if (compareSequence(sequence, conversation.lastReadSequence) <= 0 || compareSequence(sequence, lastRequested.current) <= 0) return;
     clearTimeout(readTimer.current);
     readTimer.current = setTimeout(() => {
       if (protectedHistory.current || !visibleBounds(root.current)) return;
       lastRequested.current = sequence;
-      void onRead(sequence).then((response) => { if (!response) { lastRequested.current = conversation.lastReadSequence; setReadError(true); } else setReadError(false); });
+      void onRead(sequence, proofs).then((response) => { if (!response) { lastRequested.current = conversation.lastReadSequence; setReadError(true); } else setReadError(false); });
     }, 450);
   }, [conversation.lastReadSequence, messages, onRead, readReady]);
   useEffect(() => {
@@ -118,6 +125,7 @@ export function MessageHistory({ conversation, messages, nextCursor, direction, 
     const currentSequences = new Set(messages.map((message) => message.sequence));
     for (const sequence of seen.current) if (!currentSequences.has(sequence)) seen.current.delete(sequence);
     for (const sequence of points.current.keys()) if (!currentSequences.has(sequence)) points.current.delete(sequence);
+    for (const sequence of observedWitnesses.current.keys()) if (!currentSequences.has(sequence)) observedWitnesses.current.delete(sequence);
     const mark = (point: HTMLElement) => {
       if (protectedHistory.current) return;
       const bounds = visibleBounds(element);
@@ -126,6 +134,8 @@ export function MessageHistory({ conversation, messages, nextCursor, direction, 
       if (rectangle.top < bounds.top || rectangle.bottom > bounds.bottom || rectangle.left < bounds.left || rectangle.right > bounds.right) return;
       const sequence = point.dataset.readSequence;
       if (!sequence) return;
+      const observedMessage = messages.find((item) => item.sequence === sequence);
+      if (observedMessage && !observedMessage.sender.isCurrentUser) observeReadWitness(observedWitnesses.current, sequence, receiptProofs?.get(observedMessage.id));
       const visibility = points.current.get(sequence) ?? { start: false, end: false };
       visibility[point.dataset.readPoint === "start" ? "start" : "end"] = true;
       points.current.set(sequence, visibility);
@@ -157,7 +167,7 @@ export function MessageHistory({ conversation, messages, nextCursor, direction, 
     window.visualViewport?.addEventListener("scroll", measure);
     measure();
     return () => { observer?.disconnect(); element.removeEventListener("scroll", measure); document.removeEventListener("visibilitychange", visibility); document.removeEventListener("focusin", measure); window.removeEventListener("resize", measure); window.removeEventListener("scroll", measure); window.visualViewport?.removeEventListener("resize", measure); window.visualViewport?.removeEventListener("scroll", measure); clearTimeout(readTimer.current); };
-  }, [accessPending, messages, recordPosition, requestRead]);
+  }, [accessPending, messages, receiptProofs, recordPosition, requestRead]);
   const firstUnread = messages.find((message) => compareSequence(message.sequence, firstRead) > 0 && !message.sender.isCurrentUser)?.id;
   return <>
     {!accessPending && !readReady && BigInt(conversation.unreadCount) > BigInt(0) && <div className="shrink-0 border-b border-border bg-soft-honey/15 px-4 py-2.5 text-sm sm:px-6"><p>Earlier unread messages are not loaded yet.</p><button type="button" onClick={() => loadPage(true)} disabled={loadingPage} className="min-h-9 font-semibold underline underline-offset-4">Go to first unread</button></div>}
@@ -178,7 +188,7 @@ export function MessageHistory({ conversation, messages, nextCursor, direction, 
               <span data-read-sequence={message.sequence} data-read-point="start" aria-hidden="true" className="pointer-events-none absolute left-0 top-0 h-px w-px" />
               {!own && (!previous || previous.sender.userId !== message.sender.userId) && <p className="mb-1.5 text-xs font-semibold">{message.sender.name}</p>}
               <p data-message-content className="whitespace-pre-wrap break-words text-[14px] leading-[1.65] [overflow-wrap:anywhere]">{message.body}</p>
-              <time dateTime={message.createdAt} aria-label={exactTimestamp(message.createdAt)} title={exactTimestamp(message.createdAt)} className="mt-1.5 block text-right text-[10px] text-muted-foreground">{messageTime(message.createdAt)}</time>
+              <div className="mt-1.5 flex items-center justify-end gap-2"><time dateTime={message.createdAt} aria-label={exactTimestamp(message.createdAt)} title={exactTimestamp(message.createdAt)} className="text-[10px] text-muted-foreground">{messageTime(message.createdAt)}</time>{own && <MessageReceiptStatus status={outgoingReceiptStatus(message, receipts) ?? "sent"} />}</div>
               <span data-read-sequence={message.sequence} data-read-point="end" aria-hidden="true" className="pointer-events-none absolute bottom-0 left-0 h-px w-px" />
             </div>
           </article>

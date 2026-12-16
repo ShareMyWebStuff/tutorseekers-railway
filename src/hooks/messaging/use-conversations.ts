@@ -198,6 +198,7 @@ export function useConversations(api: MessagingClient, folder: MessagingFolder, 
     commit((value) => boundedWindow(value, value.items.flatMap((item) => item.id !== id ? [item] : value.folder === "unread" && unreadCount === "0" ? [] : [{ ...item, unreadCount }]), value.previousCursor ? "older" : "newer"));
   }, [commit, remember]);
   const getProjectionVersion = useCallback(() => changeRevision.current, []);
+  const getReceiptConversationIds = useCallback(() => active.current ? current.current.items.filter((item) => item.conversationType === "direct" && item.preview?.isOwn).map((item) => item.id) : [], []);
   const applySummary = useCallback((incoming: MessagingConversationSummaryResponse, expectedKey: string, startedAt = changeRevision.current): boolean => {
     if (!active.current || keyRef.current !== expectedKey || current.current.key !== expectedKey || startedAt < projectionFloor.current) return false;
     const id = incoming.conversation.id; const previous = changes.current.get(id);
@@ -229,5 +230,5 @@ export function useConversations(api: MessagingClient, folder: MessagingFolder, 
     } catch (error) { if (!isAbort(error) && active.current && keyRef.current === key && invalidation.current === expected) { onError(error); if (unavailableError(error)) remove(id); } throw error; }
     finally { summaries.current.delete(id); signal?.removeEventListener("abort", abort); }
   }, [api, applySummary, cancel, key, onError, remove, request, search]);
-  return { ...state, key, search, items: state.key === key ? state.items : [], loading: state.key !== key || state.loading, refresh, loadMore, loadNewer, remove, updateRead, invalidate, reconcileConversation, applySummary, getProjectionVersion, ensureSnapshot, reconcileWindow, hasAvailableSnapshot };
+  return { ...state, key, search, items: state.key === key ? state.items : [], loading: state.key !== key || state.loading, refresh, loadMore, loadNewer, remove, updateRead, invalidate, reconcileConversation, applySummary, getProjectionVersion, getReceiptConversationIds, ensureSnapshot, reconcileWindow, hasAvailableSnapshot };
 }

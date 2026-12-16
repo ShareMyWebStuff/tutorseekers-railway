@@ -6,10 +6,11 @@ import { test, type TestContext } from "node:test";
 import { io, type Socket as ClientSocket } from "socket.io-client";
 import type { Page } from "playwright-core";
 import type { LocalMessagingAccountKey } from "../../scripts/lib/local-messaging-fixture.js";
+import { accountPrivacyVersionHeader, isAccountPrivacyV2 } from "../../shared/account-privacy.js";
 import { createMessagingRepository } from "../../src/lib/messaging/repository.js";
 import { isPresenceActivity, isPresenceChanged, isPresencePreference, isPresenceRemoved, isPresenceSnapshot, isPresenceSubscribe, isPresenceVisibility, presenceLimits, presenceTiming, type PresenceChanged, type PresencePreference, type PresenceRemoved, type PresenceSnapshot, type PresenceStatus, type PresenceSubscribe } from "../../shared/realtime/presence-events.js";
 import { cleanupBrowserFixture, withBrowserCleanup } from "./browser-test-cleanup.js";
-import { authorizedDraft, badge, choose, count, fixture, frames, historyList, orderedHistory, retainDraftState, until, visibleAnchor, type MessagingBrowserFixtureOptions } from "./messaging-browser-fixture.js";
+import { authorizedDraft, badge, choose, count, fixture, frames, historyList, orderedHistory, retainDraftState, settleInitialAppliedDelivery, until, visibleAnchor, type MessagingBrowserFixtureOptions } from "./messaging-browser-fixture.js";
 import { observeRecoveryRequests, prepareWorkspaceSnapshot, recoveryReady } from "./messaging-recovery-observer.js";
 
 const artifacts = resolve(__dirname, "../../dist/messaging-presence-browser");
@@ -87,7 +88,8 @@ async function savePrivacy(environment: Environment, member: Member, enabled: bo
   if (await control.isChecked() !== enabled) {
     const response = member.page.waitForResponse((item) => new URL(item.url()).pathname === "/api/account/privacy" && item.request().method() === "PATCH");
     await control.click(); const saved = await response; assert.equal(saved.status(), 200);
-    const authoritative = privacy(await saved.json()); assert.equal(authoritative.shareOnlinePresence, enabled); assert(authoritative.eligible);
+    assert.equal(await saved.request().headerValue(accountPrivacyVersionHeader), "2");
+    const authoritative: unknown = await saved.json(); assert(isAccountPrivacyV2(authoritative), "The actual privacy interface did not return the exact negotiated four-field contract."); assert.equal(authoritative.sendReadReceipts, false, "Changing presence unexpectedly enabled read sharing in a legacy default-off fixture."); assert.equal(authoritative.shareOnlinePresence, enabled); assert(authoritative.eligible);
     await member.page.getByRole("status").filter({ hasText: "Privacy setting saved." }).waitFor();
   }
   assert.equal(await control.isChecked(), enabled);
@@ -197,6 +199,7 @@ async function direct(value: Participants, subject = "Fictional presence practic
   const saved = await value.repository.createConversation(value.studentActor, { tutorUserId: value.environment.members.tutor.userId, subject, initialMessage: "An authorised fictional presence enquiry.", clientMessageId: randomUUID() });
   for (const member of [value.student, value.tutor]) { await choose(member.page, saved.conversation.id, subject); await prepareWorkspaceSnapshot(member, ""); }
   await until(async () => (await value.environment.pool.query<{ settled: boolean }>('SELECT bool_and(participant."lastReadSequence">=(SELECT max(sequence) FROM message WHERE "conversationId"=$1)) AS settled FROM conversation_participant participant WHERE participant."conversationId"=$1', [saved.conversation.id])).rows[0].settled, "The displayed initial presence conversation did not finish its actual read acknowledgements.");
+  for (const member of [value.student, value.tutor]) await settleInitialAppliedDelivery(value.environment, member, saved.conversation.id);
   for (const member of [value.student, value.tutor]) await prepareWorkspaceSnapshot(member, "");
   value.trace.phase = "direct-ready"; return { id: saved.conversation.id, subject, body: "An authorised fictional presence enquiry." };
 }

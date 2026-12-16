@@ -1,10 +1,11 @@
-import { isAccountPrivacyUpdate } from "../../../shared/account-privacy";
+import { accountPrivacyVersionHeader, isAccountPrivacyUpdate, isAccountPrivacyUpdateV2 } from "../../../shared/account-privacy";
 import { messagingExpectedSessionHeader, messagingExpectedUserHeader } from "../../../shared/messaging";
 import { getMessagingActorIdentity, type TrustedMessagingActor } from "../messaging/actor";
 import { MessagingError } from "../messaging/types";
 import { AccountPrivacyError, accountPrivacyRateLimits, type AccountPrivacyRateAction, type createAccountPrivacyRepository } from "./repository";
 
-export type AccountPrivacyService = Readonly<{ actor: TrustedMessagingActor; repository: ReturnType<typeof createAccountPrivacyRepository> }>;
+type PrivacyRepository = ReturnType<typeof createAccountPrivacyRepository>;
+export type AccountPrivacyService = Readonly<{ actor: TrustedMessagingActor; repository: Pick<PrivacyRepository, "get" | "update" | "rateLimit"> & Partial<Pick<PrivacyRepository, "getV2" | "updateV2">> }>;
 type Dependencies = Readonly<{ getService(headers: Headers): Promise<AccountPrivacyService>; trustedOrigins(): readonly string[]; limits?: Partial<typeof accountPrivacyRateLimits> }>;
 const headers = { "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff", "Vary": "Cookie" };
 const json = (value: unknown, status = 200) => Response.json(value, { status, headers });
@@ -43,6 +44,9 @@ export function createAccountPrivacyApi(dependencies: Dependencies) {
     try {
       if (request.method !== method) { const result = json({ error: { code: "INVALID_INPUT", message: "This request is not permitted." } }, 405); result.headers.set("Allow", "GET, PATCH"); return result; }
       if ([...new URL(request.url).searchParams].length) return invalid();
+      const version = request.headers.get(accountPrivacyVersionHeader);
+      if (version !== null && version !== "2") return invalid();
+      const v2 = version === "2";
       const origin = request.headers.get("origin"), origins = dependencies.trustedOrigins();
       if (request.headers.get("sec-fetch-site") === "cross-site" || origin !== null && !origins.includes(origin) || request.method === "PATCH" && origin === null) throw new AccountPrivacyError(403, "FORBIDDEN");
       if (request.method === "PATCH" && !/^application\/json(?:\s*;\s*charset=utf-8)?$/i.test(request.headers.get("content-type") ?? "")) throw new AccountPrivacyError(415, "INVALID_INPUT");
@@ -52,8 +56,13 @@ export function createAccountPrivacyApi(dependencies: Dependencies) {
       const action: AccountPrivacyRateAction = request.method === "GET" ? "privacy-read" : "privacy-write";
       const rate = await service.repository.rateLimit(service.actor, action, limits[action]);
       if (!rate.allowed) throw new AccountPrivacyError(429, "RATE_LIMITED", rate.retryAfter);
-      if (request.method === "GET") return json(await service.repository.get(service.actor));
-      const input = await body(request); if (!isAccountPrivacyUpdate(input)) return invalid();
+      if (request.method === "GET") {
+        if (v2 && !service.repository.getV2) throw new AccountPrivacyError(503, "UNAVAILABLE");
+        return json(v2 ? await service.repository.getV2!(service.actor) : await service.repository.get(service.actor));
+      }
+      const input = await body(request);
+      if (v2) { if (!isAccountPrivacyUpdateV2(input)) return invalid(); if (!service.repository.updateV2) throw new AccountPrivacyError(503, "UNAVAILABLE"); return json(await service.repository.updateV2(service.actor, input)); }
+      if (!isAccountPrivacyUpdate(input)) return invalid();
       return json(await service.repository.update(service.actor, input));
     } catch (error) {
       const mapped = error instanceof AccountPrivacyError ? error : error instanceof MessagingError && error.code === "AUTHENTICATION_REQUIRED" ? new AccountPrivacyError(401, "AUTHENTICATION_REQUIRED") : new AccountPrivacyError(503, "UNAVAILABLE");

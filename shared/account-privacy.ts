@@ -1,5 +1,9 @@
 export type AccountPrivacy = Readonly<{ eligible: boolean; shareOnlinePresence: boolean; version: string }>;
 export type AccountPrivacyUpdate = Readonly<{ shareOnlinePresence: boolean; version: string }>;
+export const accountPrivacyVersionHeader = "X-Account-Privacy-Version";
+export const accountPrivacyVersion = "2";
+export type AccountPrivacyV2 = AccountPrivacy & Readonly<{ sendReadReceipts: boolean }>;
+export type AccountPrivacyUpdateV2 = Readonly<{ shareOnlinePresence?: boolean; sendReadReceipts?: boolean; version: string }>;
 export const isAccountPrivacyVersion = (value: unknown): value is string => typeof value === "string" && /^(0|[1-9][0-9]{0,18})$/.test(value) && BigInt(value) <= BigInt("9223372036854775807");
 function exact(value: unknown, fields: readonly string[]): value is Record<string, unknown> {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
@@ -12,4 +16,15 @@ export function isAccountPrivacy(value: unknown): value is AccountPrivacy {
 }
 export function isAccountPrivacyUpdate(value: unknown): value is AccountPrivacyUpdate {
   return exact(value, ["shareOnlinePresence", "version"]) && typeof value.shareOnlinePresence === "boolean" && isAccountPrivacyVersion(value.version);
+}
+export function isAccountPrivacyV2(value: unknown): value is AccountPrivacyV2 {
+  return exact(value, ["eligible", "shareOnlinePresence", "sendReadReceipts", "version"]) && typeof value.eligible === "boolean" && typeof value.shareOnlinePresence === "boolean" && typeof value.sendReadReceipts === "boolean" &&
+    (value.eligible || !value.shareOnlinePresence && !value.sendReadReceipts) && isAccountPrivacyVersion(value.version);
+}
+export function isAccountPrivacyUpdateV2(value: unknown): value is AccountPrivacyUpdateV2 {
+  if (!value || typeof value !== "object" || Array.isArray(value) || ![Object.prototype, null].includes(Object.getPrototypeOf(value))) return false;
+  const fields = Reflect.ownKeys(value);
+  return fields.every((key) => typeof key === "string" && ["version", "shareOnlinePresence", "sendReadReceipts"].includes(key)) &&
+    Object.hasOwn(value, "version") && isAccountPrivacyVersion((value as Record<string, unknown>).version) && fields.some((key) => key === "shareOnlinePresence" || key === "sendReadReceipts") &&
+    (!Object.hasOwn(value, "shareOnlinePresence") || typeof (value as Record<string, unknown>).shareOnlinePresence === "boolean") && (!Object.hasOwn(value, "sendReadReceipts") || typeof (value as Record<string, unknown>).sendReadReceipts === "boolean");
 }

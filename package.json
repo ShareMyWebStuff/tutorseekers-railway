@@ -37,7 +37,9 @@
     "messaging:test:typing": "node --import tsx --test --test-reporter=tap tests/browser/messaging-typing-browser.test.ts",
     "messaging:benchmark:typing": "node --expose-gc --import tsx benchmarks/messaging-typing.ts",
     "messaging:test:presence": "node --import tsx --test --test-reporter=tap tests/browser/messaging-presence-browser.test.ts",
-    "messaging:benchmark:presence": "node --expose-gc --import tsx benchmarks/messaging-presence.ts"
+    "messaging:benchmark:presence": "node --expose-gc --import tsx benchmarks/messaging-presence.ts",
+    "messaging:test:receipts": "node --import tsx --test --test-reporter=tap tests/browser/messaging-receipts-browser.test.ts",
+    "messaging:benchmark:receipts": "node --expose-gc --import tsx benchmarks/messaging-receipts.ts"
   },
   "dependencies": {
     "better-auth": "^1.7.30",

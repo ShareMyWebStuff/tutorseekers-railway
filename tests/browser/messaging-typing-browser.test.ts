@@ -7,7 +7,7 @@ import type { Locator, Page, Route } from "playwright-core";
 import { createMessagingRepository } from "../../src/lib/messaging/repository.js";
 import { isConversationTypingChanged, isConversationTypingInput, typingTiming, type ConversationTypingChanged } from "../../shared/realtime/typing-events.js";
 import { cleanupBrowserFixture, withBrowserCleanup } from "./browser-test-cleanup.js";
-import { absentConversation, authorizedDraft, badge, choose, count, draftAbsent, fixture, frames, historyList, historyRegion, orderedHistory, retainDraftState, until, visibleAnchor, workspace, type MessagingBrowserFixtureOptions } from "./messaging-browser-fixture.js";
+import { absentConversation, authorizedDraft, badge, choose, count, draftAbsent, fixture, frames, historyList, historyRegion, orderedHistory, retainDraftState, settleInitialAppliedDelivery, until, visibleAnchor, workspace, type MessagingBrowserFixtureOptions } from "./messaging-browser-fixture.js";
 import { observeRecoveryRequests, prepareWorkspaceSnapshot, recoveryReady } from "./messaging-recovery-observer.js";
 import type { LocalMessagingAccountKey } from "../../scripts/lib/local-messaging-fixture.js";
 
@@ -127,6 +127,7 @@ async function direct(value: Awaited<ReturnType<typeof participants>>, subject =
   for (const [index, member] of [value.student, value.tutor].entries()) { value.trace.phase = `direct-select-and-snapshot-${index + 1}`; await choose(member.page, saved.conversation.id, subject); await prepareWorkspaceSnapshot(member, ""); }
   value.trace.phase = "direct-read-acknowledgements";
   await settledReads(value.environment, saved.conversation.id, ["student", "tutor"]);
+  for (const member of [value.student, value.tutor]) await settleInitialAppliedDelivery(value.environment, member, saved.conversation.id);
   for (const [index, member] of [value.student, value.tutor].entries()) { value.trace.phase = `direct-post-read-snapshot-${index + 1}`; await prepareWorkspaceSnapshot(member, ""); }
   await until(() => { const state = value.environment.service().notifications.dispatcher.getDiagnostics(); return state.pending === 0 && state.active === 0; }, "Business notification setup did not settle before genuine typing input.");
   value.trace.phase = "direct-ready"; return { id: saved.conversation.id, subject };
