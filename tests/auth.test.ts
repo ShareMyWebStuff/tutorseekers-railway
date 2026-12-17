@@ -160,8 +160,8 @@ test("one Google authentication creates a Tutor and automatically signs in", asy
   assert.equal((await harness.request("/list-accounts", jar)).status, 200);
 });
 
-for (const target of ["messages", "notifications"] as const) {
-  test(`Google authentication preserves the fixed ${target} notification destination through real OAuth state`, async () => {
+for (const target of ["messages", "notifications", "chat-rooms"] as const) {
+  test(`Google authentication preserves the fixed ${target} return destination through real OAuth state`, async () => {
     const harness = await createHarness(), jar: CookieJar = new Map();
     const url = await harness.start(jar, { callbackURL: accountReturnDestination(target), errorCallbackURL: accountEntryPath(false, target) });
     const response = await harness.finish(url, jar, { id: `notification-${target}`, email: `notification-${target}@example.test` });

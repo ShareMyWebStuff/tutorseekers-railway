@@ -1,6 +1,8 @@
 import Image from "next/image";
 import Link from "next/link";
+import { Suspense } from "react";
 import { NavbarAuthButton } from "@/components/navbar-auth-button";
+import { Button } from "@/components/ui/button";
 
 const footerLinks = [
   { href: "/about", label: "About us" },
@@ -27,7 +29,7 @@ export function SiteHeader() {
           />
         </Link>
         <nav aria-label="Account" className="ml-auto min-w-0 max-w-full">
-          <NavbarAuthButton />
+          <Suspense fallback={<Button variant="outline" size="lg" className="min-h-11" disabled aria-busy="true">Account</Button>}><NavbarAuthButton /></Suspense>
         </nav>
       </div>
     </header>

@@ -229,6 +229,11 @@ export function canCreateTutorRoom(actor: ChatRoomAccount | null): RoomPermissio
   return actor?.role === "tutor" ? allowed : deny("TUTOR_NOT_VERIFIED");
 }
 
+/** Member directory authority deliberately excludes administrator management. */
+export function canAccessRoomDirectory(actor: ChatRoomAccount | null): RoomPermissionDecision {
+  return participant(actor);
+}
+
 /** Only the requesting actor's bilateral block with the tutor owner belongs
  * here. Peer blocks filter history/projections in SQL and never disable room
  * participation for either peer or for unrelated members. */

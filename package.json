@@ -48,6 +48,7 @@
     "chat:test:db": "node --import tsx --test --test-concurrency=1 tests/integration/chat-*.test.ts",
     "chat:test:admin": "node --import tsx --test --test-reporter=tap tests/browser/chat-admin-browser.test.ts",
     "chat:test:tutor": "node --import tsx --test --test-reporter=tap tests/browser/chat-tutor-browser.test.ts",
+    "chat:test:directory": "node --import tsx --test --test-reporter=tap tests/browser/chat-directory-browser.test.ts",
     "chat:seed:local": "node --env-file-if-exists=.env --import tsx scripts/seed-local-chat-rooms.ts",
     "chat:benchmark": "node --import tsx benchmarks/chat-rooms.ts",
     "chat:benchmark:contention": "node --import tsx benchmarks/chat-room-contention.ts",

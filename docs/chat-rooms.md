@@ -2,11 +2,44 @@
 
 TS-CHAT-001 introduced the internal PostgreSQL/TypeScript domain for persistent rooms. TS-CHAT-001A corrected individual blocking, historical moderation authority, voluntary departure and draft membership integrity. Those foundation tickets exposed no chat page or HTTP endpoint. The [foundation handover](ts-chat-001-handover.md) and [corrective handover](ts-chat-001a-handover.md) retain their historical implementation and validation evidence.
 
-TS-CHAT-002 adds administrator-only pages and authenticated HTTP operations for room configuration, lifecycle and safe metadata oversight. It preserves the earlier permissions and database corrections. General member Chat Rooms navigation, participation interfaces, live group transport and group notifications remain deferred. Private direct/supervised messaging remains a separate domain with its original rules and tables. See the [administrator guide](chat-room-administration.md) for operator instructions and the [TS-CHAT-002 handover](ts-chat-002-handover.md) for current execution evidence and limitations.
+TS-CHAT-002 adds administrator-only pages and authenticated HTTP operations for room configuration, lifecycle and safe metadata oversight. It preserves the earlier permissions and database corrections. Member navigation and room information arrive in TS-CHAT-004 below; participation interfaces, live group transport and group notifications remain deferred. Private direct/supervised messaging remains a separate domain with its original rules and tables. See the [administrator guide](chat-room-administration.md) for operator instructions and the [TS-CHAT-002 handover](ts-chat-002-handover.md) for its execution evidence and limitations.
 
 TS-CHAT-003 adds current eligible tutors' own-room creation and management through **Dashboard → My Teaching Rooms**. Its server boundaries separately enforce tutor eligibility, protected ownership and room policy. See the [tutor guide](tutor-room-management.md) for local/manual instructions and the [TS-CHAT-003 handover](ts-chat-003-handover.md) for its recorded evidence. Earlier handovers retain their historical results.
 
 TS-CHAT-003A makes three focused corrections: suspended rooms cannot be archived without explicit administrator restoration; temporary authority failures conceal/inert management forms without discarding their in-memory state; and new creation audits record validated initial draft/active status. The [corrective handover](ts-chat-003a-handover.md) records current execution evidence separately from earlier tickets.
+
+## Member directory (TS-CHAT-004)
+
+Sign in through `/account`, then choose **Chat Rooms** between **Messages** and **Lessons** in the account navigation. The existing Messages unread indicator retains its meaning; rooms have no unread badge. The header provides a keyboard-accessible compact menu on small screens.
+
+| Route | Purpose |
+| --- | --- |
+| `/chat-rooms?tab=my-rooms` | Current authorised active memberships, including private and approval-required rooms |
+| `/chat-rooms?tab=community` | Discoverable platform-owned community rooms |
+| `/chat-rooms?tab=tutors` | Discoverable tutor-owned rooms |
+| `/chat-rooms/[roomId]` | Current authorised room information; no message history or composer |
+
+The directory uses actual PostgreSQL records. It does not insert production example rooms or enrol anyone. **Manage my rooms** links eligible tutors to the existing tutor management pages. Current administrators receive their separate management shortcut, without ordinary member access through administrator status alone.
+
+Access requires a currently authenticated eligible adult student, parent/guardian or verified tutor with enabled messaging and no applicable account restriction. Unknown-age, under-18, unverified-tutor and administrator-only accounts do not gain group access. Unsupported supervised rooms remain unavailable. Ineligible accounts receive an informational state without room records.
+
+Community and Tutor Rooms apply canonical audience, owner eligibility, visibility, lifecycle, membership restriction and bilateral owner-block policies before pagination. Public and approval-required active or locked rooms may be discoverable; private rooms are concealed from non-members. An unrelated block between other members does not disable discovery. A newly published eligible room appears on the next directory request without application changes.
+
+My Rooms requires actual active membership and current reading permission. Removed, restricted, banned or former membership does not suffice. Draft, suspended, expired, unsupported and ineligible-owner rooms are excluded from every section. Archived rooms are excluded from this active directory and its details, without altering the foundation's historical reading rights. A later history interface must explicitly authorise and present those rights.
+
+Cards show safe room metadata, host display name, visibility, joined state, active membership count and capacity. **Full** does not remove an existing member's access. **Locked** indicates read-only availability. Counts describe membership records, including compulsory tutor owner places, rather than people online. There are no live activity or unread counts.
+
+Details independently recheck current discovery or active-membership reading permission. Management authority alone cannot authorise this member page. Missing, malformed and inaccessible room IDs share the same server-rendered unavailable page and HTTP 200 response with no-index metadata. These expected results render directly within the streamed page; they do not interrupt its React boundary or distinguish private resources. Temporary database failures have a separate safe retry state. The details show permitted configuration, rules, audience, posting policy, expiry and joined state; they exclude protected identities, account emails, member lists, internal versions, moderation/audit records, message previews and read state. Viewing a room does not create membership or advance a read cursor.
+
+Results use 12-room keyset pages, with name/UUID ordering for My Rooms and Community Rooms and existing creation-time/UUID ordering for Tutor Rooms. Cursors are opaque and scoped to the viewer and selected section. Directory links and the details return link preserve the section and page; browser navigation remains available. Invalid sections/cursors receive a safe recovery link.
+
+Protected pages use current server authority and full document navigation rather than shared caching. Account invalidation and browser page restoration conceal old protected content and obtain fresh authority. Returning to a previously backgrounded page also rechecks through a fresh request; there is no directory polling or additional realtime connection.
+
+For local verification, apply pending migrations with `npm run db:migrate`, start the existing local application, and sign in with a deliberately provisioned eligible test account. Existing local chat fixtures are opt-in through `npm run chat:seed:local`; never run seeds against production. Use administrator management to publish platform rooms or eligible tutor management to create tutor rooms. Public directory access never replaces those management workflows.
+
+Automated checks are `npm run chat:typecheck`, `npm run chat:test`, `npm run chat:test:db`, `npm run chat:test:directory`, `npm run lint` and `npm run build`. Database/browser checks require the existing disposable `CHAT_TEST_DATABASE_URL` fixture conventions. Current results, screenshot paths and manual steps are recorded in the [TS-CHAT-004 handover](ts-chat-004-handover.md).
+
+Joining/leaving, approval requests, invitations, advanced search, participant lists and actual group messaging remain future work. There are no inactive placeholder chat controls, real notifications or additional services in this ticket.
 
 ## Architecture and identity
 
