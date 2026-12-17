@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import { act, createElement } from "react";
 import { JSDOM } from "jsdom";
-import { DirectoryHeading, DirectoryResults, DirectorySections, InvalidDirectoryQuery, RoomCard, RoomDetails, directoryHref } from "../src/components/chat-directory/presentation";
+import { DirectoryHeading, DirectoryResults, DirectorySections, InvalidDirectoryQuery, RoomCard, RoomDetails, SelfDeparturePage, directoryHref } from "../src/components/chat-directory/presentation";
 import { DirectorySearchControls } from "../src/components/chat-directory/search-controls";
 import { DirectorySearchField } from "../src/components/chat-directory/search-field";
 import type { DirectoryRoomDetail, DirectoryRoomSummary } from "../src/lib/chat-rooms/directory-types";
@@ -154,5 +154,23 @@ test("the actual search input accepts 100 canonical Unicode characters and rejec
   await act(async () => { input.value = ""; input.dispatchEvent(new dom.window.Event("input", { bubbles: true })); });
   assert.equal(input.validity.customError, false);
   assert(dom.window.document.getElementById("directory-search-hint")?.textContent?.includes("0/100 characters"));
+});
+
+
+test("minimal departure renders no protected room metadata and owner details omit leaving", () => {
+  const minimal = documentFor(renderToStaticMarkup(SelfDeparturePage({ roomId: room.id, action: { leaveToken: "opaque-action", moderator: true }, query: { tab: "my-rooms" } })));
+  assert.equal(minimal.querySelector("h1")?.textContent, "Leave a room");
+  assert(minimal.body.textContent?.includes("Leave room"));
+  for (const hidden of [room.name, room.description!, room.subject!, room.hostName, "30 of 30", "Private"]) assert(!minimal.body.textContent?.includes(hidden));
+  const detail: DirectoryRoomDetail = { ...room, audience: "adults", postingMode: "all_members", rules: null, expiresAt: null, canManage: true };
+  const owner = documentFor(renderToStaticMarkup(RoomDetails({ room: detail, query: {}, actions: { joinToken: null, leaveToken: "must-not-render-for-owner", moderator: false, requiresInvitation: true, owner: true } })));
+  assert.equal([...owner.querySelectorAll("button")].some(node => node.textContent === "Leave room"), false);
+  assert([...owner.querySelectorAll("a")].some(node => node.textContent === "Manage room"));
+  const ownerActions = { joinToken: null, leaveToken: null, moderator: false, requiresInvitation: true, owner: true };
+  const ownerCard = documentFor(renderToStaticMarkup(RoomCard({ room, query: { tab: "my-rooms" }, actions: ownerActions })));
+  const manage = [...ownerCard.querySelectorAll("a")].find(node => node.textContent === "Manage room");
+  assert.equal(manage?.getAttribute("href"), `/tutor/chat-rooms/${room.id}`);
+  const ordinaryCard = documentFor(renderToStaticMarkup(RoomCard({ room, query: { tab: "my-rooms" }, actions: { ...ownerActions, owner: false } })));
+  assert.equal([...ordinaryCard.querySelectorAll("a")].some(node => node.textContent === "Manage room"), false);
 });
 

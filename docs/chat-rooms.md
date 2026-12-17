@@ -19,7 +19,7 @@ Sign in through `/account`, then choose **Chat Rooms** between **Messages** and 
 | `/chat-rooms?tab=tutors` | Discoverable tutor-owned rooms |
 | `/chat-rooms/[roomId]` | Current authorised room information; no message history or composer |
 
-The directory uses actual PostgreSQL records. It does not insert production example rooms or enrol anyone. **Manage my rooms** links eligible tutors to the existing tutor management pages. Current administrators receive their separate management shortcut, without ordinary member access through administrator status alone.
+The directory uses actual PostgreSQL records. Viewing it does not insert production example rooms or enrol anyone; TS-CHAT-006 adds deliberate membership actions below. **Manage my rooms** links eligible tutors to the existing tutor management pages. Current administrators receive their separate management shortcut, without ordinary member access through administrator status alone.
 
 Access requires a currently authenticated eligible adult student, parent/guardian or verified tutor with enabled messaging and no applicable account restriction. Unknown-age, under-18, unverified-tutor and administrator-only accounts do not gain group access. Unsupported supervised rooms remain unavailable. Ineligible accounts receive an informational state without room records.
 
@@ -39,7 +39,7 @@ For local verification, apply pending migrations with `npm run db:migrate`, star
 
 Automated checks are `npm run chat:typecheck`, `npm run chat:test`, `npm run chat:test:db`, `npm run chat:test:directory`, `npm run lint` and `npm run build`. Database/browser checks require the existing disposable `CHAT_TEST_DATABASE_URL` fixture conventions. Current results, screenshot paths and manual steps are recorded in the [TS-CHAT-004 handover](ts-chat-004-handover.md).
 
-TS-CHAT-005 extends this directory with the search and filters below. Joining/leaving, approval requests, invitations, participant lists and actual group messaging remain future work. There are no inactive placeholder chat controls, real notifications or additional services in these directory tickets.
+TS-CHAT-005 extends this directory with the search and filters below, and TS-CHAT-006 adds joining/leaving. Approval requests, invitations, participant lists and actual group messaging remain future work. There are no inactive placeholder chat controls, real notifications or additional services in these directory tickets.
 
 ## Room search and filters (TS-CHAT-005)
 
@@ -70,7 +70,32 @@ Cursors retain authenticated encryption and now bind all normalised search/filte
 
 The page reports a bounded result summary rather than an expensive unfiltered total. A search with no matches receives a distinct no-results state and working clear action. Searching and viewing results never join rooms, alter membership/read cursors or send notifications.
 
-Use the same six chat validation commands listed above; browser coverage extends `npm run chat:test:directory`. Current execution evidence, representative screenshots, query-plan findings and limitations are in the [TS-CHAT-005 handover](ts-chat-005-handover.md). No joining, invitations or group messaging is introduced here.
+Use the same six chat validation commands listed above; browser coverage extends `npm run chat:test:directory`. Its execution evidence, representative screenshots, query-plan findings and limitations are in the [TS-CHAT-005 handover](ts-chat-005-handover.md). Membership actions are added separately below.
+
+## Joining, leaving and rejoining (TS-CHAT-006)
+
+Eligible non-members see **Join room** on active public Community/Tutor cards and authorised details when capacity permits. The authenticated POST uses the original displayed action token. Submission disables duplicate clicks and announces confirmed success or failure. A successful join refreshes current membership counts/results without navigating away from a card, preserves search/filter/sort state and makes the room available in My Rooms. A Not joined filter naturally removes the newly joined room.
+
+Full rooms do not accept new members, locked rooms retain read-only access, and approval-required rooms explain approval without a nonfunctional request button. Private rooms remain concealed from non-members and cannot be joined directly. Tutor owners retain compulsory membership and **Manage room**, with no Leave action. Joining grants no new private messaging authority.
+
+Active non-owner members can choose **Leave room** in details and review an accessible confirmation. It explains loss of access and fresh history on any future rejoin, possible invitation/approval requirements for private or approval-required rooms, and loss of moderator permissions where applicable. Cancel changes nothing. Confirmed departure stores LEFT rather than deleting membership, clears protected room UI/portals before returning to the directory, and preserves all supported search criteria. Invalidated cursors restart the first page of the same filtered results.
+
+Ordinary reading permission is not a new prerequisite for departure. Where canonical policy still permits an active non-owner to leave after content access is lost, details offer a minimal self-only route at `/chat-rooms/[roomId]/leave`. It exposes no inaccessible room name, configuration, membership count, messages, identities or private read state. Removed, restricted or banned membership cannot be converted into voluntary LEFT, and account-level restrictions retain their existing canonical effect.
+
+| HTTP operation | Contract |
+| --- | --- |
+| `POST /api/chat-rooms/[roomId]/join` | Strict JSON `{token}`; current eligible public admission, original membership fence and transactional capacity |
+| `POST /api/chat-rooms/[roomId]/leave` | Strict JSON `{token}`; authenticated member's own original generation/version and canonical voluntary departure |
+
+All mutation responses are private/no-store. Exact trusted Origin, JSON content type and an unpredictable session/action/room/state-bound encrypted token provide CSRF protection. Arbitrary user/identity/owner IDs, roles, membership statuses, generations, return URLs and extra query fields are rejected. Requests have bounded bodies/receive deadlines, a distinct durable membership budget and safe error projections. No mutation is available through GET.
+
+Tokens retain the membership state actually displayed, including absence of a prior membership. Submission never silently obtains a newer generation and applies an old intention to it. Exact one-step completed requests return a safe idempotent result without another membership or audit; a stale leave after leave/rejoin conflicts. Room/account/owner/blocking/restriction/session authority is still checked currently. Canonical room-row locking serialises admissions with departures, status changes and capacity updates; client counts and in-memory locks are not authoritative.
+
+A returning eligible former member of a public room reuses their existing row and starts a new membership generation. The canonical history boundary is the current next message sequence; earlier messages and messages sent while absent remain inaccessible. Read state resets to that new boundary and former moderators return as ordinary members. Historical messages, authorship, audits and restriction authority remain intact. Membership changes create no private-message notifications or delivery/read receipts.
+
+Migration `022_chat_room_member_rate_limit.sql` adds only the independent membership rate table, revokes PUBLIC access and preserves existing tables/guards. The default budget is 20 join/leave HTTP attempts per authenticated account per 60-second window, separate from administrator, tutor-management and private messaging budgets. Apply pending migrations on the intended local connection with `npm run db:migrate` before using these routes.
+
+Run the six existing chat checks plus `npm run chat:test:membership`. The [TS-CHAT-006 handover](ts-chat-006-handover.md) records actual validation, manual steps and limitations. Invitations, applications/approval, group messaging/history interfaces, participant lists and room notifications remain deferred.
 
 ## Architecture and identity
 
@@ -405,4 +430,4 @@ Existing active platform-draft memberships are restricted safely with a `platfor
 
 Rollback retains the additive schema/history, including durable administrator and tutor request records. No down migration or automatic drop of populated chat tables is provided. Pre-correction binaries must not be assumed compatible with the new layer-enforcing moderation guards; use a compatible reviewed forward fix rather than deleting restrictions or reverting migration 017. Database restoration, destructive retention and ownership transfers require an explicit operational procedure. Existing private messaging remains a separate domain. Administrator/tutor management adds no startup dependency on room subscriptions and no realtime/notification grants or readiness requirements.
 
-TS-CHAT-002 supplies administrator management, TS-CHAT-003 supplies eligible tutor-owned creation/management, TS-CHAT-004 adds the member directory and TS-CHAT-005 adds permission-filtered search over the shared canonical domain. Joining and invitations remain TS-CHAT-006/007; complete group send/history and Socket.IO belong to 008/009. Occupancy, typing, unread/recovery, moderation content tooling, reactions and notifications remain future work. Ownership recovery/quotas, supervised safeguarding, production load/resilience and video integration require their later tickets. See the [current search handover](ts-chat-005-handover.md) for actual validation and readiness for TS-CHAT-006; historical handovers retain their original evidence.
+TS-CHAT-002 supplies administrator management, TS-CHAT-003 supplies eligible tutor-owned creation/management, TS-CHAT-004 adds the member directory, TS-CHAT-005 adds permission-filtered search and TS-CHAT-006 adds secure self-service joining, leaving and rejoining over the shared canonical domain. Invitations remain TS-CHAT-007; complete group send/history and Socket.IO belong to 008/009. Occupancy, typing, unread/recovery, moderation content tooling, reactions and notifications remain future work. Ownership recovery/quotas, supervised safeguarding, production load/resilience and video integration require their later tickets. See the [current membership handover](ts-chat-006-handover.md) for actual validation and readiness for TS-CHAT-007; historical handovers retain their original evidence.

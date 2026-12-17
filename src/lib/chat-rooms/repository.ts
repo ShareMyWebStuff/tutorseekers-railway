@@ -397,6 +397,37 @@ export async function changeRoomStatusInTransaction(tx: ChatRoomTransaction, inp
   return (await loadRoom(tx.client, roomId)) ?? fail();
 }
 
+/** Canonical admission body shared by the internal domain and the member HTTP
+ * fence. The caller must hold the existing authoritative room transaction. */
+export async function joinRoomInTransaction(tx: ChatRoomTransaction, input: Readonly<{ roomId: string; expectedGeneration?: string }>): Promise<ChatRoomMember> {
+  allow(canJoinRoom(tx.context));
+  const previous = tx.context.membership;
+  if (previous) {
+    if (input.expectedGeneration === undefined) fail("CONFLICT");
+    currentGeneration(previous, input.expectedGeneration);
+  }
+  await capacity(tx.client, room(tx.context));
+  if (previous) {
+    await tx.client.query('UPDATE chat_room_member SET "membershipStatus"=\'active\' WHERE "roomId"=$1 AND "identityId"=$2', [input.roomId, tx.actor.identityId]);
+  } else {
+    await tx.client.query('INSERT INTO chat_room_member ("roomId","identityId") VALUES ($1,$2)', [input.roomId, tx.actor.identityId]);
+  }
+  const updated = await loadMember(tx.client, input.roomId, requiredIdentity(tx.actor)) ?? fail();
+  await audit(tx.client, input.roomId, tx.actor, "member_added", tx.actor.identityId, { role: updated.membershipRole });
+  await auditMembershipRoleChange(tx, previous, updated);
+  return updated;
+}
+
+/** Canonical voluntary departure remains independent of content-read policy. */
+export async function leaveRoomInTransaction(tx: ChatRoomTransaction, input: Readonly<{ roomId: string; expectedGeneration: string; expectedVersion: string }>): Promise<ChatRoomMember> {
+  const previous = currentMember(tx.context);
+  allow(canLeaveRoom(tx.context));
+  memberVersion(previous, input.expectedGeneration, input.expectedVersion);
+  await tx.client.query('UPDATE chat_room_member SET "membershipStatus"=\'left\' WHERE "roomId"=$1 AND "identityId"=$2', [input.roomId, tx.actor.identityId]);
+  await audit(tx.client, input.roomId, tx.actor, "voluntary_departure", tx.actor.identityId, { previousStatus: "active", status: "left" });
+  return (await loadMember(tx.client, input.roomId, requiredIdentity(tx.actor))) ?? fail();
+}
+
 export function createChatRoomRepository(pool: Pick<Pool, "connect">) {
   const create = (actor: TrustedMessagingActor, input: CreateRoomInput, ownershipType: RoomOwnershipType) => withChatRoomTransaction(pool, actor, { write: true }, tx => createRoomInTransaction(tx, input, ownershipType));
   return Object.freeze({
@@ -469,31 +500,7 @@ export function createChatRoomRepository(pool: Pick<Pool, "connect">) {
       fields(input, ["roomId", "expectedGeneration"]);
       const roomId = validateRoomUuid(input.roomId);
       const expectedGeneration = input.expectedGeneration === undefined ? undefined : validateMembershipGeneration(input.expectedGeneration);
-      return withChatRoomTransaction(pool, actor, { roomId, write: true, expectedGeneration }, async (tx) => {
-        allow(canJoinRoom(tx.context));
-        const previous = tx.context.membership;
-
-        if (previous) {
-          if (expectedGeneration === undefined) {
-            fail("CONFLICT");
-          }
-
-          currentGeneration(previous, expectedGeneration);
-        }
-
-        await capacity(tx.client, room(tx.context));
-
-        if (previous) {
-          await tx.client.query('UPDATE chat_room_member SET "membershipStatus"=\'active\' WHERE "roomId"=$1 AND "identityId"=$2', [roomId, tx.actor.identityId]);
-        } else {
-          await tx.client.query('INSERT INTO chat_room_member ("roomId","identityId") VALUES ($1,$2)', [roomId, tx.actor.identityId]);
-        }
-
-        const updated = await loadMember(tx.client, roomId, requiredIdentity(tx.actor)) ?? fail();
-        await audit(tx.client, roomId, tx.actor, "member_added", tx.actor.identityId, { role: updated.membershipRole });
-        await auditMembershipRoleChange(tx, previous, updated);
-        return updated;
-      });
+      return withChatRoomTransaction(pool, actor, { roomId, write: true, expectedGeneration }, tx => joinRoomInTransaction(tx, { roomId, expectedGeneration }));
     },
 
     addMember(actor: TrustedMessagingActor, input: MemberTarget & Readonly<{
@@ -705,14 +712,7 @@ export function createChatRoomRepository(pool: Pick<Pool, "connect">) {
       const roomId = validateRoomUuid(input.roomId);
       const generation = validateMembershipGeneration(input.expectedGeneration);
       const version = validateRoomVersion(input.expectedVersion);
-      return withChatRoomTransaction(pool, actor, { roomId, write: true, expectedGeneration: generation }, async (tx) => {
-        const previous = currentMember(tx.context);
-        allow(canLeaveRoom(tx.context));
-        memberVersion(previous, generation, version);
-        await tx.client.query('UPDATE chat_room_member SET "membershipStatus"=\'left\' WHERE "roomId"=$1 AND "identityId"=$2', [roomId, tx.actor.identityId]);
-        await audit(tx.client, roomId, tx.actor, "voluntary_departure", tx.actor.identityId, { previousStatus: "active", status: "left" });
-        return (await loadMember(tx.client, roomId, requiredIdentity(tx.actor))) ?? fail();
-      });
+      return withChatRoomTransaction(pool, actor, { roomId, write: true, expectedGeneration: generation }, tx => leaveRoomInTransaction(tx, { roomId, expectedGeneration: generation, expectedVersion: version }));
     },
 
     removeDeletedMember(actor: TrustedMessagingActor, input: RoomScope & Readonly<{

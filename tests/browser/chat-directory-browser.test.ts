@@ -175,7 +175,8 @@ test("TS-CHAT-004/005 directory and discovery workflows use real Next.js, Better
     const text = await student.page.locator("main").innerText();
     for (const value of [rooms.teaching.description!.trim(), rooms.teaching.rules!.trim(), "Mathematics", "GCSE", "30", "Public"]) assert(text.includes(value));
     assert.equal(await student.page.getByRole("textbox").count(), 0);
-    assert.equal(await student.page.getByRole("button", { name: /join|request access|invite|send/i }).count(), 0);
+    assert.equal(await student.page.getByRole("button", { name: "Join room", exact: true }).count(), 1, "An eligible public room must expose its implemented membership action.");
+    assert.equal(await student.page.getByRole("button", { name: /request access|invite|send/i }).count(), 0);
     await fixture.screenshot(student.page, "05-room-details-1440");
     await student.page.getByRole("link", { name: "Back to Chat Rooms", exact: true }).click();
     await student.page.waitForURL(url => url.pathname === root && url.searchParams.get("tab") === "tutors");

@@ -1,6 +1,6 @@
 import { Suspense } from "react";
 import { redirect } from "next/navigation";
-import { DirectoryHeading, DirectoryIneligible, DirectoryPage, DirectoryResults, DirectorySections, InvalidDirectoryQuery } from "@/components/chat-directory/presentation";
+import { ChangedDirectoryResults, DirectoryHeading, DirectoryIneligible, DirectoryPage, DirectoryResults, DirectorySections, InvalidDirectoryQuery } from "@/components/chat-directory/presentation";
 import { DirectorySessionBoundary } from "@/components/chat-directory/session-boundary";
 import { DirectorySearchControls } from "@/components/chat-directory/search-controls";
 import { requireRoomDirectory } from "@/lib/chat-rooms/directory-server";
@@ -23,7 +23,7 @@ async function readDirectory<T>(operation: Promise<T>) {
 }
 
 async function Directory({ searchParams }: { searchParams: SearchParams }) {
-  const { actor, repository, access, scope } = await requireRoomDirectory();
+  const { actor, repository, membershipRepository, access, scope } = await requireRoomDirectory();
   let query: DirectoryQuery = { tab: "my-rooms" };
   let invalidQuery = false;
   const raw = await searchParams;
@@ -39,14 +39,20 @@ async function Directory({ searchParams }: { searchParams: SearchParams }) {
     readDirectory(repository.getFilterOptions(actor, { tab: query.tab })),
     invalidQuery ? Promise.resolve(null) : readDirectory(repository.listRooms(actor, query)),
   ]) : [null, null];
-  const denied = optionsResult?.kind === "denied" || pageResult?.kind === "denied";
+  const page = pageResult?.kind === "ready" ? pageResult.value : null;
+  const actionsResult = page ? await readDirectory(membershipRepository.getRoomActions(actor, { roomIds: page.items.map(room => room.id) })) : null;
+  const denied = optionsResult?.kind === "denied" || pageResult?.kind === "denied" || actionsResult?.kind === "denied";
   const currentAccess = denied ? { eligible: false, canManageTutorRooms: false, canManagePlatformRooms: false } : access;
   const invalid = invalidQuery || optionsResult?.kind === "invalid" || pageResult?.kind === "invalid";
   const options = optionsResult?.kind === "ready" ? optionsResult.value : null;
-  const page = pageResult?.kind === "ready" ? pageResult.value : null;
+  const actions = actionsResult?.kind === "ready" ? actionsResult.value : {};
+  // A second current-authority read can observe a concurrent revocation.
+  // Suppress the whole stale page and its metadata suggestions rather than
+  // leaking its previous DTOs or filtering a bounded page in JavaScript.
+  const changed = !!page && page.items.some(room => !Object.hasOwn(actions, room.id));
   return <DirectorySessionBoundary key={scope} scope={scope}><DirectoryPage>
     <DirectoryHeading access={currentAccess} />
-    {currentAccess.eligible ? <><DirectorySections tab={query.tab ?? "my-rooms"} query={query} />{options && <DirectorySearchControls query={query} options={options} />}{invalid ? <InvalidDirectoryQuery tab={query.tab ?? "my-rooms"} query={query} /> : page && <DirectoryResults page={page} query={query} />}</> : <DirectoryIneligible />}
+    {currentAccess.eligible ? <><DirectorySections tab={query.tab ?? "my-rooms"} query={query} />{changed ? <ChangedDirectoryResults query={query} /> : <>{options && <DirectorySearchControls query={query} options={options} />}{invalid ? <InvalidDirectoryQuery tab={query.tab ?? "my-rooms"} query={query} /> : page && <DirectoryResults page={page} query={query} actions={actions} />}</>}</> : <DirectoryIneligible />}
   </DirectoryPage></DirectorySessionBoundary>;
 }
 

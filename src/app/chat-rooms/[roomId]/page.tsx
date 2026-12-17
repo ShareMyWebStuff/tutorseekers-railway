@@ -1,6 +1,6 @@
 import { Suspense } from "react";
 import { redirect } from "next/navigation";
-import { RoomDetails } from "@/components/chat-directory/presentation";
+import { RoomDetails, UnavailableWithDeparture } from "@/components/chat-directory/presentation";
 import { DirectorySessionBoundary } from "@/components/chat-directory/session-boundary";
 import { requireRoomDirectory } from "@/lib/chat-rooms/directory-server";
 import { parseDirectorySearchParams } from "@/lib/chat-rooms/directory-validation";
@@ -14,23 +14,35 @@ export const metadata = { title: "Room details | TutorSeekers", robots: { index:
 type Props = { params: Promise<{ roomId: string }>; searchParams: Promise<Record<string, string | string[] | undefined>> };
 
 async function Details({ params, searchParams }: Props) {
-  const { actor, repository, access, scope } = await requireRoomDirectory();
+  const { actor, repository, membershipRepository, access, scope } = await requireRoomDirectory();
   // Missing and denied resources are expected results, not render failures.
   // With Cache Components this request-time check follows the streamed shell
   // (HTTP 200); render the same safe state without aborting its Suspense tree.
-  if (!access.eligible) return <RoomUnavailable />;
   const { roomId } = await params;
   let returnQuery: DirectoryQuery;
   try { returnQuery = parseDirectorySearchParams(await searchParams); }
   catch { returnQuery = { tab: "my-rooms" as const }; }
+  const unavailable = async () => {
+    try {
+      await membershipRepository.getDepartureAction(actor, { roomId });
+      return <DirectorySessionBoundary key={scope} scope={scope}><UnavailableWithDeparture roomId={roomId} query={returnQuery} /></DirectorySessionBoundary>;
+    } catch (error) {
+      if (error instanceof ChatRoomError && error.code === "AUTHENTICATION_REQUIRED") redirect("/account?returnTo=chat-rooms");
+      if (error instanceof ChatRoomError && ((error.code === "UNAVAILABLE" && error.reason !== undefined) || ["NOT_AUTHORIZED", "INVALID_INPUT"].includes(error.code))) return <RoomUnavailable />;
+      throw new Error("Chat rooms are temporarily unavailable. Please try again.");
+    }
+  };
+  if (!access.eligible) return unavailable();
   let room;
   try { room = await repository.getRoomDetails(actor, { roomId }); }
   catch (error) {
     if ((error instanceof MessagingError || error instanceof ChatRoomError) && error.code === "AUTHENTICATION_REQUIRED") redirect("/account?returnTo=chat-rooms");
-    if (error instanceof ChatRoomError && (error.reason === "ROOM_UNAVAILABLE" || ["NOT_AUTHORIZED", "INVALID_INPUT"].includes(error.code))) return <RoomUnavailable />;
+    if (error instanceof ChatRoomError && (error.reason === "ROOM_UNAVAILABLE" || ["NOT_AUTHORIZED", "INVALID_INPUT"].includes(error.code))) return unavailable();
     throw new Error("Chat rooms are temporarily unavailable. Please try again.");
   }
-  return <DirectorySessionBoundary key={scope} scope={scope}><RoomDetails room={room} query={returnQuery} /></DirectorySessionBoundary>;
+  const actions = await membershipRepository.getRoomActions(actor, { roomIds: [room.id] });
+  if (!actions[room.id]) return unavailable();
+  return <DirectorySessionBoundary key={scope} scope={scope}><RoomDetails room={room} query={returnQuery} actions={actions[room.id]} /></DirectorySessionBoundary>;
 }
 
 export default function RoomDetailsPage(props: Props) {
