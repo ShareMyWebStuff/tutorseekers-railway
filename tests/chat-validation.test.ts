@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { ChatRoomError } from "../src/lib/chat-rooms/types.js";
 import { chatRoomLimits, validateCreateRoom, validateMembershipChange, validateMembershipGeneration, validateRoomCapacity, validateRoomExpiry, validateRoomFields,
-  validateRoomMessageBody, validateRoomPageLimit, validateRoomPatch, validateRoomSequence, validateRoomStatus, validateRoomUuid, validateRoomVersion } from "../src/lib/chat-rooms/validation.js";
+  validateRestrictionAuthority, validateRoomMessageBody, validateRoomPageLimit, validateRoomPatch, validateRoomSequence, validateRoomStatus, validateRoomUuid, validateRoomVersion } from "../src/lib/chat-rooms/validation.js";
 
 const now = Date.parse("2026-12-17T10:00:00.000Z");
 const invalid = (operation: () => unknown) => assert.throws(operation, (error: unknown) => error instanceof ChatRoomError && error.code === "INVALID_INPUT" && error.message === "The chat room operation could not be completed.");
@@ -94,8 +94,30 @@ test("room messages reuse private messaging's bounded meaningful Unicode plainte
 });
 test("membership changes never accept an owner/global administrator role or authority fields", () => {
   for (const membershipRole of ["member", "moderator"] as const) assert.deepEqual(validateMembershipChange({ membershipRole }), { membershipRole });
-  for (const membershipStatus of ["active", "left", "removed", "restricted", "banned"] as const) assert.deepEqual(validateMembershipChange({ membershipStatus }), { membershipStatus });
+  for (const membershipStatus of ["active", "removed", "restricted", "banned"] as const) assert.deepEqual(validateMembershipChange({ membershipStatus }), { membershipStatus });
+  invalid(() => validateMembershipChange({ membershipStatus: "left" }));
   for (const value of [{}, { membershipRole: "owner" }, { membershipRole: "admin" }, { membershipStatus: "pending" }, { membershipRole: "MEMBER" }, { role: "moderator" }, { identityId: "owner" }, { membershipGeneration: "9" }, { roomId: "another" }, { membershipStatus: null }]) invalid(() => validateMembershipChange(value));
+});
+test("restriction layer selection accepts only known authorities and never forged provenance", () => {
+  for (const authority of ["room_moderator", "room_owner", "platform_admin"] as const) {
+    assert.equal(validateRestrictionAuthority(authority), authority);
+  }
+  for (const authority of ["room_member", "admin", "PLATFORM_ADMIN", "", null, undefined, 1, {}, { authority: "platform_admin" }]) {
+    invalid(() => validateRestrictionAuthority(authority));
+  }
+  for (const field of ["authority", "restrictionStatus", "imposedByIdentityId", "imposedAt", "source", "active", "clearedByIdentityId", "clearedAt", "restrictionRevision", "previousAuthority", "newAuthority"]) {
+    invalid(() => validateMembershipChange({ membershipStatus: "active", [field]: "forged" }));
+  }
+});
+test("involuntary restrictions and role assignment must be separate management mutations", () => {
+  for (const membershipStatus of ["removed", "restricted", "banned"] as const) {
+    for (const membershipRole of ["member", "moderator"] as const) {
+      invalid(() => validateMembershipChange({ membershipStatus, membershipRole }));
+    }
+  }
+  assert.deepEqual(validateMembershipChange({ membershipStatus: "active", membershipRole: "moderator" }), {
+    membershipStatus: "active", membershipRole: "moderator",
+  });
 });
 test("page bounds and known lifecycle values are independently validated", () => {
   assert.equal(validateRoomPageLimit(), 30); assert.equal(validateRoomPageLimit(1), 1); assert.equal(validateRoomPageLimit(100), 100);

@@ -1,10 +1,20 @@
 # Chat room database and server foundation
 
-TS-CHAT-001 adds an internal PostgreSQL/TypeScript domain for persistent rooms. It provides no chat page, navigation, HTTP endpoint, server action, live room subscription or group notification. [The handover](ts-chat-001-handover.md) records verification and acceptance evidence. Private direct/supervised messaging remains a separate domain with its original rules and tables.
+TS-CHAT-001 adds an internal PostgreSQL/TypeScript domain for persistent rooms. TS-CHAT-001A corrects individual blocking, historical moderation authority, voluntary departure and draft membership integrity. It provides no chat page, navigation, HTTP endpoint, server action, live room subscription or group notification. The [foundation handover](ts-chat-001-handover.md) is historical evidence; the [corrective handover](ts-chat-001a-handover.md) records the current correction and its executed validation. Private direct/supervised messaging remains a separate domain with its original rules and tables.
 
 ## Architecture and identity
 
 `getChatRoomService(headers)` is the server-only entry point. It uses the existing Better Auth session resolver, opaque messaging actor and singleton authentication pool. The repository rechecks the current session, account, profile, owner and membership within each transaction; caller-provided roles, owner IDs, verification and safeguarding flags are rejected. Pure types/policies stay independently testable, as in private messaging.
+
+Relevant internal membership operations are:
+
+| Operation | Contract |
+| --- | --- |
+| `getMembership` / `listMembers` | Existing own-state/participant projections; blocked peers remain concealed and another member's private read state is excluded |
+| `getMembershipForDeparture` | Authenticated active nonowner's own six-field departure state, checked by the dedicated leave policy even after ordinary body access is lost; accepts only `roomId` |
+| `getMembershipForManagement` | Explicit current room moderation authority; exactly six fields for a known target, selected by `roomId` and exactly one of `userId` or protected `identityId` |
+| `getMembershipRestrictions` | Retained authority layers for an authorised room moderator/manager |
+| `changeMembership` / `clearMembershipRestriction` / `removeDeletedMember` | Current authorization and mutation-specific authority, eligibility, generation/version and integrity checks; metadata access does not grant mutation permission |
 
 ```mermaid
 flowchart LR
@@ -24,13 +34,15 @@ erDiagram
     messaging_identity ||--o{ chat_room : "creator or tutor owner"
     chat_room ||--o{ chat_room_member : memberships
     messaging_identity ||--o{ chat_room_member : participates
+    chat_room_member ||--o{ chat_room_restriction : "independent authority layers"
+    messaging_identity ||--o{ chat_room_restriction : "protected imposing or clearing actor"
     chat_room_member ||--o{ chat_room_message : "composite sender membership"
     chat_room ||--o{ chat_room_message : "one persisted copy"
     chat_room ||--o{ chat_room_audit_event : history
     messaging_identity ||--o{ chat_room_audit_event : "actor or target"
 ```
 
-Migration `017_chat_room_foundations.sql` adds four tables. It does not change earlier migrations, registration defaults, existing accounts/profiles, private conversations, preferences or notification jobs. Chat reuses `messaging_identity`; it does not duplicate authentication or personal profiles.
+Migration `017_chat_room_foundations.sql` adds four tables. Additive migration `018_chat_room_permission_corrections.sql` adds `chat_room_restriction`, a membership restriction revision and corrected guards. Migration 017 is preserved. Chat reuses `messaging_identity`; it does not duplicate authentication or personal profiles, change registration defaults or broaden private messaging rights.
 
 ## Ownership and account lifecycle
 
@@ -70,6 +82,21 @@ Visibility never establishes age, eligibility or membership. Audiences are `adul
 
 Moderators cannot transfer ownership, create platform rooms, edit another room, grant administrators, promote moderators, change an owner/other moderator or override suspension. The initial administrator content-inspection path is deliberately absent; a future explicit, audited safeguarding pathway is required. Internal denial reasons remain separate from generic public-safe errors.
 
+The canonical current moderation hierarchy is `platform_admin` > `room_owner` > `room_moderator` > `room_member`. Authority comes from current server-resolved account, ownership and membership state. Historical restriction authority is persisted separately and never recalculated from the imposing account's present role. Demotion or account deletion does not downgrade an existing administrator restriction.
+
+| Actor | Permitted membership oversight | Restriction ceiling |
+| --- | --- | --- |
+| Ordinary member | Dedicated voluntary departure for itself | Cannot impose, clear or replace restrictions |
+| Room moderator | Ordinary members in its currently authorised room | Cannot act against the owner/another moderator or override owner/platform layers |
+| Tutor owner | Ordinary members and moderator assignments in its eligible room | Can reverse moderator/owner layers, never a platform layer |
+| Platform administrator | Authorised platform oversight | Can reverse any authority layer; last-layer restoration still requires current target eligibility, active room and capacity |
+
+`chat_room_restriction` retains at most one row per `(roomId,identityId,authority)`. Each layer stores its restriction status, protected imposing identity, database timestamp, source, active/cleared state, protected clearing identity and optimistic version. Clearing retains the row. A later imposition reuses that authority row with a newer version; append-only audit retains the earlier actions. The authority key cannot be rewritten. Canonical provenance requires an imposing protected identity, including after its account is deleted.
+
+Independent layers remain effective until explicitly cleared. Effective membership severity is `banned` > `restricted` > `removed`; this is independent from authority rank. For example, a moderator ban plus an administrator removal remains effectively banned. Clearing the administrator layer leaves the moderator ban. All membership management must respect the highest active authority; lower actors cannot replace a higher restriction with a weaker status, a role change or a new membership.
+
+`clearMembershipRestriction` names exactly one authority layer and requires its expected restriction version plus the current membership generation/version. Other layers survive. For compatibility, `changeMembership(..., membershipStatus: "active")` clears exactly one active layer when authorised; multiple active layers require an explicit clear and cannot be silently discarded. Reducing a layer's severity requires an explicit clear followed by a separately authorised imposition. The last clear restores a fresh ordinary membership only after current age, messaging, tutor/guardian audience eligibility, owner/block availability, lifecycle and capacity checks. Neither administrator authority nor a guardian link bypasses these checks.
+
 ## Room and membership lifecycle
 
 | Room state | Ordinary discovery/admission | Read | Send |
@@ -82,7 +109,18 @@ Moderators cannot transfer ownership, create platform rooms, edit another room, 
 
 Allowed transitions are draft → active/archived/suspended; active → locked/archived/suspended; locked → active/archived/suspended; archived → active/suspended; suspended → draft/active/locked/archived. Suspension and leaving suspension require administrators. Reactivation also checks expiry/current tutor-owner eligibility. Repeating the same status is an idempotent no-op. Expiry denies ordinary admission/content; it does not erase history.
 
-Membership roles are `member` and `moderator`; statuses are `active`, `left`, `removed`, `restricted`, `banned`. One `(roomId,identityId)` row survives the entire lifecycle. Access/role transitions increment its generation and optimistic version. Self-rejoin is limited to `left` with the expected generation; removed/restricted/banned restoration requires explicit authorised management and current target eligibility. Existing memberships cannot be silently recreated by `addMember`.
+Membership roles are `member` and `moderator`; statuses are `active`, `left`, `removed`, `restricted`, `banned`. One `(roomId,identityId)` row survives the entire lifecycle. Access/role transitions increment its generation and optimistic version. Every restriction-layer change additionally advances the database-managed `restrictionRevision` and membership generation/version, even when overlapping restrictions leave the same effective status. Existing memberships cannot be silently recreated by `addMember`.
+
+| Transition | Required operation and checks |
+| --- | --- |
+| `active` → `left` | Only the affected member's `leaveRoom`, with current generation/version; the compulsory tutor owner cannot leave |
+| `left` → `active` | Eligible explicit public self-rejoin with expected generation, or authorised admission; fresh history boundary |
+| Any ordinary membership → `removed`/`restricted`/`banned` | Authorised durable restriction layer, respecting the existing highest authority |
+| Restricted state → another restricted state | Layer changes preserve independent restrictions and cannot weaken a higher authority |
+| Restricted state → `active` | Authorised last-layer clear plus current eligibility, lifecycle and capacity; fresh generation/history boundary |
+| Any state → another member's `left` | Denied for moderator, owner and administrator alike |
+
+The generic membership mutation rejects `left`, even for self. `LEFT` denotes voluntary departure and cannot represent removal, banning or a route around rejoin restrictions. Only a currently active qualifying member/moderator can use the dedicated leave operation. An owner cannot leave its compulsory membership; an already restricted member cannot convert the restriction into voluntary departure. Leaving can remain available after ordinary owner/block/expiry access loss, subject to current authentication and membership checks.
 
 Rejoining resets the role to `member`, creates a new history boundary at the room's next message sequence and resets the read cursor to boundary minus one. Prior moderator privileges do not silently return. An authorised later promotion is a separate audited change. A removed/banned user's cached object cannot authorize subsequent reads or sends.
 
@@ -96,15 +134,49 @@ Messages use existing meaningful plain-text/10,000-code-point validation. Config
 
 Read state is integrated into `chat_room_member`, giving one current cursor per membership rather than one receipt/notification row per recipient per message. Cursors advance monotonically, cannot target a missing/future visible message and cannot cross the membership history boundary. Concurrent stale read updates retain the furthest current position. Management/member-list projections exclude another member's read cursor and history boundary.
 
-Unread work is deferred to TS-CHAT-012. A future count must consider the current history boundary, sender-owned messages and any future moderation visibility; simple sequence subtraction is not a correct general unread calculation. No unread badge, group delivery/read receipts or per-member notification fan-out is introduced.
+History excludes message authors blocked with the reader in either direction, using protected identities and SQL filtering **before** `LIMIT`. The query combines the room/sequence index, current history boundary and forward/backward numeric keysets; it does not fetch an entire history into application memory. Consecutive hidden messages do not consume the visible page limit. Cursors come from returned visible messages, so the reader can continue beyond a hidden gap without permanently empty intermediate pages. Stored bodies, original authorship and sequence values remain unchanged.
+
+`advanceRead` rejects a currently hidden author sequence with `INVALID_INPUT`, including a hidden sequence behind the current cursor. A later visible message can advance the cursor across hidden gaps. Boundary-minus-one remains the private initial sentinel. Blocking does not rewind an existing monotone cursor or change the membership boundary; unblocking restores only content permitted by the current membership, safeguarding and history boundary. Idempotent sends recheck current participation before returning the sender's own original body.
+
+Unread work is deferred to TS-CHAT-012. A future count must consider the current history boundary, bilateral blocked authors, sender-owned messages and any future moderation visibility. It must count currently visible eligible messages rather than subtract sequence numbers: hidden messages create gaps and a cursor may already lie beyond messages hidden later. No unread badge, group delivery/read receipts or per-member notification fan-out is introduced.
 
 ## Blocking and transaction safety
 
-The conservative initial rule denies ordinary room participation when the actor or tutor owner has a private-message block involving any retained membership in that room. Historical memberships are included because their messages remain. This is intentionally stricter than hiding selected messages, and does not rewrite private blocks or room memberships. A user blocking another user outside this room does not automatically affect an unrelated room. Group-specific moderation and block presentation require later safeguarding/product review.
+Individual blocks do not determine whole-room availability. The original TS-CHAT-001 owner-wide conflict check was a defect: a former ordinary member could block the tutor and deny unrelated members. The corrected policy separates individual relationships from room-wide tutor eligibility and platform suspension.
 
-The check probes only actor/owner block edges through existing forward/reverse indexes and matches them to room membership keys. It does not load every room member or compare every pair on each message. The existing canonical private block operation takes exclusive protected-identity locks; chat takes compatible reader locks between chat callers that conflict with that writer. Real PostgreSQL race tests verify both block-first and send-first ordering. Arbitrary privileged SQL that inserts block rows without that canonical lock protocol is an operator-maintenance boundary, not a supported authenticated mutation path. Such maintenance must use the canonical operation or quiesce affected activity. No new trigger changes private block behaviour, and no row-level-security claim is made.
+| Relationship | Affected member | Unrelated members and owner management |
+| --- | --- | --- |
+| Active member blocks tutor owner, or owner blocks active member | That member cannot discover/join/read/send in the tutor's room while the block exists | Other eligible members retain access; owner retains legitimate management |
+| Former member blocks tutor owner, or owner blocks former member | No stale membership rights; blocked historical authors remain filtered | Room remains available/discoverable to unrelated eligible users; management remains available |
+| Two ordinary members block one another | Both may otherwise participate, but neither receives the other's blocked message bodies or inappropriate participant projections | Third members remain unaffected |
+| Tutor verification/account eligibility is lost | All ordinary access depends on the current eligible owner | Existing room-wide owner restriction remains |
+| Administrator suspends room | Ordinary room access is denied | Only authorised administrative metadata recovery remains |
 
-Transactions use the existing opaque session identity and bounded local statement/lock/idle timeouts. The common order is sorted current account rows, sorted existing profile rows, sorted protected identities, actor session, room and membership. Missing profile rows fail closed rather than gaining authority from an unlocked later insertion. Room ownership cannot change between the initial link lookup and the locked room read. Reads use shared room locks; joins, member changes, sends, cursor writes and configuration mutations serialize on the relevant room row. No provider/network request runs inside these transactions.
+The participation check compares only the requesting actor with the tutor owner. Peer blocks filter historical authors in both directions, including authors who later leave. Manager member listings filter blocked peers before their page limit; a manager querying a blocked peer through `getMembership` receives generic unavailability. Authorised management does not return blocked content. Unblocking is not membership restoration, does not bypass another restriction layer and does not restore earlier membership generations. Existing private/direct blocking semantics remain unchanged.
+
+The explicit `getMembershipForManagement` exception lets a currently authorised room owner/moderator or platform administrator refresh a known blocked member's exact CAS state without undoing author filtering. It returns only `roomId`, `identityId`, `membershipRole`, `membershipStatus`, `membershipGeneration` and `version`. It accepts exactly one target selector; the protected-identity selector also supports detached-account capacity management. Authorization precedes existence/metadata reads, and unavailable/wrong-room targets remain generic. No message body, profile/name/email, join/leave/history boundary or private read cursor is returned. This is a privileged management projection, not ordinary participant discovery. It does not permit lower-authority restriction changes, moderator escalation, automatic body access or restoration of an ineligible participant; every mutation still applies its own current checks.
+
+The separate `getMembershipForDeparture` operation returns those same six fields only for the authenticated caller's own active, nonowner membership. It accepts only `roomId` and checks the dedicated leave policy, so a fresh session can obtain its current departure fence after an owner block, expiry or other loss of ordinary body access. It cannot select a peer, expose private read state, let an owner leave or convert an imposed restriction into voluntary departure. `leaveRoom` independently rechecks current authentication, membership and CAS values when the departure is committed.
+
+Checks use existing forward/reverse block indexes and protected identities. They do not compare all participant pairs or issue a query per room participant. The canonical private block/unblock operations retain exclusive locks on the two affected protected identities; chat retains compatible shared locks on the current actor and relevant owner/target identities. A block/unblock that acquires its locks first is observed by later waiting room activity after commit. An already authorised operation retains its locks through commit/rollback, and the conflicting canonical block waits. Discovery additionally evaluates current room visibility/owner state in its SQL snapshot. Ordinary block actions acquire no global room lock.
+
+Arbitrary privileged SQL that writes blocks without the canonical identity-lock protocol is an operator-maintenance boundary, not a supported authenticated mutation path. Such maintenance must use the canonical operation or quiesce affected activity. No new trigger changes private block behaviour, and no row-level-security claim is made. Future realtime delivery, previews, search and participant projections must apply the same current bilateral author filter before returning content; a room subscription alone must not authorise delivery. This ticket adds no such public delivery path.
+
+Transactions use the existing opaque session identity and bounded local statement/lock/idle timeouts. The common order is sorted current account rows, sorted existing profile rows, sorted protected identities, actor session, room and membership. Missing profile rows fail closed rather than gaining authority from an unlocked later insertion. Room ownership cannot change between the initial link lookup and the locked room read. Listings use shared room locks; cursor advancement takes a shared room lock followed by the caller's membership row for update. Joins, member changes, sends and configuration mutations serialize on the relevant room row. No provider/network request runs inside these transactions.
+
+| Operation | Current lock strategy after measured correction |
+| --- | --- |
+| Current account/profile/identity validation | Sorted `FOR SHARE` rows for actor and applicable owner/target |
+| Session validation | `FOR SHARE`, checked again before commit |
+| Discovery | Actor validation locks and one current SQL visibility snapshot; no per-room lock loop |
+| Details/history/member/read-state/audit listings | Room `FOR SHARE`; room stability fences canonical member/restriction mutations |
+| Read-cursor advancement | Room `FOR SHARE`, then own membership `FOR UPDATE` before observing the current cursor |
+| Join/leave/moderation/configuration/status/send | Room `FOR UPDATE`; relevant row updates then take their normal row locks |
+| Message trigger | Room `FOR UPDATE`, current sender membership `FOR SHARE`, atomic room sequence update |
+| Membership/restriction triggers | Exact cursor-only membership updates use room `FOR SHARE`; inserts, rejoin, role/status/revision changes and restrictions use room `FOR UPDATE` |
+| Canonical block/unblock | Affected protected identities `FOR UPDATE`; no chat-room lock |
+
+Migration 018 identifies a pure cursor update by comparing all non-cursor membership fields with their previous values; a caller flag or GUC cannot select the trigger's lock class. The canonical cursor operation locks the room before its own membership row, so two requests for one member reload the latest cursor and different members can progress concurrently. Five real PostgreSQL race cases verify independent progress, same-member monotonicity, suspension, membership revocation and owner-verification ordering. Direct SQL lock tests verify that mixed role/revision changes retain exclusive locking. Shared cursor readers can still delay exclusive room writes; this is a scoped improvement rather than removal of room-writer contention.
 
 Capacity is counted under that room lock. Defaults and TypeScript limits live in `chatRoomLimits`: tutor default 30/maximum 100, platform default 500/maximum 10,000. The SQL bounds deliberately mirror these hard ceilings. Change both policy and additive database constraints in a future reviewed migration when changing production policy. The owner occupies one slot. The database independently guards competing inserts; an unlocked count followed by a separate insert is never used.
 
@@ -112,21 +184,27 @@ Expected room versions guard configuration/status changes. Membership generation
 
 ## Audit and database privileges
 
-Administrative changes append `room_created`, `room_updated`, `room_status_changed`, `member_added`, `member_status_changed` or `member_role_changed` in the same transaction. Audit actors/targets are protected UUIDs, with a database timestamp and enum-only allowlisted status/role metadata. No body, address, token, full account record or arbitrary request JSON is stored. Room creation also records its owner's compulsory membership. Audit rows and original messages reject ordinary updates/deletes; membership history cannot be hard-deleted. Retention/deletion of this history requires a separately approved maintenance policy rather than automatic chat cleanup.
+Administrative changes append room/member events in the same transaction. Restriction changes add `restriction_imposed`, `restriction_strengthened`, `restriction_cleared` and, on final restoration, `membership_restored`. Initial moderator admission records its actual role and `moderator_assigned`, with no invented previous role. Explicit changes and mandatory role resets during rejoin/restoration record `member_role_changed` and `moderator_assigned`/`moderator_removed`. `voluntary_departure` is the single departure event, attributed to that same member. Audit actors/targets are protected UUIDs with database timestamps and enum-only status, role, authority and source metadata. Restriction events record previous/new effective status, the action's authority layer and previous/new highest authority where present. No body, address, token, full account record or arbitrary request JSON is stored. Failed audit insertion rolls back the layer and membership mutation.
+
+Room creation also records its owner's compulsory membership. Audit rows and original messages reject ordinary updates/deletes; membership and restriction rows cannot be hard-deleted. The sole nullable audit actor represents the migration's `membership_integrity_corrected` event with source `draft_integrity`; it never fabricates a human actor. Normal canonical actions require a protected actor. Retention/deletion of this history requires a separately approved maintenance policy rather than automatic chat cleanup.
 
 All new tables/functions revoke PUBLIC privileges. Functions are invokers with a controlled `pg_catalog` search path and trusted-schema qualification; no SECURITY DEFINER is introduced. The migration does not create/grant a realtime, email or push role. Browsers receive no database access. Existing private-message grants are not broadened.
 
 The chat-domain statement set needs current account/profile/identity/session/block metadata, identity creation, room/member writes, message/audit INSERT and permitted SELECT. Chat statements do not need account email, session token, authentication password or private-message body SELECT. This narrow grant model is **not the complete grant set for the shared Better Auth web process**: that principal still needs its existing authentication/private-messaging permissions in addition to the reviewed chat grants. Do not replace working authentication grants with chat-only grants. Message/audit UPDATE/DELETE/TRUNCATE are not normal chat writer operations. PostgreSQL row-level `FOR SHARE` locks additionally require UPDATE privilege on at least one safe column of each locked relation; a SELECT-only grant is insufficient. The positive least-privilege integration test records the exact working chat-only column grants and verifies denied sensitive reads/history rewrites. Actual production role assignment remains an operator action.
 
+Migration 018's membership guard reads restriction state, so the reviewed writer additionally needs restriction `SELECT`. Canonical moderation needs restriction `INSERT`/specific column `UPDATE`, member `restrictionRevision` update for trigger synchronization, and execution of the two new invoker trigger helpers. It needs no restriction `DELETE`, message/audit rewrite or new realtime/notification grant. The restricted-writer integration test is the executable grant example; do not broaden an existing principal indiscriminately.
+
 These are application authorization boundaries over a trusted database principal, not PostgreSQL per-user RLS. A database owner/superuser remains privileged maintenance authority. New realtime subscriptions and notification lanes must receive their own future review rather than inheriting broad chat grants now.
 
 ## Indexes and performance evidence
 
-Indexes cover active/locked discoverable rooms by audience/ID, tutor-owned rooms by owner/ID, account membership lookup, current room membership/counts/pagination, numeric recent/history message keysets, sender/client idempotency and chronological audit keysets. Membership itself stores the one private read cursor. There is no offset pagination, full-history load, per-room connection or per-member message copy. Read cursor writes and sends currently serialize on the room row; this is an explicit foundation trade-off to measure in TS-CHAT-018.
+Indexes cover active/locked discoverable rooms by audience/ID, tutor-owned rooms by owner/ID, account membership lookup, current room membership/counts/pagination, numeric recent/history message keysets, sender/client idempotency and chronological audit keysets. Migration 018 adds an active restriction index covering authority/status per membership. Membership itself stores the one private read cursor. There is no offset pagination, full-history application load, per-room connection or per-member message copy. Filtering may examine additional indexed history rows to fill a visible page across a long blocked-author gap; bounded statement/lock timeouts remain in force. Dense blocked histories require measured evidence rather than a claim based on index presence.
 
 The [TS-RT-014 results](realtime/performance-results.md) showed that private-messaging target capacity was not met and that hot-recipient exclusive locks produced large queues. Chat therefore avoids a permanent exclusive owner-identity lock on every room action and does not reuse the private per-recipient journal/outbox for each group message. This is a design decision, not a claim that group realtime capacity has been demonstrated.
 
 `npm run chat:benchmark` creates only synthetic records in a nonce-owned disposable chat test schema, retains database constraints/triggers, and records bounded `EXPLAIN (ANALYZE, BUFFERS)` observations and storage. Raw parameter conditions, bodies, credentials and addresses are not public plan fields. Its report records actual counts, queried populations and cleanup. Schema/query benchmarks do not establish HTTP, Socket.IO, video or production capacity. The [handover](ts-chat-001-handover.md) contains the actual executed dataset and findings; configured 100,000-account capability alone is not evidence of supporting that registered population.
+
+The original large-query results predate the correction and remain historical. The [corrective handover](ts-chat-001a-handover.md) records current query plans and actual before/after contention runs for 10/50/100/250/500 members, using eight workers and at most ten owned PostgreSQL backends. Both completed with correct cursors/order and no failed operations, deadlocks or timeouts. The benchmark uses finite interleaved background work rather than a sustained production arrival rate. Its recent-history checks fill ten visible rows behind a 55-row hidden-author tail; forward requests verify ordered visible results and author exclusion on the same corpus. Integration tests cover hidden-gap traversal in both directions. These local SQL observations do not certify production, HTTP or realtime capacity.
 
 ## Local fixtures and verification
 
@@ -157,8 +235,12 @@ The seeder refuses production/Railway/non-loopback/foreign database names and un
 
 ## Migration, rollback and next tickets
 
-Apply `npm run db:migrate` through the current migration principal. It serializes additive migrations in one transaction. Migration 017 creates only chat tables/functions/indexes and leaves prior data and migrations intact. Assign reviewed web-writer grants separately before any future chat endpoint is enabled; existing realtime/notification principals receive nothing automatically.
+Apply `npm run db:migrate` through the current migration principal **through 018 before running corrected chat code**. It serializes additive migrations in one transaction. Migration 017 is not rewritten. Migration 018 replaces the membership guard with an explicitly NULL-safe draft exception: the only newly admitted draft member is the non-null tutor owner's compulsory initial membership in an unexpired draft. Draft platform rooms and unrelated draft tutor memberships are rejected by PostgreSQL with `23514`; locked/archived/suspended/expired admission also remains denied.
 
-Binary rollback leaves the additive schema/history in place. No down migration or automatic drop of populated chat tables is provided. Database restoration, destructive retention and ownership transfers require an explicit operational procedure. Existing private messaging remains independently deployable because this foundation adds no public route or startup dependency on room subscriptions.
+All pre-018 `removed`/`restricted`/`banned` memberships receive a conservative `platform_admin` layer with source `legacy_unknown` and no invented imposing identity. Old audit JSON or the original actor's current role is not used to downgrade authority. These backfills preserve the existing member's status, cursor, history boundary, generation and optimistic version; the new revision starts at zero. A current administrator must explicitly review/clear a legacy restriction before restoration.
+
+Existing active platform-draft memberships are restricted safely with a `platform_admin`/`draft_integrity` layer. Current state cannot prove that a membership originated through the NULL bug: a legal migration-017 active → suspended → draft lifecycle can produce the same state. The migration deliberately quarantines all such current memberships under the corrected draft invariant. Their original messages, joined/history boundary, read cursor and previous audits remain; generation/version/revision advance to fence stale authority. A truthful machine audit uses a null actor rather than attributing repair to the creator. After room reactivation, an administrator must explicitly restore access subject to current eligibility and the normal restoration checks. No account, message or ownership is deleted or silently granted access. Assign reviewed writer grants separately; existing realtime/notification principals receive nothing automatically.
+
+Rollback retains the additive schema/history. No down migration or automatic drop of populated chat tables is provided. Pre-correction binaries must not be assumed compatible with the new layer-enforcing moderation guards; use a compatible reviewed forward fix rather than deleting restrictions or reverting migration 017. Database restoration, destructive retention and ownership transfers require an explicit operational procedure. Existing private messaging remains a separate domain; this correction adds no public route or startup dependency on room subscriptions.
 
 TS-CHAT-002/003 can build management over the internal service; discovery/join/invitation UX belongs to 004–007; complete public group send/history and Socket.IO belong to 008/009. Occupancy, typing, unread/recovery, moderation content tooling, reactions and notifications remain future work. Ownership recovery/quotas, supervised safeguarding, production load/resilience and video integration require their later tickets. Do not present these extension points as shipped end-user features.

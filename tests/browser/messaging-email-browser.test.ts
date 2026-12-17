@@ -10,6 +10,7 @@ import { DEFAULT_EMAIL_POLICY } from "../../shared/server/email-config.js";
 import { createEmailOutboxStore } from "../../shared/server/email-outbox.js";
 import { createEmailProcessor } from "../../shared/server/email-processor.js";
 import { createControlledEmailProvider } from "../email-notification-test-provider.js";
+import { waitForAccountPageReady } from "./account-page-readiness.js";
 import { fixture, until } from "./messaging-browser-fixture.js";
 
 const directory = resolve(__dirname, "../../dist/messaging-email-browser");
@@ -179,6 +180,7 @@ test("the email preferences link returns through authentication to Notifications
   await openSettings(student.page, environment.web.origin); await saved(student.page, true);
   const before = preference(await (await student.context.request.get(`${environment.web.origin}${preferencePath}`)).json());
   await environment.signOutThroughUi(student.page);
+  await waitForAccountPageReady(student.page, environment.web);
   await student.page.goto(`${environment.web.origin}/account?returnTo=notifications#notifications-heading`, { waitUntil: "domcontentloaded" });
   await environment.authenticate(student.page, "student", { destination: "/account#notifications-heading" });
   await panel(student.page).getByRole("heading", { name: "Email notifications", exact: true }).waitFor();

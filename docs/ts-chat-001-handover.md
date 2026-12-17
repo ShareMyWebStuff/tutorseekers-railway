@@ -1,5 +1,7 @@
 # TS-CHAT-001 — Chat Room Database Foundation, Ownership and Permissions
 
+> Historical handover: TS-CHAT-001A subsequently reproduced and corrects individual-block room denial, moderation authority, forced voluntary departures and draft membership integrity. See the [corrective handover](ts-chat-001a-handover.md) and [current architecture guide](chat-rooms.md); the original text and results below remain historical evidence.
+
 This handover records the completed 17 December 2026 local engineering exercise. All 45 foundation acceptance criteria pass, with the executed scope and limits recorded below. No chat UI, HTTP endpoint, live room transport or production deployment is part of this ticket.
 
 ## 1. Executive summary

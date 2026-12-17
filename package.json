@@ -48,6 +48,7 @@
     "chat:test:db": "node --import tsx --test --test-concurrency=1 tests/integration/chat-*.test.ts",
     "chat:seed:local": "node --env-file-if-exists=.env --import tsx scripts/seed-local-chat-rooms.ts",
     "chat:benchmark": "node --import tsx benchmarks/chat-rooms.ts",
+    "chat:benchmark:contention": "node --import tsx benchmarks/chat-room-contention.ts",
     "perf:typecheck": "tsc -p tsconfig.performance.json",
     "perf:test": "node --import tsx --test tests/performance-*.test.ts",
     "perf:seed:small": "node --import tsx benchmarks/performance/cli.ts seed --profile small",

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { canApproveMembership, canArchiveRoom, canChangeMembership, canChangeRoomStatus, canCreatePlatformRoom, canCreateTutorRoom, canDiscoverRoom, canInviteMember,
-  canJoinRoom, canManageRoom, canModerateRoom, canParticipateInRoom, canReadRoomMessages, canRequestMembership, canSendRoomMessage, canSuspendRoom, canViewRoomDetails } from "../src/lib/chat-rooms/permissions.js";
+  canJoinRoom, canLeaveRoom, canManageRoom, canModerateRoom, canParticipateInRoom, canReadRoomMessages, canRequestMembership, canSendRoomMessage, canSuspendRoom, canViewRoomDetails } from "../src/lib/chat-rooms/permissions.js";
 import type { ChatRoom, ChatRoomAccount, ChatRoomMember, RoomPolicyContext, RoomStatus } from "../src/lib/chat-rooms/types.js";
 import { canStartConversation } from "../src/lib/messaging/permissions.js";
 import type { MessagingPolicyMember } from "../src/lib/messaging/types.js";
@@ -16,7 +16,7 @@ function room(changes: Partial<ChatRoom> = {}): ChatRoom {
     createdAt: "2026-12-17T09:00:00.000000Z", updatedAt: "2026-12-17T09:00:00.000000Z", archivedAt: null, expiresAt: null, ...changes };
 }
 function member(changes: Partial<ChatRoomMember> = {}): ChatRoomMember {
-  return { roomId: "room-a", identityId: "viewer", membershipRole: "member", membershipStatus: "active", membershipGeneration: "0", version: "0", joinedAt: "2026-12-17T09:00:00.000000Z", leftAt: null,
+  return { roomId: "room-a", identityId: "viewer", membershipRole: "member", membershipStatus: "active", membershipGeneration: "0", version: "0", restrictionRevision: "0", joinedAt: "2026-12-17T09:00:00.000000Z", leftAt: null,
     historyStartSequence: "1", lastReadSequence: "0", lastReadAt: null, createdAt: "2026-12-17T09:00:00.000000Z", updatedAt: "2026-12-17T09:00:00.000000Z", ...changes };
 }
 function context(changes: Partial<RoomPolicyContext> = {}): RoomPolicyContext {
@@ -126,7 +126,7 @@ test("platform ownership survives creator deletion and has no tutor-owner depend
   assert.equal(canReadRoomMessages({ ...current, room: { ...current.room!, ownerIdentityId: "forged" } }).allowed, false);
   assert.equal(canReadRoomMessages(context({ room: room({ ownerIdentityId: null }) })).allowed, false);
 });
-test("existing private block conflicts close ordinary group access without granting ownership or read authority", () => {
+test("an actor-owner block restricts only that actor's participation without granting ownership or read authority", () => {
   for (const current of [context(), owner(), moderator()]) for (const permission of [canDiscoverRoom, canReadRoomMessages, canSendRoomMessage, canJoinRoom]) assert.equal(permission({ ...current, blockConflict: true }).allowed, false);
   assert(canManageRoom({ ...admin(), blockConflict: true }).allowed);
 });
@@ -179,12 +179,12 @@ test("moderator authority is room-scoped and cannot manage, suspend, archive or 
   const current = moderator();
   assert(canModerateRoom(current).allowed); assert(canInviteMember(current).allowed);
   assert.equal(canManageRoom(current).allowed, false); assert.equal(canArchiveRoom(current).allowed, false); assert.equal(canSuspendRoom(current).allowed, false);
-  assert.equal(canChangeMembership(current, member({ identityId: "target" }), { membershipRole: "moderator" }).allowed, false);
-  assert.equal(canChangeMembership(current, member({ identityId: "other-mod", membershipRole: "moderator" }), { membershipStatus: "removed" }).allowed, false);
-  assert.equal(canChangeMembership(current, member({ identityId: "owner" }), { membershipStatus: "removed" }).allowed, false);
-  assert.equal(canChangeMembership(current, member({ roomId: "other-room", identityId: "target" }), { membershipStatus: "removed" }).allowed, false);
-  assert(canChangeMembership(current, member({ identityId: "target" }), { membershipStatus: "removed" }).allowed);
-  assert(canChangeMembership(owner(), member({ identityId: "target" }), { membershipRole: "moderator" }).allowed);
+  assert.equal(canChangeMembership(current, member({ identityId: "target" }), { membershipRole: "moderator" }, []).allowed, false);
+  assert.equal(canChangeMembership(current, member({ identityId: "other-mod", membershipRole: "moderator" }), { membershipStatus: "removed" }, []).allowed, false);
+  assert.equal(canChangeMembership(current, member({ identityId: "owner" }), { membershipStatus: "removed" }, []).allowed, false);
+  assert.equal(canChangeMembership(current, member({ roomId: "other-room", identityId: "target" }), { membershipStatus: "removed" }, []).allowed, false);
+  assert(canChangeMembership(current, member({ identityId: "target" }), { membershipStatus: "removed" }, []).allowed);
+  assert(canChangeMembership(owner(), member({ identityId: "target" }), { membershipRole: "moderator" }, []).allowed);
 });
 test("approvals are specific to an active approval-required room; no permissive pending-member access", () => {
   assert(canApproveMembership({ ...owner(), room: room({ visibility: "approval_required" }) }).allowed);
@@ -193,10 +193,10 @@ test("approvals are specific to an active approval-required room; no permissive 
   assert.equal(canInviteMember({ ...owner(), room: room({ status: "locked" }) }).allowed, false);
 });
 test("ordinary members can leave after effective access loss; an owner cannot leave or rewrite ownership through membership", () => {
-  for (const changed of [{ owner: null }, { blockConflict: true }, { room: room({ expiresAt: "2026-12-17T09:59:00.000000Z" }) }, { room: room({ status: "suspended" }) }]) assert(canChangeMembership(context(changed), member(), { membershipStatus: "left" }).allowed);
-  assert.equal(canChangeMembership(owner(), member({ identityId: "owner" }), { membershipStatus: "left" }).allowed, false);
-  assert.equal(canChangeMembership(owner(), member({ identityId: "owner" }), { membershipRole: "moderator" }).allowed, false);
-  assert.equal(canChangeMembership(context(), member(), { membershipRole: "moderator" }).allowed, false);
+  for (const changed of [{ owner: null }, { blockConflict: true }, { room: room({ expiresAt: "2026-12-17T09:59:00.000000Z" }) }, { room: room({ status: "suspended" }) }]) assert(canLeaveRoom(context(changed)).allowed);
+  assert.equal(canLeaveRoom(owner()).allowed, false);
+  assert.equal(canChangeMembership(owner(), member({ identityId: "owner" }), { membershipRole: "moderator" }, []).allowed, false);
+  assert.equal(canChangeMembership(context(), member(), { membershipRole: "moderator" }, []).allowed, false);
 });
 
 test("tutor lifecycle transitions cannot override platform suspension", () => {

@@ -12,7 +12,7 @@ import { DEFAULT_EMAIL_POLICY } from "../../shared/server/email-config.js";
 import { DEFAULT_PUSH_POLICY } from "../../shared/server/push-config.js";
 import { chatActorFor, chatFixture, rejectedChatTransaction, seedChatMember } from "../chat-test-helpers.js";
 
-const tables = ["chat_room", "chat_room_member", "chat_room_message", "chat_room_audit_event"];
+const tables = ["chat_room", "chat_room_member", "chat_room_message", "chat_room_audit_event", "chat_room_restriction"];
 async function snapshots(pool: Pool, schema: string) {
   const relations = (await pool.query<{ name: string }>('SELECT tablename AS name FROM pg_tables WHERE schemaname=$1 ORDER BY tablename', [schema])).rows;
   return Promise.all(relations.map(async ({ name }) => {
@@ -32,7 +32,7 @@ test("clean migration creates separate bounded chat structures without seed room
   assert(columns.some(row => row.table_name === "chat_room_member" && row.column_name === "historyStartSequence"));
   assert(!columns.some(row => row.column_name === "ownerUserId"));
   const indexes = (await f.pool.query<{ indexname: string }>("SELECT indexname FROM pg_indexes WHERE schemaname=$1 AND tablename=ANY($2::text[])", [f.schema, tables])).rows;
-  for (const index of ["chat_room_discovery_idx", "chat_room_owner_idx", "chat_room_member_identity_idx", "chat_room_member_active_idx", "chat_room_message_sender_client_idx", "chat_room_audit_history_idx"]) assert(indexes.some(row => row.indexname === index));
+  for (const index of ["chat_room_discovery_idx", "chat_room_owner_idx", "chat_room_member_identity_idx", "chat_room_member_active_idx", "chat_room_message_sender_client_idx", "chat_room_audit_history_idx", "chat_room_restriction_active_idx"]) assert(indexes.some(row => row.indexname === index));
 });
 
 test("populated016 upgrade preserves accounts, private history/unread, receipt/privacy and notification records", { timeout: 45_000 }, async t => {
@@ -58,6 +58,7 @@ test("populated016 upgrade preserves accounts, private history/unread, receipt/p
   assert.equal((await f.pool.query('SELECT count(*)::int AS count FROM email_notification_intent')).rows[0].count, 1);
   const originalFunctions = (await f.pool.query<{ name: string; definition: string }>('SELECT p.oid::regprocedure::text AS name,pg_get_functiondef(p.oid) AS definition FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname=$1 ORDER BY name', [f.schema])).rows;
   await f.applyChatMigration();
+  await f.applyMigration("018_chat_room_permission_corrections.sql");
   const after = await snapshots(f.pool, f.schema);
   assert.deepEqual(after.filter(row => !tables.includes(row.table)), before);
   assert.deepEqual(await messages.getUnreadCounts(s), unreadBefore);
@@ -105,7 +106,7 @@ test("chat tables/functions do not grant PUBLIC, realtime or notification reader
   const functions = (await f.pool.query<{ name: string; definer: boolean; settings: string[]; publicExecute: boolean }>(`SELECT p.proname AS name,p.prosecdef AS definer,p.proconfig AS settings,
     EXISTS(SELECT 1 FROM aclexplode(COALESCE(p.proacl,acldefault('f',p.proowner))) a WHERE a.grantee=0 AND a.privilege_type='EXECUTE') AS "publicExecute"
     FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname=$1 AND p.proname LIKE 'chat_room_%'`, [f.schema])).rows;
-  assert.equal(functions.length, 7);
+  assert.equal(functions.length, 9);
   for (const item of functions) { assert.equal(item.definer, false); assert.equal(item.publicExecute, false); assert(item.settings.includes("search_path=pg_catalog")); }
   for (const lane of ["realtime", "push", "email"] as const) {
     const role = `chat_test_${lane}_${randomUUID().replaceAll("-", "")}`; assert.match(role, /^chat_test_[a-z]+_[a-f0-9]{32}$/);
@@ -126,6 +127,7 @@ test("chat tables/functions do not grant PUBLIC, realtime or notification reader
 
 test("an explicitly restricted web writer can create/persist chat while account secrets and history rewrites stay denied", { timeout: 30_000 }, async t => {
   const f = await chatFixture(t), owner = await seedChatMember(f.pool, { role: "tutor", tutorVerificationStatus: "verified" });
+  const member = await seedChatMember(f.pool);
   const actor = await chatActorFor(owner), role = `chat_test_writer_${randomUUID().replaceAll("-", "")}`;
   assert.match(role, /^chat_test_writer_[a-f0-9]{32}$/);
   let restricted: Pool | undefined;
@@ -138,9 +140,11 @@ test("an explicitly restricted web writer can create/persist chat while account 
       GRANT SELECT(id,"userId"),INSERT("userId"),UPDATE(id) ON messaging_identity TO "${role}";
       GRANT SELECT("blockerIdentityId","blockedIdentityId") ON user_block TO "${role}";
       GRANT SELECT,INSERT ON chat_room,chat_room_member,chat_room_message,chat_room_audit_event TO "${role}";
+      GRANT SELECT,INSERT ON chat_room_restriction TO "${role}";
       GRANT UPDATE(name,description,subject,"educationLevel",visibility,audience,status,"postingMode","maxMembers",rules,"expiresAt","nextMessageSequence") ON chat_room TO "${role}";
-      GRANT UPDATE("membershipStatus","membershipRole","lastReadSequence") ON chat_room_member TO "${role}";
-      GRANT EXECUTE ON FUNCTION messaging_trim(text),chat_room_plain_text(text),chat_room_audit_metadata_valid(jsonb),chat_room_guard_room(),chat_room_guard_member(),chat_room_check_owner_membership(),chat_room_guard_message(),chat_room_guard_audit() TO "${role}"`);
+      GRANT UPDATE("membershipStatus","membershipRole","lastReadSequence","restrictionRevision") ON chat_room_member TO "${role}";
+      GRANT UPDATE("restrictionStatus","imposedByIdentityId",source,active,"clearedByIdentityId") ON chat_room_restriction TO "${role}";
+      GRANT EXECUTE ON FUNCTION messaging_trim(text),chat_room_plain_text(text),chat_room_audit_metadata_valid(jsonb),chat_room_guard_room(),chat_room_guard_member(),chat_room_check_owner_membership(),chat_room_guard_message(),chat_room_guard_audit(),chat_room_guard_restriction(),chat_room_sync_restriction() TO "${role}"`);
     const scoped = new URL(f.connectionString); scoped.searchParams.set("options", `-c search_path=${f.schema} -c role=${role}`);
     restricted = new Pool({ connectionString: scoped.toString(), max: 2, connectionTimeoutMillis: 2_000, statement_timeout: 10_000 });
     const repository = createChatRoomRepository(restricted);
@@ -148,10 +152,18 @@ test("an explicitly restricted web writer can create/persist chat while account 
     const created = await repository.persistMessage(actor, { roomId: room.id, expectedGeneration: "0", body: "One authorised synthetic room message.", clientMessageId: randomUUID() });
     assert.equal(created.message.messageSequence, "1");
     assert.equal((await repository.listMessages(actor, { roomId: room.id, expectedGeneration: "0", limit: 10 })).items[0].id, created.message.id);
+    const admitted = await repository.addMember(actor, { roomId: room.id, userId: member.userId });
+    const banned = await repository.changeMembership(actor, { roomId: room.id, userId: member.userId, expectedGeneration: admitted.membershipGeneration, expectedVersion: admitted.version, membershipStatus: "banned" });
+    const layers = await repository.getMembershipRestrictions(actor, { roomId: room.id, userId: member.userId });
+    assert.equal(layers.length, 1);
+    assert.equal(layers[0].authority, "room_owner");
+    const restored = await repository.clearMembershipRestriction(actor, { roomId: room.id, userId: member.userId, authority: "room_owner", expectedRestrictionVersion: layers[0].version, expectedGeneration: banned.membershipGeneration, expectedVersion: banned.version });
+    assert.equal(restored.membershipStatus, "active");
     const denied = (error: unknown) => !!error && typeof error === "object" && "code" in error && error.code === "42501";
     for (const query of ['SELECT email FROM "user"', 'SELECT token FROM session', 'SELECT password FROM account', 'SELECT body FROM message']) await assert.rejects(restricted.query(query), denied);
     await assert.rejects(restricted.query('UPDATE chat_room_message SET body=$1 WHERE id=$2', ["Forbidden rewrite", created.message.id]), denied);
     await assert.rejects(restricted.query('DELETE FROM chat_room_audit_event WHERE "roomId"=$1', [room.id]), denied);
+    await assert.rejects(restricted.query('DELETE FROM chat_room_restriction WHERE "roomId"=$1', [room.id]), denied);
   } finally {
     await restricted?.end(); await f.pool.query(`DROP OWNED BY "${role}"`); await f.pool.query(`DROP ROLE "${role}"`);
   }

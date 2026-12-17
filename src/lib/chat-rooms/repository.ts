@@ -1,80 +1,380 @@
 import type { Pool, PoolClient } from "pg";
 import type { TrustedMessagingActor } from "../messaging/actor";
 import { validateUserId } from "../messaging/validation";
-import { canApproveMembership, canChangeMembership, canChangeRoomStatus, canCreatePlatformRoom, canCreateTutorRoom, canInviteMember, canJoinRoom, canManageRoom, canModerateRoom, canParticipateInRoom, canReadRoomMessages, canSendRoomMessage, canViewRoomDetails } from "./permissions";
-import { ChatRoomError, type ChatRoom, type ChatRoomAccount, type ChatRoomMember, type ChatRoomMessage, type ChatRoomPage, type CreateRoomInput, type MembershipChange, type RoomOwnershipType, type RoomPermissionDecision, type RoomPolicyContext, type RoomStatus } from "./types";
-import { validateCreateRoom, validateMembershipChange, validateMembershipGeneration, validateRoomFields, validateRoomMessageBody, validateRoomPageLimit, validateRoomPatch, validateRoomSequence, validateRoomStatus, validateRoomUuid, validateRoomVersion } from "./validation";
-import { hasRoomBlockConflict, loadMember, loadRoom, memberSummaryColumns, messageColumns, roomColumns, withChatRoomTransaction, type ChatRoomTransaction } from "./transactions";
+import {
+  canApproveMembership,
+  canChangeMembership,
+  canChangeRoomStatus,
+  canClearMembershipRestriction,
+  canCreatePlatformRoom,
+  canCreateTutorRoom,
+  canInviteMember,
+  canJoinRoom,
+  canLeaveRoom,
+  canManageRoom,
+  canModerateRoom,
+  canParticipateInRoom,
+  canReadRoomMessages,
+  canSendRoomMessage,
+  canViewRoomDetails,
+  highestRestrictionAuthority,
+  resolveRoomModerationAuthority,
+} from "./permissions";
+import {
+  ChatRoomError,
+  type ChatRoom,
+  type ChatRoomAccount,
+  type ChatRoomMember,
+  type ChatRoomMessage,
+  type ChatRoomPage,
+  type ChatRoomRestriction,
+  type CreateRoomInput,
+  type MembershipChange,
+  type RoomAuditEventType,
+  type RoomOwnershipType,
+  type RoomPermissionDecision,
+  type RoomPolicyContext,
+  type RoomRestrictionAuthority,
+  type RoomRestrictionStatus,
+  type RoomStatus,
+} from "./types";
+import {
+  validateCreateRoom,
+  validateMembershipChange,
+  validateMembershipGeneration,
+  validateRestrictionAuthority,
+  validateRoomFields,
+  validateRoomMessageBody,
+  validateRoomPageLimit,
+  validateRoomPatch,
+  validateRoomSequence,
+  validateRoomStatus,
+  validateRoomUuid,
+  validateRoomVersion,
+} from "./validation";
+import {
+  hasOwnerBlockConflict,
+  loadMember,
+  loadRestrictions,
+  loadRoom,
+  memberSummaryColumns,
+  messageColumns,
+  roomColumns,
+  unblockedIdentityPredicate,
+  withChatRoomTransaction,
+  type ChatRoomTransaction,
+} from "./transactions";
 
-type RoomScope = Readonly<{ roomId: string }>;
-type VersionedRoom = RoomScope & Readonly<{ expectedVersion: string }>;
-type MemberScope = RoomScope & Readonly<{ expectedGeneration: string }>;
-type MemberTarget = RoomScope & Readonly<{ userId: string }>;
-type MemberUpdate = MemberTarget & Readonly<{ expectedGeneration: string; expectedVersion: string }> & MembershipChange;
-type MessageInput = MemberScope & Readonly<{ body: string; clientMessageId?: string }>;
-type HistoryInput = MemberScope & Readonly<{ limit?: number; beforeSequence?: string; afterSequence?: string }>;
+type RoomScope = Readonly<{
+  roomId: string;
+}>;
+
+type VersionedRoom = RoomScope & Readonly<{
+  expectedVersion: string;
+}>;
+
+type MemberScope = RoomScope & Readonly<{
+  expectedGeneration: string;
+}>;
+
+type MemberTarget = RoomScope & Readonly<{
+  userId: string;
+}>;
+
+type MemberUpdate = MemberTarget & Readonly<{
+  expectedGeneration: string;
+  expectedVersion: string;
+}> & MembershipChange;
+
+type MessageInput = MemberScope & Readonly<{
+  body: string;
+  clientMessageId?: string;
+}>;
+
+type HistoryInput = MemberScope & Readonly<{
+  limit?: number;
+  beforeSequence?: string;
+  afterSequence?: string;
+}>;
+
 export type ChatMemberSummary = Readonly<Pick<ChatRoomMember, "roomId" | "identityId" | "membershipRole" | "membershipStatus" | "joinedAt" | "leftAt" | "membershipGeneration" | "version">>;
-export type ChatAuditEvent = Readonly<{ id: string; roomId: string; actorIdentityId: string; eventType: string; targetIdentityId: string | null; metadata: Readonly<Record<string, string>>; createdAt: string }>;
-type AuditType = "room_created" | "room_updated" | "room_status_changed" | "member_added" | "member_status_changed" | "member_role_changed";
+/** Explicit moderation metadata. This projection carries no participant
+ * timestamps, read state, account details or message content. */
+export type ChatMemberManagement = Readonly<Pick<ChatRoomMember,
+  "roomId" | "identityId" | "membershipRole" | "membershipStatus" | "membershipGeneration" | "version">>;
+type ManagementMemberTarget = RoomScope & (
+  Readonly<{ userId: string; identityId?: never }> |
+  Readonly<{ identityId: string; userId?: never }>
+);
 
-function fail(code: "UNAVAILABLE" | "CONFLICT" | "INVALID_INPUT" | "CAPACITY_EXCEEDED" = "UNAVAILABLE"): never { throw new ChatRoomError(code); }
-function allow(decision: RoomPermissionDecision) { if (!decision.allowed) throw new ChatRoomError("UNAVAILABLE", decision.reason); }
-function fields(input: unknown, names: readonly string[]) { return validateRoomFields(input, names); }
-function userId(value: unknown) { try { return validateUserId(value); } catch { return fail("INVALID_INPUT"); } }
-function room(context: RoomPolicyContext): ChatRoom { return context.room ?? fail(); }
-function currentMember(context: RoomPolicyContext): ChatRoomMember { return context.membership ?? fail(); }
-function currentVersion(context: RoomPolicyContext, expected: string) { if (room(context).version !== expected) fail("CONFLICT"); }
-function currentGeneration(member: ChatRoomMember, expected: string) { if (member.membershipGeneration !== expected) fail("CONFLICT"); }
-const memberSummary = (member: ChatRoomMember): ChatMemberSummary => ({ roomId: member.roomId, identityId: member.identityId, membershipRole: member.membershipRole, membershipStatus: member.membershipStatus, joinedAt: member.joinedAt, leftAt: member.leftAt, membershipGeneration: member.membershipGeneration, version: member.version });
+export type ChatAuditEvent = Readonly<{
+  id: string;
+  roomId: string;
+  actorIdentityId: string | null;
+  eventType: string;
+  targetIdentityId: string | null;
+  metadata: Readonly<Record<string, string>>;
+  createdAt: string;
+}>;
+
+type AuditType = RoomAuditEventType;
+
+function fail(code: "UNAVAILABLE" | "CONFLICT" | "INVALID_INPUT" | "CAPACITY_EXCEEDED" = "UNAVAILABLE"): never {
+  throw new ChatRoomError(code);
+}
+
+function allow(decision: RoomPermissionDecision) {
+  if (!decision.allowed) {
+    throw new ChatRoomError("UNAVAILABLE", decision.reason);
+  }
+}
+
+function fields(input: unknown, names: readonly string[]) {
+  return validateRoomFields(input, names);
+}
+
+function userId(value: unknown) {
+  try {
+    return validateUserId(value);
+  } catch {
+    return fail("INVALID_INPUT");
+  }
+}
+
+function room(context: RoomPolicyContext): ChatRoom {
+  return context.room ?? fail();
+}
+
+function currentMember(context: RoomPolicyContext): ChatRoomMember {
+  return context.membership ?? fail();
+}
+
+function currentVersion(context: RoomPolicyContext, expected: string) {
+  if (room(context).version !== expected) {
+    fail("CONFLICT");
+  }
+}
+
+function currentGeneration(member: ChatRoomMember, expected: string) {
+  if (member.membershipGeneration !== expected) {
+    fail("CONFLICT");
+  }
+}
+
+const memberSummary = (member: ChatRoomMember): ChatMemberSummary => ({
+  roomId: member.roomId,
+  identityId: member.identityId,
+  membershipRole: member.membershipRole,
+  membershipStatus: member.membershipStatus,
+  joinedAt: member.joinedAt,
+  leftAt: member.leftAt,
+  membershipGeneration: member.membershipGeneration,
+  version: member.version,
+});
+
 async function audit(client: PoolClient, roomId: string, actor: ChatRoomAccount, eventType: AuditType, target: string | null = null, metadata: Readonly<Record<string, string>> = {}) {
   await client.query('INSERT INTO chat_room_audit_event ("roomId","actorIdentityId","eventType","targetIdentityId",metadata) VALUES ($1,$2,$3,$4,$5::jsonb)', [roomId, actor.identityId, eventType, target, JSON.stringify(metadata)]);
 }
+
 async function capacity(client: PoolClient, item: ChatRoom) {
-  const count = (await client.query<{ count: number }>('SELECT count(*)::int AS count FROM chat_room_member WHERE "roomId"=$1 AND "membershipStatus"=\'active\'', [item.id])).rows[0].count;
-  if (count >= item.maxMembers) fail("CAPACITY_EXCEEDED");
+  const count = (await client.query<{
+    count: number;
+  }>('SELECT count(*)::int AS count FROM chat_room_member WHERE "roomId"=$1 AND "membershipStatus"=\'active\'', [item.id])).rows[0].count;
+
+  if (count >= item.maxMembers) {
+    fail("CAPACITY_EXCEEDED");
+  }
 }
+
 async function targetContext(tx: ChatRoomTransaction, target: ChatRoomAccount): Promise<RoomPolicyContext> {
   const item = room(tx.context);
-  return { ...tx.context, actor: target, membership: await loadMember(tx.client, item.id, target.identityId!), expectedGeneration: undefined,
-    blockConflict: await hasRoomBlockConflict(tx.client, item.id, [target.identityId!, ...(tx.context.owner?.identityId ? [tx.context.owner.identityId] : [])]) };
+  return {
+    ...tx.context,
+    actor: target,
+    membership: await loadMember(tx.client, item.id, requiredIdentity(target)),
+    expectedGeneration: undefined,
+    blockConflict: await hasOwnerBlockConflict(tx.client, requiredIdentity(target), item.ownerIdentityId),
+  };
 }
+
 function memberVersion(member: ChatRoomMember, expectedGeneration: string, expectedVersion: string) {
-  currentGeneration(member, expectedGeneration); if (member.version !== expectedVersion) fail("CONFLICT");
+  currentGeneration(member, expectedGeneration);
+
+  if (member.version !== expectedVersion) {
+    fail("CONFLICT");
+  }
+}
+
+function requiredIdentity(account: ChatRoomAccount): string {
+  return account.identityId ?? fail();
+}
+
+async function auditMembershipRoleChange(tx: ChatRoomTransaction, previous: ChatRoomMember | null, updated: ChatRoomMember) {
+  if (previous?.membershipRole === updated.membershipRole || (!previous && updated.membershipRole === "member")) {
+    return;
+  }
+
+  const metadata = {
+    ...(previous ? { previousRole: previous.membershipRole } : {}),
+    role: updated.membershipRole,
+  };
+  if (previous) {
+    await audit(tx.client, updated.roomId, tx.actor, "member_role_changed", updated.identityId, metadata);
+  }
+  await audit(tx.client, updated.roomId, tx.actor, updated.membershipRole === "moderator" ? "moderator_assigned" : "moderator_removed", updated.identityId, metadata);
+}
+
+async function auditMembershipTransition(tx: ChatRoomTransaction, previous: ChatRoomMember, updated: ChatRoomMember) {
+  if (previous.membershipStatus !== updated.membershipStatus) {
+    await audit(tx.client, previous.roomId, tx.actor, "member_status_changed", previous.identityId, {
+      previousStatus: previous.membershipStatus,
+      status: updated.membershipStatus,
+    });
+  }
+  await auditMembershipRoleChange(tx, previous, updated);
+}
+
+async function imposeRestriction(tx: ChatRoomTransaction, previous: ChatRoomMember, restrictions: readonly ChatRoomRestriction[], status: RoomRestrictionStatus): Promise<ChatRoomMember> {
+  const actorAuthority = resolveRoomModerationAuthority(tx.context);
+
+  if (!actorAuthority.allowed) {
+    allow(actorAuthority);
+    return fail();
+  }
+
+  if (actorAuthority.authority === "room_member") {
+    fail();
+  }
+
+  const authority = actorAuthority.authority;
+  const previousLayer = restrictions.find(layer => layer.authority === authority);
+
+  if (previousLayer?.active && previousLayer.restrictionStatus === status) {
+    return previous;
+  }
+
+  await tx.client.query(`INSERT INTO chat_room_restriction
+    ("roomId","identityId",authority,"restrictionStatus","imposedByIdentityId",source)
+    VALUES ($1,$2,$3,$4,$5,'canonical')
+    ON CONFLICT ("roomId","identityId",authority) DO UPDATE
+    SET "restrictionStatus"=EXCLUDED."restrictionStatus",active=true,
+        "imposedByIdentityId"=EXCLUDED."imposedByIdentityId",source='canonical'`, [previous.roomId, previous.identityId, authority, status, requiredIdentity(tx.actor)]);
+  const updated = await loadMember(tx.client, previous.roomId, previous.identityId) ?? fail();
+  const previousAuthority = highestRestrictionAuthority(restrictions);
+  const next = await loadRestrictions(tx.client, previous.roomId, previous.identityId);
+  const newAuthority = highestRestrictionAuthority(next);
+  await audit(tx.client, previous.roomId, tx.actor, previousLayer?.active ? "restriction_strengthened" : "restriction_imposed", previous.identityId, {
+    previousStatus: previous.membershipStatus,
+    status: updated.membershipStatus,
+    authority,
+    restrictionStatus: status,
+    source: "canonical",
+    ...(previousLayer?.active ? { previousRestrictionStatus: previousLayer.restrictionStatus } : {}),
+    ...(previousAuthority ? { previousAuthority } : {}),
+    ...(newAuthority ? { newAuthority } : {}),
+  });
+  await auditMembershipTransition(tx, previous, updated);
+
+  if (status === "removed") {
+    await audit(tx.client, previous.roomId, tx.actor, "membership_removed", previous.identityId, { authority, previousStatus: previous.membershipStatus, status: updated.membershipStatus });
+  }
+
+  return updated;
+}
+
+async function clearRestriction(tx: ChatRoomTransaction, target: ChatRoomAccount, previous: ChatRoomMember, restrictions: readonly ChatRoomRestriction[], authority: RoomRestrictionAuthority, expectedRestrictionVersion: string): Promise<ChatRoomMember> {
+  allow(canClearMembershipRestriction(tx.context, previous, restrictions, authority));
+  const layer = restrictions.find(item => item.active && item.authority === authority);
+
+  if (!layer) {
+    fail();
+  }
+
+  if (layer.version !== expectedRestrictionVersion) {
+    fail("CONFLICT");
+  }
+
+  const remaining = restrictions.filter(item => item.active && item.authority !== authority);
+
+  if (remaining.length === 0) {
+    allow(canInviteMember(tx.context));
+    allow(canParticipateInRoom(await targetContext(tx, target)));
+    await capacity(tx.client, room(tx.context));
+  }
+
+  await tx.client.query(`UPDATE chat_room_restriction SET active=false,"clearedByIdentityId"=$4
+    WHERE "roomId"=$1 AND "identityId"=$2 AND authority=$3`, [previous.roomId, previous.identityId, authority, requiredIdentity(tx.actor)]);
+  const updated = await loadMember(tx.client, previous.roomId, previous.identityId) ?? fail();
+  const previousAuthority = highestRestrictionAuthority(restrictions);
+  const newAuthority = highestRestrictionAuthority(remaining);
+  await audit(tx.client, previous.roomId, tx.actor, "restriction_cleared", previous.identityId, {
+    previousStatus: previous.membershipStatus,
+    status: updated.membershipStatus,
+    authority,
+    restrictionStatus: layer.restrictionStatus,
+    source: layer.source,
+    ...(previousAuthority ? { previousAuthority } : {}),
+    ...(newAuthority ? { newAuthority } : {}),
+  });
+  await auditMembershipTransition(tx, previous, updated);
+
+  if (updated.membershipStatus === "active") {
+    await audit(tx.client, previous.roomId, tx.actor, "membership_restored", previous.identityId, { authority, previousStatus: previous.membershipStatus, status: "active" });
+  }
+
+  return updated;
 }
 
 /** Internal server domain only. Public HTTP/actions and realtime subscriptions
  * are deliberately absent. Authority comes from the existing opaque actor and
  * freshly locked PostgreSQL account/profile/membership rows. */
 export function createChatRoomRepository(pool: Pick<Pool, "connect">) {
-  const create = (actor: TrustedMessagingActor, input: CreateRoomInput, ownershipType: RoomOwnershipType) => withChatRoomTransaction(pool, actor, { write: true }, async tx => {
+  const create = (actor: TrustedMessagingActor, input: CreateRoomInput, ownershipType: RoomOwnershipType) => withChatRoomTransaction(pool, actor, { write: true }, async (tx) => {
     allow(ownershipType === "platform" ? canCreatePlatformRoom(tx.actor) : canCreateTutorRoom(tx.actor));
     const value = validateCreateRoom(input, ownershipType, tx.context.now);
-    const result = await tx.client.query<{ id: string }>(`INSERT INTO chat_room ("ownershipType","ownerIdentityId","createdByIdentityId",name,description,rules,subject,"educationLevel",visibility,audience,status,"postingMode","maxMembers","expiresAt")
-      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) RETURNING id`,
-      [ownershipType, ownershipType === "tutor" ? tx.actor.identityId : null, tx.actor.identityId, value.name, value.description, value.rules, value.subject, value.educationLevel, value.visibility, value.audience, value.status, value.postingMode, value.maxMembers, value.expiresAt]);
+    const result = await tx.client.query<{
+      id: string;
+    }>(`INSERT INTO chat_room ("ownershipType","ownerIdentityId","createdByIdentityId",name,description,rules,subject,"educationLevel",visibility,audience,status,"postingMode","maxMembers","expiresAt")
+      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) RETURNING id`, [ownershipType, ownershipType === "tutor" ? tx.actor.identityId : null, tx.actor.identityId, value.name, value.description, value.rules, value.subject, value.educationLevel, value.visibility, value.audience, value.status, value.postingMode, value.maxMembers, value.expiresAt]);
     const id = result.rows[0].id;
+
     if (ownershipType === "tutor") {
       await tx.client.query('INSERT INTO chat_room_member ("roomId","identityId") VALUES ($1,$2)', [id, tx.actor.identityId]);
       await audit(tx.client, id, tx.actor, "member_added", tx.actor.identityId);
     }
-    await audit(tx.client, id, tx.actor, "room_created");
-    return (await loadRoom(tx.client, id))!;
-  });
 
+    await audit(tx.client, id, tx.actor, "room_created");
+    return (await loadRoom(tx.client, id)) ?? fail();
+  });
   return Object.freeze({
     createPlatformRoom: (actor: TrustedMessagingActor, input: CreateRoomInput) => create(actor, input, "platform"),
     createTutorRoom: (actor: TrustedMessagingActor, input: CreateRoomInput) => create(actor, input, "tutor"),
     getRoom(actor: TrustedMessagingActor, input: RoomScope) {
-      fields(input, ["roomId"]); const roomId = validateRoomUuid(input.roomId);
-      return withChatRoomTransaction(pool, actor, { roomId }, async tx => { allow(canViewRoomDetails(tx.context)); return room(tx.context); });
+      fields(input, ["roomId"]);
+      const roomId = validateRoomUuid(input.roomId);
+      return withChatRoomTransaction(pool, actor, { roomId }, async (tx) => {
+        allow(canViewRoomDetails(tx.context));
+        return room(tx.context);
+      });
     },
+
     getRoomForManagement(actor: TrustedMessagingActor, input: RoomScope) {
-      fields(input, ["roomId"]); const roomId = validateRoomUuid(input.roomId);
-      return withChatRoomTransaction(pool, actor, { roomId }, async tx => { allow(canManageRoom(tx.context)); return room(tx.context); });
+      fields(input, ["roomId"]);
+      const roomId = validateRoomUuid(input.roomId);
+      return withChatRoomTransaction(pool, actor, { roomId }, async (tx) => {
+        allow(canManageRoom(tx.context));
+        return room(tx.context);
+      });
     },
-    discoverRooms(actor: TrustedMessagingActor, input: Readonly<{ limit?: number; cursor?: string }> = {}): Promise<ChatRoomPage<ChatRoom>> {
-      fields(input, ["limit", "cursor"]); const limit = validateRoomPageLimit(input.limit), cursor = input.cursor === undefined ? null : validateRoomUuid(input.cursor);
-      return withChatRoomTransaction(pool, actor, {}, async tx => {
+
+    discoverRooms(actor: TrustedMessagingActor, input: Readonly<{
+      limit?: number;
+      cursor?: string;
+    }> = {}): Promise<ChatRoomPage<ChatRoom>> {
+      fields(input, ["limit", "cursor"]);
+      const limit = validateRoomPageLimit(input.limit);
+      const cursor = input.cursor === undefined ? null : validateRoomUuid(input.cursor);
+      return withChatRoomTransaction(pool, actor, {}, async (tx) => {
         const result = await tx.client.query<ChatRoom>(`SELECT ${roomColumns}
           FROM chat_room r JOIN "user" me ON me.id=$1 JOIN messaging_profile mp ON mp."userId"=me.id
           LEFT JOIN messaging_identity oi ON oi.id=r."ownerIdentityId" LEFT JOIN "user" owner ON owner.id=oi."userId" LEFT JOIN messaging_profile op ON op."userId"=owner.id
@@ -85,171 +385,507 @@ export function createChatRoomRepository(pool: Pick<Pool, "connect">) {
             AND (r."ownershipType"='platform' OR (owner.role='tutor' AND op."ageCategory"='adult' AND op."tutorVerificationStatus"='verified' AND op."messagingStatus"='enabled' AND (owner.banned IS DISTINCT FROM TRUE OR owner."banExpires"<=clock_timestamp())))
             AND (r.audience='adults' OR (r.audience='verified_tutors' AND me.role='tutor') OR (r.audience='adult_students' AND me.role='student') OR (r.audience='adult_guardians' AND me.role='parent_guardian') OR r."ownerIdentityId"=$2)
             AND NOT EXISTS (SELECT 1 FROM chat_room_member own WHERE own."roomId"=r.id AND own."identityId"=$2 AND own."membershipStatus" IN ('removed','restricted','banned'))
-            AND NOT EXISTS (SELECT 1 FROM user_block b JOIN chat_room_member peer ON peer."roomId"=r.id
-              AND ((b."blockerIdentityId"=peer."identityId" AND b."blockedIdentityId" IN ($2,r."ownerIdentityId")) OR (b."blockedIdentityId"=peer."identityId" AND b."blockerIdentityId" IN ($2,r."ownerIdentityId"))))
+            AND (r."ownerIdentityId" IS NULL OR ${unblockedIdentityPredicate('r."ownerIdentityId"', '$2')})
           ORDER BY r.id LIMIT $4`, [tx.actor.userId, tx.actor.identityId, cursor, limit + 1]);
         const items = result.rows.slice(0, limit);
         return { items, nextCursor: result.rows.length > limit ? items.at(-1)!.id : null };
       });
     },
+
     updateRoom(actor: TrustedMessagingActor, input: VersionedRoom & Readonly<Record<string, unknown>>) {
       fields(input, ["roomId", "expectedVersion", "name", "description", "rules", "subject", "educationLevel", "visibility", "audience", "postingMode", "maxMembers", "expiresAt"]);
-      const { roomId: rawRoomId, expectedVersion: rawVersion, ...rawPatch } = input, roomId = validateRoomUuid(rawRoomId), expectedVersion = validateRoomVersion(rawVersion);
-      return withChatRoomTransaction(pool, actor, { roomId, write: true }, async tx => {
-        allow(canManageRoom(tx.context)); currentVersion(tx.context, expectedVersion);
-        const patch = validateRoomPatch(rawPatch, room(tx.context).ownershipType, tx.context.now), entries = Object.entries(patch);
+      const { roomId: rawRoomId, expectedVersion: rawVersion, ...rawPatch } = input;
+      const roomId = validateRoomUuid(rawRoomId);
+      const expectedVersion = validateRoomVersion(rawVersion);
+      return withChatRoomTransaction(pool, actor, { roomId, write: true }, async (tx) => {
+        allow(canManageRoom(tx.context));
+        currentVersion(tx.context, expectedVersion);
+        const patch = validateRoomPatch(rawPatch, room(tx.context).ownershipType, tx.context.now);
+        const entries = Object.entries(patch);
         // Field names come only from the strict validator above, never directly
         // from caller input. All data values remain SQL parameters.
         const assignments = entries.map(([key], index) => `"${key}"=$${index + 2}`).join(",");
         await tx.client.query(`UPDATE chat_room SET ${assignments} WHERE id=$1`, [roomId, ...entries.map(([, value]) => value)]);
         await audit(tx.client, roomId, tx.actor, "room_updated");
-        return (await loadRoom(tx.client, roomId))!;
+        return (await loadRoom(tx.client, roomId)) ?? fail();
       });
     },
-    changeRoomStatus(actor: TrustedMessagingActor, input: VersionedRoom & Readonly<{ status: RoomStatus }>) {
-      fields(input, ["roomId", "expectedVersion", "status"]); const roomId = validateRoomUuid(input.roomId), expectedVersion = validateRoomVersion(input.expectedVersion), status = validateRoomStatus(input.status);
-      return withChatRoomTransaction(pool, actor, { roomId, write: true }, async tx => {
-        allow(canChangeRoomStatus(tx.context, status)); currentVersion(tx.context, expectedVersion); const previousStatus = room(tx.context).status;
+
+    changeRoomStatus(actor: TrustedMessagingActor, input: VersionedRoom & Readonly<{
+      status: RoomStatus;
+    }>) {
+      fields(input, ["roomId", "expectedVersion", "status"]);
+      const roomId = validateRoomUuid(input.roomId);
+      const expectedVersion = validateRoomVersion(input.expectedVersion);
+      const status = validateRoomStatus(input.status);
+      return withChatRoomTransaction(pool, actor, { roomId, write: true }, async (tx) => {
+        allow(canChangeRoomStatus(tx.context, status));
+        currentVersion(tx.context, expectedVersion);
+        const previousStatus = room(tx.context).status;
+
         if (status !== previousStatus) {
           await tx.client.query('UPDATE chat_room SET status=$2 WHERE id=$1', [roomId, status]);
           await audit(tx.client, roomId, tx.actor, "room_status_changed", null, { previousStatus, status });
         }
-        return (await loadRoom(tx.client, roomId))!;
+
+        return (await loadRoom(tx.client, roomId)) ?? fail();
       });
     },
-    joinRoom(actor: TrustedMessagingActor, input: RoomScope & Readonly<{ expectedGeneration?: string }>) {
-      fields(input, ["roomId", "expectedGeneration"]); const roomId = validateRoomUuid(input.roomId), expectedGeneration = input.expectedGeneration === undefined ? undefined : validateMembershipGeneration(input.expectedGeneration);
-      return withChatRoomTransaction(pool, actor, { roomId, write: true, expectedGeneration }, async tx => {
-        allow(canJoinRoom(tx.context)); const previous = tx.context.membership;
-        if (previous) { if (expectedGeneration === undefined) fail("CONFLICT"); currentGeneration(previous, expectedGeneration); }
+
+    joinRoom(actor: TrustedMessagingActor, input: RoomScope & Readonly<{
+      expectedGeneration?: string;
+    }>) {
+      fields(input, ["roomId", "expectedGeneration"]);
+      const roomId = validateRoomUuid(input.roomId);
+      const expectedGeneration = input.expectedGeneration === undefined ? undefined : validateMembershipGeneration(input.expectedGeneration);
+      return withChatRoomTransaction(pool, actor, { roomId, write: true, expectedGeneration }, async (tx) => {
+        allow(canJoinRoom(tx.context));
+        const previous = tx.context.membership;
+
+        if (previous) {
+          if (expectedGeneration === undefined) {
+            fail("CONFLICT");
+          }
+
+          currentGeneration(previous, expectedGeneration);
+        }
+
         await capacity(tx.client, room(tx.context));
-        if (previous) await tx.client.query('UPDATE chat_room_member SET "membershipStatus"=\'active\' WHERE "roomId"=$1 AND "identityId"=$2', [roomId, tx.actor.identityId]);
-        else await tx.client.query('INSERT INTO chat_room_member ("roomId","identityId") VALUES ($1,$2)', [roomId, tx.actor.identityId]);
-        await audit(tx.client, roomId, tx.actor, "member_added", tx.actor.identityId);
-        return (await loadMember(tx.client, roomId, tx.actor.identityId!))!;
+
+        if (previous) {
+          await tx.client.query('UPDATE chat_room_member SET "membershipStatus"=\'active\' WHERE "roomId"=$1 AND "identityId"=$2', [roomId, tx.actor.identityId]);
+        } else {
+          await tx.client.query('INSERT INTO chat_room_member ("roomId","identityId") VALUES ($1,$2)', [roomId, tx.actor.identityId]);
+        }
+
+        const updated = await loadMember(tx.client, roomId, requiredIdentity(tx.actor)) ?? fail();
+        await audit(tx.client, roomId, tx.actor, "member_added", tx.actor.identityId, { role: updated.membershipRole });
+        await auditMembershipRoleChange(tx, previous, updated);
+        return updated;
       });
     },
-    addMember(actor: TrustedMessagingActor, input: MemberTarget & Readonly<{ membershipRole?: "member" | "moderator" }>) {
-      fields(input, ["roomId", "userId", "membershipRole"]); const roomId = validateRoomUuid(input.roomId), targetUserId = userId(input.userId);
+
+    addMember(actor: TrustedMessagingActor, input: MemberTarget & Readonly<{
+      membershipRole?: "member" | "moderator";
+    }>) {
+      fields(input, ["roomId", "userId", "membershipRole"]);
+      const roomId = validateRoomUuid(input.roomId);
+      const targetUserId = userId(input.userId);
       const change = validateMembershipChange({ membershipRole: input.membershipRole ?? "member" });
-      return withChatRoomTransaction(pool, actor, { roomId, write: true, targetUserIds: [targetUserId] }, async tx => {
+      return withChatRoomTransaction(pool, actor, { roomId, write: true, targetUserIds: [targetUserId] }, async (tx) => {
         allow(room(tx.context).visibility === "approval_required" ? canApproveMembership(tx.context) : canInviteMember(tx.context));
-        const target = tx.account(targetUserId); if (!target) fail();
+        const target = tx.account(targetUserId);
+
+        if (!target) {
+          fail();
+        }
+
         const targetState = await targetContext(tx, target);
-        allow(canParticipateInRoom(targetState)); if (targetState.membership) fail("CONFLICT");
-        allow(canChangeMembership(tx.context, null, change)); await capacity(tx.client, room(tx.context));
+        allow(canParticipateInRoom(targetState));
+
+        if (targetState.membership) {
+          fail("CONFLICT");
+        }
+
+        allow(canChangeMembership(tx.context, null, change, []));
+        await capacity(tx.client, room(tx.context));
         await tx.client.query('INSERT INTO chat_room_member ("roomId","identityId","membershipRole") VALUES ($1,$2,$3)', [roomId, target.identityId, change.membershipRole]);
-        await audit(tx.client, roomId, tx.actor, "member_added", target.identityId);
-        return memberSummary((await loadMember(tx.client, roomId, target.identityId!))!);
+        const added = await loadMember(tx.client, roomId, requiredIdentity(target)) ?? fail();
+        await audit(tx.client, roomId, tx.actor, "member_added", target.identityId, { role: added.membershipRole });
+        await auditMembershipRoleChange(tx, null, added);
+        return memberSummary(added);
       });
     },
-    changeMembership(actor: TrustedMessagingActor, input: MemberUpdate) {
+
+    async changeMembership(actor: TrustedMessagingActor, input: MemberUpdate) {
       fields(input, ["roomId", "userId", "expectedGeneration", "expectedVersion", "membershipRole", "membershipStatus"]);
-      const roomId = validateRoomUuid(input.roomId), targetUserId = userId(input.userId), generation = validateMembershipGeneration(input.expectedGeneration), version = validateRoomVersion(input.expectedVersion);
+      const roomId = validateRoomUuid(input.roomId);
+      const targetUserId = userId(input.userId);
+      const generation = validateMembershipGeneration(input.expectedGeneration);
+      const version = validateRoomVersion(input.expectedVersion);
       const change = validateMembershipChange({ ...(input.membershipRole !== undefined ? { membershipRole: input.membershipRole } : {}), ...(input.membershipStatus !== undefined ? { membershipStatus: input.membershipStatus } : {}) });
-      return withChatRoomTransaction(pool, actor, { roomId, write: true, targetUserIds: [targetUserId] }, async tx => {
-        const target = tx.account(targetUserId); if (!target) fail();
-        const previous = await loadMember(tx.client, roomId, target.identityId!); if (!previous) fail();
-        allow(canChangeMembership({ ...tx.context, expectedGeneration: undefined }, previous, change)); memberVersion(previous, generation, version);
-        if (change.membershipStatus === "active" && previous.membershipStatus !== "active") { allow(canParticipateInRoom(await targetContext(tx, target))); await capacity(tx.client, room(tx.context)); }
-        await tx.client.query('UPDATE chat_room_member SET "membershipStatus"=COALESCE($3,"membershipStatus"),"membershipRole"=COALESCE($4,"membershipRole") WHERE "roomId"=$1 AND "identityId"=$2', [roomId, target.identityId, change.membershipStatus ?? null, change.membershipRole ?? null]);
-        const updated = (await loadMember(tx.client, roomId, target.identityId!))!;
-        if (updated.membershipStatus !== previous.membershipStatus) await audit(tx.client, roomId, tx.actor, "member_status_changed", target.identityId, { previousStatus: previous.membershipStatus, status: updated.membershipStatus });
-        if (updated.membershipRole !== previous.membershipRole) await audit(tx.client, roomId, tx.actor, "member_role_changed", target.identityId, { previousRole: previous.membershipRole, role: updated.membershipRole });
+      return withChatRoomTransaction(pool, actor, { roomId, write: true, targetUserIds: [targetUserId] }, async (tx) => {
+        const target = tx.account(targetUserId);
+
+        if (!target) {
+          fail();
+        }
+
+        const previous = await loadMember(tx.client, roomId, requiredIdentity(target));
+
+        if (!previous) {
+          fail();
+        }
+
+        const restrictions = await loadRestrictions(tx.client, roomId, requiredIdentity(target));
+        allow(canChangeMembership({ ...tx.context, expectedGeneration: undefined }, previous, change, restrictions));
+        memberVersion(previous, generation, version);
+        let updated = previous;
+
+        if (change.membershipStatus === "active" && previous.membershipStatus !== "active") {
+          const activeLayers = restrictions.filter(layer => layer.active);
+
+          if (activeLayers.length === 1) {
+            const layer = activeLayers[0];
+            updated = await clearRestriction(tx, target, previous, restrictions, layer.authority, layer.version);
+          } else {
+            // Ambiguous overlapping restrictions require an explicit layer
+            // clear. A voluntary former member has no restriction layer.
+            if (activeLayers.length > 0) {
+              fail();
+            }
+
+            allow(canParticipateInRoom(await targetContext(tx, target)));
+            await capacity(tx.client, room(tx.context));
+            await tx.client.query('UPDATE chat_room_member SET "membershipStatus"=\'active\' WHERE "roomId"=$1 AND "identityId"=$2', [roomId, target.identityId]);
+            updated = await loadMember(tx.client, roomId, requiredIdentity(target)) ?? fail();
+            await auditMembershipTransition(tx, previous, updated);
+            await audit(tx.client, roomId, tx.actor, "membership_restored", target.identityId, { previousStatus: previous.membershipStatus, status: "active" });
+          }
+        } else if (change.membershipStatus !== undefined && change.membershipStatus !== "active") {
+          updated = await imposeRestriction(tx, previous, restrictions, change.membershipStatus);
+        }
+
+        if (change.membershipRole !== undefined && change.membershipRole !== updated.membershipRole) {
+          const beforeRoleChange = updated;
+          await tx.client.query('UPDATE chat_room_member SET "membershipRole"=$3 WHERE "roomId"=$1 AND "identityId"=$2', [roomId, target.identityId, change.membershipRole]);
+          updated = await loadMember(tx.client, roomId, requiredIdentity(target)) ?? fail();
+          await auditMembershipRoleChange(tx, beforeRoleChange, updated);
+        }
+
         return target.identityId === tx.actor.identityId ? updated : memberSummary(updated);
       });
     },
-    leaveRoom(actor: TrustedMessagingActor, input: MemberScope & Readonly<{ expectedVersion: string }>) {
-      fields(input, ["roomId", "expectedGeneration", "expectedVersion"]); const roomId = validateRoomUuid(input.roomId), generation = validateMembershipGeneration(input.expectedGeneration), version = validateRoomVersion(input.expectedVersion);
-      return withChatRoomTransaction(pool, actor, { roomId, write: true, expectedGeneration: generation }, async tx => {
-        const previous = currentMember(tx.context);
-        allow(canChangeMembership({ ...tx.context, expectedGeneration: undefined }, previous, { membershipStatus: "left" })); memberVersion(previous, generation, version);
-        await tx.client.query('UPDATE chat_room_member SET "membershipStatus"=\'left\' WHERE "roomId"=$1 AND "identityId"=$2', [roomId, tx.actor.identityId]);
-        await audit(tx.client, roomId, tx.actor, "member_status_changed", tx.actor.identityId, { previousStatus: "active", status: "left" });
-        return (await loadMember(tx.client, roomId, tx.actor.identityId!))!;
+
+    async getMembershipForDeparture(
+      actor: TrustedMessagingActor,
+      input: RoomScope,
+    ): Promise<ChatMemberManagement> {
+      fields(input, ["roomId"]);
+      const roomId = validateRoomUuid(input.roomId);
+      return withChatRoomTransaction(pool, actor, { roomId }, async (tx) => {
+        // Only the authenticated active nonowner can obtain their own leave
+        // fence after body access is lost. No peer or private read state leaves.
+        allow(canLeaveRoom(tx.context));
+        const member = currentMember(tx.context);
+        return {
+          roomId: member.roomId,
+          identityId: member.identityId,
+          membershipRole: member.membershipRole,
+          membershipStatus: member.membershipStatus,
+          membershipGeneration: member.membershipGeneration,
+          version: member.version,
+        };
       });
     },
-    removeDeletedMember(actor: TrustedMessagingActor, input: RoomScope & Readonly<{ identityId: string; expectedGeneration: string; expectedVersion: string }>) {
-      fields(input, ["roomId", "identityId", "expectedGeneration", "expectedVersion"]);
-      const roomId = validateRoomUuid(input.roomId), identityId = validateRoomUuid(input.identityId), generation = validateMembershipGeneration(input.expectedGeneration), version = validateRoomVersion(input.expectedVersion);
-      return withChatRoomTransaction(pool, actor, { roomId, write: true }, async tx => {
+
+    async getMembershipForManagement(
+      actor: TrustedMessagingActor,
+      input: ManagementMemberTarget,
+    ): Promise<ChatMemberManagement> {
+      fields(input, ["roomId", "userId", "identityId"]);
+      const byUser = Object.hasOwn(input, "userId");
+      const byIdentity = Object.hasOwn(input, "identityId");
+      if (byUser === byIdentity) {
+        fail("INVALID_INPUT");
+      }
+
+      const roomId = validateRoomUuid(input.roomId);
+      const targetUserId = byUser ? userId(input.userId) : undefined;
+      const targetIdentityId = byIdentity ? validateRoomUuid(input.identityId) : undefined;
+      return withChatRoomTransaction(pool, actor, {
+        roomId,
+        ...(targetUserId ? { targetUserIds: [targetUserId] } : {}),
+      }, async (tx) => {
+        // This deliberate moderation projection is independent of author
+        // visibility. Authorization still precedes target existence/CAS reads.
         allow(canModerateRoom(tx.context));
-        const previous = await loadMember(tx.client, roomId, identityId); if (!previous) fail();
-        allow(canChangeMembership(tx.context, previous, { membershipStatus: "removed" }));
-        const detached = (await tx.client.query<{ detached: boolean }>('SELECT "userId" IS NULL AS detached FROM messaging_identity WHERE id=$1', [identityId])).rows[0];
-        if (!detached?.detached) fail();
-        memberVersion(previous, generation, version);
-        if (previous.membershipStatus !== "removed") {
-          await tx.client.query('UPDATE chat_room_member SET "membershipStatus"=\'removed\' WHERE "roomId"=$1 AND "identityId"=$2', [roomId, identityId]);
-          await audit(tx.client, roomId, tx.actor, "member_status_changed", identityId, { previousStatus: previous.membershipStatus, status: "removed" });
+        const identityId = targetUserId
+          ? tx.account(targetUserId)?.identityId
+          : targetIdentityId;
+        if (!identityId) {
+          fail();
         }
-        return memberSummary((await loadMember(tx.client, roomId, identityId))!);
+
+        const result = await tx.client.query<ChatMemberManagement>(`SELECT
+          m."roomId",m."identityId",m."membershipRole",m."membershipStatus",
+          m."membershipGeneration"::text,m.version::text
+          FROM chat_room_member m
+          WHERE m."roomId"=$1 AND m."identityId"=$2`, [roomId, identityId]);
+        return result.rows[0] ?? fail();
       });
     },
-    getMembership(actor: TrustedMessagingActor, input: RoomScope & Readonly<{ userId?: string }>): Promise<ChatRoomMember | ChatMemberSummary | null> {
-      fields(input, ["roomId", "userId"]); const roomId = validateRoomUuid(input.roomId), target = input.userId === undefined ? undefined : userId(input.userId);
-      return withChatRoomTransaction(pool, actor, { roomId, targetUserIds: target ? [target] : [] }, async tx => {
-        allow(canViewRoomDetails(tx.context)); if (!target || target === tx.actor.userId) return tx.context.membership;
-        allow(canModerateRoom(tx.context)); const identity = tx.account(target)?.identityId;
-        const member = identity ? await loadMember(tx.client, roomId, identity) : null; return member ? memberSummary(member) : null;
+
+    getMembershipRestrictions(actor: TrustedMessagingActor, input: MemberTarget): Promise<readonly ChatRoomRestriction[]> {
+      fields(input, ["roomId", "userId"]);
+      const roomId = validateRoomUuid(input.roomId);
+      const targetUserId = userId(input.userId);
+      return withChatRoomTransaction(pool, actor, { roomId, targetUserIds: [targetUserId] }, async (tx) => {
+        allow(canModerateRoom(tx.context));
+        const target = tx.account(targetUserId);
+
+        if (!target || !await loadMember(tx.client, roomId, requiredIdentity(target))) {
+          fail();
+        }
+
+        return loadRestrictions(tx.client, roomId, requiredIdentity(target));
       });
     },
+
+    clearMembershipRestriction(actor: TrustedMessagingActor, input: MemberTarget & Readonly<{
+      authority: RoomRestrictionAuthority;
+      expectedRestrictionVersion: string;
+      expectedGeneration: string;
+      expectedVersion: string;
+    }>) {
+      fields(input, ["roomId", "userId", "authority", "expectedRestrictionVersion", "expectedGeneration", "expectedVersion"]);
+      const roomId = validateRoomUuid(input.roomId);
+      const targetUserId = userId(input.userId);
+      const authority = validateRestrictionAuthority(input.authority);
+      const restrictionVersion = validateRoomVersion(input.expectedRestrictionVersion);
+      const generation = validateMembershipGeneration(input.expectedGeneration);
+      const version = validateRoomVersion(input.expectedVersion);
+      return withChatRoomTransaction(pool, actor, { roomId, write: true, targetUserIds: [targetUserId] }, async (tx) => {
+        const target = tx.account(targetUserId);
+
+        if (!target) {
+          fail();
+        }
+
+        const previous = await loadMember(tx.client, roomId, requiredIdentity(target));
+
+        if (!previous) {
+          fail();
+        }
+
+        const restrictions = await loadRestrictions(tx.client, roomId, requiredIdentity(target));
+        // Conceal private or higher-authority state before comparing any CAS.
+        allow(canClearMembershipRestriction(tx.context, previous, restrictions, authority));
+        memberVersion(previous, generation, version);
+        const updated = await clearRestriction(tx, target, previous, restrictions, authority, restrictionVersion);
+        return target.identityId === tx.actor.identityId ? updated : memberSummary(updated);
+      });
+    },
+
+    leaveRoom(actor: TrustedMessagingActor, input: MemberScope & Readonly<{
+      expectedVersion: string;
+    }>) {
+      fields(input, ["roomId", "expectedGeneration", "expectedVersion"]);
+      const roomId = validateRoomUuid(input.roomId);
+      const generation = validateMembershipGeneration(input.expectedGeneration);
+      const version = validateRoomVersion(input.expectedVersion);
+      return withChatRoomTransaction(pool, actor, { roomId, write: true, expectedGeneration: generation }, async (tx) => {
+        const previous = currentMember(tx.context);
+        allow(canLeaveRoom(tx.context));
+        memberVersion(previous, generation, version);
+        await tx.client.query('UPDATE chat_room_member SET "membershipStatus"=\'left\' WHERE "roomId"=$1 AND "identityId"=$2', [roomId, tx.actor.identityId]);
+        await audit(tx.client, roomId, tx.actor, "voluntary_departure", tx.actor.identityId, { previousStatus: "active", status: "left" });
+        return (await loadMember(tx.client, roomId, requiredIdentity(tx.actor))) ?? fail();
+      });
+    },
+
+    removeDeletedMember(actor: TrustedMessagingActor, input: RoomScope & Readonly<{
+      identityId: string;
+      expectedGeneration: string;
+      expectedVersion: string;
+    }>) {
+      fields(input, ["roomId", "identityId", "expectedGeneration", "expectedVersion"]);
+      const roomId = validateRoomUuid(input.roomId);
+      const identityId = validateRoomUuid(input.identityId);
+      const generation = validateMembershipGeneration(input.expectedGeneration);
+      const version = validateRoomVersion(input.expectedVersion);
+      return withChatRoomTransaction(pool, actor, { roomId, write: true }, async (tx) => {
+        allow(canModerateRoom(tx.context));
+        const previous = await loadMember(tx.client, roomId, identityId);
+
+        if (!previous) {
+          fail();
+        }
+
+        const restrictions = await loadRestrictions(tx.client, roomId, identityId);
+        allow(canChangeMembership(tx.context, previous, { membershipStatus: "removed" }, restrictions));
+        const detached = (await tx.client.query<{
+          detached: boolean;
+        }>('SELECT "userId" IS NULL AS detached FROM messaging_identity WHERE id=$1', [identityId])).rows[0];
+
+        if (!detached?.detached) {
+          fail();
+        }
+
+        memberVersion(previous, generation, version);
+        return memberSummary(await imposeRestriction(tx, previous, restrictions, "removed"));
+      });
+    },
+
+    getMembership(actor: TrustedMessagingActor, input: RoomScope & Readonly<{
+      userId?: string;
+    }>): Promise<ChatRoomMember | ChatMemberSummary | null> {
+      fields(input, ["roomId", "userId"]);
+      const roomId = validateRoomUuid(input.roomId);
+      const target = input.userId === undefined ? undefined : userId(input.userId);
+      return withChatRoomTransaction(pool, actor, { roomId, targetUserIds: target ? [target] : [] }, async (tx) => {
+        allow(canViewRoomDetails(tx.context));
+
+        if (!target || target === tx.actor.userId) {
+          return tx.context.membership;
+        }
+
+        allow(canModerateRoom(tx.context));
+        const identity = tx.account(target)?.identityId;
+
+        if (identity) {
+          const visible = await tx.client.query(`SELECT 1 WHERE ${unblockedIdentityPredicate('$2::uuid', '$1::uuid')}`, [tx.actor.identityId, identity]);
+
+          if (!visible.rowCount) {
+            fail();
+          }
+        }
+
+        const member = identity ? await loadMember(tx.client, roomId, identity) : null;
+        return member ? memberSummary(member) : null;
+      });
+    },
+
     persistMessage(actor: TrustedMessagingActor, input: MessageInput) {
-      fields(input, ["roomId", "expectedGeneration", "body", "clientMessageId"]); const roomId = validateRoomUuid(input.roomId), generation = validateMembershipGeneration(input.expectedGeneration), body = validateRoomMessageBody(input.body), key = input.clientMessageId === undefined ? null : validateRoomUuid(input.clientMessageId);
-      return withChatRoomTransaction(pool, actor, { roomId, write: true, expectedGeneration: generation }, async tx => {
-        allow(canSendRoomMessage({ ...tx.context, expectedGeneration: undefined })); currentGeneration(currentMember(tx.context), generation);
+      fields(input, ["roomId", "expectedGeneration", "body", "clientMessageId"]);
+      const roomId = validateRoomUuid(input.roomId);
+      const generation = validateMembershipGeneration(input.expectedGeneration);
+      const body = validateRoomMessageBody(input.body);
+      const key = input.clientMessageId === undefined ? null : validateRoomUuid(input.clientMessageId);
+      return withChatRoomTransaction(pool, actor, { roomId, write: true, expectedGeneration: generation }, async (tx) => {
+        allow(canSendRoomMessage({ ...tx.context, expectedGeneration: undefined }));
+        currentGeneration(currentMember(tx.context), generation);
+
         if (key) {
           const existing = (await tx.client.query<ChatRoomMessage>(`SELECT ${messageColumns} FROM chat_room_message WHERE "senderIdentityId"=$1 AND "clientMessageId"=$2`, [tx.actor.identityId, key])).rows[0];
+
           if (existing) {
-            if (existing.roomId !== roomId || existing.body !== body || existing.senderMembershipGeneration !== generation || BigInt(existing.messageSequence) < BigInt(currentMember(tx.context).historyStartSequence)) throw new ChatRoomError("IDEMPOTENCY_CONFLICT");
+            if (existing.roomId !== roomId || existing.body !== body || existing.senderMembershipGeneration !== generation || BigInt(existing.messageSequence) < BigInt(currentMember(tx.context).historyStartSequence)) {
+              throw new ChatRoomError("IDEMPOTENCY_CONFLICT");
+            }
+
             return { message: existing, idempotent: true };
           }
         }
+
         try {
           const result = await tx.client.query<ChatRoomMessage>(`INSERT INTO chat_room_message ("roomId","senderIdentityId","senderMembershipGeneration",body,"clientMessageId") VALUES ($1,$2,$3,$4,$5) RETURNING ${messageColumns}`, [roomId, tx.actor.identityId, generation, body, key]);
           return { message: result.rows[0], idempotent: false };
-        } catch (error) { if (error && typeof error === "object" && "code" in error && error.code === "23505") throw new ChatRoomError("IDEMPOTENCY_CONFLICT"); throw error; }
+        } catch (error) {
+          if (error && typeof error === "object" && "code" in error && error.code === "23505") {
+            throw new ChatRoomError("IDEMPOTENCY_CONFLICT");
+          }
+
+          throw error;
+        }
       });
     },
+
     listMessages(actor: TrustedMessagingActor, input: HistoryInput): Promise<ChatRoomPage<ChatRoomMessage>> {
       fields(input, ["roomId", "expectedGeneration", "limit", "beforeSequence", "afterSequence"]);
-      const roomId = validateRoomUuid(input.roomId), generation = validateMembershipGeneration(input.expectedGeneration), limit = validateRoomPageLimit(input.limit);
-      if (input.beforeSequence !== undefined && input.afterSequence !== undefined) fail("INVALID_INPUT");
-      const before = input.beforeSequence === undefined ? null : validateRoomSequence(input.beforeSequence, false), after = input.afterSequence === undefined ? null : validateRoomSequence(input.afterSequence);
-      return withChatRoomTransaction(pool, actor, { roomId, expectedGeneration: generation }, async tx => {
-        allow(canReadRoomMessages({ ...tx.context, expectedGeneration: undefined })); currentGeneration(currentMember(tx.context), generation);
-        const result = await tx.client.query<ChatRoomMessage>(`SELECT ${messageColumns} FROM chat_room_message WHERE "roomId"=$1 AND "messageSequence">=$2::bigint AND ($3::bigint IS NULL OR "messageSequence"<$3) AND ($4::bigint IS NULL OR "messageSequence">$4) ORDER BY chat_room_message."messageSequence" ${after === null ? "DESC" : "ASC"} LIMIT $5`, [roomId, currentMember(tx.context).historyStartSequence, before, after, limit + 1]);
-        const selected = result.rows.slice(0, limit), nextCursor = result.rows.length > limit ? selected.at(-1)!.messageSequence : null;
+      const roomId = validateRoomUuid(input.roomId);
+      const generation = validateMembershipGeneration(input.expectedGeneration);
+      const limit = validateRoomPageLimit(input.limit);
+
+      if (input.beforeSequence !== undefined && input.afterSequence !== undefined) {
+        fail("INVALID_INPUT");
+      }
+
+      const before = input.beforeSequence === undefined ? null : validateRoomSequence(input.beforeSequence, false);
+      const after = input.afterSequence === undefined ? null : validateRoomSequence(input.afterSequence);
+      return withChatRoomTransaction(pool, actor, { roomId, expectedGeneration: generation }, async (tx) => {
+        allow(canReadRoomMessages({ ...tx.context, expectedGeneration: undefined }));
+        currentGeneration(currentMember(tx.context), generation);
+        const result = await tx.client.query<ChatRoomMessage>(`SELECT ${messageColumns}
+          FROM chat_room_message
+          WHERE "roomId"=$1 AND "messageSequence">=$2::bigint
+            AND ($3::bigint IS NULL OR "messageSequence"<$3)
+            AND ($4::bigint IS NULL OR "messageSequence">$4)
+            AND ${unblockedIdentityPredicate('chat_room_message."senderIdentityId"', '$6::uuid')}
+          ORDER BY chat_room_message."messageSequence" ${after === null ? "DESC" : "ASC"}
+          LIMIT $5`, [roomId, currentMember(tx.context).historyStartSequence, before, after, limit + 1, tx.actor.identityId]);
+        const selected = result.rows.slice(0, limit);
+        const nextCursor = result.rows.length > limit ? selected.at(-1)!.messageSequence : null;
         return { items: after === null ? selected.reverse() : selected, nextCursor };
       });
     },
-    advanceRead(actor: TrustedMessagingActor, input: MemberScope & Readonly<{ sequence: string }>) {
-      fields(input, ["roomId", "expectedGeneration", "sequence"]); const roomId = validateRoomUuid(input.roomId), generation = validateMembershipGeneration(input.expectedGeneration), sequence = validateRoomSequence(input.sequence);
-      return withChatRoomTransaction(pool, actor, { roomId, write: true, expectedGeneration: generation }, async tx => {
-        allow(canReadRoomMessages({ ...tx.context, expectedGeneration: undefined })); const member = currentMember(tx.context); currentGeneration(member, generation);
-        if (BigInt(sequence) < BigInt(member.historyStartSequence) - BigInt(1)) fail("INVALID_INPUT");
-        if (BigInt(sequence) >= BigInt(room(tx.context).nextMessageSequence)) fail("INVALID_INPUT");
-        if (BigInt(sequence) <= BigInt(member.lastReadSequence)) return member;
-        const exists = await tx.client.query('SELECT 1 FROM chat_room_message WHERE "roomId"=$1 AND "messageSequence"=$2 AND "messageSequence">=$3', [roomId, sequence, member.historyStartSequence]);
-        if (!exists.rowCount) fail("INVALID_INPUT");
+
+    advanceRead(actor: TrustedMessagingActor, input: MemberScope & Readonly<{
+      sequence: string;
+    }>) {
+      fields(input, ["roomId", "expectedGeneration", "sequence"]);
+      const roomId = validateRoomUuid(input.roomId);
+      const generation = validateMembershipGeneration(input.expectedGeneration);
+      const sequence = validateRoomSequence(input.sequence);
+      return withChatRoomTransaction(pool, actor, { roomId, readCursor: true, expectedGeneration: generation }, async (tx) => {
+        allow(canReadRoomMessages({ ...tx.context, expectedGeneration: undefined }));
+        const member = currentMember(tx.context);
+        currentGeneration(member, generation);
+
+        if (BigInt(sequence) < BigInt(member.historyStartSequence) - BigInt(1)) {
+          fail("INVALID_INPUT");
+        }
+
+        if (BigInt(sequence) >= BigInt(room(tx.context).nextMessageSequence)) {
+          fail("INVALID_INPUT");
+        }
+
+        // A hidden target remains invalid even when it is behind the cursor.
+        // The boundary-minus-one sentinel is private state, not a message read.
+        if (sequence === String(BigInt(member.historyStartSequence) - BigInt(1))) {
+          return member;
+        }
+
+        const exists = await tx.client.query(`SELECT 1 FROM chat_room_message
+          WHERE "roomId"=$1 AND "messageSequence"=$2 AND "messageSequence">=$3
+            AND ${unblockedIdentityPredicate('chat_room_message."senderIdentityId"', '$4::uuid')}`, [roomId, sequence, member.historyStartSequence, tx.actor.identityId]);
+
+        if (!exists.rowCount) {
+          fail("INVALID_INPUT");
+        }
+
+        if (BigInt(sequence) <= BigInt(member.lastReadSequence)) {
+          return member;
+        }
+
         await tx.client.query('UPDATE chat_room_member SET "lastReadSequence"=$3 WHERE "roomId"=$1 AND "identityId"=$2', [roomId, tx.actor.identityId, sequence]);
-        return (await loadMember(tx.client, roomId, tx.actor.identityId!))!;
+        return (await loadMember(tx.client, roomId, requiredIdentity(tx.actor))) ?? fail();
       });
     },
-    listMembers(actor: TrustedMessagingActor, input: RoomScope & Readonly<{ limit?: number; cursor?: string }>): Promise<ChatRoomPage<ChatMemberSummary>> {
-      fields(input, ["roomId", "limit", "cursor"]); const roomId = validateRoomUuid(input.roomId), limit = validateRoomPageLimit(input.limit), cursor = input.cursor === undefined ? null : validateRoomUuid(input.cursor);
-      return withChatRoomTransaction(pool, actor, { roomId }, async tx => {
+
+    listMembers(actor: TrustedMessagingActor, input: RoomScope & Readonly<{
+      limit?: number;
+      cursor?: string;
+    }>): Promise<ChatRoomPage<ChatMemberSummary>> {
+      fields(input, ["roomId", "limit", "cursor"]);
+      const roomId = validateRoomUuid(input.roomId);
+      const limit = validateRoomPageLimit(input.limit);
+      const cursor = input.cursor === undefined ? null : validateRoomUuid(input.cursor);
+      return withChatRoomTransaction(pool, actor, { roomId }, async (tx) => {
         allow(canModerateRoom(tx.context));
-        const rows = (await tx.client.query<ChatMemberSummary>(`SELECT ${memberSummaryColumns} FROM chat_room_member m WHERE m."roomId"=$1 AND ($2::uuid IS NULL OR m."identityId">$2) ORDER BY m."identityId" LIMIT $3`, [roomId, cursor, limit + 1])).rows;
-        const selected = rows.slice(0, limit); return { items: selected, nextCursor: rows.length > limit ? selected.at(-1)!.identityId : null };
+        const rows = (await tx.client.query<ChatMemberSummary>(`SELECT ${memberSummaryColumns}
+          FROM chat_room_member m
+          WHERE m."roomId"=$1 AND ($2::uuid IS NULL OR m."identityId">$2)
+            AND ${unblockedIdentityPredicate('m."identityId"', '$4::uuid')}
+          ORDER BY m."identityId" LIMIT $3`, [roomId, cursor, limit + 1, tx.actor.identityId])).rows;
+        const selected = rows.slice(0, limit);
+        return { items: selected, nextCursor: rows.length > limit ? selected.at(-1)!.identityId : null };
       });
     },
-    listAudit(actor: TrustedMessagingActor, input: RoomScope & Readonly<{ limit?: number; cursor?: string }>): Promise<ChatRoomPage<ChatAuditEvent>> {
-      fields(input, ["roomId", "limit", "cursor"]); const roomId = validateRoomUuid(input.roomId), limit = validateRoomPageLimit(input.limit), cursor = input.cursor === undefined ? null : validateRoomUuid(input.cursor);
-      return withChatRoomTransaction(pool, actor, { roomId }, async tx => {
+
+    listAudit(actor: TrustedMessagingActor, input: RoomScope & Readonly<{
+      limit?: number;
+      cursor?: string;
+    }>): Promise<ChatRoomPage<ChatAuditEvent>> {
+      fields(input, ["roomId", "limit", "cursor"]);
+      const roomId = validateRoomUuid(input.roomId);
+      const limit = validateRoomPageLimit(input.limit);
+      const cursor = input.cursor === undefined ? null : validateRoomUuid(input.cursor);
+      return withChatRoomTransaction(pool, actor, { roomId }, async (tx) => {
         allow(canManageRoom(tx.context));
         const rows = (await tx.client.query<ChatAuditEvent>('SELECT id,"roomId","actorIdentityId","eventType","targetIdentityId",metadata,to_char("createdAt" AT TIME ZONE \'UTC\',\'YYYY-MM-DD"T"HH24:MI:SS.US"Z"\') AS "createdAt" FROM chat_room_audit_event WHERE "roomId"=$1 AND ($2::uuid IS NULL OR (chat_room_audit_event."createdAt",id)>(SELECT "createdAt",id FROM chat_room_audit_event WHERE "roomId"=$1 AND id=$2)) ORDER BY chat_room_audit_event."createdAt",id LIMIT $3', [roomId, cursor, limit + 1])).rows;
-        const items = rows.slice(0, limit); return { items, nextCursor: rows.length > limit ? items.at(-1)!.id : null };
+        const items = rows.slice(0, limit);
+        return { items, nextCursor: rows.length > limit ? items.at(-1)!.id : null };
       });
     },
   });

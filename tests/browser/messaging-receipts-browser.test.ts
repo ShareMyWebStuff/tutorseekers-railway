@@ -438,7 +438,21 @@ test("K: receipt recovery after offline and LISTEN-only gaps converges without m
     const second = (await value.repository.sendMessage(value.tutorActor, { conversationId: current.id, body: "This receipt commits during a listener-only gap.", clientMessageId: randomUUID() })).message;
     await student.page.getByRole("button", { name: "Refresh conversation", exact: true }).click(); await bubble(student.page, second.id).waitFor({ state: "attached" });
     await settledRead(environment, current.id, environment.members.student.userId, second.sequence); const actual = await receiptProjection(value, tutor, current); assert(covers(actual.read, second.sequence));
-    await currentService.notifications.listener.start(); await until(() => currentService.notifications.listener.isListening(), "The existing listener did not recover."); await status(tutor.page, second, "Read");
+    const reconciliationBefore = currentService.notifications.dispatcher.getDiagnostics().reconciliations;
+    const recoveryRequestBefore = tutor.recovery.statistics.requests;
+    await currentService.notifications.listener.start();
+    await until(() => currentService.notifications.listener.isListening(), "The existing listener did not recover.");
+    // LISTEN readiness precedes the asynchronous subscription reconciliation.
+    // Observe that real operation and its browser application; never trigger
+    // an extra refresh or retry the receipt assertion to manufacture recovery.
+    await until(() => {
+      const state = currentService.notifications.dispatcher.getDiagnostics();
+      return state.reconciliations > reconciliationBefore
+        && !state.reconciling && !state.reconciliationNeeded
+        && state.pending === 0 && state.active === 0;
+    }, "The listener's new authoritative reconciliation did not complete.");
+    await recoveryReady(tutor, { afterRequest: recoveryRequestBefore });
+    await status(tutor.page, second, "Read");
     assert.equal(tutor.statistics.webSockets, sockets); await orderedHistory(tutor.page, await stored(environment, current.id)); for (const message of [first, second]) assert.equal(await bubble(tutor.page, message.id).count(), 1);
     await badge(tutor.page, await count(tutor.context, environment.web.origin)); assert.equal(tutor.statistics.sendRequests, 0); value.trace.phase = "receipt-durable-recovery-settled";
   }, [{ name: "receipt sender network restoration", run: () => tutor.context.setOffline(false) }, { name: "receipt listener restoration", run: () => environment.service().notifications.listener.start() }]);

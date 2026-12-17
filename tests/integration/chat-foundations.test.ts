@@ -306,7 +306,7 @@ test("chat discovery, admission, posting and private read boundaries", { timeout
     const room = await repository.createTutorRoom(o, configuration("Current group block boundary"));
     const membership = await repository.joinRoom(m, { roomId: room.id });
     await repository.joinRoom(x, { roomId: room.id });
-    await f.pool.query('INSERT INTO user_block ("blockerIdentityId","blockedIdentityId") VALUES ($1,$2)', [outsider.identityId, member.identityId]);
+    await f.pool.query('INSERT INTO user_block ("blockerIdentityId","blockedIdentityId") VALUES ($1,$2)', [owner.identityId, member.identityId]);
     await assert.rejects(repository.persistMessage(m, { roomId: room.id, expectedGeneration: membership.membershipGeneration, body: "An unresolved group block cannot be bypassed." }), chatFailure());
     await assert.rejects(repository.listMessages(m, { roomId: room.id, expectedGeneration: membership.membershipGeneration, limit: 10 }), chatFailure());
     assert.equal((await f.pool.query('SELECT count(*)::int AS count FROM chat_room_message WHERE "roomId"=$1', [room.id])).rows[0].count, 0);

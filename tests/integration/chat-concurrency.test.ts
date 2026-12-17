@@ -115,7 +115,7 @@ test("chat uses the unchanged canonical private-block lock protocol", { timeout:
     let block: Promise<Outcome<unknown>> | undefined, send: Promise<Outcome<unknown>> | undefined;
     try {
       const gatePid = await pid(gate); await gate.query("BEGIN"); await gate.query('SELECT pg_advisory_xact_lock($1::bigint)', [key]);
-      block = outcome(blocking.blockUser(r.p, r.member.userId)); let blockerPid: number | undefined;
+      block = outcome(blocking.blockUser(r.o, r.member.userId)); let blockerPid: number | undefined;
       await waitForChatCondition(async () => { blockerPid = (await f.pool.query<{ pid: number }>('SELECT pid FROM pg_stat_activity WHERE datname=current_database() AND $1=ANY(pg_blocking_pids(pid)) LIMIT 1', [gatePid])).rows[0]?.pid; return blockerPid !== undefined; }, "The canonical block did not retain its real identity locks before insertion.");
       send = outcome(ordinary.persistMessage(r.m, { roomId: r.room.id, expectedGeneration: r.membership.membershipGeneration, body: "The committed canonical block wins." }));
       await waitForChatCondition(async () => await blocked(f.pool, blockerPid!) >= 1, "The chat send did not wait behind the canonical block's identity lock.");
@@ -131,7 +131,7 @@ test("chat uses the unchanged canonical private-block lock protocol", { timeout:
       const gatePid = await pid(gate); await gate.query("BEGIN"); await gate.query('SELECT pg_advisory_xact_lock($1::bigint)', [key]);
       send = outcome(controlled.persistMessage(r.m, { roomId: r.room.id, expectedGeneration: r.membership.membershipGeneration, body: "The earlier authorised send retains its locks." })); let sendingPid: number | undefined;
       await waitForChatCondition(async () => { sendingPid = (await f.pool.query<{ pid: number }>('SELECT pid FROM pg_stat_activity WHERE datname=current_database() AND $1=ANY(pg_blocking_pids(pid)) LIMIT 1', [gatePid])).rows[0]?.pid; return sendingPid !== undefined; }, "The authorised chat send did not reach the real advisory gate.");
-      block = outcome(blocking.blockUser(r.p, r.member.userId));
+      block = outcome(blocking.blockUser(r.o, r.member.userId));
       await waitForChatCondition(async () => await blocked(f.pool, sendingPid!) >= 1, "The canonical block did not wait behind the earlier chat operation.");
       await gate.query("COMMIT"); assert("value" in await send); assert("value" in await block);
       assert.equal((await f.pool.query('SELECT count(*)::int AS count FROM chat_room_message WHERE "roomId"=$1', [r.room.id])).rows[0].count, 1);
@@ -153,7 +153,7 @@ test("authoritative membership/owner/lifecycle changes win against waiting room 
     const r = await setup(), gate = await f.pool.connect(); let sending: Promise<Outcome<unknown>> | undefined;
     try {
       const gatePid = await pid(gate); await gate.query("BEGIN");
-      if (restriction === "removed") await gate.query('UPDATE chat_room_member SET "membershipStatus"=\'removed\' WHERE "roomId"=$1 AND "identityId"=$2', [r.room.id, r.member.identityId]);
+      if (restriction === "removed") await gate.query('INSERT INTO chat_room_restriction ("roomId","identityId",authority,"restrictionStatus","imposedByIdentityId",source) VALUES ($1,$2,\'room_owner\',\'removed\',$3,\'canonical\')', [r.room.id, r.member.identityId, r.owner.identityId]);
       else if (restriction === "room_locked") await gate.query('UPDATE chat_room SET status=\'locked\' WHERE id=$1', [r.room.id]);
       else if (restriction === "owner_unverified") await gate.query('UPDATE messaging_profile SET "tutorVerificationStatus"=\'unverified\' WHERE "userId"=$1', [r.owner.userId]);
       else if (restriction === "owner_banned") await gate.query('UPDATE "user" SET banned=true WHERE id=$1', [r.owner.userId]);
@@ -178,7 +178,7 @@ test("authoritative membership/owner/lifecycle changes win against waiting room 
       sending = outcome(repository.persistMessage(r.m, { roomId: r.room.id, expectedGeneration: r.membership.membershipGeneration, body: "The earlier authorised send commits exactly once." }));
       let sendingPid: number | undefined;
       await waitForChatCondition(async () => { sendingPid = (await f.pool.query<{ pid: number }>('SELECT pid FROM pg_stat_activity WHERE datname=current_database() AND $1=ANY(pg_blocking_pids(pid)) LIMIT 1', [gatePid])).rows[0]?.pid; return sendingPid !== undefined; }, "The authorised send did not reach the fixture insert gate.");
-      await removal.query("BEGIN"); removing = outcome(removal.query('UPDATE chat_room_member SET "membershipStatus"=\'removed\' WHERE "roomId"=$1 AND "identityId"=$2', [r.room.id, r.member.identityId]));
+      await removal.query("BEGIN"); removing = outcome(removal.query('INSERT INTO chat_room_restriction ("roomId","identityId",authority,"restrictionStatus","imposedByIdentityId",source) VALUES ($1,$2,\'room_owner\',\'removed\',$3,\'canonical\')', [r.room.id, r.member.identityId, r.owner.identityId]));
       await waitForChatCondition(async () => await blocked(f.pool, sendingPid!) >= 1, "Membership removal did not wait behind the in-flight send.");
       await gate.query("COMMIT"); assert("value" in await sending); assert("value" in await removing); await removal.query("COMMIT");
       assert.equal((await f.pool.query('SELECT count(*)::int AS count FROM chat_room_message WHERE "roomId"=$1', [r.room.id])).rows[0].count, 1);
