@@ -342,7 +342,7 @@ export async function createRoomInTransaction(tx: ChatRoomTransaction, input: Cr
     await audit(tx.client, id, tx.actor, "member_added", tx.actor.identityId);
   }
 
-  await audit(tx.client, id, tx.actor, "room_created");
+  await audit(tx.client, id, tx.actor, "room_created", null, { status: value.status });
   return (await loadRoom(tx.client, id)) ?? fail();
 }
 

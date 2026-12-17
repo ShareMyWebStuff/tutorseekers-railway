@@ -13,7 +13,7 @@ import { createChatRoomRepository } from "../../src/lib/chat-rooms/repository.js
 import { roomColumns } from "../../src/lib/chat-rooms/transactions.js";
 import type { ChatRoom, CreateRoomInput } from "../../src/lib/chat-rooms/types.js";
 import { chatFixture } from "../chat-test-helpers.js";
-import { waitForAccountPageReady } from "./account-page-readiness.js";
+import { waitForManagementAccountReady } from "./chat-management-recovery.js";
 import { cleanupBrowserFixture } from "./browser-test-cleanup.js";
 
 const root = resolve(__dirname, "../..");
@@ -155,7 +155,7 @@ export async function adminBrowserFixture(t: TestContext) {
       const category = path === "/api/auth/get-session" ? "session" : path === "/api/auth/sign-in/email" ? "signin" : path.startsWith("/api/admin/chat-rooms") ? path.endsWith("/authority") ? "authority" : path.endsWith("/status") ? "status" : path.endsWith("/audit") ? "audit" : "room" : null;
       if (category) { const status = `${key}:${category}:${response.status()}`; httpStatuses[status] = (httpStatuses[status] ?? 0) + 1; }
     });
-    const form = await waitForAccountPageReady(page, web);
+    const form = await waitForManagementAccountReady(page, web);
     await form.email.fill(members[key].email); await form.password.fill(password);
     let authenticated = false;
     for (let attempt = 0; attempt < 4; attempt++) {

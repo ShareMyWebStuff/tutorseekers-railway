@@ -4,6 +4,7 @@ import { test } from "node:test";
 import type { APIResponse, BrowserContext, Page, Response as BrowserResponse } from "playwright-core";
 import { ChatRoomError } from "../../src/lib/chat-rooms/types.js";
 import { honourTutorRetryAfter, tutorBrowserFixture, tutorPrivateBody, untilTutor } from "./chat-tutor-browser-fixture.js";
+import { recoverManagementAuthority } from "./chat-management-recovery.js";
 
 const overview = "/tutor/chat-rooms";
 const api = "/api/tutor/chat-rooms";
@@ -131,6 +132,7 @@ test("TS-CHAT-003 tutor workflows A–S use real Next.js, Better Auth and Postgr
     draftId = (await response.json() as { room: { id: string } }).room.id; await empty.page.waitForURL(url => url.pathname === `${overview}/${draftId}`);
     await empty.page.reload(); await empty.page.getByText("Draft", { exact: true }).first().waitFor();
     const room = await fixture.room(draftId); assert.equal(room.ownershipType, "tutor"); assert.equal(room.ownerIdentityId, fixture.members.emptyTutor.identityId); assert.equal(room.createdByIdentityId, room.ownerIdentityId);
+    assert.deepEqual((await fixture.pool.query('SELECT metadata FROM chat_room_audit_event WHERE "roomId"=$1 AND "eventType"=\'room_created\'', [draftId])).rows, [{ metadata: { status: "draft" } }]);
     const owner = await fixture.pool.query('SELECT "identityId","membershipStatus" FROM chat_room_member WHERE "roomId"=$1', [draftId]); assert.deepEqual(owner.rows, [{ identityId: fixture.members.emptyTutor.identityId, membershipStatus: "active" }]);
     await fixture.screenshot(empty.page, "09-created-draft-room-1440");
   });
@@ -140,6 +142,7 @@ test("TS-CHAT-003 tutor workflows A–S use real Next.js, Better Auth and Postgr
     const response = await save(other.page, "Create and publish"); assert.equal(response.status(), 201); privateId = (await response.json() as { room: { id: string } }).room.id;
     await other.page.waitForURL(url => url.pathname === `${overview}/${privateId}`); await other.page.getByText("Active", { exact: true }).first().waitFor();
     assert.equal((await fixture.room(privateId)).visibility, "private"); assert(!(await fixture.repository.discoverRooms(fixture.members.student.actor, { limit: 100 })).items.some(room => room.id === privateId));
+    assert.deepEqual((await fixture.pool.query('SELECT metadata FROM chat_room_audit_event WHERE "roomId"=$1 AND "eventType"=\'room_created\'', [privateId])).rows, [{ metadata: { status: "active" } }]);
     await fixture.screenshot(other.page, "10-active-private-room-1440");
     const list = await request(other.context, `${api}?search=Browser%20private%20teaching%20room`); assert.equal((await list.json() as { page: { items: { id: string }[] } }).page.items[0].id, privateId);
   });
@@ -157,6 +160,49 @@ test("TS-CHAT-003 tutor workflows A–S use real Next.js, Better Auth and Postgr
     const after = await fixture.room(before.id); assert.equal(after.description, "Saved teaching-room description."); assert.equal(after.subject, "Physics"); assert.equal(after.maxMembers, 40);
     for (const key of ["ownerIdentityId", "createdByIdentityId", "ownershipType", "createdAt", "nextMessageSequence"] as const) assert.equal(after[key], before[key]);
   });
+  await scenario("H2 temporary authority failures retain tutor creation identity and the original edit version", async () => {
+    await goto(tutor.page, `${overview}/new`);
+    await tutor.page.getByLabel("Room name", { exact: false }).fill("Corrective tutor recovery draft");
+    await tutor.page.getByLabel("Description", { exact: false }).fill("Tutor unsaved text survives operational authority failures.");
+    const attempts: { requestId?: unknown }[] = [];
+    const creation = async (route: import("playwright-core").Route) => {
+      if (route.request().method() !== "POST") { await route.continue(); return; }
+      attempts.push(route.request().postDataJSON() as { requestId?: unknown });
+      if (attempts.length === 1) {
+        await route.fulfill({ status: 503, contentType: "application/json", body: JSON.stringify({ error: { code: "UNAVAILABLE", message: "Controlled creation interruption before persistence." } }) });
+      } else await route.continue();
+    };
+    await tutor.page.route(`${fixture.web.origin}${api}`, creation);
+    try {
+      assert.equal((await save(tutor.page, "Save as draft")).status(), 503);
+      await tutor.page.getByRole("alert").first().waitFor();
+      assert.equal(typeof attempts[0]?.requestId, "string");
+      await recoverManagementAuthority(tutor.page, `${api}/authority`, 429);
+      await recoverManagementAuthority(tutor.page, `${api}/authority`, 503);
+      const response = await save(tutor.page, "Save as draft");
+      assert.equal(response.status(), 201);
+      assert.equal(attempts.length, 2);
+      assert.equal(attempts[1].requestId, attempts[0].requestId, "Temporary recovery replaced the original tutor creation identifier.");
+      const value = await response.json() as { room: { id: string } };
+      await tutor.page.waitForURL(url => url.pathname === `${overview}/${value.room.id}`);
+      assert.deepEqual((await fixture.pool.query('SELECT metadata FROM chat_room_audit_event WHERE "roomId"=$1 AND "eventType"=\'room_created\'', [value.room.id])).rows, [{ metadata: { status: "draft" } }]);
+    } finally {
+      await tutor.page.unroute(`${fixture.web.origin}${api}`, creation);
+    }
+
+    const before = await fixture.room(fixture.rooms.editable.id);
+    await goto(tutor.page, `${overview}/${before.id}/edit`);
+    const retained = "Tutor edit remains based on its original room version.";
+    await tutor.page.getByLabel("Description", { exact: false }).fill(retained);
+    await recoverManagementAuthority(tutor.page, `${api}/authority`, 503, async () => {
+      await fixture.repository.updateRoom(fixture.members.admin.actor, { roomId: before.id, expectedVersion: before.version, description: "Independent persisted edit during tutor authority interruption." });
+    });
+    assert.equal((await save(tutor.page, "Save changes", before.id)).status(), 409);
+    await tutor.page.getByRole("alert").filter({ hasText: /changed since you opened/i }).waitFor();
+    assert.equal(await tutor.page.getByLabel("Description", { exact: false }).inputValue(), retained);
+    assert.equal((await fixture.room(before.id)).description, "Independent persisted edit during tutor authority interruption.");
+  });
+
   await scenario("I validation reports useful field errors and preserves valid input", async () => {
     await goto(tutor.page, `${overview}/new`); await tutor.page.getByLabel("Description", { exact: false }).fill("Retain this valid tutor description.");
     assert.equal((await save(tutor.page, "Save as draft")).status(), 400); await tutor.page.getByRole("alert").first().waitFor(); assert.equal(await tutor.page.getByLabel("Room name", { exact: false }).getAttribute("aria-invalid"), "true");
@@ -204,13 +250,11 @@ test("TS-CHAT-003 tutor workflows A–S use real Next.js, Better Auth and Postgr
       assert.equal((await fixture.room(before.id)).version, before.version);
       await tutor.page.evaluate(() => window.dispatchEvent(new CustomEvent("tutorseekers:authentication-invalidation", { detail: { version: 1, action: "revalidate" } })));
       await tutor.page.getByRole("alert").first().waitFor();
-      await untilTutor(async () => {
-        for (const description of await tutor.page.getByLabel("Description", { exact: false }).all()) {
-          if (await description.isVisible()) return false;
-          if (!await description.evaluate(node => node.getClientRects().length === 0 || Boolean(node.closest("[inert]")) || (node as HTMLInputElement).disabled || (node as HTMLInputElement).readOnly)) return false;
-        }
-        return !await tutor.page.getByRole("button", { name: "Save changes", exact: true }).isVisible();
-      }, "Eligibility loss left a visible or editable protected tutor form.");
+      // Confirmed denial clears the form. Inspect one DOM snapshot so its
+      // unmount cannot race separate locator visibility/evaluation calls.
+      await untilTutor(() => tutor.page.evaluate(() => document.querySelector("#description") === null
+        && ![...document.querySelectorAll("button")].some(button => button.getClientRects().length > 0 && button.textContent?.trim() === "Save changes")),
+      "Confirmed eligibility loss did not clear the protected tutor form.");
     } finally {
       await fixture.pool.query('UPDATE messaging_profile SET "tutorVerificationStatus"=\'verified\' WHERE "userId"=$1', [fixture.members.tutor.userId]);
     }
@@ -284,7 +328,19 @@ test("TS-CHAT-003 tutor workflows A–S use real Next.js, Better Auth and Postgr
       tutor.page.waitForResponse(value => new URL(value.url()).pathname === `${api}/authority` && value.request().method() === "GET"),
       tutor.page.evaluate(() => window.dispatchEvent(new CustomEvent("tutorseekers:authentication-invalidation", { detail: { version: 1, action: "revalidate" } }))),
     ]);
-    assert.equal(revalidated.status(), 200); await name.waitFor({ state: "visible" }); assert.equal(await name.inputValue(), marker);
+    let verified = revalidated;
+    if (verified.status() === 429) {
+      const retrySeconds = Number(verified.headers()["retry-after"]);
+      assert(Number.isFinite(retrySeconds) && retrySeconds >= 0 && retrySeconds <= 61, "The authority rate limit must provide a bounded server deadline.");
+      await name.waitFor({ state: "hidden" });
+      // Keep the entered form: the application owns its Retry-After recovery.
+      // This bound comes from that response plus its bounded request timeout.
+      verified = await tutor.page.waitForResponse(value => new URL(value.url()).pathname === `${api}/authority`
+        && value.request().method() === "GET" && value.status() !== 429, { timeout: (Math.max(5, retrySeconds) + 15) * 1_000 });
+    }
+    assert.equal(verified.status(), 200);
+    assert.equal((await verified.json() as { scope: string }).scope, previousScope);
+    await name.waitFor({ state: "visible" }); assert.equal(await name.inputValue(), marker);
     assert(await retainedField.evaluate(node => node.isConnected && node === document.querySelector("#name")), "Benign tutor revalidation replaced the controlled form.");
     const switching = await tutor.context.newPage(); fixture.observe(switching);
     let originalAuthority: BrowserResponse | undefined;

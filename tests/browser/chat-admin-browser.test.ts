@@ -1,9 +1,10 @@
 ﻿import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { test } from "node:test";
-import type { BrowserContext, Page } from "playwright-core";
+import type { BrowserContext, Page, Response as BrowserResponse } from "playwright-core";
 import { ChatRoomError } from "../../src/lib/chat-rooms/types.js";
 import { adminBrowserFixture, privacyMessage, untilAdmin } from "./chat-admin-browser-fixture.js";
+import { recoverManagementAuthority } from "./chat-management-recovery.js";
 
 const overview = "/admin/chat-rooms";
 const endpoint = "/api/admin/chat-rooms";
@@ -26,16 +27,37 @@ test("TS-CHAT-002 administrator workflows Aâ€“O against real Next.js, Bette
   };
   const adminScope = await authorizeContext(admin.context);
   const goto = async (page: Page, path: string, ready: "administrator" | "denied" = "administrator") => {
-    const authority = ready === "administrator" ? page.waitForResponse(response => new URL(response.url()).pathname === `${endpoint}/authority` && response.request().method() === "GET") : null;
-    await page.goto(`${fixture.web.origin}${path}`);
-    if (ready === "denied") { await page.getByRole("heading", { level: 1, name: "This page is unavailable", exact: true }).waitFor(); return; }
     const pathname = new URL(path, fixture.web).pathname;
-    await page.waitForURL(url => url.pathname === pathname);
-    const heading = pathname.endsWith("/new") ? "Create a chat room" : pathname.endsWith("/edit") ? "Edit room" : pathname === overview ? "Chat room management" : (await fixture.room(pathname.split("/").at(-1)!)).name;
-    await page.getByRole("heading", { name: heading, exact: true }).waitFor();
-    if (authority) assert.equal((await authority).status(), 200, "The rendered administration page must finish its authoritative current-session check.");
-    if (pathname.endsWith("/new") || pathname.endsWith("/edit")) {
-      await untilAdmin(async () => await page.getByLabel("Description", { exact: false }).isEditable(), "The rendered administration form did not become usable.");
+    let authority: BrowserResponse | undefined;
+    let navigationStatus: number | null = null;
+    const received = (response: BrowserResponse) => {
+      if (new URL(response.url()).pathname === `${endpoint}/authority` && response.request().method() === "GET") authority = response;
+    };
+    page.on("response", received);
+    try {
+      const navigation = await page.goto(`${fixture.web.origin}${path}`);
+      navigationStatus = navigation?.status() ?? null;
+      if (ready === "denied") {
+        await page.getByRole("heading", { level: 1, name: "This page is unavailable", exact: true }).waitFor();
+        return;
+      }
+      await page.waitForURL(url => url.pathname === pathname);
+      const heading = pathname.endsWith("/new") ? "Create a chat room" : pathname.endsWith("/edit") ? "Edit room" : pathname === overview ? "Chat room management" : (await fixture.room(pathname.split("/").at(-1)!)).name;
+      await untilAdmin(async () => await page.getByRole("heading", { name: heading, exact: true }).isVisible() && authority !== undefined, "The rendered administration page did not establish its heading and current authority.", 20_000);
+      assert(authority);
+      assert.equal(authority.status(), 200, "The rendered administration page must finish its authoritative current-session check.");
+      if (pathname.endsWith("/new") || pathname.endsWith("/edit")) {
+        await untilAdmin(async () => await page.getByLabel("Description", { exact: false }).isEditable(), "The rendered administration form did not become usable.");
+      }
+    } catch (error) {
+      const state = await page.evaluate(() => {
+        const text = document.querySelector("main")?.textContent ?? "";
+        return { loading: text.includes("Loading chat room administration"), genericFailure: text.includes("Something went wrong") || text.includes("Administration is temporarily unavailable"), alert: Boolean(document.querySelector('[role="alert"]')) };
+      }).catch(() => ({ unavailableDuringNavigation: true }));
+      console.log("Sanitized administrator navigation readiness:", { navigationStatus, authorityStatus: authority?.status() ?? null, state });
+      throw error;
+    } finally {
+      page.off("response", received);
     }
   };
   const detail = (page: Page, id: string) => goto(page, `${overview}/${id}`);
@@ -119,6 +141,7 @@ test("TS-CHAT-002 administrator workflows Aâ€“O against real Next.js, Bette
     await admin.page.waitForURL(url => url.pathname === `${overview}/${createdId}`);
     await admin.page.getByText("Draft", { exact: true }).first().waitFor();
     await admin.page.reload(); await admin.page.getByText("Draft", { exact: true }).first().waitFor();
+    await admin.page.getByText("Room created as draft", { exact: true }).first().waitFor();
     const saved = await fixture.room(createdId); assert.equal(saved.ownershipType, "platform"); assert.equal(saved.ownerIdentityId, null);
     assert.equal(saved.createdByIdentityId, fixture.members.admin.identityId);
     const discovery = await fixture.repository.discoverRooms(fixture.members.student.actor, { limit: 100 });
@@ -175,6 +198,55 @@ test("TS-CHAT-002 administrator workflows Aâ€“O against real Next.js, Bette
     assert.equal((await fixture.pool.query('SELECT id FROM chat_room WHERE name=$1', ["Retained valid name"])).rowCount, 0);
   });
 
+  await scenario("F2 temporary authority failures retain administrator creation identity and edit version", async () => {
+    await goto(admin.page, `${overview}/new`);
+    await admin.page.getByLabel("Room name", { exact: false }).fill("Corrective administrator recovery draft");
+    await admin.page.getByLabel("Description", { exact: false }).fill("Administrator unsaved text survives operational authority failures.");
+    const attempts: { requestId?: unknown }[] = [];
+    const creation = async (route: import("playwright-core").Route) => {
+      if (route.request().method() !== "POST") { await route.continue(); return; }
+      attempts.push(route.request().postDataJSON() as { requestId?: unknown });
+      if (attempts.length === 1) {
+        await route.fulfill({ status: 503, contentType: "application/json", body: JSON.stringify({ error: { code: "UNAVAILABLE", message: "Controlled creation interruption before persistence." } }) });
+      } else await route.continue();
+    };
+    await admin.page.route(`${fixture.web.origin}${endpoint}`, creation);
+    try {
+      const first = admin.page.waitForResponse(response => new URL(response.url()).pathname === endpoint && response.request().method() === "POST");
+      await admin.page.getByRole("button", { name: "Save as draft", exact: true }).click();
+      assert.equal((await first).status(), 503);
+      await admin.page.getByRole("alert").first().waitFor();
+      assert.equal(typeof attempts[0]?.requestId, "string");
+      await recoverManagementAuthority(admin.page, `${endpoint}/authority`, 429);
+      await recoverManagementAuthority(admin.page, `${endpoint}/authority`, 503);
+      const saved = admin.page.waitForResponse(response => new URL(response.url()).pathname === endpoint && response.request().method() === "POST");
+      await admin.page.getByRole("button", { name: "Save as draft", exact: true }).click();
+      const response = await saved;
+      assert.equal(response.status(), 201);
+      assert.equal(attempts.length, 2);
+      assert.equal(attempts[1].requestId, attempts[0].requestId, "Temporary recovery replaced the original creation request identifier.");
+      const value = await response.json() as { room: { id: string } };
+      await admin.page.waitForURL(url => url.pathname === `${overview}/${value.room.id}`);
+      await admin.page.getByText("Room created as draft", { exact: true }).first().waitFor();
+    } finally {
+      await admin.page.unroute(`${fixture.web.origin}${endpoint}`, creation);
+    }
+
+    const before = await fixture.room(fixture.rooms.editable.id);
+    await goto(admin.page, `${overview}/${before.id}/edit`);
+    const retained = "Administrator edit remains based on its original room version.";
+    await admin.page.getByLabel("Description", { exact: false }).fill(retained);
+    await recoverManagementAuthority(admin.page, `${endpoint}/authority`, 503, async () => {
+      await fixture.repository.updateRoom(fixture.members.admin.actor, { roomId: before.id, expectedVersion: before.version, description: "Independent persisted edit during administrator authority interruption." });
+    });
+    const conflicted = admin.page.waitForResponse(response => new URL(response.url()).pathname === `${endpoint}/${before.id}` && response.request().method() === "PATCH");
+    await admin.page.getByRole("button", { name: "Save changes", exact: true }).click();
+    assert.equal((await conflicted).status(), 409);
+    await admin.page.getByRole("alert").filter({ hasText: /updated by another administrator/i }).waitFor();
+    assert.equal(await admin.page.getByLabel("Description", { exact: false }).inputValue(), retained);
+    assert.equal((await fixture.room(before.id)).description, "Independent persisted edit during administrator authority interruption.");
+  });
+
   await scenario("G lock retains permitted reads and denies sending/joining until deliberate unlock", async () => {
     const id = fixture.rooms.tutorPublic.id;
     await detail(admin.page, id); await status(admin.page, id, "Lock room", "locked", "08-lock-confirmation-1440");
@@ -191,7 +263,18 @@ test("TS-CHAT-002 administrator workflows Aâ€“O against real Next.js, Bette
     const restrictionBefore = await fixture.pool.query('SELECT * FROM chat_room_restriction WHERE "roomId"=$1', [id]);
     await detail(admin.page, id); await status(admin.page, id, "Suspend room", "suspended", "09-suspend-confirmation-1440");
     const current = await fixture.room(id);
+    assert.equal(await admin.page.getByRole("button", { name: "Archive room", exact: true }).count(), 0);
+    const projection = await request(admin.context, `${endpoint}/${id}`, "GET");
+    assert.equal(projection.status(), 200);
+    assert(!(await projection.json() as { room: { availableTransitions: string[] } }).room.availableTransitions.includes("archived"));
+    const auditBefore = (await fixture.pool.query('SELECT * FROM chat_room_audit_event WHERE "roomId"=$1 ORDER BY id', [id])).rows;
+    const rejectedArchive = await request(admin.context, `${endpoint}/${id}/status`, "POST", { expectedVersion: current.version, status: "archived", confirmed: true });
+    assert.equal(rejectedArchive.status(), 400);
+    assert.equal((await rejectedArchive.json() as { error: { code: string } }).error.code, "NOT_AVAILABLE");
+    assert.deepEqual((await fixture.pool.query('SELECT * FROM chat_room_audit_event WHERE "roomId"=$1 ORDER BY id', [id])).rows, auditBefore);
+    assert.equal((await fixture.room(id)).status, "suspended");
     await assert.rejects(() => fixture.repository.changeRoomStatus(fixture.members.tutor.actor, { roomId: id, expectedVersion: current.version, status: "active" }), denied);
+    await assert.rejects(() => fixture.repository.updateRoom(fixture.members.tutor.actor, { roomId: id, expectedVersion: current.version, name: "Denied suspended owner edit" }), denied);
     await assert.rejects(() => fixture.repository.listMessages(fixture.members.student.actor, { roomId: id, expectedGeneration: fixture.studentMembership.membershipGeneration }), denied);
     await status(admin.page, id, "Restore room", "active");
     const restrictionAfter = await fixture.pool.query('SELECT * FROM chat_room_restriction WHERE "roomId"=$1', [id]);
@@ -286,6 +369,10 @@ test("TS-CHAT-002 administrator workflows Aâ€“O against real Next.js, Bette
     assert.equal(a.room.id, b.room.id); assert.equal(a.idempotent, false); assert.equal(b.idempotent, true);
     assert.equal((await fixture.pool.query('SELECT id FROM chat_room WHERE name=$1', [payload.name])).rowCount, 1);
     assert.equal((await fixture.pool.query('SELECT id FROM chat_room_audit_event WHERE "roomId"=$1 AND "eventType"=\'room_created\'', [a.room.id])).rowCount, 1);
+    const audit = await fixture.pool.query<{ metadata: { status: string } }>('SELECT metadata FROM chat_room_audit_event WHERE "roomId"=$1 AND "eventType"=\'room_created\'', [a.room.id]);
+    assert.deepEqual(audit.rows[0].metadata, { status: "active" });
+    await detail(admin.page, a.room.id);
+    await admin.page.getByText("Room created and published", { exact: true }).first().waitFor();
     assert(!(await fixture.repository.discoverRooms(fixture.members.student.actor, { limit: 100 })).items.some(room => room.id === a.room.id));
     const forged = await request(admin.context, endpoint, "POST", { ...payload, requestId: randomUUID(), ownerIdentityId: fixture.members.tutor.identityId }); assert.equal(forged.status(), 400);
     const crossOrigin = await admin.context.request.post(`${fixture.web.origin}${endpoint}`, { data: { ...payload, requestId: randomUUID() }, headers: { Origin: "https://untrusted.example.test" } }); assert.equal(crossOrigin.status(), 403);

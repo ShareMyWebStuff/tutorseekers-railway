@@ -14,7 +14,7 @@ import { roomColumns } from "../../src/lib/chat-rooms/transactions.js";
 import type { ChatRoom, CreateRoomInput } from "../../src/lib/chat-rooms/types.js";
 import { localChatAccounts, localChatFixtureProfile, type LocalChatAccountKey } from "../../scripts/lib/local-chat-room-fixture.js";
 import { chatFixture, seedChatMember } from "../chat-test-helpers.js";
-import { waitForAccountPageReady } from "./account-page-readiness.js";
+import { waitForManagementAccountReady } from "./chat-management-recovery.js";
 import { cleanupBrowserFixture } from "./browser-test-cleanup.js";
 
 const workspace = resolve(__dirname, "../..");
@@ -152,7 +152,7 @@ export async function tutorBrowserFixture(t: TestContext) {
     });
   };
   const authenticate = async (page: Page, key: TutorBrowserAccount) => {
-    const form = await waitForAccountPageReady(page, web);
+    const form = await waitForManagementAccountReady(page, web);
     await form.email.fill(members[key].email); await form.password.fill(password);
     let sessionRateLimit: BrowserResponse | undefined, unexpectedSessionStatus: number | undefined;
     const receivedSession = (response: BrowserResponse) => {

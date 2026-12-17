@@ -77,9 +77,15 @@ Archiving closes new messages and admissions, preserving records under current a
 
 For an administrator-suspended owned room, the permitted presentation is **Room suspended — This room has been suspended by TutorSeekers and is currently unavailable.** Tutors cannot edit, publish, unlock, archive/restore around it or retrieve internal administrative notes, reporters, incident data, audit records or membership counts. There is no invented support/appeals workflow.
 
+An administrator also cannot archive a suspended room directly. They must make an explicit permitted restoration decision first. Rejected archival leaves suspension, protected history and independent member restrictions intact; ordinary authorised archived-room reading is unchanged.
+
 ## Session, verification loss and safe retries
 
 Management forms are bound to the authenticated session using a server-controlled tutor scope separate from administrator scope. Signing out, switching accounts, losing eligibility or a room becoming suspended prevents a retained form from acting under new authority. Protected content is concealed when authority changes; same-session revalidation preserves safe unsaved form values. Protected room data is not stored in persistent browser storage or a shared public cache.
+
+Temporary authority-check `429`/server errors, network failures and ten-second timeouts keep the same form mounted, hidden and inert. Values, original creation UUID, expected room version and document scope remain only in memory. The message **We couldn't check your access just now. Your unsaved changes have been kept. We'll try again shortly.** and **Retry access check** action explain recovery. Controlled retries honour Retry-After and use bounded backoff; controls cannot submit or receive keyboard/screen-reader access while concealed. Only a valid same-session/current-authority check restores the retained form. Confirmed access loss clears it, and a different account cannot inherit it. Recovery does not rebase an unsaved edit onto another administrator's newer version.
+
+Confirmation dialogs, including portal-rendered publication dialogs, obey the same fence and cannot confirm or restore focus into concealed controls. Healthy background checks retain the open dialog and its focus.
 
 Verification loss, role change, age uncertainty, messaging restriction, suspension or deletion prevents subsequent management operations. Existing ownership/history remains protected; no automatic transfer, deletion, promotion or re-verification occurs. Restoring eligibility still leaves independent administrator suspension effective.
 
@@ -90,6 +96,8 @@ Tutor budgets are independent from administrator and private messaging budgets. 
 ## Database and local fictional accounts
 
 Apply additive `020_chat_room_tutor_requests.sql` with all pending migrations using `npm run db:migrate` on the intended private local connection. The tutor creation-request and tutor rate-limit tables are separate from migration 019's administrator tables. Earlier migrations, protected ownership and existing worker privilege separation are preserved. No new external infrastructure is needed.
+
+Also apply additive `021_chat_room_lifecycle_and_audit_corrections.sql` for the current lifecycle and audit guards. Creation now records validated initial draft/active status in its single creation audit; historic entries stay unchanged. See the [focused corrective handover](ts-chat-003a-handover.md) and [historic suspension diagnostic](chat-rooms.md#historic-suspension-diagnostic).
 
 Use only the existing guarded `tutorseekers_chat_development` fixture procedure described in [chat foundations](chat-rooms.md). Supply a private `CHAT_SEED_PASSWORD` and explicitly local `CHAT_SEED_DATABASE_URL`; `npm run chat:seed:local` refuses ordinary/production/Railway databases, adoption of existing accounts and changed configured profiles. Do not reset a normal developer database or automatically verify real people.
 
@@ -126,6 +134,8 @@ npm run chat:test:tutor
 ```
 
 Review the actual eighteen required states, six widths and keyboard behavior. The reflow exercise uses a context-owned 720 × 500 CSS viewport at device scale factor two with CSS zoom one; it is an approximation, not certification of native browser zoom, screen-reader behavior or full WCAG conformance. Tall overview/dialog captures use viewport images to avoid compositor raster seams.
+
+The three-run example above is the original TS-CHAT-003 requirement. TS-CHAT-003A needs one successful relevant administrator suite and one tutor suite, including temporary `429`/`503` authority failure followed by real successful same-session recovery. Controlled React tests cover timeout, network, confirmed-denial, retry and stale-response cases without unrelated notification/load testing.
 
 | Symptom | Action |
 | --- | --- |

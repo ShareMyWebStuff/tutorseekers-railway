@@ -33,6 +33,11 @@ export function getAdminRoomAvailability(context: Pick<RoomPolicyContext, "room"
 }
 
 export function presentAdminAuditEvent(eventType: string, previousStatus: string | null, status: string | null): string {
+  if (eventType === "room_created") {
+    if (status === "draft") return "Room created as draft";
+    if (status === "active") return "Room created and published";
+    return "Room created";
+  }
   if (eventType === "room_status_changed") {
     if (status === "active") {
       return previousStatus === "draft" ? "Room published" : previousStatus === "locked" ? "Room unlocked" : "Room restored";

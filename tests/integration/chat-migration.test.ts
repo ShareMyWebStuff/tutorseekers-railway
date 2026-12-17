@@ -61,6 +61,7 @@ test("populated016 upgrade preserves accounts, private history/unread, receipt/p
   await f.applyMigration("018_chat_room_permission_corrections.sql");
   await f.applyMigration("019_chat_room_administrator_requests.sql");
   await f.applyMigration("020_chat_room_tutor_requests.sql");
+  await f.applyMigration("021_chat_room_lifecycle_and_audit_corrections.sql");
   const after = await snapshots(f.pool, f.schema);
   assert.deepEqual(after.filter(row => !tables.includes(row.table)), before);
   assert.deepEqual(await messages.getUnreadCounts(s), unreadBefore);

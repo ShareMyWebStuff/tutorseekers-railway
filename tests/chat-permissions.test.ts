@@ -208,7 +208,9 @@ test("tutor lifecycle transitions cannot override platform suspension", () => {
   assert.equal(canChangeRoomStatus(owner(), "invented" as RoomStatus).allowed, false);
 });
 test("administrator transitions match the database lifecycle graph without bypassing effective eligibility", () => {
-  const transitions: Record<RoomStatus, readonly RoomStatus[]> = { draft: ["active", "archived", "suspended"], active: ["locked", "archived", "suspended"], locked: ["active", "archived", "suspended"], archived: ["active", "suspended"], suspended: ["draft", "active", "locked", "archived"] };
+  // TS-CHAT-003A: suspension needs an explicit restoration before archival;
+  // the former suspended-to-archived expectation bypassed that decision.
+  const transitions: Record<RoomStatus, readonly RoomStatus[]> = { draft: ["active", "archived", "suspended"], active: ["locked", "archived", "suspended"], locked: ["active", "archived", "suspended"], archived: ["active", "suspended"], suspended: ["draft", "active", "locked"] };
   for (const from of ["draft", "active", "locked", "archived", "suspended"] as const) for (const to of ["draft", "active", "locked", "archived", "suspended"] as const) {
     assert.equal(canChangeRoomStatus({ ...admin(), room: room({ status: from }) }, to).allowed, from === to || transitions[from].includes(to), `${from}->${to}`);
   }

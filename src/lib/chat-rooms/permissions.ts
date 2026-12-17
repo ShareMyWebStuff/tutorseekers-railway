@@ -456,7 +456,9 @@ const administratorTransitions: Readonly<Record<RoomStatus, readonly RoomStatus[
   active: ["locked", "archived", "suspended"],
   locked: ["active", "archived", "suspended"],
   archived: ["active", "suspended"],
-  suspended: ["draft", "active", "locked", "archived"],
+  // Archival must never implicitly lift a platform suspension. An
+  // administrator first makes an explicit, independently validated restoration.
+  suspended: ["draft", "active", "locked"],
 };
 const ownerTransitions: Readonly<Record<RoomStatus, readonly RoomStatus[]>> = {
   draft: ["active", "archived"],

@@ -19,6 +19,10 @@ Mutation requests also require a same-origin request and a session-bound adminis
 
 TS-CHAT-003 shares presentation, strict transport/form helpers and the session-boundary primitive with [tutor management](tutor-room-management.md). Administrator and tutor scopes, current role/ownership checks, creation-request records and rate budgets remain separate. Same-session revalidation preserves safe mounted input; account/scope changes conceal the previous protected form before fresh navigation. These shared-code changes require current administrator regression evidence in the TS-CHAT-003 handover.
 
+TS-CHAT-003A distinguishes confirmed access loss from temporary authority-check failure. A `429`, server error, network failure or ten-second timeout conceals the existing form and makes it inert while retaining its values, original expected version, creation request ID and document scope in React memory. An accessible message and **Retry access check** action explain recovery; automatic retries use bounded backoff and honour Retry-After. No form data is persisted to browser storage. Only a successful current-session/authority check with the original scope restores the same form. Confirmed `401`/`403`, ownership/access loss, role revocation, sign-out or changed account clears protected state. A concurrent saved change still produces a conflict after recovery.
+
+Confirmation dialogs rendered through portals follow the same concealment fence: they close while authority is unavailable, cannot confirm a mutation, and do not return focus into a concealed form. A healthy background check preserves an open dialog and focus. Same-room server refreshes do not replace an unsaved administrator form's original version or creation UUID.
+
 ## Create a platform room
 
 Choose **Create room**, complete the configuration, and select **Save as draft**. Draft is the default. **Create and publish** requires deliberate confirmation. Successful creation opens the new room's management page. Retry protection uses a durable request UUID scoped to the authenticated creator: the same request and payload return the original result without another room or logical creation audit. An identical retry may return its original room after that room's expiry has passed; it does not reactivate it. A genuinely new request with a past expiry is rejected. Room names themselves are not globally unique.
@@ -75,9 +79,11 @@ The canonical domain state machine determines the actions shown and accepted by 
 | Active | Locked, archived, suspended |
 | Locked | Active (unlock), archived, suspended |
 | Archived | Active (restore), suspended |
-| Suspended | Draft, active, locked, archived |
+| Suspended | Draft, active, locked |
 
 **Lock** retains permitted history reading for existing eligible members and disables sending and new membership. **Unlock** rechecks current eligibility, expiry and configuration. **Suspend** denies ordinary room access pending administrator review. A tutor cannot override platform suspension. **Restore** requires an explicit permitted destination and retains independent member restrictions. An expired room or an ineligible tutor owner cannot be reactivated by restoration. **Archive** removes ordinary discovery and closes sending and membership while retaining records under current access permissions. There is no permanent room deletion action.
+
+A suspended room has no **Archive room** action. Direct HTTP, repository and SQL attempts to archive it are rejected; rejected attempts do not change history access or add an audit. Explicitly restore it to an allowed state before ordinary archival. Restoration to active or locked still requires an eligible owner, supported audience and valid expiry; safe draft recovery remains available where canonical policy permits. Ordinary authorised archived-room history remains readable.
 
 ## Tutor oversight and administrative activity
 
@@ -85,9 +91,13 @@ Tutor-owned rooms clearly identify ownership and current owner eligibility. Admi
 
 The activity history is paginated, displays meaningful descriptions and UK dates, and handles deleted actors with a safe fallback. Mutations and their audits commit in one transaction; an audit failure rolls back the corresponding change. Administrative projections exclude message bodies, personal read positions, credentials and private email addresses. Opening management does not enrol an administrator or grant message-history access.
 
+New creation audits record the authoritative initial `draft` or `active` status. They display **Room created as draft** or **Room created and published**. Historic creation entries without this metadata retain **Room created**; their original status is never inferred from the room's current state. Immediate publication uses the single creation event, while a later draft publication remains **Room published**. Retry deduplication and strict audit metadata validation remain in place.
+
 ## Database and local setup
 
 Migration `019_chat_room_administrator_requests.sql` is additive. It supplies durable administrator creation-request persistence and a separate administrator rate-limit table, with 120 reads and 30 writes per account per minute. These budgets are independent of private messaging limits. Both tables revoke PUBLIC access and add no realtime or worker grants. Earlier migrations remain unchanged. Apply migration 018's permission corrections before using this interface, then all subsequent pending migrations:
+
+The current application also requires additive `021_chat_room_lifecycle_and_audit_corrections.sql`, which corrects existing lifecycle/audit guards without new tables, columns or grants. Review potential historic suspension-to-archive cases with the [read-only diagnostic](chat-rooms.md#historic-suspension-diagnostic); do not change their status automatically.
 
 ```sh
 npm run db:migrate
@@ -131,6 +141,10 @@ npm run chat:test:admin
 ```
 
 Each invocation uses fresh fictional accounts, sessions, schema and auth secret. The browser suite covers scenarios A–O with real Better Auth sessions, the actual application and PostgreSQL. It retains signed-in contexts to bound authentication requests; only a real authentication `429` and its retry header can trigger a bounded authentication delay. No realtime or notification worker is started, and inherited external email/push delivery is disabled. Additional private messaging/realtime regression suites use their established fake-provider fixtures.
+
+For focused TS-CHAT-003A validation, one successful current administrator suite and one tutor suite are sufficient. New recovery scenarios inject only temporary authority failures, then require a real successful authority response, retained form/creation identity and a stale-version conflict after an independent save. The suspended-room scenario also rejects a direct archival request. The earlier consecutive-run instructions describe TS-CHAT-002/003 evidence requirements, not a new requirement to repeat unrelated suites for this correction.
+
+The chat fixtures also honour an actually observed signed-out `get-session` 429 deadline before at most three blank-account-page retries. They neither repeat successful sign-in nor change global account-readiness behavior, budgets or private-feature tests.
 
 Screenshots default to ignored `dist/chat-admin-browser/screenshots/`. Set `CHAT_ADMIN_BROWSER_SCREENSHOTS` to a distinct named directory below this workspace's `dist/` for each recorded run, as shown above, to preserve consecutive-run evidence. Paths outside that evidence directory are rejected. The fourteen required review states and responsive captures are named explicitly. Root execution logs and the [handover](ts-chat-002-handover.md) record actual results; this guide alone is not a passing test report.
 

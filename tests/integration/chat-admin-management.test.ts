@@ -36,7 +36,7 @@ test("administrator room management uses current authority, safe projections and
     assert.equal(published.visibility, "private");
     assert.equal((await core.discoverRooms(studentActor)).items.some(item => item.id === room.id), false);
     const audits = await admin.listAudit(actor, { roomId: room.id });
-    assert.deepEqual(audits.items.map(item => item.description), ["Room published", "Room created"]);
+    assert.deepEqual(audits.items.map(item => item.description), ["Room published", "Room created as draft"]);
   });
 
   await t.test("current nonadministrator roles cannot read any protected projection or mutate rooms", async () => {

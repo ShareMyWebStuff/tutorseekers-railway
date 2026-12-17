@@ -4,7 +4,9 @@ TS-CHAT-001 introduced the internal PostgreSQL/TypeScript domain for persistent 
 
 TS-CHAT-002 adds administrator-only pages and authenticated HTTP operations for room configuration, lifecycle and safe metadata oversight. It preserves the earlier permissions and database corrections. General member Chat Rooms navigation, participation interfaces, live group transport and group notifications remain deferred. Private direct/supervised messaging remains a separate domain with its original rules and tables. See the [administrator guide](chat-room-administration.md) for operator instructions and the [TS-CHAT-002 handover](ts-chat-002-handover.md) for current execution evidence and limitations.
 
-TS-CHAT-003 adds current eligible tutors' own-room creation and management through **Dashboard → My Teaching Rooms**. Its server boundaries separately enforce tutor eligibility, protected ownership and room policy. See the [tutor guide](tutor-room-management.md) for local/manual instructions and the [TS-CHAT-003 handover](ts-chat-003-handover.md) for current-ticket evidence and pending validation. Earlier handovers retain their historical results.
+TS-CHAT-003 adds current eligible tutors' own-room creation and management through **Dashboard → My Teaching Rooms**. Its server boundaries separately enforce tutor eligibility, protected ownership and room policy. See the [tutor guide](tutor-room-management.md) for local/manual instructions and the [TS-CHAT-003 handover](ts-chat-003-handover.md) for its recorded evidence. Earlier handovers retain their historical results.
+
+TS-CHAT-003A makes three focused corrections: suspended rooms cannot be archived without explicit administrator restoration; temporary authority failures conceal/inert management forms without discarding their in-memory state; and new creation audits record validated initial draft/active status. The [corrective handover](ts-chat-003a-handover.md) records current execution evidence separately from earlier tickets.
 
 ## Architecture and identity
 
@@ -295,6 +297,8 @@ Tutor browser verification uses `npm run chat:test:tutor`, nineteen A–S scenar
 
 `npm run messaging:test:db` now serializes its existing PostgreSQL files with `--test-concurrency=1`, as chat/realtime already do for the bounded 512 MiB environment. This changes scheduling only and retains the existing assertions; final current-ticket counts/outcomes remain evidence to record after execution.
 
+TS-CHAT-003A is a focused correction: run chat type/unit/PostgreSQL checks, lint, the production build and one relevant administrator/tutor browser suite each. Its additional scenarios cover concealed in-memory form recovery, original UUID/version retention, rejected suspended archival and initial creation audits. Unrelated performance, notification, presence and typing suites are not routinely repeated. Actual corrective results belong in its handover.
+
 For persistent fictional development fixtures, first create an operator-owned **separate local development database** named `tutorseekers_chat_development`, with PostGIS available. Set `DATABASE_URL` explicitly to that disposable development database for the existing migration command; do not repoint or reset a normal database. Privately provide `CHAT_SEED_DATABASE_URL` for that same database and `CHAT_SEED_PASSWORD` (12–128 characters).
 
 ```sh
@@ -306,7 +310,30 @@ The seeder refuses production/Railway/non-loopback/foreign database names and un
 
 ## Migration, rollback and next tickets
 
-Apply `npm run db:migrate` through the current migration principal **through 020 before running the current web application**. It serializes additive migrations in one transaction. Migrations 017–019 are not rewritten. Migration 018 remains the corrective prerequisite and replaces the membership guard with an explicitly NULL-safe draft exception: the only newly admitted draft member is the non-null tutor owner's compulsory initial membership in an unexpired draft. Draft platform rooms and unrelated draft tutor memberships are rejected by PostgreSQL with `23514`; locked/archived/suspended/expired admission also remains denied. Migration 019 adds durable administrator creation requests and independent rate budgets; 020 adds their separate tutor equivalents. They create no rooms or memberships and change no existing message, membership, audit or private-messaging records.
+Apply `npm run db:migrate` through the current migration principal **through 021 before running the current web application**. It serializes additive migrations in one transaction. Migrations 001–020 are not rewritten. Migration 018 remains the corrective prerequisite and replaces the membership guard with an explicitly NULL-safe draft exception: the only newly admitted draft member is the non-null tutor owner's compulsory initial membership in an unexpired draft. Draft platform rooms and unrelated draft tutor memberships are rejected by PostgreSQL with `23514`; locked/archived/suspended/expired admission also remains denied. Migration 019 adds durable administrator creation requests and independent rate budgets; 020 adds their separate tutor equivalents. They create no rooms or memberships and change no existing message, membership, audit or private-messaging records.
+
+Migration `021_chat_room_lifecycle_and_audit_corrections.sql` replaces the existing room/audit integrity guards without adding tables, columns, privileges or rewriting records. Direct suspended → archived updates fail with `23514`. Administrator destinations from suspension are draft, active or locked; active/locked recovery still checks current owner eligibility, expiry and supported audience. Ordinary archival retains existing authorised historical reading. Runtime creation writes `{status: "draft"}` or `{status: "active"}` to its single `room_created` audit; the database retains the strict metadata allowlist and legacy empty-metadata compatibility. Presentation distinguishes draft creation, immediate publication and legacy unknown creation, without historical inference or backfill.
+
+### Historic suspension diagnostic
+
+Run this read-only query only through an authorised connection for administrator review. It identifies archived rooms whose audit contains a direct suspension-to-archive transition; it does not prove current intended access or justify an automatic status change. Audit history may be incomplete or followed by later deliberate decisions. No corrective startup job or migration changes these room statuses.
+
+```sql
+SELECT r.id, r.name, r.status AS current_status,
+       a.id AS archival_audit_id,
+       a."createdAt" AS archived_after_suspension_at,
+       a."actorIdentityId"
+FROM chat_room r
+JOIN chat_room_audit_event a ON a."roomId" = r.id
+WHERE r.status = 'archived'
+  AND a."eventType" = 'room_status_changed'
+  AND a.metadata @> '{"previousStatus":"suspended","status":"archived"}'::jsonb
+ORDER BY a."createdAt" DESC, a.id DESC;
+```
+
+The shared administrator/tutor session boundary treats authority `429`/server/network/timeout failures as temporary: it retains the same hidden, inert form only in React memory, with its original scope/version/request UUID. Requests time out after ten seconds, retries use bounded backoff and Retry-After, and stale/overlapping work is fenced. A valid same-scope current-authority response restores it; confirmed loss, sign-out or changed scope clears protected state. See the management guides for recovery controls and security limits.
+
+Portal-rendered confirmation dialogs use that same presentation fence, with guarded confirmation/focus restoration; merely hiding the form's DOM ancestor would leave a portal exposed. Healthy background checks retain focus and open dialogs. Administrator editing also pins its original room-version/request snapshot across same-room server refreshes.
 
 All pre-018 `removed`/`restricted`/`banned` memberships receive a conservative `platform_admin` layer with source `legacy_unknown` and no invented imposing identity. Old audit JSON or the original actor's current role is not used to downgrade authority. These backfills preserve the existing member's status, cursor, history boundary, generation and optimistic version; the new revision starts at zero. A current administrator must explicitly review/clear a legacy restriction before restoration.
 

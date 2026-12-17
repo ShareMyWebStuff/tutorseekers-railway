@@ -21,7 +21,12 @@ const fieldLabels: Record<RoomFormField, string> = {
 export function RoomForm({ room, requestId }: { room?: AdminRoomConfiguration; requestId?: string }) {
   const router = useRouter();
   const scope = useChatAdminScope();
-  const initial = roomFormValues(room);
+  const [snapshot] = useState(() => ({
+    values: roomFormValues(room),
+    expectedVersion: room?.version,
+    requestId,
+  }));
+  const initial = snapshot.values;
   const [values, setValues] = useState(initial);
   const [error, setError] = useState<AdminMutationError | null>(null);
   const [pending, setPending] = useState(false);
@@ -76,7 +81,7 @@ export function RoomForm({ room, requestId }: { room?: AdminRoomConfiguration; r
       const response = await fetch(room ? `/api/admin/chat-rooms/${encodeURIComponent(room.id)}` : "/api/admin/chat-rooms", {
         method: room ? "PATCH" : "POST", credentials: "same-origin", cache: "no-store",
         headers: { "Content-Type": "application/json", "X-Chat-Administration-Scope": scope },
-        body: JSON.stringify(room ? { expectedVersion: room.version, patch, ...(confirmedSignificant ? { confirmedSignificant: true } : {}) } : { requestId, ...fields, status: intent === "publish" ? "active" : "draft" }),
+        body: JSON.stringify(room ? { expectedVersion: snapshot.expectedVersion, patch, ...(confirmedSignificant ? { confirmedSignificant: true } : {}) } : { requestId: snapshot.requestId, ...fields, status: intent === "publish" ? "active" : "draft" }),
       });
       const result = await readAdminMutation(response);
       if (result.error || !result.room) {
