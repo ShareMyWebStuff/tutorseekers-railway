@@ -491,7 +491,7 @@ export function canChangeRoomStatus(context: RoomPolicyContext, status: RoomStat
     return deny("INVALID_TRANSITION");
   }
 
-  if (status === "active") {
+  if (status === "active" || status === "locked") {
     const owner = ownerAvailable(context);
     if (!owner.allowed) {
       return owner;
@@ -499,6 +499,10 @@ export function canChangeRoomStatus(context: RoomPolicyContext, status: RoomStat
 
     if (!unexpired(context)) {
       return deny("ROOM_EXPIRED");
+    }
+
+    if (context.room!.audience === "supervised") {
+      return deny("PARTICIPATION_NOT_SUPPORTED");
     }
   }
 

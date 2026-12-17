@@ -5,6 +5,7 @@ import { redirect } from "next/navigation";
 import { Button } from "@/components/ui/button";
 import { getAuth } from "@/lib/auth";
 import { roleLabels } from "@/lib/roles";
+import { isCurrentChatAdministrator } from "@/lib/chat-rooms/admin-service";
 
 export const metadata = { title: "Dashboard | TutorSeekers" };
 
@@ -17,6 +18,7 @@ async function Dashboard() {
   if (!session) redirect("/account");
 
   const accountType = roleLabels[session.user.role as keyof typeof roleLabels] ?? "Member";
+  const administrator = await isCurrentChatAdministrator(requestHeaders);
 
   return (
     <div className="space-y-8">
@@ -49,6 +51,11 @@ async function Dashboard() {
           <Link href="/account">Manage account</Link>
         </Button>
       </section>
+
+      {administrator && <section aria-labelledby="administration-heading" className="space-y-5 rounded-xl border border-border bg-card p-5 shadow-sm sm:p-8">
+        <div className="space-y-2"><h2 id="administration-heading" className="text-xl font-semibold">Administration</h2><h3 className="font-semibold">Chat room management</h3><p className="text-sm text-muted-foreground">Create, configure and oversee TutorSeekers chat rooms.</p></div>
+        <Button asChild className="min-h-11"><Link href="/admin/chat-rooms" prefetch={false}>Manage chat rooms</Link></Button>
+      </section>}
     </div>
   );
 }

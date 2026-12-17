@@ -18,3 +18,13 @@ test("mode and provider-error entry URLs preserve recognized tokens without intr
   assert.equal(accountEntryPath(false, "messages"), "/account?returnTo=messages"); assert.equal(accountEntryPath(true, "notifications"), "/account?mode=register&returnTo=notifications");
   assert.equal(accountEntryPath(false, "https://attacker.test"), "/account");
 });
+
+test("administration authentication returns only to its fixed protected overview", () => {
+  assert.equal(accountReturnToken("chat-administration"), "chat-administration");
+  assert.equal(accountReturnDestination("chat-administration"), "/admin/chat-rooms");
+  assert.equal(accountEntryPath(false, "chat-administration"), "/account?returnTo=chat-administration");
+  for (const input of ["/admin/chat-rooms", "chat-administration?room=private", "chat-administration#other", "chat-administration\n"]) {
+    assert.equal(accountReturnToken(input), undefined);
+    assert.equal(accountReturnDestination(input), "/dashboard");
+  }
+});

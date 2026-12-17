@@ -12,7 +12,7 @@ import { DEFAULT_EMAIL_POLICY } from "../../shared/server/email-config.js";
 import { DEFAULT_PUSH_POLICY } from "../../shared/server/push-config.js";
 import { chatActorFor, chatFixture, rejectedChatTransaction, seedChatMember } from "../chat-test-helpers.js";
 
-const tables = ["chat_room", "chat_room_member", "chat_room_message", "chat_room_audit_event", "chat_room_restriction"];
+const tables = ["chat_room", "chat_room_member", "chat_room_message", "chat_room_audit_event", "chat_room_restriction", "chat_room_admin_create_request", "chat_room_admin_rate_limit"];
 async function snapshots(pool: Pool, schema: string) {
   const relations = (await pool.query<{ name: string }>('SELECT tablename AS name FROM pg_tables WHERE schemaname=$1 ORDER BY tablename', [schema])).rows;
   return Promise.all(relations.map(async ({ name }) => {
@@ -59,6 +59,7 @@ test("populated016 upgrade preserves accounts, private history/unread, receipt/p
   const originalFunctions = (await f.pool.query<{ name: string; definition: string }>('SELECT p.oid::regprocedure::text AS name,pg_get_functiondef(p.oid) AS definition FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname=$1 ORDER BY name', [f.schema])).rows;
   await f.applyChatMigration();
   await f.applyMigration("018_chat_room_permission_corrections.sql");
+  await f.applyMigration("019_chat_room_administrator_requests.sql");
   const after = await snapshots(f.pool, f.schema);
   assert.deepEqual(after.filter(row => !tables.includes(row.table)), before);
   assert.deepEqual(await messages.getUnreadCounts(s), unreadBefore);

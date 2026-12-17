@@ -328,24 +328,77 @@ async function clearRestriction(tx: ChatRoomTransaction, target: ChatRoomAccount
 /** Internal server domain only. Public HTTP/actions and realtime subscriptions
  * are deliberately absent. Authority comes from the existing opaque actor and
  * freshly locked PostgreSQL account/profile/membership rows. */
-export function createChatRoomRepository(pool: Pick<Pool, "connect">) {
-  const create = (actor: TrustedMessagingActor, input: CreateRoomInput, ownershipType: RoomOwnershipType) => withChatRoomTransaction(pool, actor, { write: true }, async (tx) => {
-    allow(ownershipType === "platform" ? canCreatePlatformRoom(tx.actor) : canCreateTutorRoom(tx.actor));
-    const value = validateCreateRoom(input, ownershipType, tx.context.now);
-    const result = await tx.client.query<{
-      id: string;
-    }>(`INSERT INTO chat_room ("ownershipType","ownerIdentityId","createdByIdentityId",name,description,rules,subject,"educationLevel",visibility,audience,status,"postingMode","maxMembers","expiresAt")
+export async function createRoomInTransaction(tx: ChatRoomTransaction, input: CreateRoomInput, ownershipType: RoomOwnershipType): Promise<ChatRoom> {
+  allow(ownershipType === "platform" ? canCreatePlatformRoom(tx.actor) : canCreateTutorRoom(tx.actor));
+  const value = validateCreateRoom(input, ownershipType, tx.context.now);
+  const result = await tx.client.query<{
+    id: string;
+  }>(`INSERT INTO chat_room ("ownershipType","ownerIdentityId","createdByIdentityId",name,description,rules,subject,"educationLevel",visibility,audience,status,"postingMode","maxMembers","expiresAt")
       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) RETURNING id`, [ownershipType, ownershipType === "tutor" ? tx.actor.identityId : null, tx.actor.identityId, value.name, value.description, value.rules, value.subject, value.educationLevel, value.visibility, value.audience, value.status, value.postingMode, value.maxMembers, value.expiresAt]);
-    const id = result.rows[0].id;
+  const id = result.rows[0].id;
 
-    if (ownershipType === "tutor") {
-      await tx.client.query('INSERT INTO chat_room_member ("roomId","identityId") VALUES ($1,$2)', [id, tx.actor.identityId]);
-      await audit(tx.client, id, tx.actor, "member_added", tx.actor.identityId);
+  if (ownershipType === "tutor") {
+    await tx.client.query('INSERT INTO chat_room_member ("roomId","identityId") VALUES ($1,$2)', [id, tx.actor.identityId]);
+    await audit(tx.client, id, tx.actor, "member_added", tx.actor.identityId);
+  }
+
+  await audit(tx.client, id, tx.actor, "room_created");
+  return (await loadRoom(tx.client, id)) ?? fail();
+}
+
+/** Shared canonical mutation used by ordinary domain and administrator entry
+ * points; callers establish their additional authority within this same tx. */
+export async function updateRoomInTransaction(tx: ChatRoomTransaction, input: VersionedRoom & Readonly<Record<string, unknown>>): Promise<ChatRoom> {
+  fields(input, ["roomId", "expectedVersion", "name", "description", "rules", "subject", "educationLevel", "visibility", "audience", "postingMode", "maxMembers", "expiresAt"]);
+  const { roomId: rawRoomId, expectedVersion: rawVersion, ...rawPatch } = input;
+  const roomId = validateRoomUuid(rawRoomId);
+  const expectedVersion = validateRoomVersion(rawVersion);
+  allow(canManageRoom(tx.context));
+  if (room(tx.context).id !== roomId) {
+    fail();
+  }
+  currentVersion(tx.context, expectedVersion);
+  const patch = validateRoomPatch(rawPatch, room(tx.context).ownershipType, tx.context.now);
+  const entries = Object.entries(patch);
+  // Field names come only from the strict validator above. No-op edits retain
+  // the configuration version and do not fabricate another audit event.
+  if (entries.every(([key, value]) => room(tx.context)[key as keyof ChatRoom] === value)) {
+    return room(tx.context);
+  }
+  if (patch.maxMembers !== undefined && patch.maxMembers < room(tx.context).maxMembers) {
+    // The canonical transaction already owns the room UPDATE lock. Joins take
+    // the same lock, so this current count cannot race a membership admission.
+    const activeMembers = (await tx.client.query<{ count: number }>('SELECT count(*)::int AS count FROM chat_room_member WHERE "roomId"=$1 AND "membershipStatus"=\'active\'', [roomId])).rows[0].count;
+    if (patch.maxMembers < activeMembers) {
+      fail("CAPACITY_EXCEEDED");
     }
+  }
+  const assignments = entries.map(([key], index) => `"${key}"=$${index + 2}`).join(",");
+  await tx.client.query(`UPDATE chat_room SET ${assignments} WHERE id=$1`, [roomId, ...entries.map(([, value]) => value)]);
+  await audit(tx.client, roomId, tx.actor, "room_updated");
+  return (await loadRoom(tx.client, roomId)) ?? fail();
+}
 
-    await audit(tx.client, id, tx.actor, "room_created");
-    return (await loadRoom(tx.client, id)) ?? fail();
-  });
+export async function changeRoomStatusInTransaction(tx: ChatRoomTransaction, input: VersionedRoom & Readonly<{ status: RoomStatus }>): Promise<ChatRoom> {
+  fields(input, ["roomId", "expectedVersion", "status"]);
+  const roomId = validateRoomUuid(input.roomId);
+  const expectedVersion = validateRoomVersion(input.expectedVersion);
+  const status = validateRoomStatus(input.status);
+  allow(canChangeRoomStatus(tx.context, status));
+  if (room(tx.context).id !== roomId) {
+    fail();
+  }
+  currentVersion(tx.context, expectedVersion);
+  const previousStatus = room(tx.context).status;
+  if (status !== previousStatus) {
+    await tx.client.query('UPDATE chat_room SET status=$2 WHERE id=$1', [roomId, status]);
+    await audit(tx.client, roomId, tx.actor, "room_status_changed", null, { previousStatus, status });
+  }
+  return (await loadRoom(tx.client, roomId)) ?? fail();
+}
+
+export function createChatRoomRepository(pool: Pick<Pool, "connect">) {
+  const create = (actor: TrustedMessagingActor, input: CreateRoomInput, ownershipType: RoomOwnershipType) => withChatRoomTransaction(pool, actor, { write: true }, tx => createRoomInTransaction(tx, input, ownershipType));
   return Object.freeze({
     createPlatformRoom: (actor: TrustedMessagingActor, input: CreateRoomInput) => create(actor, input, "platform"),
     createTutorRoom: (actor: TrustedMessagingActor, input: CreateRoomInput) => create(actor, input, "tutor"),
@@ -397,18 +450,7 @@ export function createChatRoomRepository(pool: Pick<Pool, "connect">) {
       const { roomId: rawRoomId, expectedVersion: rawVersion, ...rawPatch } = input;
       const roomId = validateRoomUuid(rawRoomId);
       const expectedVersion = validateRoomVersion(rawVersion);
-      return withChatRoomTransaction(pool, actor, { roomId, write: true }, async (tx) => {
-        allow(canManageRoom(tx.context));
-        currentVersion(tx.context, expectedVersion);
-        const patch = validateRoomPatch(rawPatch, room(tx.context).ownershipType, tx.context.now);
-        const entries = Object.entries(patch);
-        // Field names come only from the strict validator above, never directly
-        // from caller input. All data values remain SQL parameters.
-        const assignments = entries.map(([key], index) => `"${key}"=$${index + 2}`).join(",");
-        await tx.client.query(`UPDATE chat_room SET ${assignments} WHERE id=$1`, [roomId, ...entries.map(([, value]) => value)]);
-        await audit(tx.client, roomId, tx.actor, "room_updated");
-        return (await loadRoom(tx.client, roomId)) ?? fail();
-      });
+      return withChatRoomTransaction(pool, actor, { roomId, write: true }, tx => updateRoomInTransaction(tx, { roomId, expectedVersion, ...rawPatch }));
     },
 
     changeRoomStatus(actor: TrustedMessagingActor, input: VersionedRoom & Readonly<{
@@ -418,18 +460,7 @@ export function createChatRoomRepository(pool: Pick<Pool, "connect">) {
       const roomId = validateRoomUuid(input.roomId);
       const expectedVersion = validateRoomVersion(input.expectedVersion);
       const status = validateRoomStatus(input.status);
-      return withChatRoomTransaction(pool, actor, { roomId, write: true }, async (tx) => {
-        allow(canChangeRoomStatus(tx.context, status));
-        currentVersion(tx.context, expectedVersion);
-        const previousStatus = room(tx.context).status;
-
-        if (status !== previousStatus) {
-          await tx.client.query('UPDATE chat_room SET status=$2 WHERE id=$1', [roomId, status]);
-          await audit(tx.client, roomId, tx.actor, "room_status_changed", null, { previousStatus, status });
-        }
-
-        return (await loadRoom(tx.client, roomId)) ?? fail();
-      });
+      return withChatRoomTransaction(pool, actor, { roomId, write: true }, tx => changeRoomStatusInTransaction(tx, { roomId, expectedVersion, status }));
     },
 
     joinRoom(actor: TrustedMessagingActor, input: RoomScope & Readonly<{

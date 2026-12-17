@@ -46,6 +46,7 @@
     "chat:typecheck": "tsc -p tsconfig.chat.json",
     "chat:test": "node --import tsx --test tests/chat-*.test.ts",
     "chat:test:db": "node --import tsx --test --test-concurrency=1 tests/integration/chat-*.test.ts",
+    "chat:test:admin": "node --import tsx --test --test-reporter=tap tests/browser/chat-admin-browser.test.ts",
     "chat:seed:local": "node --env-file-if-exists=.env --import tsx scripts/seed-local-chat-rooms.ts",
     "chat:benchmark": "node --import tsx benchmarks/chat-rooms.ts",
     "chat:benchmark:contention": "node --import tsx benchmarks/chat-room-contention.ts",

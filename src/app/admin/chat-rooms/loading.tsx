@@ -1,0 +1,3 @@
+export default function AdminRoomsLoading() {
+  return <div className="mx-auto w-full min-w-0 max-w-7xl space-y-6 px-4 py-10 sm:px-8"><p role="status" className="text-sm text-muted-foreground">Loading chat room administration…</p><div aria-hidden="true" className="space-y-4"><div className="h-9 w-2/3 max-w-md rounded-lg bg-muted" /><div className="grid grid-cols-2 gap-3 md:grid-cols-3"><div className="h-24 rounded-xl bg-muted" /><div className="h-24 rounded-xl bg-muted" /><div className="hidden h-24 rounded-xl bg-muted md:block" /></div><div className="h-60 rounded-xl border border-border bg-card" /></div></div>;
+}
