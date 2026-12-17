@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { access } from "node:fs/promises";
 import { setTimeout as pause } from "node:timers/promises";
-import { chromium, type Browser, type Page, type WebSocketRoute } from "playwright-core";
+import { chromium, type Browser, type BrowserContext, type Page, type WebSocketRoute } from "playwright-core";
 import { performanceRetryAfter } from "./client.js";
 import type { PerformanceContext } from "./context.js";
 import type { preparePerformanceCohort } from "./runner.js";
@@ -64,7 +64,7 @@ export async function runBrowserPerformance(context: PerformanceContext, cohort:
       stage("viewport-setup");
       const counts = requestCounts(), failures = failureCounts(), ws = { connections: 0 };
       lastViewportAudit = { viewport, requestCounts: counts, failures, lastDomAudit: null, peakRenderedMessages: 0, olderPages: 0, initialRenderMs: null, incomingDomMs: null, composerFocused: null, composerValueLength: null, geometry: null, websocketConnectionsObserved: 0, unexpectedWebsocketOrigins: 0 };
-      const owned = await browser.newContext({ viewport });
+      const owned: BrowserContext = await browser.newContext({ viewport });
       try {
         await owned.route("**/*", route => { const url = new URL(route.request().url()); if ([context.config.webOrigin, ...context.config.realtimeOrigins].includes(url.origin) || ["data:", "blob:"].includes(url.protocol)) return route.continue(); failures.externalRequests++; return route.abort(); });
         await owned.routeWebSocket(/.*/, route => guardBrowserWebSocket(route, context.config.realtimeOrigins, () => { websocketOriginFailed = true; failures.externalRequests++; lastViewportAudit!.unexpectedWebsocketOrigins++; }));
