@@ -1,6 +1,12 @@
 # Tutor teaching rooms
 
-TS-CHAT-003 lets eligible tutors create and manage their own teaching rooms. It reuses the existing accounts, protected identities, chat permissions and PostgreSQL records. Invitations, membership approval, member join/leave screens, live group messaging and video lessons remain later features. Current verification results belong in the [TS-CHAT-003 handover](ts-chat-003-handover.md); instructions here do not imply that an unexecuted check passed.
+TS-CHAT-003 lets eligible tutors create and manage their own teaching rooms. It reuses the existing accounts, protected identities, chat permissions and PostgreSQL records. TS-CHAT-006 adds member join/leave screens and TS-CHAT-007 adds the invitation/approval sections below. Live group messaging and video lessons remain later features. Historical TS-CHAT-003 verification remains in its [handover](ts-chat-003-handover.md); current invitation validation belongs to the [TS-CHAT-007 handover](ts-chat-007-handover.md).
+
+## Membership requests and invitations
+
+On an authorised active room's management page, use **Membership requests** to review bounded pending applications, approve an eligible applicant or confirm a decline. Full-room approval leaves the application pending. A member's request supplies consent; sending an account identifier alone cannot enrol them. Members may cancel their own pending requests, and a decline imposes the default 24-hour reapplication cooldown.
+
+Choose **Invite members**, search an approved display name and select a currently eligible member from an existing authorised direct-messaging relationship. Search excludes arbitrary accounts, email addresses and contact details. A seven-day invitation creates no membership until its recipient explicitly accepts under Chat Rooms → Invitations. **Invitations** shows bounded history and permits revoking outstanding invitations. Decline imposes a default 24-hour reinvitation cooldown. Current ownership, eligibility, blocks, lifecycle, capacity and restriction authority are checked again at admission; previous moderator roles are never restored. See the [workflow guide](chat-rooms.md#room-invitations-and-membership-approval-ts-chat-007) for security boundaries and local instructions.
 
 ## Eligibility and dashboard access
 
@@ -43,7 +49,7 @@ Choose **Create room**, enter the configuration and select **Save as draft**. Pr
 | Room rules | Optional plain text, at most 5,000 Unicode characters; no rules are inserted without your choice |
 | Expiry date and time (UTC) | Optional valid future UTC timestamp; no expiry by default |
 
-**Private** is hidden from ordinary discovery. **Approval required** uses existing admission policy; an approval workflow is not introduced here. **Public** permits discovery only by currently eligible accounts. Private visibility never bypasses adult safeguarding or membership rules. The tutor owner's canonical audience exception continues to allow ownership of an adult-student or adult-guardian room without admitting other ineligible people.
+**Private** is hidden from ordinary discovery and uses explicit recipient acceptance of an authorised invitation. **Approval required** uses member requests/current manager approval or an appropriately authorised invitation plus acceptance. **Public** permits discovery only by currently eligible accounts. Private visibility never bypasses adult safeguarding or membership rules. The tutor owner's canonical audience exception continues to allow ownership of an adult-student or adult-guardian room without admitting other ineligible people.
 
 **Only me** stores an announcement-style posting policy; reading remains independently governed by eligibility and membership. This ticket does not introduce a message composer. Unsupported supervised education groups, under-18 or unknown-age participation, automatic guardian access and arbitrary client-defined eligibility are unavailable.
 

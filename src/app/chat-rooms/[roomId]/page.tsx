@@ -2,6 +2,7 @@ import { Suspense } from "react";
 import { redirect } from "next/navigation";
 import { RoomDetails, UnavailableWithDeparture } from "@/components/chat-directory/presentation";
 import { DirectorySessionBoundary } from "@/components/chat-directory/session-boundary";
+import { readRoomWorkflow, requireRoomWorkflow } from "@/components/chat-directory/workflow-server";
 import { requireRoomDirectory } from "@/lib/chat-rooms/directory-server";
 import { parseDirectorySearchParams } from "@/lib/chat-rooms/directory-validation";
 import type { DirectoryQuery } from "@/lib/chat-rooms/directory-types";
@@ -42,7 +43,13 @@ async function Details({ params, searchParams }: Props) {
   }
   const actions = await membershipRepository.getRoomActions(actor, { roomIds: [room.id] });
   if (!actions[room.id]) return unavailable();
-  return <DirectorySessionBoundary key={scope} scope={scope}><RoomDetails room={room} query={returnQuery} actions={actions[room.id]} /></DirectorySessionBoundary>;
+  const workflow = await requireRoomWorkflow();
+  const [requestResult, countResult] = await Promise.all([
+    readRoomWorkflow(workflow.repository.getRoomRequestActions(workflow.actor, { roomIds: [room.id] })),
+    readRoomWorkflow(workflow.repository.listMyInvitations(workflow.actor, { limit: 1 })),
+  ]);
+  if (requestResult.kind !== "ready" || countResult.kind !== "ready" || !requestResult.value[room.id]) return unavailable();
+  return <DirectorySessionBoundary key={scope} scope={scope}><RoomDetails room={room} query={returnQuery} actions={actions[room.id]} requestActions={requestResult.value[room.id]} invitationCount={countResult.value.pendingCount} /></DirectorySessionBoundary>;
 }
 
 export default function RoomDetailsPage(props: Props) {

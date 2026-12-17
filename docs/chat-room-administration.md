@@ -2,6 +2,8 @@
 
 TS-CHAT-002 adds administrator management of platform and tutor-owned rooms. Apply every pending migration before starting the web application. The administrative interface manages configuration and lifecycle metadata; chat participation, public room navigation and full message/member moderation belong to later tickets.
 
+TS-CHAT-007 adds **Membership requests** and **Invitations** to authorised active room details. Administrators can review bounded applications, approve subject to current applicant/owner eligibility and capacity, confirm a decline, and inspect/revoke pending invitations. Approval requires the member's existing request; an invitation requires explicit recipient acceptance. Safe recipient search uses current authorised direct-messaging relationships and does not give administrators arbitrary account-directory access. No email/contact data or room message content is displayed. Suspension/expiry/blocks/restrictions prevent admission. See the [workflow guide](chat-rooms.md#room-invitations-and-membership-approval-ts-chat-007) and [current handover](ts-chat-007-handover.md) for local instructions, migration 023 and actual validation.
+
 ## Access and navigation
 
 Sign in through `/account` using an account provisioned through the existing [administrator grant procedure](../README.md#account-roles). Open **Dashboard → Administration → Manage chat rooms**. The management routes are:

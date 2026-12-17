@@ -18,21 +18,38 @@ test("TS-CHAT-006 membership workflows use real Next.js, Better Auth and Postgre
     try { await operation(); }
     catch (error) { await fixture.diagnose(`membership-${name.split(" ", 1)[0]}`).catch(() => t.diagnostic("Sanitised membership diagnostics were unavailable.")); throw error; }
   });
-  const goto = async (page: Page, path: string, title: string | RegExp = "Chat Rooms") => {
-    const url = new URL(path, fixture.web);
-    for (let attempt = 0; attempt < 4; attempt++) {
-      let limited: BrowserResponse | undefined;
-      const received = (response: BrowserResponse) => { if (new URL(response.url()).pathname === "/api/auth/get-session" && response.status() === 429) limited = response; };
-      page.on("response", received);
-      try {
-        await page.goto(url.href);
-        await page.waitForURL(value => value.pathname === url.pathname && value.search === url.search);
-        await untilTutor(async () => Boolean(limited) || (await page.getByRole("heading", { level: 1, name: title, exact: true }).isVisible() && (await page.getByRole("button", { name: "Sign Out", exact: true }).isVisible() || await page.getByRole("button", { name: "Open account menu", exact: true }).isVisible())), "Membership navigation did not establish current authenticated content.");
-        if (!limited) return;
+  const authenticatedNavigation = async <T>(page: Page, operation: () => Promise<T>, expected: (url: URL) => boolean, title: string | RegExp, settled?: () => Promise<boolean>): Promise<T> => {
+    let result!: T, performed = false, readURL: string | undefined, limited: BrowserResponse | undefined;
+    const received = (response: BrowserResponse) => { if (new URL(response.url()).pathname === "/api/auth/get-session" && response.status() === 429) limited = response; };
+    const navigated = (frame: import("playwright-core").Frame) => {
+      if (frame !== page.mainFrame()) return;
+      const url = new URL(frame.url());
+      // Keep the original selected read URL, including a genuine post-action
+      // success fragment, before the page consumes that fragment once.
+      if (!readURL && expected(url)) readURL = url.href;
+    };
+    page.on("response", received); page.on("framenavigated", navigated);
+    try {
+      for (let attempt = 0; attempt < 4; attempt++) {
+        limited = undefined;
+        if (!performed) { result = await operation(); performed = true; }
+        else { assert(readURL, "A retry must retain the already selected read URL."); await page.goto(readURL); }
+        await page.waitForURL(expected);
+        readURL ??= page.url();
+        await untilTutor(async () => Boolean(limited) || (await page.getByRole("heading", { level: 1, name: title, exact: true }).isVisible()
+          && (await page.getByRole("button", { name: "Sign Out", exact: true }).isVisible() || await page.getByRole("button", { name: "Open account menu", exact: true }).isVisible())
+          && (!settled || await settled())), "Membership navigation did not establish current authenticated content.");
+        if (!limited) return result;
+        // Only a read is replayed after the observed deadline. An operation
+        // that confirmed HTTP 200 is never submitted again by this helper.
         await honourTutorRetryAfter(limited);
-      } finally { page.off("response", received); }
-    }
-    throw new Error("Membership navigation exhausted the bounded observed session retry budget.");
+      }
+      throw new Error("Membership navigation exhausted the bounded observed session retry budget.");
+    } finally { page.off("response", received); page.off("framenavigated", navigated); }
+  };
+  const goto = async (page: Page, path: string, title: string | RegExp = "Chat Rooms", initialNavigation?: () => Promise<unknown>) => {
+    const url = new URL(path, fixture.web);
+    await authenticatedNavigation(page, initialNavigation ?? (() => page.goto(url.href)), value => value.origin === url.origin && value.pathname === url.pathname && value.search === url.search, title);
   };
   const actionBody = (response: BrowserResponse): ActionBody => {
     const value: unknown = response.request().postDataJSON();
@@ -73,16 +90,15 @@ test("TS-CHAT-006 membership workflows use real Next.js, Better Auth and Postgre
     return response;
   };
   const leave = async (page: Page, roomId: string) => {
-    const response = await mutate(page, roomId, "leave", async () => {
-      const dialog = page.getByRole("alertdialog");
-      if (!await dialog.isVisible()) await page.getByRole("button", { name: "Leave room", exact: true }).click();
-      await dialog.getByRole("button", { name: "Leave room", exact: true }).click();
-    });
-    assert.equal(response.status(), 200);
-    await page.waitForURL(url => url.pathname === directory);
-    await page.getByRole("heading", { level: 1, name: "Chat Rooms", exact: true }).waitFor();
-    await page.getByRole("status").filter({ hasText: "You have left" }).waitFor();
-    return response;
+    return authenticatedNavigation(page, async () => {
+      const response = await mutate(page, roomId, "leave", async () => {
+        const dialog = page.getByRole("alertdialog");
+        if (!await dialog.isVisible()) await page.getByRole("button", { name: "Leave room", exact: true }).click();
+        await dialog.getByRole("button", { name: "Leave room", exact: true }).click();
+      });
+      assert.equal(response.status(), 200);
+      return response;
+    }, url => url.origin === fixture.web.origin && url.pathname === directory, "Chat Rooms", () => page.getByRole("status").filter({ hasText: "You have left" }).isVisible());
   };
   const detail = (page: Page, key: string, tab = "my-rooms") => goto(page, `${directory}/${rooms[key].id}?${new URLSearchParams({ tab, q: rooms[key].name })}`, rooms[key].name);
   const list = (page: Page, key: string, tab = "tutors", criteria: Record<string, string> = {}) => goto(page, `${directory}?${new URLSearchParams({ tab, q: rooms[key].name, ...criteria })}`);
@@ -176,9 +192,11 @@ test("TS-CHAT-006 membership workflows use real Next.js, Better Auth and Postgre
       await list(student.page, key);
       const room = card(student.page, rooms[key].name); await room.waitFor();
       assert.equal(await room.getByRole("button", { name: "Join room", exact: true }).count(), 0);
+      assert.equal(await room.getByRole("button", { name: "Request to join", exact: true }).count(), key === "approval" ? 1 : 0);
       assert((await room.innerText()).toLowerCase().includes(key === "approval" ? "approval" : key));
       await detail(student.page, key, "tutors");
       assert.equal(await student.page.getByRole("button", { name: "Join room", exact: true }).count(), 0);
+      assert.equal(await student.page.getByRole("button", { name: "Request to join", exact: true }).count(), key === "approval" ? 1 : 0);
       assert.equal(await student.page.getByRole("button", { name: /request access|invite|send/i }).count(), 0);
     }
     await list(student.page, "private");
@@ -317,9 +335,9 @@ test("TS-CHAT-006 membership workflows use real Next.js, Better Auth and Postgre
     const concealed = await student.page.locator("body").innerText();
     assert(!concealed.includes(current.name) && !concealed.includes(current.description!));
     const departure = student.page.getByRole("link", { name: "Manage my departure", exact: true });
-    assert.equal(new URL((await departure.getAttribute("href"))!, fixture.web).pathname, `${directory}/${current.id}/leave`);
-    await departure.click();
-    await student.page.getByRole("heading", { level: 1, name: "Leave a room", exact: true }).waitFor();
+    const departureHref = (await departure.getAttribute("href"))!;
+    assert.equal(new URL(departureHref, fixture.web).pathname, `${directory}/${current.id}/leave`);
+    await goto(student.page, departureHref, "Leave a room", () => departure.click());
     const minimal = await student.page.locator("body").innerText();
     for (const protectedValue of [current.name, current.description!, current.subject!, current.rules!, "Protected suspended message excluded from minimal departure."]) assert(!minimal.includes(protectedValue));
     const history = await fixture.messages(current.id);

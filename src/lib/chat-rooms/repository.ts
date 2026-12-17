@@ -415,7 +415,24 @@ export async function joinRoomInTransaction(tx: ChatRoomTransaction, input: Read
   const updated = await loadMember(tx.client, input.roomId, requiredIdentity(tx.actor)) ?? fail();
   await audit(tx.client, input.roomId, tx.actor, "member_added", tx.actor.identityId, { role: updated.membershipRole });
   await auditMembershipRoleChange(tx, previous, updated);
+  await resolvePendingAdmissionWorkflows(tx, input.roomId, updated.identityId);
   return updated;
+}
+
+/** Older migration-upgrade fixtures legitimately exercise admissions before
+ * workflow tables exist. Current installations resolve both pending consent
+ * records atomically with a successful public admission. */
+export async function resolvePendingAdmissionWorkflows(tx: ChatRoomTransaction, roomId: string, identityId: string): Promise<void> {
+  const installed = (await tx.client.query<{ installed: boolean }>("SELECT to_regclass('chat_room_membership_request') IS NOT NULL AS installed")).rows[0].installed;
+  if (!installed) return;
+  for (const [table, personColumn] of [["chat_room_membership_request", "applicantIdentityId"], ["chat_room_invitation", "recipientIdentityId"]] as const) {
+    const result = await tx.client.query(`UPDATE ${table} SET status='resolved',"decidedByIdentityId"=$3 WHERE "roomId"=$1 AND "${personColumn}"=$2 AND status='pending' RETURNING id`, [roomId, identityId, tx.actor.identityId]);
+    if (result.rowCount) await audit(tx.client, roomId, tx.actor, "membership_workflow_resolved", identityId);
+  }
+}
+
+export async function assertRoomCapacityInTransaction(tx: ChatRoomTransaction): Promise<void> {
+  await capacity(tx.client, room(tx.context));
 }
 
 /** Canonical voluntary departure remains independent of content-read policy. */
@@ -426,6 +443,33 @@ export async function leaveRoomInTransaction(tx: ChatRoomTransaction, input: Rea
   await tx.client.query('UPDATE chat_room_member SET "membershipStatus"=\'left\' WHERE "roomId"=$1 AND "identityId"=$2', [input.roomId, tx.actor.identityId]);
   await audit(tx.client, input.roomId, tx.actor, "voluntary_departure", tx.actor.identityId, { previousStatus: "active", status: "left" });
   return (await loadMember(tx.client, input.roomId, requiredIdentity(tx.actor))) ?? fail();
+}
+
+/** Consent is supplied by the durable application/invitation workflow. Unlike
+ * moderator restoration, this path only admits an absent or unchanged LEFT
+ * membership and categorically refuses every restriction layer. */
+export async function admitApprovedMemberInTransaction(
+  tx: ChatRoomTransaction, manager: RoomPolicyContext, target: ChatRoomAccount,
+  expected: Readonly<{ generation: string | null; version: string | null; restrictionRevision: string | null }>,
+): Promise<ChatRoomMember> {
+  allow(room(tx.context).visibility === "approval_required" ? canApproveMembership(manager) : canInviteMember(manager));
+  const state = await targetContext(tx, target);
+  allow(canParticipateInRoom(state));
+  const previous = state.membership;
+  if (expected.generation === null) {
+    if (previous !== null || expected.version !== null || expected.restrictionRevision !== null) fail("CONFLICT");
+  } else if (!previous || previous.membershipStatus !== "left" || previous.membershipGeneration !== expected.generation
+    || previous.version !== expected.version || previous.restrictionRevision !== expected.restrictionRevision) fail("CONFLICT");
+  const restrictions = await loadRestrictions(tx.client, room(tx.context).id, requiredIdentity(target));
+  if (restrictions.some(layer => layer.active)) fail();
+  allow(canChangeMembership(manager, previous, { membershipStatus: "active", membershipRole: "member" }, restrictions));
+  await capacity(tx.client, room(tx.context));
+  if (previous) await tx.client.query('UPDATE chat_room_member SET "membershipStatus"=\'active\',"membershipRole"=\'member\' WHERE "roomId"=$1 AND "identityId"=$2', [room(tx.context).id, target.identityId]);
+  else await tx.client.query('INSERT INTO chat_room_member ("roomId","identityId") VALUES ($1,$2)', [room(tx.context).id, target.identityId]);
+  const updated = await loadMember(tx.client, room(tx.context).id, requiredIdentity(target)) ?? fail();
+  await audit(tx.client, updated.roomId, tx.actor, "member_added", updated.identityId, { role: "member" });
+  await auditMembershipRoleChange(tx, previous, updated);
+  return updated;
 }
 
 export function createChatRoomRepository(pool: Pick<Pool, "connect">) {
