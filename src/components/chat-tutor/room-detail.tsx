@@ -59,7 +59,7 @@ export function TutorRoomDetails({ room, success }: { room: TutorRoomDetail; suc
         <p className="mt-2 text-sm text-muted-foreground">{room.membershipSummary.remainingPlaces.toLocaleString("en-GB")} {room.membershipSummary.remainingPlaces === 1 ? "place" : "places"} available</p>
         <p className="mt-5 text-sm">{room.membershipSummary.moderators.toLocaleString("en-GB")} active {room.membershipSummary.moderators === 1 ? "moderator" : "moderators"}</p>
         <p className="mt-5 text-xs leading-relaxed text-muted-foreground">You take one membership place as the room owner. Counts describe active memberships, not people currently online.</p>
-        <p className="mt-3 text-xs leading-relaxed text-muted-foreground">Invitations, joining, approvals and member management are planned for later updates.</p>
+        <p className="mt-3 text-xs leading-relaxed text-muted-foreground">Requests and invitations can be managed below when this room is available. Full member moderation is planned for a later update.</p>
       </section>
     </div>
     <section className={panelClass} aria-labelledby="teaching-room-management-heading"><h2 id="teaching-room-management-heading" className="text-xl font-semibold">Room management</h2><p className="mb-5 mt-2 text-sm leading-relaxed text-muted-foreground">Choose a status change below. Each change needs your confirmation and checks that the room is still eligible.</p><TutorLifecycleControls key={`${room.id}:${room.version}`} room={room} /></section>

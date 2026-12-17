@@ -3,6 +3,7 @@ import { redirect } from "next/navigation";
 import { ChangedDirectoryResults, DirectoryHeading, DirectoryIneligible, DirectoryPage, DirectoryResults, DirectorySections, InvalidDirectoryQuery } from "@/components/chat-directory/presentation";
 import { DirectorySessionBoundary } from "@/components/chat-directory/session-boundary";
 import { DirectorySearchControls } from "@/components/chat-directory/search-controls";
+import { readRoomWorkflow, requireRoomWorkflow } from "@/components/chat-directory/workflow-server";
 import { requireRoomDirectory } from "@/lib/chat-rooms/directory-server";
 import { parseDirectorySearchParams } from "@/lib/chat-rooms/directory-validation";
 import type { DirectoryQuery } from "@/lib/chat-rooms/directory-types";
@@ -40,19 +41,26 @@ async function Directory({ searchParams }: { searchParams: SearchParams }) {
     invalidQuery ? Promise.resolve(null) : readDirectory(repository.listRooms(actor, query)),
   ]) : [null, null];
   const page = pageResult?.kind === "ready" ? pageResult.value : null;
-  const actionsResult = page ? await readDirectory(membershipRepository.getRoomActions(actor, { roomIds: page.items.map(room => room.id) })) : null;
-  const denied = optionsResult?.kind === "denied" || pageResult?.kind === "denied" || actionsResult?.kind === "denied";
+  const workflow = access.eligible ? await requireRoomWorkflow() : null;
+  const [actionsResult, requestActionsResult, countResult] = await Promise.all([
+    page ? readDirectory(membershipRepository.getRoomActions(actor, { roomIds: page.items.map(room => room.id) })) : Promise.resolve(null),
+    page && workflow ? readRoomWorkflow(workflow.repository.getRoomRequestActions(workflow.actor, { roomIds: page.items.map(room => room.id) })) : Promise.resolve(null),
+    workflow ? readRoomWorkflow(workflow.repository.listMyInvitations(workflow.actor, { limit: 1 })) : Promise.resolve(null),
+  ]);
+  const denied = optionsResult?.kind === "denied" || pageResult?.kind === "denied" || actionsResult?.kind === "denied" || requestActionsResult?.kind === "denied" || countResult?.kind === "denied";
   const currentAccess = denied ? { eligible: false, canManageTutorRooms: false, canManagePlatformRooms: false } : access;
   const invalid = invalidQuery || optionsResult?.kind === "invalid" || pageResult?.kind === "invalid";
   const options = optionsResult?.kind === "ready" ? optionsResult.value : null;
   const actions = actionsResult?.kind === "ready" ? actionsResult.value : {};
+  const requestActions = requestActionsResult?.kind === "ready" ? requestActionsResult.value : {};
+  const invitationCount = countResult?.kind === "ready" ? countResult.value.pendingCount : undefined;
   // A second current-authority read can observe a concurrent revocation.
   // Suppress the whole stale page and its metadata suggestions rather than
   // leaking its previous DTOs or filtering a bounded page in JavaScript.
-  const changed = !!page && page.items.some(room => !Object.hasOwn(actions, room.id));
+  const changed = !!page && page.items.some(room => !Object.hasOwn(actions, room.id) || !Object.hasOwn(requestActions, room.id));
   return <DirectorySessionBoundary key={scope} scope={scope}><DirectoryPage>
     <DirectoryHeading access={currentAccess} />
-    {currentAccess.eligible ? <><DirectorySections tab={query.tab ?? "my-rooms"} query={query} />{changed ? <ChangedDirectoryResults query={query} /> : <>{options && <DirectorySearchControls query={query} options={options} />}{invalid ? <InvalidDirectoryQuery tab={query.tab ?? "my-rooms"} query={query} /> : page && <DirectoryResults page={page} query={query} actions={actions} />}</>}</> : <DirectoryIneligible />}
+    {currentAccess.eligible ? <><DirectorySections tab={query.tab ?? "my-rooms"} query={query} invitationCount={invitationCount} />{changed ? <ChangedDirectoryResults query={query} /> : <>{options && <DirectorySearchControls query={query} options={options} />}{invalid ? <InvalidDirectoryQuery tab={query.tab ?? "my-rooms"} query={query} /> : page && <DirectoryResults page={page} query={query} actions={actions} requestActions={requestActions} />}</>}</> : <DirectoryIneligible />}
   </DirectoryPage></DirectorySessionBoundary>;
 }
 

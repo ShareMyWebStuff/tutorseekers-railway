@@ -36,7 +36,7 @@ test("room cards identify each View room action and show joined, private and ful
 test("directory links provide real selected section navigation and a bounded-page return", () => {
   const doc = documentFor(renderToStaticMarkup(DirectorySections({ tab: "community" })));
   assert.equal(doc.querySelector("nav")?.getAttribute("aria-label"), "Room sections");
-  assert.deepEqual([...doc.querySelectorAll("a")].map(link => link.textContent), ["My Rooms", "Community Rooms", "Tutor Rooms"]);
+  assert.deepEqual([...doc.querySelectorAll("a")].map(link => link.textContent), ["My Rooms", "Community Rooms", "Tutor Rooms", "Invitations"]);
   assert.equal(doc.querySelector('[aria-current="page"]')?.textContent, "Community Rooms");
   const result = documentFor(renderToStaticMarkup(DirectoryResults({ page: { items: [], nextCursor: null }, query: { tab: "tutors", cursor } })));
   assert(result.body.textContent?.includes("There are no more rooms on this page."));

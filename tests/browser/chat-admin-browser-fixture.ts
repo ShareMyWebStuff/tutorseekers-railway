@@ -141,6 +141,16 @@ export async function adminBrowserFixture(t: TestContext) {
   const browser = resources.browser = await chromium.launch({ executablePath: process.env.CHAT_ADMIN_BROWSER_EXECUTABLE ?? "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe", headless: true });
   await mkdir(screenshots, { recursive: true });
   let pageErrors = 0;
+  const pageErrorSamples: { name: string; message: string }[] = [];
+  const sanitisePageError = (value: string) => {
+    let safe = value.replaceAll(password, "[redacted]").replaceAll(secret, "[redacted]").replaceAll(privacyMessage, "[fixture content]");
+    for (const member of Object.values(members)) for (const field of [member.userId, member.identityId, member.email]) safe = safe.replaceAll(field, "[fixture account]");
+    return safe.replace(/\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b/gi, "[uuid]")
+      .replace(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi, "[email]")
+      .replace(/\bv1\.[A-Za-z0-9_.-]{16,4096}/g, "[redacted token]")
+      .replace(/\?[^\s"'<>)]*/g, "?[redacted query]")
+      .replace(/[\r\n]+/g, " ").slice(0, 800);
+  };
   const httpStatuses: Record<string, number> = {};
   const contexts = new Map<AdminBrowserAccount, { context: BrowserContext; page: Page }>();
   const signIn = async (key: AdminBrowserAccount) => {
@@ -149,7 +159,12 @@ export async function adminBrowserFixture(t: TestContext) {
     const context = await browser.newContext({ viewport: { width: 1440, height: 1000 } });
     const page = await context.newPage();
     page.setDefaultTimeout(20_000); page.setDefaultNavigationTimeout(25_000);
-    page.on("pageerror", () => { pageErrors++; });
+    page.on("pageerror", error => {
+      pageErrors++;
+      // Preserve the strict count; retain only bounded redacted diagnostics,
+      // without raw frames, credentials or fixture account identifiers.
+      if (pageErrorSamples.length < 8) pageErrorSamples.push({ name: sanitisePageError(error.name).slice(0, 80), message: sanitisePageError(error.message) });
+    });
     page.on("response", response => {
       const path = new URL(response.url()).pathname;
       const category = path === "/api/auth/get-session" ? "session" : path === "/api/auth/sign-in/email" ? "signin" : path.startsWith("/api/admin/chat-rooms") ? path.endsWith("/authority") ? "authority" : path.endsWith("/status") ? "status" : path.endsWith("/audit") ? "audit" : "room" : null;
@@ -198,7 +213,7 @@ export async function adminBrowserFixture(t: TestContext) {
       states.push({ account: key, state });
       await screenshot(page, `failure-${safeScenario}-${key}`).catch(() => undefined);
     }
-    const value = { scenario: safeScenario, states, httpStatuses, rateCounts, webDiagnostics, pageErrors };
+    const value = { scenario: safeScenario, states, httpStatuses, rateCounts, webDiagnostics, pageErrors, pageErrorSamples };
     console.log("Sanitized administrator browser failure:", JSON.stringify(value));
     await writeFile(resolve(screenshots, `failure-${safeScenario}-diagnostics.json`), `${JSON.stringify(value, null, 2)}\n`);
   };

@@ -95,7 +95,32 @@ A returning eligible former member of a public room reuses their existing row an
 
 Migration `022_chat_room_member_rate_limit.sql` adds only the independent membership rate table, revokes PUBLIC access and preserves existing tables/guards. The default budget is 20 join/leave HTTP attempts per authenticated account per 60-second window, separate from administrator, tutor-management and private messaging budgets. Apply pending migrations on the intended local connection with `npm run db:migrate` before using these routes.
 
-Run the six existing chat checks plus `npm run chat:test:membership`. The [TS-CHAT-006 handover](ts-chat-006-handover.md) records actual validation, manual steps and limitations. Invitations, applications/approval, group messaging/history interfaces, participant lists and room notifications remain deferred.
+Run the six existing chat checks plus `npm run chat:test:membership`. The [TS-CHAT-006 handover](ts-chat-006-handover.md) retains that ticket's validation and manual steps. TS-CHAT-007 adds the invitation/application workflows below; group messaging/history interfaces, participant lists and room notifications remain deferred.
+
+## Room invitations and membership approval (TS-CHAT-007)
+
+Eligible non-members can choose **Request to join** on an approval-required room, see **Request pending** and cancel their own pending request. A request grants no membership, messages, participant information or private read state. Authorised managers review bounded **Membership requests** pages in the existing tutor/administrator room details, approve eligible applicants or confirm a decline. Approval checks current authority, safeguarding, blocks, room availability and capacity before atomically establishing ordinary membership, recording the decision and auditing it. A full room leaves the request pending. Declined applications require a new explicit request after the default 24-hour server-time cooldown.
+
+The directory's **Invitations** navigation opens `/chat-rooms/invitations`, with **Received invitations** and **My membership requests**. Its invitation count comes from the authenticated database, without realtime updates. A specific current recipient may see safe room/host metadata and accept or decline; an invitation UUID alone grants nothing. Acceptance rechecks the inviter's current invitation authority and, for approval-required rooms, current approval authority. Explicit recipient consent is required; sending an invitation creates no membership and reserves no capacity.
+
+Managers use **Invite members** to search approved display names. Discovery is deliberately limited to currently authorised direct-messaging relationships and rechecks room/target eligibility and blocks. It is not an unrestricted account directory; no email address, contact information or authentication account ID is displayed. Where no authorised relationship exists, establish that relationship through the existing permitted workflow first. Administrator oversight does not grant unrelated direct-message discovery rights.
+
+Invitations default to seven days. Managers can view status/history and revoke pending invitations; recipients can decline them. Revocation/expiry prevent acceptance, including expiry during admission: the final conditional update rolls the whole operation back. A decline imposes a default 24-hour reinvitation cooldown for that room/recipient. Expired pending rows are safely resolved before a new invitation, so a partial unique index needs no current-time predicate. Duration, cooldowns and bounded budgets are centralised in `invitation-config.ts` and configurable through repository options. Independent per-account, 60-second defaults are 120 reads, 20 workflow writes and 10 invitation sends; these do not consume administrator/tutor configuration or join/leave budgets.
+
+Each action retains its original session/action/workflow version and original membership generation/version/restriction revision. Transactions lock the canonical room and revalidate current authority before decisions or responses. Cancellation cannot later be approved; an old invitation cannot be reused for a newer membership. Admission reuses the existing capacity/history infrastructure, safely reactivates only an unchanged voluntary LEFT membership and always assigns ordinary member permissions. Existing bans/removals/restrictions are never restored by this workflow. Competing pending records are resolved when admission occurs.
+
+Migration `023_chat_room_invitations_and_requests.sql` adds durable application/invitation history and an independent workflow rate budget, constraints, indexes and narrowly scoped guards. Adverse account/profile eligibility changes resolve outstanding workflows and record a system invalidation audit, so restoring eligibility does not revive old consent. Previous migrations, memberships, history and restrictions remain intact. Apply pending migrations using `npm run db:migrate` on the intended local connection.
+
+| HTTP operation | Contract |
+| --- | --- |
+| `GET /api/chat-rooms/invitations?section=invitations\|requests` | Own bounded records and current actionable count |
+| `GET /api/chat-rooms/[roomId]/admissions?section=requests\|invitations` | Current authorised manager's bounded workflow history |
+| `GET /api/chat-rooms/[roomId]/invitation-recipients?search=…` | Relationship-limited name search, at most ten results |
+| `POST /api/chat-rooms/[roomId]/admissions/[action]` | Only `{token}`; allowlisted request/cancel/approve/decline/invite/revoke/accept actions |
+
+Reads are private/no-store; mutations require exact trusted Origin, JSON, bounded transport and an opaque session/action/state token. No client authority or arbitrary target account identifier is accepted. Protected interfaces use existing live account/session boundaries, abort obsolete work and guard post-response effects. Decline/revoke confirmations are keyboard accessible and follow the same protected presentation fence.
+
+Run `npm run chat:typecheck`, `npm run chat:test`, `npm run chat:test:db`, `npm run chat:test:membership`, `npm run chat:test:invitations`, `npm run lint` and `npm run build`. The [TS-CHAT-007 handover](ts-chat-007-handover.md) records actual validation, manual instructions and review limits. This adds no email, push, SMS, realtime invitation transport or group messaging.
 
 ## Architecture and identity
 
@@ -187,7 +212,7 @@ Configuration and lifecycle mutations carry the observed version; stale edits fa
 
 An eligible owner may publish/archive a draft, lock/archive active rooms, unlock/archive locked rooms and restore archived rooms to active when current policy permits. Canonical ordinary locking has no administrator provenance layer. Administrator **suspension** is distinct: the owner cannot edit or transition the room. A separate safe projection, without weakening `canManageRoom`, contains exactly `kind,id,name,status,availability`; it exposes no version, configuration, membership count, actions or administrative details. Cross-tab sign-out, account changes, eligibility loss and suspension conceal retained protected forms; a fresh blank form after authoritative account revalidation is a new session's form.
 
-Invitations, approval delivery, member management/join screens, live group messaging and video lessons remain future tickets. Ownership never grants unrelated direct-message rights. No external service, provider or notification worker is added.
+TS-CHAT-006/007 add member joining/departure, invitations and approval delivery as described above. Broader member-management screens, live group messaging and video lessons remain future tickets. Ownership never grants unrelated direct-message rights. No external service, provider or notification worker is added.
 
 ## Ownership and account lifecycle
 
@@ -204,8 +229,8 @@ Account deletion unlinks the existing protected identity through its established
 | Visibility | Discovery | Admission | Message history |
 | --- | --- | --- | --- |
 | `public` | Eligible authenticated accounts | Explicit eligible self-join | Current active membership required |
-| `approval_required` | Eligible authenticated accounts | Manager-authorised admission; request/approval delivery workflow deferred | Pending requests confer no access |
-| `private` | Concealed from ordinary discovery | Manager-authorised admission; invitation delivery/token workflow deferred | Non-members receive the same unavailable result as a missing room |
+| `approval_required` | Eligible authenticated accounts | Explicit member request plus current manager approval, or authorised invitation plus recipient acceptance | Pending requests confer no access |
+| `private` | Concealed from ordinary discovery | Authorised invitation plus explicit recipient acceptance | Only the intended current invitation recipient sees safe invitation metadata; ordinary non-members receive the same unavailable result as a missing room |
 
 Visibility never establishes age, eligibility or membership. Audiences are `adults`, `verified_tutors`, `adult_students`, `adult_guardians` and reserved `supervised`. For ordinary participation all accounts must be eligible adults with enabled messaging; tutors additionally require current verification. Eligible tutor owners retain their teaching/moderation participation in their own student/guardian audience room and still consume a slot. There is no owner exception for `supervised`.
 
@@ -430,4 +455,4 @@ Existing active platform-draft memberships are restricted safely with a `platfor
 
 Rollback retains the additive schema/history, including durable administrator and tutor request records. No down migration or automatic drop of populated chat tables is provided. Pre-correction binaries must not be assumed compatible with the new layer-enforcing moderation guards; use a compatible reviewed forward fix rather than deleting restrictions or reverting migration 017. Database restoration, destructive retention and ownership transfers require an explicit operational procedure. Existing private messaging remains a separate domain. Administrator/tutor management adds no startup dependency on room subscriptions and no realtime/notification grants or readiness requirements.
 
-TS-CHAT-002 supplies administrator management, TS-CHAT-003 supplies eligible tutor-owned creation/management, TS-CHAT-004 adds the member directory, TS-CHAT-005 adds permission-filtered search and TS-CHAT-006 adds secure self-service joining, leaving and rejoining over the shared canonical domain. Invitations remain TS-CHAT-007; complete group send/history and Socket.IO belong to 008/009. Occupancy, typing, unread/recovery, moderation content tooling, reactions and notifications remain future work. Ownership recovery/quotas, supervised safeguarding, production load/resilience and video integration require their later tickets. See the [current membership handover](ts-chat-006-handover.md) for actual validation and readiness for TS-CHAT-007; historical handovers retain their original evidence.
+TS-CHAT-002 supplies administrator management, TS-CHAT-003 supplies eligible tutor-owned creation/management, TS-CHAT-004 adds the member directory, TS-CHAT-005 adds permission-filtered search, TS-CHAT-006 adds secure self-service joining/leaving/rejoining and TS-CHAT-007 adds invitations and membership approval over the shared canonical domain. Complete group send/history and Socket.IO belong to 008/009. Occupancy, typing, unread/recovery, moderation content tooling, reactions and notifications remain future work. Ownership recovery/quotas, supervised safeguarding, production load/resilience and video integration require their later tickets. See the [current invitation handover](ts-chat-007-handover.md) for actual validation and readiness for TS-CHAT-008; historical handovers retain their original evidence.

@@ -8,6 +8,8 @@ import { changeDirectorySection, directoryQueryParams } from "@/lib/chat-rooms/d
 import type { RoomDepartureAction, RoomMembershipActions } from "@/lib/chat-rooms/membership-types";
 import { JoinRoomButton, LeaveRoomButton, MembershipCursorRecovery } from "./membership-actions";
 import { DirectoryMembershipNotice } from "./membership-context";
+import type { RoomRequestActions } from "@/lib/chat-rooms/invitation-types";
+import { RoomRequestControls } from "./workflow-presentation";
 
 export const sectionLabels: Readonly<Record<DirectorySection, string>> = {
   "my-rooms": "My Rooms", community: "Community Rooms", tutors: "Tutor Rooms",
@@ -23,9 +25,9 @@ export function DirectoryPage({ children }: { children: ReactNode }) {
   return <div className="mx-auto w-full min-w-0 max-w-6xl space-y-7 px-4 py-8 sm:px-8 sm:py-12"><DirectoryMembershipNotice />{children}</div>;
 }
 
-export function DirectoryHeading({ access }: { access: DirectoryAccess }) {
+export function DirectoryHeading({ access, title = "Chat Rooms" }: { access: DirectoryAccess; title?: "Chat Rooms" | "Invitations" }) {
   return <div className="flex min-w-0 flex-col justify-between gap-5 sm:flex-row sm:items-start">
-    <div className="min-w-0 space-y-3"><div className="flex items-center gap-3"><span className="flex size-11 shrink-0 items-center justify-center rounded-xl bg-soft-honey/50"><MessagesSquare aria-hidden="true" className="size-6" /></span><h1 className="text-3xl font-semibold tracking-tight sm:text-4xl">Chat Rooms</h1></div><p className="max-w-2xl text-sm leading-relaxed text-muted-foreground sm:text-base">Explore learning communities and discover tutor-led study groups.</p></div>
+    <div className="min-w-0 space-y-3"><div className="flex items-center gap-3"><span className="flex size-11 shrink-0 items-center justify-center rounded-xl bg-soft-honey/50"><MessagesSquare aria-hidden="true" className="size-6" /></span><h1 className="text-3xl font-semibold tracking-tight sm:text-4xl">{title}</h1></div><p className="max-w-2xl text-sm leading-relaxed text-muted-foreground sm:text-base">{title === "Invitations" ? "Review invitations and track your membership requests." : "Explore learning communities and discover tutor-led study groups."}</p></div>
     <div className="flex shrink-0 flex-wrap gap-3">
       {access.canManageTutorRooms && <Button asChild variant="outline" className="min-h-11"><a href="/tutor/chat-rooms">Manage my rooms</a></Button>}
       {access.canManagePlatformRooms && <Button asChild variant="outline" className="min-h-11"><a href="/admin/chat-rooms">Manage community rooms</a></Button>}
@@ -33,9 +35,10 @@ export function DirectoryHeading({ access }: { access: DirectoryAccess }) {
   </div>;
 }
 
-export function DirectorySections({ tab, query = {} }: { tab: DirectorySection; query?: DirectoryQuery }) {
-  return <nav aria-label="Room sections" className="grid grid-cols-1 gap-1 rounded-xl border border-border bg-secondary p-1.5 min-[375px]:grid-cols-3 sm:w-fit sm:gap-2">
-    {(Object.entries(sectionLabels) as [DirectorySection, string][]).map(([value, label]) => <a key={value} href={directoryHref(changeDirectorySection(query, value))} aria-current={tab === value ? "page" : undefined} className={`flex min-h-11 items-center justify-center rounded-lg px-3 py-2 text-center text-sm font-semibold ${focusClass} ${tab === value ? "bg-ink-navy text-warm-ivory shadow-sm" : "text-muted-foreground hover:bg-background hover:text-foreground"}`}>{label}</a>)}
+export function DirectorySections({ tab, query = {}, invitationCount }: { tab: DirectorySection | "invitations"; query?: DirectoryQuery; invitationCount?: number }) {
+  return <nav aria-label="Room sections" className="grid grid-cols-1 gap-1 rounded-xl border border-border bg-secondary p-1.5 min-[375px]:grid-cols-2 sm:w-fit sm:grid-cols-4 sm:gap-2">
+    {(Object.entries(sectionLabels) as [DirectorySection, string][]).map(([value, label]) => <a key={value} href={directoryHref(tab === "invitations" && value === (query.tab ?? "my-rooms") ? query : changeDirectorySection(query, value))} aria-current={tab === value ? "page" : undefined} className={`flex min-h-11 items-center justify-center rounded-lg px-3 py-2 text-center text-sm font-semibold ${focusClass} ${tab === value ? "bg-ink-navy text-warm-ivory shadow-sm" : "text-muted-foreground hover:bg-background hover:text-foreground"}`}>{label}</a>)}
+    <a href={`/chat-rooms/invitations?${directoryQueryParams(query).toString()}`} aria-current={tab === "invitations" ? "page" : undefined} aria-label={invitationCount === undefined ? undefined : `Invitations, ${invitationCount} actionable invitations`} className={`flex min-h-11 items-center justify-center gap-2 rounded-lg px-3 py-2 text-center text-sm font-semibold ${focusClass} ${tab === "invitations" ? "bg-ink-navy text-warm-ivory shadow-sm" : "text-muted-foreground hover:bg-background hover:text-foreground"}`}>Invitations{invitationCount !== undefined && <span aria-hidden="true" className="rounded-full border border-current/30 px-2 py-0.5 text-xs">{invitationCount}</span>}</a>
   </nav>;
 }
 
@@ -62,7 +65,7 @@ export function RoomBadges({ room }: { room: DirectoryRoomSummary }) {
   </div>;
 }
 
-export function RoomCard({ room, query, actions }: { room: DirectoryRoomSummary; query: DirectoryQuery; actions?: RoomMembershipActions }) {
+export function RoomCard({ room, query, actions, requestActions }: { room: DirectoryRoomSummary; query: DirectoryQuery; actions?: RoomMembershipActions; requestActions?: RoomRequestActions }) {
   const labelId = `room-${room.id}-name`;
   const params = directoryQueryParams(query);
   return <article aria-labelledby={labelId} className="flex min-w-0 flex-col rounded-2xl border border-border bg-card p-5 shadow-sm sm:p-6">
@@ -74,6 +77,7 @@ export function RoomCard({ room, query, actions }: { room: DirectoryRoomSummary;
     <div className="mt-auto space-y-4 pt-5"><p className="flex items-center gap-2 text-sm"><Users className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" /><span>{room.activeMembers.toLocaleString("en-GB")} of {room.maxMembers.toLocaleString("en-GB")} members</span></p><RoomBadges room={room} />
       <RoomMembershipInformation room={room} />
       {query.tab !== "my-rooms" && actions?.joinToken && <JoinRoomButton key={actions.joinToken} roomId={room.id} roomName={room.name} token={actions.joinToken} />}
+      {requestActions && <RoomRequestControls roomId={room.id} actions={requestActions} />}
       {actions?.owner && <Button asChild variant="outline" className="min-h-11 w-full"><a href={`/tutor/chat-rooms/${room.id}`}>Manage room</a></Button>}
       <Button asChild variant="outline" className="min-h-11 w-full justify-between"><a href={`/chat-rooms/${room.id}?${params.toString()}`} aria-label={`View ${room.name} room`}>View room<ArrowRight className="size-4" aria-hidden="true" /></a></Button>
     </div>
@@ -86,18 +90,18 @@ const emptyCopy: Readonly<Record<DirectorySection, { heading: string; descriptio
   tutors: { heading: "There are no tutor rooms available to you at the moment.", description: "Check back soon or explore our community rooms." },
 };
 
-export function DirectoryResults({ page, query, actions = {} }: { page: DirectoryRoomPage; query: DirectoryQuery; actions?: Readonly<Record<string, RoomMembershipActions>> }) {
+export function DirectoryResults({ page, query, actions = {}, requestActions = {} }: { page: DirectoryRoomPage; query: DirectoryQuery; actions?: Readonly<Record<string, RoomMembershipActions>>; requestActions?: Readonly<Record<string, RoomRequestActions>> }) {
   const tab = query.tab ?? "my-rooms";
   const filtered = !!(query.q || query.subject || query.level || query.visibility || query.availability || query.membership);
   return <section aria-labelledby="directory-results-heading" className="space-y-5">
     <div className="space-y-2"><h2 id="directory-results-heading" className="text-xl font-semibold">{sectionLabels[tab]}</h2><p className="text-sm text-muted-foreground">{tab === "my-rooms" ? "Your current memberships, including private rooms you can access." : tab === "community" ? "Learning communities hosted by TutorSeekers." : "Study groups and discussions hosted by eligible tutors."}</p><p role="status" aria-live="polite" className="text-sm text-muted-foreground">Showing {page.items.length} {page.items.length === 1 ? "room" : "rooms"} on this page.{page.nextCursor ? " More results are available." : ""}</p></div>
-    {page.items.length ? <div className="grid items-stretch gap-5 md:grid-cols-2 lg:grid-cols-3">{page.items.map(room => <RoomCard key={room.id} room={room} query={query} actions={actions[room.id]} />)}</div>
+    {page.items.length ? <div className="grid items-stretch gap-5 md:grid-cols-2 lg:grid-cols-3">{page.items.map(room => <RoomCard key={room.id} room={room} query={query} actions={actions[room.id]} requestActions={requestActions[room.id]} />)}</div>
       : <div className="rounded-2xl border border-dashed border-border bg-secondary/40 px-5 py-10 text-center sm:px-8"><MessagesSquare className="mx-auto mb-4 size-8 text-muted-foreground" aria-hidden="true" /><h3 className="text-lg font-semibold">{query.cursor ? "There are no more rooms on this page." : filtered ? "No rooms match your search" : emptyCopy[tab].heading}</h3><p className="mx-auto mt-2 max-w-lg text-sm leading-relaxed text-muted-foreground">{query.cursor ? "Room availability may have changed. Return to the first page to see current rooms." : filtered ? "Try another keyword or remove some filters." : emptyCopy[tab].description}</p>{!query.cursor && filtered ? <Button asChild variant="outline" className="mt-5 min-h-11"><a href={directoryHref({ tab })}>Clear search and filters</a></Button> : !query.cursor && tab !== "community" && <Button asChild variant="outline" className="mt-5 min-h-11"><a href={directoryHref({ tab: "community" })}>Explore community rooms</a></Button>}</div>}
     {(query.cursor || page.nextCursor) && <nav aria-label="Room pages" className="flex flex-wrap justify-between gap-3 border-t border-border pt-5">
       {query.cursor && <Button asChild variant="outline" className="min-h-11"><a href={directoryHref({ ...query, cursor: undefined })}><ArrowLeft className="size-4" aria-hidden="true" />First page</a></Button>}
       {page.nextCursor && <Button asChild variant="outline" className="ml-auto min-h-11"><a href={directoryHref({ ...query, cursor: page.nextCursor })}>Next page<ArrowRight className="size-4" aria-hidden="true" /></a></Button>}
     </nav>}
-    <p className="text-xs leading-relaxed text-muted-foreground">Membership counts show active memberships, including the tutor host where applicable. Eligible members can join public rooms. Invitations, approval requests and group messaging are coming in later updates.</p>
+    <p className="text-xs leading-relaxed text-muted-foreground">Membership counts show active memberships, including the tutor host where applicable. Eligible members can join public rooms or request approval where permitted. Invitations require your acceptance. Group messaging is coming in a later update.</p>
   </section>;
 }
 
@@ -117,13 +121,14 @@ function DetailField({ label, children }: { label: string; children: ReactNode }
   return <div className="min-w-0 space-y-1.5"><dt className="text-sm text-muted-foreground">{label}</dt><dd className="break-words text-sm leading-relaxed font-medium [overflow-wrap:anywhere]">{children}</dd></div>;
 }
 
-export function RoomDetails({ room, query, actions }: { room: DirectoryRoomDetail; query: DirectoryQuery; actions?: RoomMembershipActions }) {
+export function RoomDetails({ room, query, actions, requestActions, invitationCount }: { room: DirectoryRoomDetail; query: DirectoryQuery; actions?: RoomMembershipActions; requestActions?: RoomRequestActions; invitationCount?: number }) {
   const availability = room.status === "locked" ? "Locked — read only" : room.activeMembers >= room.maxMembers ? "Full" : room.joined ? "Joined" : room.visibility === "approval_required" ? "Approval required" : room.visibility === "private" ? "Private" : "Available";
   return <DirectoryPage>
     <a href={directoryHref(query)} className={`inline-flex min-h-11 items-center gap-2 rounded-md text-sm font-medium hover:underline ${focusClass}`}><ArrowLeft aria-hidden="true" className="size-4" />Back to Chat Rooms</a>
+    <DirectorySections tab={query.tab ?? "my-rooms"} query={query} invitationCount={invitationCount} />
     <div className="flex min-w-0 flex-col justify-between gap-5 sm:flex-row sm:items-start"><div className="min-w-0 space-y-3"><p className="break-words text-sm font-medium text-muted-foreground [overflow-wrap:anywhere]">{room.ownershipType === "platform" ? "TutorSeekers Community" : `Hosted by ${room.hostName}`}</p><h1 className="break-words text-3xl leading-tight font-semibold tracking-tight [overflow-wrap:anywhere] sm:text-4xl">{room.name}</h1><RoomBadges room={room} /></div>{room.canManage && <Button asChild variant="outline" className="min-h-11 shrink-0 self-start"><a href={`/tutor/chat-rooms/${room.id}`}>Manage room</a></Button>}</div>
     {room.description && <p className="max-w-3xl break-words text-base leading-relaxed whitespace-pre-wrap text-muted-foreground [overflow-wrap:anywhere]">{room.description}</p>}
-    <div className="max-w-sm space-y-4"><RoomMembershipInformation room={room} />{actions?.joinToken && <JoinRoomButton key={actions.joinToken} roomId={room.id} roomName={room.name} token={actions.joinToken} />}{actions?.leaveToken && !actions.owner && <LeaveRoomButton key={actions.leaveToken} roomId={room.id} roomName={room.name} token={actions.leaveToken} moderator={actions.moderator} requiresInvitation={actions.requiresInvitation} returnHref={directoryHref({ ...query, cursor: undefined })} />}</div>
+    <div className="max-w-sm space-y-4"><RoomMembershipInformation room={room} />{actions?.joinToken && <JoinRoomButton key={actions.joinToken} roomId={room.id} roomName={room.name} token={actions.joinToken} />}{requestActions && <RoomRequestControls roomId={room.id} actions={requestActions} />}{actions?.leaveToken && !actions.owner && <LeaveRoomButton key={actions.leaveToken} roomId={room.id} roomName={room.name} token={actions.leaveToken} moderator={actions.moderator} requiresInvitation={actions.requiresInvitation} returnHref={directoryHref({ ...query, cursor: undefined })} />}</div>
     <section className="rounded-2xl border border-border bg-card p-5 sm:p-7" aria-labelledby="room-information-heading"><h2 id="room-information-heading" className="mb-6 text-xl font-semibold">About this room</h2><dl className="grid gap-x-8 gap-y-6 sm:grid-cols-2 lg:grid-cols-3">
       <DetailField label="Subject">{room.subject || "General discussion"}</DetailField><DetailField label="Education level">{room.educationLevel || "All levels"}</DetailField><DetailField label="Audience">{audienceLabels[room.audience]}</DetailField>
       <DetailField label="Visibility">{visibilityLabels[room.visibility]}</DetailField><DetailField label="Availability">{availability}</DetailField><DetailField label="Your membership">{room.joined ? "Joined" : "Not a member"}</DetailField>
@@ -131,7 +136,7 @@ export function RoomDetails({ room, query, actions }: { room: DirectoryRoomDetai
       <DetailField label="Expiry">{room.expiresAt ? <time dateTime={room.expiresAt}>{new Intl.DateTimeFormat("en-GB", { day: "numeric", month: "long", year: "numeric", hour: "2-digit", minute: "2-digit", timeZone: "Europe/London", timeZoneName: "short" }).format(new Date(room.expiresAt))}</time> : "No expiry"}</DetailField>
     </dl></section>
     <section className="space-y-4 rounded-2xl border border-border bg-secondary/35 p-5 sm:p-7" aria-labelledby="room-rules-heading"><h2 id="room-rules-heading" className="text-xl font-semibold">Room rules</h2><p className="break-words text-sm leading-relaxed whitespace-pre-wrap [overflow-wrap:anywhere]">{room.rules || "No additional room rules have been provided."}</p></section>
-    <p className="text-sm leading-relaxed text-muted-foreground">This page provides room information and authorised membership actions. Invitations, approval requests and the group messaging workspace are coming in later updates.</p>
+    <p className="text-sm leading-relaxed text-muted-foreground">This page provides room information and authorised membership actions. Invitations and requests are available through Chat Rooms. The group messaging workspace is coming in a later update.</p>
   </DirectoryPage>;
 }
 
