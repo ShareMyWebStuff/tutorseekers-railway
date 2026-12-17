@@ -1,6 +1,7 @@
 import { adminRoomAvailabilities, adminRoomSorts, type AdminRoomQuery, type AdminRoomSort } from "./admin-types";
 import { ChatRoomError, roomAudiences, roomOwnershipTypes, roomStatuses, roomVisibilities } from "./types";
 import { validateRoomEnum, validateRoomFields, validateRoomUuid } from "./validation";
+import { decodeManagementCursor, encodeManagementCursor, validateManagementCursorTimestamp } from "./management-shared";
 
 export const adminRoomPageSize = 25;
 export const adminRoomSearchMaximum = 100;
@@ -83,28 +84,13 @@ export function adminRoomQueryFingerprint(query: AdminRoomQuery): string {
 
 type RoomCursor = Readonly<{ query: string; key: string; id: string; sort: AdminRoomSort }>;
 function decode(value: unknown): Record<string, unknown> {
-  if (typeof value !== "string" || value.length > 2200 || !/^[A-Za-z0-9_-]+$/.test(value)) {
-    return invalid();
-  }
-  try {
-    const json: unknown = JSON.parse(Buffer.from(value, "base64url").toString("utf8"));
-    return validateRoomFields(json, ["v", "query", "key", "id", "sort", "roomId"]);
-  } catch {
-    return invalid();
-  }
+  return decodeManagementCursor(value, ["v", "query", "key", "id", "sort", "roomId"]);
 }
 function timestamp(value: unknown): string {
-  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$/.test(value) || !Number.isFinite(Date.parse(value))) {
-    return invalid();
-  }
-  const fraction = /\.(\d+)Z$/.exec(value)?.[1] ?? "";
-  if (new Date(Date.parse(value)).toISOString() !== value.slice(0, 19) + "." + fraction.padEnd(3, "0").slice(0, 3) + "Z") {
-    return invalid();
-  }
-  return value;
+  return validateManagementCursorTimestamp(value);
 }
 export function encodeAdminRoomCursor(query: AdminRoomQuery, key: string, id: string): string {
-  return Buffer.from(JSON.stringify({ v: 1, query: adminRoomQueryFingerprint(query), key, id, sort: query.sort ?? "updated_desc" })).toString("base64url");
+  return encodeManagementCursor({ v: 1, query: adminRoomQueryFingerprint(query), key, id, sort: query.sort ?? "updated_desc" });
 }
 export function decodeAdminRoomCursor(value: unknown): RoomCursor {
   const cursor = decode(value);
@@ -118,7 +104,7 @@ export function decodeAdminRoomCursor(value: unknown): RoomCursor {
   return { query: cursor.query, key: sort.startsWith("name_") ? cursor.key : timestamp(cursor.key), id: validateRoomUuid(cursor.id), sort };
 }
 export function encodeAdminAuditCursor(roomId: string, createdAt: string, id: string): string {
-  return Buffer.from(JSON.stringify({ v: 1, roomId, key: createdAt, id })).toString("base64url");
+  return encodeManagementCursor({ v: 1, roomId, key: createdAt, id });
 }
 export function decodeAdminAuditCursor(value: unknown, roomId: string): Readonly<{ key: string; id: string }> {
   const cursor = decode(value);

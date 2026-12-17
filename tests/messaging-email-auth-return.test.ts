@@ -28,3 +28,13 @@ test("administration authentication returns only to its fixed protected overview
     assert.equal(accountReturnDestination(input), "/dashboard");
   }
 });
+
+test("teaching room authentication returns only to its fixed protected tutor overview", () => {
+  assert.equal(accountReturnToken("teaching-rooms"), "teaching-rooms");
+  assert.equal(accountReturnDestination("teaching-rooms"), "/tutor/chat-rooms");
+  assert.equal(accountEntryPath(false, "teaching-rooms"), "/account?returnTo=teaching-rooms");
+  for (const input of ["/tutor/chat-rooms", "teaching-rooms?owner=other", "teaching-rooms#other", "teaching-rooms\n"]) {
+    assert.equal(accountReturnToken(input), undefined);
+    assert.equal(accountReturnDestination(input), "/dashboard");
+  }
+});

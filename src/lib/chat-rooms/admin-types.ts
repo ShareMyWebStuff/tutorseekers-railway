@@ -1,8 +1,9 @@
 import type { ChatRoom, ChatRoomPage, CreateRoomInput, RoomAudience, RoomOwnershipType, RoomStatus, RoomVisibility } from "./types";
+import type { RoomManagementSort } from "./management-shared";
 
-export const adminRoomSorts = ["updated_desc", "created_desc", "created_asc", "name_asc", "name_desc"] as const;
+export { roomManagementSorts as adminRoomSorts } from "./management-shared";
 export const adminRoomAvailabilities = ["available", "expired", "owner_unavailable", "unsupported_audience", "draft", "locked", "archived", "suspended"] as const;
-export type AdminRoomSort = typeof adminRoomSorts[number];
+export type AdminRoomSort = RoomManagementSort;
 export type AdminRoomAvailability = typeof adminRoomAvailabilities[number];
 export type AdminRoomQuery = Readonly<{
   search?: string;

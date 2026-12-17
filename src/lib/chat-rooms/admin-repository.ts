@@ -7,6 +7,7 @@ import { canChangeRoomStatus, canCreatePlatformRoom } from "./permissions";
 import { changeRoomStatusInTransaction, createRoomInTransaction, updateRoomInTransaction } from "./repository";
 import { loadRoom, withChatRoomTransaction, type ChatRoomTransaction } from "./transactions";
 import { ChatRoomError, roomStatuses, type ChatRoom, type ChatRoomPage, type RoomStatus } from "./types";
+import { projectRoomConfiguration } from "./management-shared";
 import { validateCreateRoom, validateRoomEnum, validateRoomFields, validateRoomUuid } from "./validation";
 
 const utc = (column: string) => `to_char(${column} AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`;
@@ -41,16 +42,7 @@ function requireRoom(tx: ChatRoomTransaction): ChatRoom {
   }
   return tx.context.room;
 }
-export function projectAdminRoomConfiguration(room: ChatRoom): AdminRoomConfiguration {
-  return {
-    id: room.id, ownershipType: room.ownershipType, name: room.name,
-    description: room.description, subject: room.subject, educationLevel: room.educationLevel,
-    visibility: room.visibility, audience: room.audience, status: room.status,
-    postingMode: room.postingMode, maxMembers: room.maxMembers, rules: room.rules,
-    version: room.version, createdAt: room.createdAt, updatedAt: room.updatedAt,
-    archivedAt: room.archivedAt, expiresAt: room.expiresAt,
-  };
-}
+export const projectAdminRoomConfiguration = projectRoomConfiguration;
 async function membershipSummary(tx: ChatRoomTransaction, room: ChatRoom): Promise<AdminRoomMembershipSummary> {
   const counts = (await tx.client.query<Omit<AdminRoomMembershipSummary, "maxMembers">>(`SELECT
     count(*) FILTER (WHERE "membershipStatus"='active')::int AS "activeMembers",

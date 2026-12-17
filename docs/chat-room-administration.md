@@ -17,6 +17,8 @@ Ordinary student, tutor and parent/guardian accounts receive no administration d
 
 Mutation requests also require a same-origin request and a session-bound administration scope. A scope issued to one signed-in administrator cannot authorize another session. This protects retained forms during account switching; current authority is still checked for every operation. Administrator responses use private, noncached delivery.
 
+TS-CHAT-003 shares presentation, strict transport/form helpers and the session-boundary primitive with [tutor management](tutor-room-management.md). Administrator and tutor scopes, current role/ownership checks, creation-request records and rate budgets remain separate. Same-session revalidation preserves safe mounted input; account/scope changes conceal the previous protected form before fresh navigation. These shared-code changes require current administrator regression evidence in the TS-CHAT-003 handover.
+
 ## Create a platform room
 
 Choose **Create room**, complete the configuration, and select **Save as draft**. Draft is the default. **Create and publish** requires deliberate confirmation. Successful creation opens the new room's management page. Retry protection uses a durable request UUID scoped to the authenticated creator: the same request and payload return the original result without another room or logical creation audit. An identical retry may return its original room after that room's expiry has passed; it does not reactivate it. A genuinely new request with a past expiry is rejected. Room names themselves are not globally unique.
@@ -36,6 +38,8 @@ Choose **Create room**, complete the configuration, and select **Save as draft**
 The server assigns platform ownership and records the authenticated creator. Ownership, tutor identity and arbitrary account/authority properties are not accepted from the form. Unsupported supervised groups cannot be activated. Validation messages preserve valid input and are announced accessibly. Validation failure never silently changes draft intent to publication.
 
 An expiry is explicitly entered in UTC. Convert the intended local time to UTC before entering it, checking daylight-saving boundaries. An invalid or past timestamp is rejected. Expired rooms remain available for administrator oversight but cannot be improperly reactivated.
+
+Shared UTC controls support seconds and milliseconds. Leaving an existing expiry untouched preserves its exact authoritative fractional timestamp, including database microseconds, while unrelated settings change.
 
 ## Visibility and safeguarding
 

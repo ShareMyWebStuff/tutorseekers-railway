@@ -7,6 +7,7 @@ import { createMessagingActorResolver, type TrustedMessagingActor } from "../../
 import { createChatRoomRepository } from "../../src/lib/chat-rooms/repository";
 import type { ChatRoom, CreateRoomInput, RoomAudience, RoomStatus, RoomVisibility } from "../../src/lib/chat-rooms/types";
 import type { AccountRole } from "../../shared/account-roles";
+import type { AgeCategory, MessagingStatus, TutorVerificationStatus } from "../../src/lib/messaging/types";
 
 const namespace = "ts-chat-001-v1";
 const developmentDatabase = "tutorseekers_chat_development";
@@ -17,10 +18,19 @@ export const localChatAccounts = [
   { key: "student", name: "Alex Chat Student", email: "ts-chat-001.student@example.test", role: "student", verification: "unverified" },
   { key: "guardian", name: "Jamie Chat Guardian", email: "ts-chat-001.guardian@example.test", role: "parent_guardian", verification: "unverified" },
   { key: "revokedTutor", name: "Quinn Former Tutor", email: "ts-chat-001.revoked-tutor@example.test", role: "tutor", verification: "verified" },
+  { key: "tutorB", name: "Morgan Second Tutor", email: "ts-chat-001.tutor-b@example.test", role: "tutor", verification: "verified" },
+  { key: "emptyTutor", name: "Cameron New Verified Tutor", email: "ts-chat-001.empty-tutor@example.test", role: "tutor", verification: "verified" },
+  { key: "unverifiedTutor", name: "Taylor Unverified Tutor", email: "ts-chat-001.unverified-tutor@example.test", role: "tutor", verification: "unverified" },
+  { key: "restrictedTutor", name: "Drew Restricted Tutor", email: "ts-chat-001.restricted-tutor@example.test", role: "tutor", verification: "verified", messagingStatus: "restricted" },
+  { key: "under18Tutor", name: "Robin Under-18 Tutor", email: "ts-chat-001.under-18-tutor@example.test", role: "tutor", verification: "verified", ageCategory: "under_18" },
+  { key: "unknownAgeTutor", name: "Reese Unknown-Age Tutor", email: "ts-chat-001.unknown-age-tutor@example.test", role: "tutor", verification: "verified", ageCategory: "unknown" },
 ] as const;
 export type LocalChatAccountKey = typeof localChatAccounts[number]["key"];
 type LocalChatMember = Readonly<{ userId: string; identityId: string; name: string; email: string; role: AccountRole }>;
-type RoomDefinition = Readonly<{ key: string; name: string; ownership: "platform" | "tutor"; owner?: "tutor" | "revokedTutor"; visibility?: RoomVisibility; audience?: RoomAudience; status?: RoomStatus; maxMembers?: number }>;
+type RoomDefinition = Readonly<{ key: string; name: string; ownership: "platform" | "tutor"; owner?: "tutor" | "tutorB" | "revokedTutor"; visibility?: RoomVisibility; audience?: RoomAudience; status?: RoomStatus; maxMembers?: number }>;
+export function localChatFixtureProfile(account: Readonly<{ verification: TutorVerificationStatus; ageCategory?: AgeCategory; messagingStatus?: MessagingStatus }>) {
+  return { ageCategory: account.ageCategory ?? "adult", tutorVerificationStatus: account.verification, messagingStatus: account.messagingStatus ?? "enabled" };
+}
 export const localChatRooms: readonly RoomDefinition[] = Object.freeze([
   { key: "general", name: "General Chat", ownership: "platform" },
   { key: "mathematics", name: "Mathematics", ownership: "platform" },
@@ -36,6 +46,8 @@ export const localChatRooms: readonly RoomDefinition[] = Object.freeze([
   { key: "suspended", name: "Suspended Revision Room", ownership: "tutor", owner: "tutor", status: "suspended" },
   { key: "revokedOwner", name: "Former Tutor's Study Room", ownership: "tutor", owner: "revokedTutor" },
   { key: "capacity", name: "Full Study Room", ownership: "tutor", owner: "tutor", maxMembers: 2 },
+  { key: "tutorDraft", name: "Rowan's Draft Teaching Room", ownership: "tutor", owner: "tutor", visibility: "private", status: "draft" },
+  { key: "tutorBPrivate", name: "Morgan's Private Teaching Room", ownership: "tutor", owner: "tutorB", visibility: "private" },
 ]);
 
 function checkEnvironment(environment: Readonly<Record<string, string | undefined>>) {
@@ -151,15 +163,17 @@ export async function seedLocalChatRoomFixture(options: Readonly<{ pool: Pool; p
         await owner.query("BEGIN");
         try {
           const changed = await owner.query('UPDATE "user" SET name=$1,role=$2 WHERE id=$3 AND email=$4', [account.name, account.role, id, account.email]); assert.equal(changed.rowCount, 1);
-          if (account.key !== "admin") await owner.query(`INSERT INTO messaging_profile ("userId","ageCategory","tutorVerificationStatus","messagingStatus") VALUES ($1,'adult',$2,'enabled')
-            ON CONFLICT ("userId") DO UPDATE SET "ageCategory"=EXCLUDED."ageCategory","tutorVerificationStatus"=EXCLUDED."tutorVerificationStatus","messagingStatus"=EXCLUDED."messagingStatus","updatedAt"=clock_timestamp()`, [id, account.verification]);
+          const profile = localChatFixtureProfile(account);
+          if (account.key !== "admin") await owner.query(`INSERT INTO messaging_profile ("userId","ageCategory","tutorVerificationStatus","messagingStatus") VALUES ($1,$2,$3,$4)
+            ON CONFLICT ("userId") DO UPDATE SET "ageCategory"=EXCLUDED."ageCategory","tutorVerificationStatus"=EXCLUDED."tutorVerificationStatus","messagingStatus"=EXCLUDED."messagingStatus","updatedAt"=clock_timestamp()`, [id, profile.ageCategory, profile.tutorVerificationStatus, profile.messagingStatus]);
           await owner.query('INSERT INTO messaging_identity ("userId") VALUES ($1) ON CONFLICT ("userId") DO NOTHING', [id]);
           await owner.query('UPDATE local_chat_fixture_account SET configured=true WHERE "fixtureKey"=$1', [account.key]); await owner.query("COMMIT");
         } catch (error) { await owner.query("ROLLBACK"); throw error; }
       }
       const identity = (await owner.query<{ id: string }>('SELECT id FROM messaging_identity WHERE "userId"=$1', [id])).rows[0]; assert(identity);
       const current = (await owner.query<{ role: string; age: string | null; verification: string | null; status: string | null }>('SELECT u.role,p."ageCategory" AS age,p."tutorVerificationStatus" AS verification,p."messagingStatus" AS status FROM "user" u LEFT JOIN messaging_profile p ON p."userId"=u.id WHERE u.id=$1', [id])).rows[0];
-      if (current.role !== account.role || account.key !== "admin" && (current.age !== "adult" || current.status !== "enabled" || current.verification !== account.verification && !(account.key === "revokedTutor" && current.verification === "unverified"))) throw new Error("An owned fixture profile was changed; it will not be silently reset.");
+      const expectedProfile = localChatFixtureProfile(account);
+      if (current.role !== account.role || account.key !== "admin" && (current.age !== expectedProfile.ageCategory || current.status !== expectedProfile.messagingStatus || current.verification !== account.verification && !(account.key === "revokedTutor" && current.verification === "unverified"))) throw new Error("An owned fixture profile was changed; it will not be silently reset.");
       members[account.key] = { userId: id, identityId: identity.id, name: account.name, email: account.email, role: account.role };
     }
     const repository = createChatRoomRepository(options.pool), roomIds: Record<string, string> = {};
@@ -168,7 +182,7 @@ export async function seedLocalChatRoomFixture(options: Readonly<{ pool: Pool; p
       const creator = definition.ownership === "platform" ? "admin" : definition.owner!;
       if (!marker) {
         const creatorActor = await actor(creator);
-        const configuration: CreateRoomInput = { name: definition.name, description: "Fictional TS-CHAT-001 adult-only development fixture.", rules: "Be respectful. Do not post personal information.", visibility: definition.visibility ?? "public", audience: definition.audience ?? "adults", status: "active", ...(definition.maxMembers === undefined ? {} : { maxMembers: definition.maxMembers }) };
+        const configuration: CreateRoomInput = { name: definition.name, description: "Fictional chat-room development fixture; ineligible accounts remain excluded.", rules: "Be respectful. Do not post personal information.", visibility: definition.visibility ?? "public", audience: definition.audience ?? "adults", status: definition.status === "draft" ? "draft" : "active", ...(definition.maxMembers === undefined ? {} : { maxMembers: definition.maxMembers }) };
         const created = await markedRoomCreation(options.pool, owner,
           operation => definition.ownership === "platform" ? operation.createPlatformRoom(creatorActor, configuration) : operation.createTutorRoom(creatorActor, configuration),
           item => owner.query('INSERT INTO local_chat_fixture_room ("fixtureKey",namespace,nonce,"roomId") VALUES ($1,$2,$3,$4)', [definition.key, namespace, state.nonce, item.id]).then(() => undefined));

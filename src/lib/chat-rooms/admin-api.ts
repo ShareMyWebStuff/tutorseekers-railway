@@ -1,3 +1,4 @@
+import { ManagementRequestError, assertManagementRequestOrigin, managementResponseHeaders, managementSearchParameters, readManagementJson } from "./management-http";
 import type { TrustedMessagingActor } from "../messaging/actor";
 import { MessagingError } from "../messaging/types";
 import type { createChatRoomAdminRepository } from "./admin-repository";
@@ -13,8 +14,7 @@ export type ChatRoomAdminApiService = Readonly<{
   scope: string;
 }>;
 type Dependencies = Readonly<{ getService(headers: Headers): Promise<ChatRoomAdminApiService>; trustedOrigins(): readonly string[] }>;
-const responseHeaders = { "Cache-Control": "private, no-store", "Vary": "Cookie", "X-Content-Type-Options": "nosniff" };
-const maximumBodyBytes = 65_536;
+const responseHeaders = managementResponseHeaders;
 const messages = {
   AUTHENTICATION_REQUIRED: "Please sign in again to manage chat rooms.",
   FORBIDDEN: "This administration request is not permitted.",
@@ -37,6 +37,7 @@ const invalid = (): never => { throw new AdminHttpError(400, "INVALID_INPUT"); }
 function errorResponse(error: unknown): Response {
   let mapped: AdminHttpError;
   if (error instanceof AdminHttpError) mapped = error;
+  else if (error instanceof ManagementRequestError) mapped = new AdminHttpError(error.status, error.code);
   else if (error instanceof MessagingError && error.code === "AUTHENTICATION_REQUIRED") mapped = new AdminHttpError(401, "AUTHENTICATION_REQUIRED");
   else if (error instanceof ChatRoomError) {
     mapped = error.code === "AUTHENTICATION_REQUIRED" ? new AdminHttpError(401, "AUTHENTICATION_REQUIRED")
@@ -52,42 +53,8 @@ function errorResponse(error: unknown): Response {
   if (mapped.retryAfter !== undefined) response.headers.set("Retry-After", String(mapped.retryAfter));
   return response;
 }
-function parameters(request: Request, allowed: readonly string[]): URLSearchParams {
-  const values = new URL(request.url).searchParams;
-  for (const key of values.keys()) if (!allowed.includes(key) || values.getAll(key).length !== 1) invalid();
-  return values;
-}
-async function readBody(request: Request): Promise<unknown> {
-  const declaredLength = request.headers.get("content-length");
-  if (declaredLength !== null && (!/^[0-9]+$/.test(declaredLength) || Number(declaredLength) > maximumBodyBytes)) {
-    throw new AdminHttpError(Number(declaredLength) > maximumBodyBytes ? 413 : 400, Number(declaredLength) > maximumBodyBytes ? "PAYLOAD_TOO_LARGE" : "INVALID_INPUT");
-  }
-  if (!request.body) return invalid();
-  const reader = request.body.getReader();
-  let rejectCancellation!: (error: AdminHttpError) => void;
-  const cancellation = new Promise<never>((_, reject) => { rejectCancellation = reject; });
-  const cancel = () => { void reader.cancel().catch(() => undefined); rejectCancellation(new AdminHttpError(400, "INVALID_INPUT")); };
-  const timer = setTimeout(cancel, 5_000);
-  request.signal.addEventListener("abort", cancel, { once: true });
-  if (request.signal.aborted) cancel();
-  const read = async () => {
-    const chunks: Uint8Array[] = []; let size = 0;
-    try {
-      for (;;) {
-        const next = await reader.read(); if (next.done) break;
-        size += next.value.byteLength;
-        if (size > maximumBodyBytes) { void reader.cancel().catch(() => undefined); throw new AdminHttpError(413, "PAYLOAD_TOO_LARGE"); }
-        chunks.push(next.value);
-      }
-      const bytes = new Uint8Array(size); let offset = 0;
-      for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.length; }
-      try { return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)) as unknown; }
-      catch { return invalid(); }
-    } finally { reader.releaseLock(); }
-  };
-  try { return await Promise.race([read(), cancellation]); }
-  finally { clearTimeout(timer); request.signal.removeEventListener("abort", cancel); }
-}
+const parameters = managementSearchParameters;
+const readBody = readManagementJson;
 
 export function createChatRoomAdminApi(dependencies: Dependencies) {
   async function execute(request: Request, method: "GET" | "POST" | "PATCH", operation: (service: ChatRoomAdminApiService) => Promise<Response>) {
@@ -96,9 +63,7 @@ export function createChatRoomAdminApi(dependencies: Dependencies) {
         const response = json({ error: { code: "FORBIDDEN", message: messages.FORBIDDEN } }, 405);
         response.headers.set("Allow", method); return response;
       }
-      const origin = request.headers.get("origin");
-      if (request.headers.get("sec-fetch-site") === "cross-site" || origin !== null && !dependencies.trustedOrigins().includes(origin) || method !== "GET" && origin === null) throw new AdminHttpError(403, "FORBIDDEN");
-      if (method !== "GET" && !/^application\/json(?:\s*;\s*charset=utf-8)?$/i.test(request.headers.get("content-type") ?? "")) throw new AdminHttpError(415, "INVALID_INPUT");
+      assertManagementRequestOrigin(request, method, dependencies.trustedOrigins());
       const service = await dependencies.getService(request.headers);
       await service.repository.assertAdministrator(service.actor);
       const scope = request.headers.get("X-Chat-Administration-Scope");
