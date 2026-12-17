@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { mkdir, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { test } from "node:test";
@@ -10,7 +10,8 @@ import { canDiscoverRoom, canReadRoomMessages } from "../../src/lib/chat-rooms/p
 import { createChatRoomRepository } from "../../src/lib/chat-rooms/repository.js";
 import { hasOwnerBlockConflict, loadMember, loadRoom } from "../../src/lib/chat-rooms/transactions.js";
 import { ChatRoomError, roomAudiences, roomVisibilities, type ChatRoomAccount, type CreateRoomInput, type RoomPolicyContext } from "../../src/lib/chat-rooms/types.js";
-import { directorySections } from "../../src/lib/chat-rooms/directory-types.js";
+import { directorySections, directorySorts } from "../../src/lib/chat-rooms/directory-types.js";
+import { createPerformanceQueryCapture, sanitizePerformancePlan } from "../../benchmarks/performance/sql-plans.js";
 import { createMessagingRepository } from "../../src/lib/messaging/repository.js";
 import { chatActorFor, chatFixture, ownChatMembership, seedChatMember, waitForChatCondition, type ChatMemberFixture } from "../chat-test-helpers.js";
 
@@ -252,8 +253,204 @@ test("SQL directory eligibility has canonical policy parity before every bounded
       plans[tab] = plan;
       t.diagnostic(`${tab}: selected ${limit["Actual Rows"]} rooms, membership aggregate ${aggregate["Actual Loops"]} loops, ${plan["Execution Time"]}ms; existing indexed identity/room joins, no new index justified at this fixture size.`);
     }
-    const evidence = resolve("dist/ts-chat-004/query-plans.json"); await mkdir(resolve("dist/ts-chat-004"), { recursive: true });
+    const evidence = resolve("dist/ts-chat-005/base-directory-query-plans.json"); await mkdir(resolve("dist/ts-chat-005"), { recursive: true });
     await writeFile(evidence, JSON.stringify(plans, null, 2) + "\n");
+  });
+});
+
+test("directory search and combined filters preserve privacy, capacity and opaque keysets", { timeout: 180_000 }, async t => {
+  const f = await chatFixture(t), core = createChatRoomRepository(f.pool), directory = createRoomDirectoryRepository(f.pool, { cursorSecret });
+  const admin = await seedChatMember(f.pool, { role: "admin", noProfile: true }), owner = await seedChatMember(f.pool, { role: "tutor", tutorVerificationStatus: "verified" });
+  const student = await seedChatMember(f.pool), outsider = await seedChatMember(f.pool);
+  const a = await chatActorFor(admin), o = await chatActorFor(owner), s = await chatActorFor(student), stranger = await chatActorFor(outsider);
+  await f.pool.query('UPDATE "user" SET name=$1 WHERE id=$2', ["Dr O'Brien Élodie", owner.userId]);
+  const maths = await core.createPlatformRoom(a, config("Mathematics workshop", { description: "Algebra and calculus for curious learners", subject: "Mathematics", educationLevel: "GCSE", maxMembers: 5 }));
+  const science = await core.createPlatformRoom(a, config("Curious workshop", { description: "Laboratory observations", subject: "Science", educationLevel: "A-Level" }));
+  const literal = await core.createPlatformRoom(a, config("Café O'Brien 100%_\\", { subject: "Cafe\u0301\u00a0 étude", educationLevel: "GCSE\u00a0  revision" }));
+  await core.createPlatformRoom(a, config("Canonical metadata duplicate", { subject: "CAFÉ ÉTUDE", educationLevel: "gcse revision" }));
+  const publicTutor = await core.createTutorRoom(o, config("Tutor public workshop", { subject: "Mathematics", educationLevel: "GCSE", maxMembers: 2 }));
+  const approvalTutor = await core.createTutorRoom(o, config("Tutor approved workshop", { subject: "Mathematics", educationLevel: "GCSE", visibility: "approval_required", maxMembers: 5 }));
+  const locked = await core.createTutorRoom(o, config("Tutor locked workshop", { subject: "Mathematics", educationLevel: "GCSE" }));
+  await core.changeRoomStatus(a, { roomId: locked.id, expectedVersion: locked.version, status: "locked" });
+  const privateRoom = await core.createPlatformRoom(a, config("Unfindable secret vector", { subject: "Confidential subject vector", educationLevel: "Confidential level vector", visibility: "private" }));
+  await core.addMember(a, { roomId: privateRoom.id, userId: student.userId });
+  await core.joinRoom(s, { roomId: maths.id }); await core.joinRoom(s, { roomId: publicTutor.id });
+
+  await t.test("name, description, subject, education level and safe tutor display name are searchable", async () => {
+    for (const [query, id] of [
+      [{ tab: "community", q: "Mathematics workshop" }, maths.id],
+      [{ tab: "community", q: "CALCULUS" }, maths.id],
+      [{ tab: "community", q: "Science" }, science.id],
+      [{ tab: "community", q: "A-Level" }, science.id],
+      [{ tab: "tutors", q: "O'Brien Élodie" }, publicTutor.id],
+      [{ tab: "community", q: "GCSE calculus" }, maths.id],
+    ] as const) assert((await directory.listRooms(s, query)).items.some(room => room.id === id));
+    assert.deepEqual((await directory.listRooms(s, { tab: "tutors", q: `${owner.userId}@example.test` })).items, []);
+    assert.deepEqual((await directory.listRooms(s, { tab: "community", q: "TutorSeekers Community" })).items, [], "The fixed platform host label is not an invented search field.");
+  });
+
+  await t.test("Unicode, apostrophes, NFC, whitespace and wildcard punctuation are literal", async () => {
+    for (const q of ["café O'Brien", "Cafe\u0301", "100%_\\", "%", "_", "\\"]) assert((await directory.listRooms(s, { tab: "community", q })).items.some(room => room.id === literal.id));
+    assert.deepEqual((await directory.listRooms(s, { tab: "community", q: "nonexistent%_\\" })).items, []);
+    const normalized = await directory.listRooms(s, { tab: "community", subject: " café\u00a0 étude ", level: " GCSE\t revision " });
+    assert.equal(normalized.items.length, 2);
+    assert(normalized.items.some(room => room.id === literal.id));
+    const options = await directory.getFilterOptions(s, { tab: "community" });
+    assert.equal(options.subjects.filter(value => value.toLowerCase() === "café étude").length, 1);
+    assert.equal(options.levels.filter(value => value.toLowerCase() === "gcse revision").length, 1);
+  });
+
+  await t.test("combined metadata, visibility, capacity and membership criteria all apply before pagination", async () => {
+    const query = { tab: "tutors", subject: "mathematics", level: "gcse", visibility: "approval_required", availability: "available", membership: "not_joined", sort: "oldest" } as const;
+    assert.deepEqual((await directory.listRooms(s, query)).items.map(room => room.id), [approvalTutor.id]);
+    assert.deepEqual((await directory.listRooms(s, { ...query, membership: "joined" })).items, []);
+    assert.deepEqual((await directory.listRooms(s, { tab: "tutors", availability: "full" })).items.map(room => room.id), [publicTutor.id]);
+    assert.equal((await directory.getRoomDetails(s, { roomId: publicTutor.id })).joined, true);
+    assert((await directory.listRooms(s, { tab: "tutors", availability: "locked" })).items.some(room => room.id === locked.id));
+    for (const availability of ["available", "full"] as const) assert(!(await directory.listRooms(s, { tab: "tutors", availability })).items.some(room => room.id === locked.id));
+    assert.deepEqual((await directory.listRooms(s, { tab: "tutors", visibility: "public", membership: "joined" })).items.map(room => room.id), [publicTutor.id]);
+  });
+
+  await t.test("exact private room searches and filter options reveal nothing to nonmembers", async () => {
+    for (const tab of ["community", "tutors", "my-rooms"] as const) {
+      assert.deepEqual((await directory.listRooms(stranger, { tab, q: privateRoom.name })).items, []);
+      const options = JSON.stringify(await directory.getFilterOptions(stranger, { tab }));
+      assert(!options.includes("Confidential"));
+    }
+    assert.deepEqual((await directory.listRooms(s, { tab: "my-rooms", q: privateRoom.name, visibility: "private" })).items.map(room => room.id), [privateRoom.id]);
+    assert((await directory.getFilterOptions(s, { tab: "my-rooms" })).subjects.includes("Confidential subject vector"));
+    assert(!(await directory.getFilterOptions(s, { tab: "community" })).subjects.includes("Confidential subject vector"));
+  });
+
+  await t.test("hidden lifecycle, ineligible owners and all restriction layers stay concealed from search and options", async () => {
+    const hidden: string[] = [];
+    for (const [label, changes] of [
+      ["draft", { status: "draft" }], ["supervised", { audience: "supervised" }], ["suspended", {}], ["archived", {}], ["expired", {}],
+    ] as const) {
+      const room = await core.createPlatformRoom(a, config(`Hidden ${label} sentinel`, { ...changes, subject: `Hidden metadata ${label}`, educationLevel: `Hidden level ${label}` })); hidden.push(room.id);
+      if (label === "suspended" || label === "archived") await core.changeRoomStatus(a, { roomId: room.id, expectedVersion: room.version, status: label });
+      if (label === "expired") {
+        await f.pool.query('UPDATE chat_room SET "expiresAt"=clock_timestamp()+interval \'1 millisecond\' WHERE id=$1', [room.id]);
+        await waitForChatCondition(async () => (await f.pool.query('SELECT "expiresAt"<=clock_timestamp() AS expired FROM chat_room WHERE id=$1', [room.id])).rows[0].expired, "Synthetic expiry is current.");
+      }
+    }
+    const revoked = await seedChatMember(f.pool, { role: "tutor", tutorVerificationStatus: "verified" });
+    const revokedRoom = await core.createTutorRoom(await chatActorFor(revoked), config("Hidden revoked owner sentinel", { subject: "Hidden revoked metadata" })); hidden.push(revokedRoom.id);
+    await f.pool.query('UPDATE messaging_profile SET "tutorVerificationStatus"=\'unverified\' WHERE "userId"=$1', [revoked.userId]);
+    for (const membershipStatus of ["removed", "restricted", "banned"] as const) {
+      const room = await core.createTutorRoom(o, config(`Hidden ${membershipStatus} sentinel`, { subject: `Hidden restriction ${membershipStatus}` })); hidden.push(room.id);
+      const membership = await core.joinRoom(s, { roomId: room.id });
+      await core.changeMembership(o, { roomId: room.id, userId: student.userId, expectedGeneration: membership.membershipGeneration, expectedVersion: membership.version, membershipStatus });
+    }
+    for (const tab of directorySections) {
+      assert.deepEqual((await directory.listRooms(s, { tab, q: "Hidden sentinel" })).items, []);
+      const options = JSON.stringify(await directory.getFilterOptions(s, { tab })); assert(!options.includes("Hidden"));
+    }
+    for (const roomId of hidden) await assert.rejects(directory.getRoomDetails(s, { roomId }), concealed);
+  });
+
+  const matchingIds: string[] = [], fillerIds: string[] = [];
+  await t.test("more than twelve matching rooms remain reachable after earlier nonmatching rooms", async () => {
+    for (let index = 0; index < 26; index++) {
+      await core.createPlatformRoom(a, config(`AAA nonmatch ${index}`, { subject: "Different subject" }));
+      matchingIds.push((await core.createPlatformRoom(a, config("Pagination vector", { subject: "Mathematics", educationLevel: "GCSE", maxMembers: 30 }))).id);
+    }
+    const expected = [...matchingIds].sort(), query = { tab: "community", q: "Pagination vector", subject: "Mathematics", level: "GCSE", sort: "name_asc" } as const;
+    const first = await directory.listRooms(s, query); assert.equal(first.items.length, 12); assert(first.nextCursor);
+    const second = await directory.listRooms(s, { ...query, cursor: first.nextCursor }); assert.equal(second.items.length, 12); assert(second.nextCursor);
+    const third = await directory.listRooms(s, { ...query, cursor: second.nextCursor }); assert.equal(third.items.length, 2); assert.equal(third.nextCursor, null);
+    assert.deepEqual([...first.items, ...second.items, ...third.items].map(room => room.id), expected);
+    for (const patch of [{ q: "Mathematics" }, { subject: "Science" }, { level: "A-Level" }, { visibility: "public" }, { availability: "available" }, { membership: "not_joined" }, { sort: "oldest" }] as const) await assert.rejects(directory.listRooms(s, { ...query, ...patch, cursor: first.nextCursor }), failure("INVALID_INPUT"));
+    const restored = await directory.listRooms(s, { ...query, q: " Pagination   vector ", cursor: first.nextCursor });
+    assert.deepEqual(restored.items, second.items);
+  });
+
+  await t.test("identical names and timestamps use UUID ties for every supported ordering", async () => {
+    assert.match(f.schema, /^chat_test_[a-f0-9]{32}$/);
+    const client = await f.pool.connect();
+    try {
+      await client.query("BEGIN");
+      assert.equal((await client.query('SELECT current_schema() AS schema')).rows[0].schema, f.schema);
+      // Synthetic seed only: immutable timestamps cannot otherwise be made to
+      // tie deterministically. The named guard is restored before any read.
+      await client.query(`ALTER TABLE "${f.schema}".chat_room DISABLE TRIGGER chat_room_guard`);
+      await client.query('UPDATE chat_room SET "createdAt"=\'2026-01-01T10:00:00.123456Z\',"updatedAt"=\'2026-01-01T10:00:00.123456Z\' WHERE id=ANY($1::uuid[])', [matchingIds]);
+      await client.query(`ALTER TABLE "${f.schema}".chat_room ENABLE TRIGGER chat_room_guard`);
+      assert.equal((await client.query(`SELECT tgenabled FROM pg_trigger WHERE tgrelid='chat_room'::regclass AND tgname='chat_room_guard'`)).rows[0].tgenabled, "O");
+      assert.equal((await client.query("SELECT current_setting('session_replication_role') AS mode")).rows[0].mode, "origin");
+      await client.query("COMMIT");
+    } catch (error) { await client.query("ROLLBACK"); throw error; }
+    finally { client.release(); }
+    for (const sort of directorySorts) {
+      const actual: string[] = []; let cursor: string | undefined;
+      do {
+        const page = await directory.listRooms(s, { tab: "community", q: "Pagination vector", sort, ...(cursor ? { cursor } : {}) });
+        actual.push(...page.items.map(room => room.id)); cursor = page.nextCursor ?? undefined;
+      } while (cursor);
+      assert.deepEqual(actual, [...matchingIds].sort().sort((left, right) => sort === "newest" || sort === "name_desc" ? right.localeCompare(left) : left.localeCompare(right)));
+      assert.equal(new Set(actual).size, 26);
+    }
+    await assert.rejects(f.pool.query('UPDATE chat_room SET "createdAt"=clock_timestamp() WHERE id=$1', [matchingIds[0]]), error => error !== null && typeof error === "object" && "code" in error && error.code === "23514");
+  });
+
+  await t.test("filter suggestions are bounded, deterministic, deduplicated and permit typed values beyond the bound", async () => {
+    for (let index = 0; index < 55; index++) fillerIds.push((await core.createPlatformRoom(a, config(`Catalogue item ${index}`, { subject: `Catalogue subject ${String(index).padStart(2, "0")}`, educationLevel: `Catalogue level ${String(index).padStart(2, "0")}` }))).id);
+    const options = await directory.getFilterOptions(s, { tab: "community" });
+    assert.equal(options.subjects.length, 50); assert.equal(options.levels.length, 50);
+    assert.equal(options.subjectsTruncated, true); assert.equal(options.levelsTruncated, true);
+    assert.equal(new Set(options.subjects.map(value => value.toLowerCase())).size, 50);
+    assert.deepEqual(await directory.getFilterOptions(s, { tab: "community" }), options);
+    assert(!options.subjects.includes("Catalogue subject 54"));
+    assert.equal((await directory.listRooms(s, { tab: "community", subject: "Catalogue subject 54" })).items.length, 1);
+    await assert.rejects(directory.getFilterOptions(a, { tab: "community" }), failure("NOT_AUTHORIZED"));
+    assert.deepEqual((await directory.getFilterOptions(stranger, { tab: "my-rooms" })).subjects, []);
+  });
+
+  await t.test("search and suggestions do not change memberships, read cursors, audit or notifications", async () => {
+    const snapshot = async () => (await f.pool.query(`SELECT
+      (SELECT jsonb_agg(to_jsonb(m) ORDER BY m."roomId",m."identityId") FROM chat_room_member m) AS members,
+      (SELECT jsonb_agg(to_jsonb(a) ORDER BY a.id) FROM chat_room_audit_event a) AS audit,
+      (SELECT count(*) FROM chat_room_message) AS messages,
+      (SELECT count(*) FROM email_notification_intent) AS email,
+      (SELECT count(*) FROM push_notification_job) AS push`)).rows[0];
+    const before = await snapshot();
+    for (const tab of directorySections) { await directory.getFilterOptions(s, { tab }); await directory.listRooms(s, { tab, q: "Mathematics" }); }
+    await directory.listRooms(s, { tab: "tutors", availability: "full", membership: "joined" });
+    assert.deepEqual(await snapshot(), before);
+  });
+
+  await t.test("actual keyword, combined, capacity, tutor, suggestion and keyset query plans remain bounded", async () => {
+    const peers = await Promise.all(Array.from({ length: 10 }, () => seedChatMember(f.pool)));
+    await f.pool.query('INSERT INTO chat_room_member ("roomId","identityId") SELECT room,identity FROM unnest($1::uuid[]) room CROSS JOIN unnest($2::uuid[]) identity', [[...matchingIds, ...fillerIds], peers.map(member => member.identityId)]);
+    await f.pool.query("ANALYZE chat_room; ANALYZE chat_room_member");
+    const dataset = (await f.pool.query<{ rooms: number; memberships: number }>('SELECT (SELECT count(*)::int FROM chat_room) AS rooms,(SELECT count(*)::int FROM chat_room_member) AS memberships')).rows[0];
+    assert(dataset.rooms <= 200 && dataset.memberships <= 2_000);
+    t.diagnostic(`Representative synthetic dataset: ${dataset.rooms} rooms and ${dataset.memberships} memberships; no message bodies or external providers.`);
+    const capture = createPerformanceQueryCapture(f.pool, { maxQueries: 128 }), observed = createRoomDirectoryRepository(capture.pool, { cursorSecret });
+    await capture.run("keyword", () => observed.listRooms(s, { tab: "community", q: "Pagination vector" }));
+    await capture.run("combined", () => observed.listRooms(s, { tab: "community", q: "Pagination", subject: "Mathematics", level: "GCSE", visibility: "public", membership: "not_joined", sort: "oldest" }));
+    const capacityQuery = { tab: "community", q: "Pagination", availability: "available", sort: "oldest" } as const;
+    const page = await capture.run("capacity", () => observed.listRooms(s, capacityQuery)); assert(page.nextCursor);
+    await capture.run("tutor", () => observed.listRooms(s, { tab: "tutors", q: "Élodie", availability: "available" }));
+    await capture.run("options", () => observed.getFilterOptions(s, { tab: "community" }));
+    await capture.run("keyset", () => observed.listRooms(s, { ...capacityQuery, cursor: page.nextCursor! }));
+    const plans: unknown[] = [];
+    for (const captured of capture.privateQueries().filter(query => query.text.includes("WITH anchor AS") || query.text.includes("WITH eligible AS"))) {
+      assert.equal(captured.writes, false);
+      const explained = await f.pool.query(`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${captured.text}`, [...captured.values]);
+      const safe = sanitizePerformancePlan(explained.rows[0]["QUERY PLAN"]);
+      assert(safe.nodes.some(node => node.node === "Limit"));
+      assert(safe.nodes.filter(node => node.node === "Limit").every(node => (node.actualRows ?? 0) <= (captured.label === "options" ? 51 : 13)));
+      if (captured.label === "capacity" || captured.label === "keyset") {
+        assert(captured.text.includes('capacity.count AS "capacityCount"'));
+        assert(!captured.text.includes('m."roomId"=selected.id'), "A pre-filtered count is reused for the displayed result.");
+        assert(safe.nodes.some(node => node.relation === "chat_room_member" && !!node.index), "Capacity uses the existing room-membership indexes in the representative dataset.");
+      }
+      plans.push({ label: captured.label, statementSha256: createHash("sha256").update(captured.text).digest("hex"), ...safe });
+      t.diagnostic(`${captured.label}: ${safe.executionMs}ms; maximum selected/suggestion bound ${captured.label === "options" ? 51 : 13}; membership nodes ${safe.nodes.filter(node => node.relation === "chat_room_member").map(node => `${node.node}${node.index ? `:${node.index}` : ""}`).join(", ")}; indexes ${[...new Set(safe.nodes.flatMap(node => node.index ? [node.index] : []))].join(", ")}.`);
+    }
+    assert.equal(plans.length, 6); assert.equal(capture.truncated, false);
+    await mkdir(resolve("dist/ts-chat-005"), { recursive: true }); await writeFile(resolve("dist/ts-chat-005/search-query-plans.json"), JSON.stringify(plans, null, 2) + "\n");
   });
 });
 

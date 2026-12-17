@@ -4,6 +4,7 @@ import { ArrowLeft, ArrowRight, BookOpen, Calculator, Check, FlaskConical, Gradu
 import { Button } from "@/components/ui/button";
 import { audienceLabels, postingLabels, visibilityLabels } from "@/components/chat-rooms/presentation";
 import type { DirectoryAccess, DirectoryQuery, DirectoryRoomDetail, DirectoryRoomPage, DirectoryRoomSummary, DirectorySection } from "@/lib/chat-rooms/directory-types";
+import { changeDirectorySection, directoryQueryParams } from "@/lib/chat-rooms/directory-validation";
 
 export const sectionLabels: Readonly<Record<DirectorySection, string>> = {
   "my-rooms": "My Rooms", community: "Community Rooms", tutors: "Tutor Rooms",
@@ -11,8 +12,7 @@ export const sectionLabels: Readonly<Record<DirectorySection, string>> = {
 const focusClass = "focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-ring";
 
 export function directoryHref(query: DirectoryQuery = {}): string {
-  const params = new URLSearchParams({ tab: query.tab ?? "my-rooms" });
-  if (query.cursor) params.set("cursor", query.cursor);
+  const params = directoryQueryParams(query);
   return "/chat-rooms?" + params.toString();
 }
 
@@ -30,9 +30,9 @@ export function DirectoryHeading({ access }: { access: DirectoryAccess }) {
   </div>;
 }
 
-export function DirectorySections({ tab }: { tab: DirectorySection }) {
+export function DirectorySections({ tab, query = {} }: { tab: DirectorySection; query?: DirectoryQuery }) {
   return <nav aria-label="Room sections" className="grid grid-cols-1 gap-1 rounded-xl border border-border bg-secondary p-1.5 min-[375px]:grid-cols-3 sm:w-fit sm:gap-2">
-    {(Object.entries(sectionLabels) as [DirectorySection, string][]).map(([value, label]) => <a key={value} href={directoryHref({ tab: value })} aria-current={tab === value ? "page" : undefined} className={`flex min-h-11 items-center justify-center rounded-lg px-3 py-2 text-center text-sm font-semibold ${focusClass} ${tab === value ? "bg-ink-navy text-warm-ivory shadow-sm" : "text-muted-foreground hover:bg-background hover:text-foreground"}`}>{label}</a>)}
+    {(Object.entries(sectionLabels) as [DirectorySection, string][]).map(([value, label]) => <a key={value} href={directoryHref(changeDirectorySection(query, value))} aria-current={tab === value ? "page" : undefined} className={`flex min-h-11 items-center justify-center rounded-lg px-3 py-2 text-center text-sm font-semibold ${focusClass} ${tab === value ? "bg-ink-navy text-warm-ivory shadow-sm" : "text-muted-foreground hover:bg-background hover:text-foreground"}`}>{label}</a>)}
   </nav>;
 }
 
@@ -61,8 +61,7 @@ export function RoomBadges({ room }: { room: DirectoryRoomSummary }) {
 
 export function RoomCard({ room, query }: { room: DirectoryRoomSummary; query: DirectoryQuery }) {
   const labelId = `room-${room.id}-name`;
-  const params = new URLSearchParams({ tab: query.tab ?? "my-rooms" });
-  if (query.cursor) params.set("cursor", query.cursor);
+  const params = directoryQueryParams(query);
   return <article aria-labelledby={labelId} className="flex min-w-0 flex-col rounded-2xl border border-border bg-card p-5 shadow-sm sm:p-6">
     <div className="mb-4 flex size-12 items-center justify-center rounded-xl bg-soft-honey/45"><SubjectIcon subject={room.subject} /></div>
     <h3 id={labelId} className="break-words text-xl leading-snug font-semibold [overflow-wrap:anywhere]">{room.name}</h3>
@@ -83,13 +82,14 @@ const emptyCopy: Readonly<Record<DirectorySection, { heading: string; descriptio
 
 export function DirectoryResults({ page, query }: { page: DirectoryRoomPage; query: DirectoryQuery }) {
   const tab = query.tab ?? "my-rooms";
+  const filtered = !!(query.q || query.subject || query.level || query.visibility || query.availability || query.membership);
   return <section aria-labelledby="directory-results-heading" className="space-y-5">
-    <div className="space-y-2"><h2 id="directory-results-heading" className="text-xl font-semibold">{sectionLabels[tab]}</h2><p className="text-sm text-muted-foreground">{tab === "my-rooms" ? "Your current memberships, including private rooms you can access." : tab === "community" ? "Learning communities hosted by TutorSeekers." : "Study groups and discussions hosted by eligible tutors."}</p></div>
+    <div className="space-y-2"><h2 id="directory-results-heading" className="text-xl font-semibold">{sectionLabels[tab]}</h2><p className="text-sm text-muted-foreground">{tab === "my-rooms" ? "Your current memberships, including private rooms you can access." : tab === "community" ? "Learning communities hosted by TutorSeekers." : "Study groups and discussions hosted by eligible tutors."}</p><p role="status" aria-live="polite" className="text-sm text-muted-foreground">Showing {page.items.length} {page.items.length === 1 ? "room" : "rooms"} on this page.{page.nextCursor ? " More results are available." : ""}</p></div>
     {page.items.length ? <div className="grid items-stretch gap-5 md:grid-cols-2 lg:grid-cols-3">{page.items.map(room => <RoomCard key={room.id} room={room} query={query} />)}</div>
-      : <div className="rounded-2xl border border-dashed border-border bg-secondary/40 px-5 py-10 text-center sm:px-8"><MessagesSquare className="mx-auto mb-4 size-8 text-muted-foreground" aria-hidden="true" /><h3 className="text-lg font-semibold">{query.cursor ? "There are no more rooms on this page." : emptyCopy[tab].heading}</h3><p className="mx-auto mt-2 max-w-lg text-sm leading-relaxed text-muted-foreground">{query.cursor ? "Room availability may have changed. Return to the first page to see current rooms." : emptyCopy[tab].description}</p>{!query.cursor && tab !== "community" && <Button asChild variant="outline" className="mt-5 min-h-11"><a href={directoryHref({ tab: "community" })}>Explore community rooms</a></Button>}</div>}
+      : <div className="rounded-2xl border border-dashed border-border bg-secondary/40 px-5 py-10 text-center sm:px-8"><MessagesSquare className="mx-auto mb-4 size-8 text-muted-foreground" aria-hidden="true" /><h3 className="text-lg font-semibold">{query.cursor ? "There are no more rooms on this page." : filtered ? "No rooms match your search" : emptyCopy[tab].heading}</h3><p className="mx-auto mt-2 max-w-lg text-sm leading-relaxed text-muted-foreground">{query.cursor ? "Room availability may have changed. Return to the first page to see current rooms." : filtered ? "Try another keyword or remove some filters." : emptyCopy[tab].description}</p>{!query.cursor && filtered ? <Button asChild variant="outline" className="mt-5 min-h-11"><a href={directoryHref({ tab })}>Clear search and filters</a></Button> : !query.cursor && tab !== "community" && <Button asChild variant="outline" className="mt-5 min-h-11"><a href={directoryHref({ tab: "community" })}>Explore community rooms</a></Button>}</div>}
     {(query.cursor || page.nextCursor) && <nav aria-label="Room pages" className="flex flex-wrap justify-between gap-3 border-t border-border pt-5">
-      {query.cursor && <Button asChild variant="outline" className="min-h-11"><a href={directoryHref({ tab })}><ArrowLeft className="size-4" aria-hidden="true" />First page</a></Button>}
-      {page.nextCursor && <Button asChild variant="outline" className="ml-auto min-h-11"><a href={directoryHref({ tab, cursor: page.nextCursor })}>Next page<ArrowRight className="size-4" aria-hidden="true" /></a></Button>}
+      {query.cursor && <Button asChild variant="outline" className="min-h-11"><a href={directoryHref({ ...query, cursor: undefined })}><ArrowLeft className="size-4" aria-hidden="true" />First page</a></Button>}
+      {page.nextCursor && <Button asChild variant="outline" className="ml-auto min-h-11"><a href={directoryHref({ ...query, cursor: page.nextCursor })}>Next page<ArrowRight className="size-4" aria-hidden="true" /></a></Button>}
     </nav>}
     <p className="text-xs leading-relaxed text-muted-foreground">Membership counts show active memberships, including the tutor host where applicable. Joining, invitations and group messaging will be available in later updates.</p>
   </section>;
@@ -99,8 +99,8 @@ export function DirectoryIneligible() {
   return <section className="space-y-4 rounded-2xl border border-border bg-secondary/40 p-6 sm:p-8" aria-labelledby="directory-unavailable-heading"><h2 id="directory-unavailable-heading" className="text-xl font-semibold">Chat rooms are currently unavailable for your account.</h2><p className="max-w-2xl text-sm leading-relaxed text-muted-foreground">Chat rooms are available to eligible adults with messaging enabled. Tutor accounts also need current verification. You can review your existing account information.</p><Button asChild variant="outline" className="min-h-11"><a href="/account">Manage account</a></Button></section>;
 }
 
-export function InvalidDirectoryQuery({ tab }: { tab: DirectorySection }) {
-  return <section role="status" className="space-y-4 rounded-xl border border-border bg-secondary/40 p-6"><h2 className="text-xl font-semibold">This room page could not be opened</h2><p className="text-sm leading-relaxed text-muted-foreground">The section or page link is invalid, has expired, or no longer applies to your current access.</p><Button asChild variant="outline" className="min-h-11"><a href={directoryHref({ tab })}>Return to {sectionLabels[tab]}</a></Button></section>;
+export function InvalidDirectoryQuery({ tab, query = { tab } }: { tab: DirectorySection; query?: DirectoryQuery }) {
+  return <section role="status" className="space-y-4 rounded-xl border border-border bg-secondary/40 p-6"><h2 className="text-xl font-semibold">This room page could not be opened</h2><p className="text-sm leading-relaxed text-muted-foreground">The section or page link is invalid, has expired, or no longer applies to your current access. Restart with the current search and filters.</p><Button asChild variant="outline" className="min-h-11"><a href={directoryHref({ ...query, cursor: undefined })}>Return to {sectionLabels[tab]}</a></Button></section>;
 }
 
 function DetailField({ label, children }: { label: string; children: ReactNode }) {

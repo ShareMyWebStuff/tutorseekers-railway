@@ -10,14 +10,14 @@ const noOverflow = async (page: Page) => assert(await page.evaluate(() => docume
 const card = (page: Page, name: string) => page.getByRole("article").filter({ has: page.getByRole("heading", { name, exact: true }) });
 const viewRoom = (page: Page, name: string) => page.getByRole("link", { name: `View ${name} room`, exact: true });
 
-test("TS-CHAT-004 directory workflows use real Next.js, Better Auth and PostgreSQL", { timeout: 900_000 }, async t => {
+test("TS-CHAT-004/005 directory and discovery workflows use real Next.js, Better Auth and PostgreSQL", { timeout: 900_000 }, async t => {
   const fixture = await directoryBrowserFixture(t);
   const student = await fixture.signIn("student");
   const tutor = await fixture.signIn("tutor");
   const rooms = fixture.directoryRooms;
   const scenario = (name: string, operation: () => Promise<void>) => t.test(name, async () => {
     try { await operation(); }
-    catch (error) { await fixture.diagnose(`directory-${name.slice(0, 1)}`).catch(() => t.diagnostic("Sanitised fixture diagnostics were unavailable.")); throw error; }
+    catch (error) { await fixture.diagnose(`directory-${name.split(" ", 1)[0]}`).catch(() => t.diagnostic("Sanitised fixture diagnostics were unavailable.")); throw error; }
   });
   const goto = async (page: Page, path: string, title = "Chat Rooms") => {
     const target = new URL(path, fixture.web);
@@ -46,6 +46,41 @@ test("TS-CHAT-004 directory workflows use real Next.js, Better Auth and PostgreS
     if (concealedName) assert(!await page.locator("body").innerText().then(value => value.includes(concealedName)), "An inaccessible room name remained visible.");
     const back = page.getByRole("link", { name: "Back to Chat Rooms", exact: true });
     assert((await back.getAttribute("href"))?.startsWith(root));
+  };
+  const searchForm = (page: Page) => page.getByRole("form", { name: "Search and filter rooms", exact: true });
+  // The outer action remains available with the collapsible panel closed;
+  // the panel repeats the same working action beside Apply filters.
+  const clearAll = (page: Page) => searchForm(page).getByRole("link", { name: "Clear all", exact: true }).first();
+  const filtersSummary = (page: Page) => searchForm(page).locator("summary").filter({ hasText: /^Filters/ });
+  const openFilters = async (page: Page, keyboard = false) => {
+    const form = searchForm(page);
+    assert.equal(await form.count(), 1, "The directory must expose one current search and filter form.");
+    assert(await form.isVisible());
+    const summary = filtersSummary(page);
+    if (await summary.locator("..").getAttribute("open") !== null) return;
+    if (keyboard) { await summary.focus(); await page.keyboard.press("Enter"); }
+    else await summary.click();
+    await form.getByLabel("Subject", { exact: true }).waitFor();
+  };
+  /** Search/filter actions are native read-only GET navigations. Only an
+   * observed session 429 can replay that already submitted URL, after its real
+   * retry deadline. No populated form, rate budget or successful login is reset. */
+  const readNavigation = async (page: Page, operation: () => Promise<unknown>) => {
+    for (let attempt = 0; attempt < 4; attempt++) {
+      let limited: BrowserResponse | undefined, navigated = false;
+      const received = (response: BrowserResponse) => {
+        if (new URL(response.url()).pathname === "/api/auth/get-session" && response.status() === 429) limited = response;
+      };
+      const loaded = () => { navigated = true; };
+      page.on("response", received); page.on("domcontentloaded", loaded);
+      try {
+        if (attempt === 0) await operation(); else await page.reload();
+        await untilTutor(async () => Boolean(limited) || (navigated && await page.getByRole("heading", { level: 1, name: "Chat Rooms", exact: true }).isVisible() && await page.getByRole("searchbox", { name: "Search rooms", exact: true }).isVisible()), "The submitted discovery state did not establish a ready authenticated directory.");
+        if (!limited) return;
+        await honourTutorRetryAfter(limited);
+      } finally { page.off("response", received); page.off("domcontentloaded", loaded); }
+    }
+    throw new Error("Discovery navigation exhausted the bounded observed session retry budget.");
   };
 
   await scenario("A authenticated navigation preserves ordering, unread badge and existing destinations", async () => {
@@ -262,6 +297,219 @@ test("TS-CHAT-004 directory workflows use real Next.js, Better Auth and PostgreS
       await student.page.waitForURL(url => url.pathname === root && !url.searchParams.has("cursor") && ["my-rooms", "community", "tutors"].includes(url.searchParams.get("tab") ?? ""));
       await student.page.getByRole("heading", { level: 1, name: "Chat Rooms", exact: true }).waitFor();
     }
+  });
+
+  const discovery = await fixture.seedSearchRooms();
+  const searchSnapshot = await fixture.snapshotRoomState();
+  const queryURL = (parameters: Record<string, string>) => `${root}?${new URLSearchParams(parameters)}`;
+  const visibleNames = (page: Page) => page.getByRole("article").getByRole("heading").allTextContents();
+  let returnedSearchURL = "";
+
+  await scenario("005A explicit keyword and Enter submission find names and safely encode Unicode and literal punctuation", async () => {
+    await goto(student.page, `${root}?tab=community`);
+    const input = student.page.getByRole("searchbox", { name: "Search rooms", exact: true });
+    const requests: string[] = [];
+    const received = (request: import("playwright-core").Request) => { if (request.isNavigationRequest() && new URL(request.url()).pathname === root) requests.push(request.url()); };
+    student.page.on("request", received);
+    try {
+      for (const [value, valid] of [
+        ["e\u0301".repeat(100), true],
+        ["😀".repeat(100), true],
+        ["a".repeat(101), false],
+        [" ".repeat(30) + "a".repeat(100) + " ".repeat(30), true],
+      ] as const) {
+        await input.fill(value);
+        assert.equal(await input.evaluate(node => node instanceof HTMLInputElement && node.checkValidity()), valid, "Client search length validation disagreed with normalised Unicode characters.");
+      }
+      await input.fill("  dIsCoVeRy beacon 01  ");
+      await student.page.evaluate(() => new Promise<void>(done => setTimeout(done, 350)));
+      assert.equal(requests.length, 0, "Typing submitted an unsolicited directory search.");
+      await readNavigation(student.page, () => input.press("Enter"));
+      assert(requests.length >= 1, "Enter did not submit the search.");
+    } finally { student.page.off("request", received); }
+    assert.deepEqual(await visibleNames(student.page), [discovery.matches[0].name]);
+    assert.equal(await student.page.getByRole("searchbox", { name: "Search rooms", exact: true }).inputValue(), "dIsCoVeRy beacon 01");
+    assert.equal(new URL(student.page.url()).searchParams.get("q")?.trim(), "dIsCoVeRy beacon 01");
+    await student.page.getByRole("searchbox", { name: "Search rooms", exact: true }).fill(discovery.unicode.name);
+    await readNavigation(student.page, () => searchForm(student.page).getByRole("button", { name: "Search", exact: true }).click());
+    assert.deepEqual(await visibleNames(student.page), [discovery.unicode.name]);
+    assert.equal(new URL(student.page.url()).searchParams.get("q"), discovery.unicode.name);
+    assert(student.page.url().includes("%25") && student.page.url().includes("%C3%AB"), "Search punctuation and Unicode were not URL encoded.");
+  });
+
+  await scenario("005B combined subject, education, availability and visibility filters apply together", async () => {
+    await goto(student.page, queryURL({ tab: "community", q: "Discovery beacon" }));
+    await openFilters(student.page);
+    const form = searchForm(student.page);
+    await form.getByLabel("Subject", { exact: true }).fill("Mathematics");
+    await form.getByLabel("Education level", { exact: true }).fill("GCSE");
+    await form.getByLabel("Availability", { exact: true }).selectOption("available");
+    await form.getByLabel("Visibility", { exact: true }).selectOption("public");
+    await form.getByLabel("Sort by", { exact: true }).selectOption("newest");
+    await readNavigation(student.page, () => form.getByRole("button", { name: "Apply filters", exact: true }).click());
+    const parameters = new URL(student.page.url()).searchParams;
+    for (const [key, value] of Object.entries({ q: "Discovery beacon", subject: "Mathematics", level: "GCSE", availability: "available", visibility: "public", sort: "newest" })) assert.equal(parameters.get(key), value);
+    assert(!parameters.has("cursor"));
+    const names = await visibleNames(student.page);
+    assert.equal(names.length, 12);
+    for (const excluded of [1, 2, 3, 4, 5]) assert(!names.includes(discovery.matches[excluded].name));
+    await student.page.getByRole("link", { name: "Remove Subject: Mathematics", exact: true }).waitFor();
+    await student.page.getByRole("link", { name: "Remove Education level: GCSE", exact: true }).waitFor();
+    await student.page.getByRole("link", { name: "Remove Availability: Spaces available", exact: true }).waitFor();
+    assert((await student.page.locator('[role="status"]').allTextContents()).some(value => /12/.test(value)), "Results did not announce their bounded size.");
+  });
+
+  await scenario("005C removing one filter preserves the other selected criteria", async () => {
+    await readNavigation(student.page, () => student.page.getByRole("link", { name: "Remove Subject: Mathematics", exact: true }).click());
+    const parameters = new URL(student.page.url()).searchParams;
+    assert(!parameters.has("subject") && !parameters.has("cursor"));
+    for (const [key, value] of Object.entries({ tab: "community", q: "Discovery beacon", level: "GCSE", availability: "available", visibility: "public", sort: "newest" })) assert.equal(parameters.get(key), value);
+    assert.equal(await student.page.getByRole("link", { name: "Remove Subject: Mathematics", exact: true }).count(), 0);
+    await student.page.getByRole("link", { name: "Remove Education level: GCSE", exact: true }).waitFor();
+    await student.page.getByRole("link", { name: "Remove Availability: Spaces available", exact: true }).waitFor();
+  });
+
+  await scenario("005D Clear all resets search, filters and explicit sorting within the current section", async () => {
+    await readNavigation(student.page, () => clearAll(student.page).click());
+    const parameters = new URL(student.page.url()).searchParams;
+    assert.deepEqual([...parameters.entries()], [["tab", "community"]]);
+    assert.equal(await student.page.getByRole("searchbox", { name: "Search rooms", exact: true }).inputValue(), "");
+    assert.equal(await searchForm(student.page).getByLabel("Sort by", { exact: true }).inputValue(), "");
+    assert.equal(await student.page.getByRole("link", { name: /^Remove / }).count(), 0);
+    assert((await visibleNames(student.page)).length > 0);
+  });
+
+  await scenario("005E no matching results have a distinct accessible state and a working clear action", async () => {
+    await student.page.getByRole("searchbox", { name: "Search rooms", exact: true }).fill("Unmatched quasar observatory keyword");
+    await readNavigation(student.page, () => searchForm(student.page).getByRole("button", { name: "Search", exact: true }).click());
+    await student.page.getByRole("heading", { name: "No rooms match your search", exact: true }).waitFor();
+    assert.equal(await student.page.getByRole("article").count(), 0);
+    assert.equal(await student.page.getByRole("heading", { name: "No community rooms are available right now.", exact: true }).count(), 0);
+    await readNavigation(student.page, () => student.page.getByRole("link", { name: "Clear search and filters", exact: true }).click());
+    assert.deepEqual([...new URL(student.page.url()).searchParams.entries()], [["tab", "community"]]);
+    assert((await visibleNames(student.page)).length > 0);
+  });
+
+  await scenario("005F all four deterministic sorts paginate matching results and reset an earlier cursor", async () => {
+    for (const sort of ["newest", "oldest", "name_asc", "name_desc"] as const) {
+      await goto(student.page, queryURL({ tab: "community", q: "Discovery beacon" }));
+      await searchForm(student.page).getByLabel("Sort by", { exact: true }).selectOption(sort);
+      await readNavigation(student.page, () => searchForm(student.page).getByRole("button", { name: "Search", exact: true }).click());
+      const expected = [...discovery.matches].sort((a, b) => {
+        const field = sort.startsWith("name") ? "name" : "createdAt";
+        const order = a[field].localeCompare(b[field]) || a.id.localeCompare(b.id);
+        return sort === "newest" || sort === "name_desc" ? -order : order;
+      }).map(room => room.name);
+      assert.deepEqual(await visibleNames(student.page), expected.slice(0, 12));
+      assert(!new URL(student.page.url()).searchParams.has("cursor"));
+      await readNavigation(student.page, () => student.page.getByRole("link", { name: "Next page", exact: true }).click());
+      assert.deepEqual(await visibleNames(student.page), expected.slice(12));
+      assert(new URL(student.page.url()).searchParams.has("cursor"));
+      await searchForm(student.page).getByLabel("Sort by", { exact: true }).selectOption(sort === "newest" ? "oldest" : "newest");
+      await readNavigation(student.page, () => searchForm(student.page).getByRole("button", { name: "Search", exact: true }).click());
+      assert(!new URL(student.page.url()).searchParams.has("cursor"), "Changing sorting retained an incompatible pagination cursor.");
+      assert.equal((await visibleNames(student.page)).length, 12);
+    }
+  });
+
+  await scenario("005G details return to the exact combined filtered page without changing membership or read state", async () => {
+    await goto(student.page, queryURL({ tab: "community", q: "Discovery beacon", subject: "Mathematics", level: "GCSE", sort: "name_asc" }));
+    await readNavigation(student.page, () => student.page.getByRole("link", { name: "Next page", exact: true }).click());
+    returnedSearchURL = student.page.url();
+    const expected = await visibleNames(student.page);
+    assert.equal(expected.length, 3);
+    await student.page.getByRole("article").first().getByRole("link").click();
+    await student.page.getByRole("link", { name: "Back to Chat Rooms", exact: true }).waitFor();
+    const back = new URL((await student.page.getByRole("link", { name: "Back to Chat Rooms", exact: true }).getAttribute("href"))!, fixture.web);
+    assert.equal(back.href, returnedSearchURL);
+    assert.equal(back.origin, fixture.web.origin);
+    await readNavigation(student.page, () => student.page.getByRole("link", { name: "Back to Chat Rooms", exact: true }).click());
+    assert.equal(student.page.url(), returnedSearchURL);
+    assert.deepEqual(await visibleNames(student.page), expected);
+    assert.deepEqual(await fixture.snapshotRoomState(), searchSnapshot);
+  });
+
+  await scenario("005H refresh, browser history and section changes preserve supported state and reset pagination", async () => {
+    await readNavigation(student.page, () => student.page.reload());
+    assert.equal(student.page.url(), returnedSearchURL);
+    assert.equal(await student.page.getByRole("searchbox", { name: "Search rooms", exact: true }).inputValue(), "Discovery beacon");
+    await openFilters(student.page);
+    assert.equal(await searchForm(student.page).getByLabel("Subject", { exact: true }).inputValue(), "Mathematics");
+    assert.equal(await searchForm(student.page).getByLabel("Education level", { exact: true }).inputValue(), "GCSE");
+    await readNavigation(student.page, () => student.page.getByRole("link", { name: "Remove Education level: GCSE", exact: true }).click());
+    const changedURL = student.page.url();
+    assert(!new URL(changedURL).searchParams.has("cursor"));
+    await readNavigation(student.page, () => student.page.goBack());
+    assert.equal(student.page.url(), returnedSearchURL);
+    await openFilters(student.page);
+    assert.equal(await searchForm(student.page).getByLabel("Education level", { exact: true }).inputValue(), "GCSE");
+    await readNavigation(student.page, () => student.page.goForward());
+    assert.equal(student.page.url(), changedURL);
+    await openFilters(student.page);
+    assert.equal(await searchForm(student.page).getByLabel("Education level", { exact: true }).inputValue(), "");
+    await goto(student.page, queryURL({ tab: "my-rooms", visibility: "private", q: "Rowan" }));
+    assert.equal(await searchForm(student.page).getByLabel("Membership", { exact: true }).count(), 0);
+    await readNavigation(student.page, () => student.page.getByRole("navigation", { name: "Room sections", exact: true }).getByRole("link", { name: "Community Rooms", exact: true }).click());
+    assert(!new URL(student.page.url()).searchParams.has("visibility") && !new URL(student.page.url()).searchParams.has("cursor"));
+    await openFilters(student.page);
+    assert(!await searchForm(student.page).getByLabel("Visibility", { exact: true }).locator("option").evaluateAll(nodes => nodes.some(node => (node as HTMLOptionElement).value === "private")));
+  });
+
+  await scenario("005I exact private searches and authorised filter options reveal no inaccessible metadata", async () => {
+    const emptyStates: string[] = [];
+    for (const q of [fixture.rooms.otherPrivate.name, "A nonexistent private learning group 2099"]) {
+      await goto(student.page, queryURL({ tab: "community", q }));
+      const empty = student.page.getByRole("heading", { name: "No rooms match your search", exact: true });
+      await empty.waitFor();
+      assert.equal(await student.page.getByRole("article").count(), 0);
+      emptyStates.push(await empty.innerText());
+      const options = await student.page.locator("datalist option").evaluateAll(nodes => nodes.map(node => (node as HTMLOptionElement).value));
+      assert(!options.includes(discovery.hiddenSubject) && !options.includes(discovery.hiddenLevel));
+      assert(!options.includes(discovery.privateSubject) && !options.includes(discovery.privateLevel));
+      const response = await student.context.request.get(student.page.url());
+      assert.equal(response.status(), 200);
+      const cache = response.headers()["cache-control"] ?? "";
+      assert(/private|no-store/.test(cache) && !/\bpublic\b|s-maxage/.test(cache));
+      const html = await response.text();
+      for (const hidden of [discovery.hiddenSubject, discovery.hiddenLevel, discovery.privateSubject, discovery.privateLevel, fixture.members.tutorB.identityId, fixture.members.tutorB.email]) assert(!html.includes(hidden), "Search HTML disclosed inaccessible metadata or tutor identity information.");
+    }
+    assert.deepEqual(emptyStates, ["No rooms match your search", "No rooms match your search"]);
+    await goto(student.page, queryURL({ tab: "community", subject: discovery.hiddenSubject, level: discovery.hiddenLevel }));
+    await student.page.getByRole("heading", { name: "No rooms match your search", exact: true }).waitFor();
+    assert.equal(await student.page.getByRole("article").count(), 0);
+    await goto(student.page, queryURL({ tab: "my-rooms", q: fixture.rooms.private.name, visibility: "private" }));
+    assert.deepEqual(await visibleNames(student.page), [fixture.rooms.private.name]);
+    const allowedOptions = await student.page.locator("datalist option").evaluateAll(nodes => nodes.map(node => (node as HTMLOptionElement).value));
+    assert(allowedOptions.includes(discovery.privateSubject) && allowedOptions.includes(discovery.privateLevel));
+    assert(!allowedOptions.includes(discovery.hiddenSubject) && !allowedOptions.includes(discovery.hiddenLevel));
+  });
+
+  await scenario("005J search and filter controls work with a keyboard at mobile, tablet and desktop widths", async () => {
+    for (const width of [320, 375, 768, 1440]) {
+      await student.page.setViewportSize({ width, height: 1000 });
+      await goto(student.page, queryURL({ tab: "community", q: "Discovery beacon" }));
+      await openFilters(student.page, true);
+      const form = searchForm(student.page);
+      await form.getByLabel("Subject", { exact: true }).fill("Mathematics");
+      await form.getByLabel("Education level", { exact: true }).fill("GCSE");
+      await form.getByLabel("Availability", { exact: true }).selectOption("available");
+      const apply = form.getByRole("button", { name: "Apply filters", exact: true });
+      await apply.focus(); assert(await apply.evaluate(node => node === document.activeElement));
+      await readNavigation(student.page, () => student.page.keyboard.press("Enter"));
+      assert.equal(new URL(student.page.url()).searchParams.get("subject"), "Mathematics");
+      assert.equal(new URL(student.page.url()).searchParams.get("availability"), "available");
+      assert.equal((await visibleNames(student.page)).length, 12);
+      await openFilters(student.page, true);
+      for (const label of ["Subject", "Education level", "Visibility", "Availability", "Membership"]) assert(await form.getByLabel(label, { exact: true }).isVisible());
+      await noOverflow(student.page);
+      if (width === 375) await fixture.screenshot(student.page, "08-filters-mobile-375");
+      if (width === 1440) await fixture.screenshot(student.page, "07-search-desktop-1440");
+      await readNavigation(student.page, () => clearAll(student.page).click());
+      assert.deepEqual([...new URL(student.page.url()).searchParams.entries()], [["tab", "community"]]);
+      await noOverflow(student.page);
+    }
+    await student.page.setViewportSize({ width: 1440, height: 1000 });
+    assert.deepEqual(await fixture.snapshotRoomState(), searchSnapshot, "Discovery changed membership, restrictions, private history boundaries or read state.");
   });
 
   await scenario("K authentication loss and account switching clear cached private information", async () => {

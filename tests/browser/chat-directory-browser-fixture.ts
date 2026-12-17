@@ -87,5 +87,34 @@ export async function directoryBrowserFixture(t: TestContext) {
     ]);
     return { memberships: memberships.rows, messages: messages.rows, restrictions: restrictions.rows };
   };
-  return { ...fixture, directoryRooms: rooms, directoryPageErrors, platform, snapshotRoomState };
+  // Add discovery-specific records only when the original directory regression
+  // scenarios have finished. Their original first-page fixtures stay intact.
+  const seedSearchRooms = async () => {
+    const matches: ChatRoom[] = [];
+    for (let index = 1; index <= 17; index++) {
+      const key = `discovery${index}`;
+      await platform(key, `Discovery beacon ${String(index).padStart(2, "0")}`, {
+        description: "A fictional learning group for careful discovery testing.",
+        subject: index === 6 ? "Physics" : "Mathematics",
+        educationLevel: index === 5 ? "A level" : "GCSE",
+        visibility: index === 4 ? "approval_required" : "public",
+        ...(index === 2 ? { maxMembers: 1 } : {}),
+      });
+      if (index === 2) await fixture.repository.joinRoom(fixture.members.guardian.actor, { roomId: rooms[key].id });
+      if (index === 3) rooms[key] = await fixture.repository.changeRoomStatus(fixture.members.admin.actor, { roomId: rooms[key].id, expectedVersion: rooms[key].version, status: "locked" });
+      if (index === 7) await fixture.repository.joinRoom(fixture.members.student.actor, { roomId: rooms[key].id });
+      matches.push(rooms[key]);
+    }
+    const unicode = await platform("discoveryUnicode", "Zoë's 100% study_group", { subject: "Français", educationLevel: "A level" });
+    const hiddenSubject = "Concealed quantum stewardship";
+    const hiddenLevel = "Private fellowship 2099";
+    const privateRoom = await fixture.room(fixture.rooms.otherPrivate.id);
+    await fixture.repository.updateRoom(fixture.members.admin.actor, { roomId: privateRoom.id, expectedVersion: privateRoom.version, subject: hiddenSubject, educationLevel: hiddenLevel });
+    const joinedPrivate = await fixture.room(fixture.rooms.private.id);
+    const privateSubject = "Joined private geometry";
+    const privateLevel = "Private revision";
+    await fixture.repository.updateRoom(fixture.members.admin.actor, { roomId: joinedPrivate.id, expectedVersion: joinedPrivate.version, subject: privateSubject, educationLevel: privateLevel });
+    return { matches, unicode, hiddenSubject, hiddenLevel, privateSubject, privateLevel };
+  };
+  return { ...fixture, directoryRooms: rooms, directoryPageErrors, platform, snapshotRoomState, seedSearchRooms };
 }

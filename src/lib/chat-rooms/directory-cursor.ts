@@ -12,21 +12,21 @@ const invalid = (): never => { throw new ChatRoomError("INVALID_INPUT"); };
 export function createDirectoryCursorCodec(secret: string) {
   if (secret.length < 32) throw new Error("Configure the existing authentication secret before using chat rooms.");
   const key = createHash("sha256").update(domain).update("\0").update(secret).digest();
-  const aad = (scope: string, tab: DirectorySection) => Buffer.from(JSON.stringify([domain, scope, tab]));
+  const aad = (scope: string, tab: DirectorySection, criteria: string) => Buffer.from(JSON.stringify([domain, scope, tab, criteria]));
   return Object.freeze({
-    encode(scope: string, tab: DirectorySection, value: Cursor): string {
+    encode(scope: string, tab: DirectorySection, value: Cursor, criteria = ""): string {
       const nonce = randomBytes(12), cipher = createCipheriv("aes-256-gcm", key, nonce);
-      cipher.setAAD(aad(scope, tab));
+      cipher.setAAD(aad(scope, tab, criteria));
       const ciphertext = Buffer.concat([cipher.update(JSON.stringify(value), "utf8"), cipher.final()]);
       return `v1.${Buffer.concat([nonce, cipher.getAuthTag(), ciphertext]).toString("base64url")}`;
     },
-    decode(scope: string, tab: DirectorySection, token: string): Cursor {
+    decode(scope: string, tab: DirectorySection, token: string, criteria = ""): Cursor {
       try {
         if (!/^v1\.[A-Za-z0-9_-]{40,1500}$/.test(token)) return invalid();
         const bytes = Buffer.from(token.slice(3), "base64url");
         if (bytes.toString("base64url") !== token.slice(3) || bytes.length < 29) return invalid();
         const decipher = createDecipheriv("aes-256-gcm", key, bytes.subarray(0, 12));
-        decipher.setAAD(aad(scope, tab));
+        decipher.setAAD(aad(scope, tab, criteria));
         decipher.setAuthTag(bytes.subarray(12, 28));
         const value: unknown = JSON.parse(Buffer.concat([decipher.update(bytes.subarray(28)), decipher.final()]).toString("utf8"));
         if (!value || typeof value !== "object" || Array.isArray(value)) return invalid();

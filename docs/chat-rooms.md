@@ -39,7 +39,38 @@ For local verification, apply pending migrations with `npm run db:migrate`, star
 
 Automated checks are `npm run chat:typecheck`, `npm run chat:test`, `npm run chat:test:db`, `npm run chat:test:directory`, `npm run lint` and `npm run build`. Database/browser checks require the existing disposable `CHAT_TEST_DATABASE_URL` fixture conventions. Current results, screenshot paths and manual steps are recorded in the [TS-CHAT-004 handover](ts-chat-004-handover.md).
 
-Joining/leaving, approval requests, invitations, advanced search, participant lists and actual group messaging remain future work. There are no inactive placeholder chat controls, real notifications or additional services in this ticket.
+TS-CHAT-005 extends this directory with the search and filters below. Joining/leaving, approval requests, invitations, participant lists and actual group messaging remain future work. There are no inactive placeholder chat controls, real notifications or additional services in these directory tickets.
+
+## Room search and filters (TS-CHAT-005)
+
+Use the search area beneath the directory sections to submit a keyword with **Search** or Enter. Search is explicit: typing does not query the database. The permitted fields are room name, description, subject, education level and the approved tutor display name. Private account identifiers, email, messages, other members' records and moderation notes are not searchable.
+
+Search accepts at most 100 Unicode characters after normalisation, trims surrounding whitespace and matches without case sensitivity. Apostrophes, Unicode and SQL wildcard characters are treated as literal text. Search and every selected filter apply together before the 12-room page limit.
+
+| Parameter | Meaning |
+| --- | --- |
+| `tab` | `my-rooms`, `community` or `tutors` |
+| `q` | Keyword search |
+| `subject` / `level` | Subject and education-level metadata |
+| `visibility` | `public`, `approval_required`, or `private` within My Rooms |
+| `availability` | `available`, `full` or `locked` |
+| `membership` | `joined` or `not_joined` outside My Rooms |
+| `sort` | `newest`, `oldest`, `name_asc` or `name_desc` |
+| `cursor` | Opaque continuation for the current account, session and normalised criteria |
+
+An omitted filter means all permitted values. Omitted sorting preserves the section default: name A–Z for My Rooms/Community Rooms, existing creation time newest first for Tutor Rooms. Explicit sorts use the existing creation timestamp or room name, with UUID as the deterministic tiebreaker. No publication timestamp or popularity score is invented.
+
+Subject and education-level suggestions derive from currently authorised room metadata in the selected section. They do not reveal inaccessible private rooms or unavailable tutor owners. Suggestions are bounded, deduplicated and normalised; manual entry supports values beyond the suggestion bound without introducing another subject catalogue. Missing metadata supplies no suggestion.
+
+**Spaces available** means an active, unexpired eligible room below its active membership capacity; approval-required rooms still require future authorised approval. **Full** means active and at capacity. **Locked** follows the stored locked status and existing access policy. Full capacity never removes an existing member's permitted access. These counts describe memberships, not connected users.
+
+Applied filters are visible and individually removable. Removing one retains the others. **Clear all** removes search, filters and explicit sorting while retaining the current section. Search/filter/sort submission resets pagination; section changes clear incompatible criteria and pagination. Refresh, browser Back/Forward, room details and the return link preserve supported URL state. Invalid/duplicate parameters and obsolete cursors have safe restart controls; user-supplied external return URLs are unsupported.
+
+Cursors retain authenticated encryption and now bind all normalised search/filter/sort criteria, excluding the cursor itself. Both anchor and results are currently authorised. A renamed, suspended, archived, newly private or otherwise unavailable anchor requires restarting the current filtered results. Search, filters, suggestions, pagination and no-results states all apply the same eligibility, safeguarding, membership restriction and bilateral owner-block boundaries.
+
+The page reports a bounded result summary rather than an expensive unfiltered total. A search with no matches receives a distinct no-results state and working clear action. Searching and viewing results never join rooms, alter membership/read cursors or send notifications.
+
+Use the same six chat validation commands listed above; browser coverage extends `npm run chat:test:directory`. Current execution evidence, representative screenshots, query-plan findings and limitations are in the [TS-CHAT-005 handover](ts-chat-005-handover.md). No joining, invitations or group messaging is introduced here.
 
 ## Architecture and identity
 
@@ -374,4 +405,4 @@ Existing active platform-draft memberships are restricted safely with a `platfor
 
 Rollback retains the additive schema/history, including durable administrator and tutor request records. No down migration or automatic drop of populated chat tables is provided. Pre-correction binaries must not be assumed compatible with the new layer-enforcing moderation guards; use a compatible reviewed forward fix rather than deleting restrictions or reverting migration 017. Database restoration, destructive retention and ownership transfers require an explicit operational procedure. Existing private messaging remains a separate domain. Administrator/tutor management adds no startup dependency on room subscriptions and no realtime/notification grants or readiness requirements.
 
-TS-CHAT-002 supplies administrator management and TS-CHAT-003 supplies eligible tutor-owned creation/management over the shared canonical domain. Ordinary discovery/join/invitation UX belongs to 004–007, and complete public group send/history and Socket.IO belong to 008/009. Occupancy, typing, unread/recovery, moderation content tooling, reactions and notifications remain future work. Ownership recovery/quotas, supervised safeguarding, production load/resilience and video integration require their later tickets. Review actual current readiness and limitations in the [TS-CHAT-003 handover](ts-chat-003-handover.md) before independent senior review and TS-CHAT-004.
+TS-CHAT-002 supplies administrator management, TS-CHAT-003 supplies eligible tutor-owned creation/management, TS-CHAT-004 adds the member directory and TS-CHAT-005 adds permission-filtered search over the shared canonical domain. Joining and invitations remain TS-CHAT-006/007; complete group send/history and Socket.IO belong to 008/009. Occupancy, typing, unread/recovery, moderation content tooling, reactions and notifications remain future work. Ownership recovery/quotas, supervised safeguarding, production load/resilience and video integration require their later tickets. See the [current search handover](ts-chat-005-handover.md) for actual validation and readiness for TS-CHAT-006; historical handovers retain their original evidence.
