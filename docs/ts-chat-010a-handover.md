@@ -66,7 +66,7 @@ All results below were executed for TS-CHAT-010A on the reviewed starting point 
 
 | Release check | Result | Exit | Wall time |
 | --- | --- | ---: | ---: |
-| Full suite: `npm test -- --test-concurrency=2` | 2,026 passed, 0 failed, 0 skipped | 0 | 89.173s |
+| Full suite after the native-verification barrier: `npm test -- --test-concurrency=2` | 2,027 passed, 0 failed, 0 skipped | 0 | 74.425s |
 | Six affected PostgreSQL files (exact command in ledger) | 75 passed, 0 failed, 0 skipped | 0 | 111.653s |
 | `npm run chat:typecheck` | PASS | 0 | 41.255s |
 | `npm run realtime:typecheck` | PASS, production and test projects | 0 | 24.116s |
@@ -116,6 +116,18 @@ Memory deltas include the test runner and embedded realtime service, exclude bro
 Cleanup verified zero remaining client backends, fixture schemas and temporary roles in all three owned test databases. The exact labelled010A container was stopped once; its anonymous volume disappeared. The cached image and all five original containers retained their recorded identity, running/start state and resource settings. Ports64891/3100/3101/3102 were free. No database operation occurred after the owned container stopped. Browser runs and existing-live regression all terminated successfully, including cleanup.
 
 ## Source control and delivery
+
+The first corrective CI run ([50323968069](https://github.com/ShareMyWebStuff/tutorseekers-railway/actions/runs/50323968069)) passed the entire database/smoke job but failed two of2,026 application tests (2,024 passed, zero skipped). Both failures were the same existing fixture assertion that initial authorised workspace verification had completed. A fixed30-turn JavaScript flush could finish before the native WebCrypto worker completed the real session-scope digest. The fixture now tracks and awaits the unchanged real digest promises inside React act; its fake clock and interactions share that completion barrier. The fixed-turn DOM polling loop is removed. A controlled delayed-real-SHA256 case checks that the barrier waits and preserves the actual digest bytes. All existing security, reading-position, pacing and timer assertions are unchanged.
+
+Focused post-fix validation passed 23/23 twice (40.431s before a control-only cleanup; final 39.783s), with zero failures/skips. Chat typecheck and file lint passed. A fresh complete suite then passed **2,027/2,027**, zero failures/skips, exit 0 in **74.425s**. Only this unit-fixture file and this release record changed after the three consecutive browser passes; production and browser implementation sources remained frozen. Final CI outcomes are recorded in the delivery report and PR.
+
+| CI-follow-up executed command | Pass | Fail | Skip | Exit | Duration |
+| --- | ---: | ---: | ---: | ---: | --- |
+| `node --import tsx --test tests/chat-review-reconciliation-ui.test.ts` before control-only cleanup | 23 | 0 | 0 | 0 | 40.431s runner |
+| `node --import tsx --test tests/chat-review-reconciliation-ui.test.ts` final confirmation | 23 | 0 | 0 | 0 | 39.783s runner |
+| `npx tsc -p tsconfig.chat.json` | — | — | — | 0 | not retained |
+| `npx eslint tests/chat-review-reconciliation-ui.test.ts` | — | — | — | 0 | 6.559s tool |
+| `npm test -- --test-concurrency=2` with the native-verification barrier | 2,027 | 0 | 0 | 0 | 74.425s wall |
 
 Reviewed baseline: `d1579ba679993fab4debc059d789a4e30e13b090`. Continue `feature/ts-chat-010-room-occupancy-and-participants` and update [existing PR5](https://github.com/ShareMyWebStuff/tutorseekers-railway/pull/5) by normal commit/push. The final delivery report and PR identify the exact corrective head SHA, remote equality, CI outcomes and working-tree status. No replacement branch/PR, history rewrite, merge or deployment is part of this ticket.
 
