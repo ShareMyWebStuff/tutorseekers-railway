@@ -10,3 +10,5 @@ export type { ConversationReceiptsChanged, ReceiptPreference } from "./receipt-e
 export { isConversationReceiptsChanged, isReceiptPreference } from "./receipt-events";
 export type { RoomSubscriptionInput, RoomSubscriptionAcknowledgement, RoomChangedEvent, RoomUnavailableEvent } from "./room-events";
 export { roomRealtimeTiming, isRoomSubscriptionInput, isRoomSubscriptionAcknowledgement, isRoomChangedEvent, isRoomUnavailableEvent } from "./room-events";
+export type { RoomOccupancyVisibility, RoomParticipant, RoomOccupancySummary, RoomOccupancyUnavailableEvent, RoomParticipantsInput, RoomParticipantsAcknowledgement } from "./room-occupancy-events";
+export { roomOccupancyLimits, isRoomOccupancyVisibility, isRoomParticipant, isRoomOccupancySummary, isRoomOccupancyUnavailableEvent, isRoomParticipantsInput, isRoomParticipantsAcknowledgement } from "./room-occupancy-events";

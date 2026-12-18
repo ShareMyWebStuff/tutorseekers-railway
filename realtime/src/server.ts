@@ -119,7 +119,7 @@ export function createRealtimeServer<Events extends EventContract<Events> = Serv
         else if (event.type === "chat.room.access_changed") rooms.invalidateRoom(event.roomId);
         else if (event.type === "chat.room.account_changed") rooms.invalidateUser(event.userId);
         else if (event.type === "conversation.capabilities_changed") { typing.invalidateConversation(event.conversationId); presence.invalidateConversation(event.conversationId); }
-        else if (event.type === "presence.preference_changed") presence.invalidateUser(event.userId);
+        else if (event.type === "presence.preference_changed") { presence.invalidateUser(event.userId); rooms.invalidateOccupancyUser(event.userId); }
       }
       dispatcher.receive(notification.channel, notification.payload);
     },

@@ -1,11 +1,11 @@
-import { accountPrivacyVersion, accountPrivacyVersionHeader, isAccountPrivacy, isAccountPrivacyUpdateV2, isAccountPrivacyV2, type AccountPrivacy, type AccountPrivacyUpdateV2, type AccountPrivacyV2 } from "../../../../shared/account-privacy";
+import { accountPrivacyVersion, accountPrivacyRoomVersion, accountPrivacyVersionHeader, isAccountPrivacy, isAccountPrivacyUpdateV2, isAccountPrivacyV2, isAccountPrivacyUpdateV3, isAccountPrivacyV3, type AccountPrivacy, type AccountPrivacyUpdateV2, type AccountPrivacyV2, type AccountPrivacyUpdateV3, type AccountPrivacyV3 } from "../../../../shared/account-privacy";
 import { messagingExpectedSessionHeader, messagingExpectedUserHeader } from "../../../../shared/messaging";
 import { MessagingClientError } from "../../messaging/client/errors";
 import { parseRetryAfterMs } from "../../realtime/retry";
 
 export function createPrivacyClient(identity: { userId: string; sessionId: string }) {
   const deadlines = { GET: 0, PATCH: 0 };
-  const request = async <Result extends AccountPrivacy>(method: "GET" | "PATCH", body?: AccountPrivacyUpdateV2, signal?: AbortSignal, extended = false): Promise<Result> => {
+  const request = async <Result extends AccountPrivacy>(method: "GET" | "PATCH", body?: AccountPrivacyUpdateV3, signal?: AbortSignal, extended: false | "2" | "3" = false): Promise<Result> => {
     if (signal?.aborted) throw new DOMException("Request cancelled", "AbortError");
     const remaining = deadlines[method] - Date.now(); if (remaining > 0) throw new MessagingClientError(429, remaining);
     const controller = new AbortController();
@@ -15,12 +15,13 @@ export function createPrivacyClient(identity: { userId: string; sessionId: strin
     signal?.addEventListener("abort", abort, { once: true }); const timer = setTimeout(abort, 12_000);
     const receive = async () => {
       if (controller.signal.aborted) throw new DOMException("Request cancelled", "AbortError");
-      const response = await fetch("/api/account/privacy", { method, credentials: "same-origin", cache: "no-store", signal: controller.signal, headers: { [messagingExpectedUserHeader]: identity.userId, [messagingExpectedSessionHeader]: identity.sessionId, ...(extended ? { [accountPrivacyVersionHeader]: accountPrivacyVersion } : {}), ...(body ? { "Content-Type": "application/json" } : {}) }, ...(body ? { body: JSON.stringify(body) } : {}) });
+      const response = await fetch("/api/account/privacy", { method, credentials: "same-origin", cache: "no-store", signal: controller.signal, headers: { [messagingExpectedUserHeader]: identity.userId, [messagingExpectedSessionHeader]: identity.sessionId, ...(extended ? { [accountPrivacyVersionHeader]: extended } : {}), ...(body ? { "Content-Type": "application/json" } : {}) }, ...(body ? { body: JSON.stringify(body) } : {}) });
       if (controller.signal.aborted) throw new DOMException("Request cancelled", "AbortError");
       if (!response.ok) { const delay = response.status === 429 ? parseRetryAfterMs(response.headers.get("retry-after")) : 0; if (delay) deadlines[method] = Date.now() + delay; throw new MessagingClientError(response.status, delay); }
       const value: unknown = await response.json();
       if (controller.signal.aborted) throw new DOMException("Request cancelled", "AbortError");
-      if (!(extended ? isAccountPrivacyV2(value) || isAccountPrivacy(value) : isAccountPrivacy(value))) throw new MessagingClientError(503);
+      if (!(extended === "3" ? isAccountPrivacyV3(value) || isAccountPrivacyV2(value) || isAccountPrivacy(value) : extended ? isAccountPrivacyV2(value) || isAccountPrivacy(value) : isAccountPrivacy(value))) throw new MessagingClientError(503);
+      if (body?.shareRoomPresence !== undefined && !isAccountPrivacyV3(value)) throw new MessagingClientError(503);
       return value as Result;
     };
     try { if (signal?.aborted) abort(); return await Promise.race([receive(), cancelled]); }
@@ -30,7 +31,9 @@ export function createPrivacyClient(identity: { userId: string; sessionId: strin
   return {
     get: (signal?: AbortSignal) => request<AccountPrivacy>("GET", undefined, signal),
     save: (value: boolean, version: string, signal?: AbortSignal) => request<AccountPrivacy>("PATCH", { shareOnlinePresence: value, version }, signal),
-    getV2: (signal?: AbortSignal) => request<AccountPrivacy | AccountPrivacyV2>("GET", undefined, signal, true),
-    saveV2: (body: AccountPrivacyUpdateV2, signal?: AbortSignal) => isAccountPrivacyUpdateV2(body) ? request<AccountPrivacy | AccountPrivacyV2>("PATCH", body, signal, true) : Promise.reject(new MessagingClientError(400)),
+    getV2: (signal?: AbortSignal) => request<AccountPrivacy | AccountPrivacyV2>("GET", undefined, signal, accountPrivacyVersion),
+    saveV2: (body: AccountPrivacyUpdateV2, signal?: AbortSignal) => isAccountPrivacyUpdateV2(body) ? request<AccountPrivacy | AccountPrivacyV2>("PATCH", body, signal, accountPrivacyVersion) : Promise.reject(new MessagingClientError(400)),
+    getV3: (signal?: AbortSignal) => request<AccountPrivacy | AccountPrivacyV2 | AccountPrivacyV3>("GET", undefined, signal, accountPrivacyRoomVersion),
+    saveV3: (body: AccountPrivacyUpdateV3, signal?: AbortSignal) => isAccountPrivacyUpdateV3(body) ? request<AccountPrivacy | AccountPrivacyV2 | AccountPrivacyV3>("PATCH", body, signal, accountPrivacyRoomVersion) : Promise.reject(new MessagingClientError(400)),
   };
 }

@@ -10,6 +10,7 @@ import { createNotificationListener } from "../../realtime/src/notifications/lis
 import type { Logger } from "../../realtime/src/logger.js";
 import type { ClientToServerEvents, ServerToClientEvents, RoomSubscriptionAcknowledgement } from "../../shared/realtime/index.js";
 import { isRoomChangedEvent, isRoomUnavailableEvent, isRoomSubscriptionAcknowledgement } from "../../shared/realtime/index.js";
+import { isRoomOccupancySummary, isRoomOccupancyUnavailableEvent } from "../../shared/realtime/room-occupancy-events.js";
 import { createRealtimeTicket } from "../../shared/server/realtime-ticket.js";
 import { parseDatabaseRealtimeNotification } from "../../shared/realtime/database-events.js";
 import type { ChatMemberFixture } from "../chat-test-helpers.js";
@@ -66,7 +67,7 @@ export async function liveRoomBrowserFixture(t: TestContext) {
   roleCreated = true;
   await fixture.pool.query(`GRANT USAGE ON SCHEMA "${fixture.schema}" TO "${role}"`);
   const grants = [
-    'SELECT (id,role,banned,"banExpires") ON "user"',
+    'SELECT (id,name,role,banned,"banExpires") ON "user"',
     'SELECT (id,"userId","expiresAt") ON session',
     'SELECT ("ticketHash","sessionId","expiresAt"),DELETE ON realtime_auth_ticket',
     'SELECT ("sessionId","windowExpiresAt"),DELETE ON realtime_ticket_rate_limit',
@@ -78,7 +79,7 @@ export async function liveRoomBrowserFixture(t: TestContext) {
     'SELECT ("guardianIdentityId","studentIdentityId",status,"verifiedAt","revokedAt") ON guardian_student',
     'SELECT ("blockerIdentityId","blockedIdentityId") ON user_block',
     'SELECT ON messaging_sync_state,messaging_sync_change',
-    'SELECT ("userId","shareOnlinePresence","sendReadReceipts",version) ON account_presence_preference',
+    'SELECT ("userId","shareOnlinePresence","shareRoomPresence","sendReadReceipts",version) ON account_presence_preference',
     'SELECT ("conversationId","identityId","policyGeneration","deliveredRanges") ON conversation_receipt',
     'UPDATE ("retainedThrough") ON messaging_sync_state',
     'DELETE ON messaging_sync_change',
@@ -94,7 +95,7 @@ export async function liveRoomBrowserFixture(t: TestContext) {
     assert.equal((await restricted.query('SELECT current_user AS principal')).rows[0].principal, role);
     for (const sql of ['SELECT body FROM chat_room_message LIMIT 1', 'SELECT name FROM chat_room LIMIT 1', 'SELECT body FROM message LIMIT 1', 'SELECT email FROM "user" LIMIT 1', 'SELECT token FROM session LIMIT 1', 'UPDATE chat_room SET version=version WHERE false']) await assert.rejects(restricted.query(sql), { code: "42501" });
   } finally { await restricted.end(); }
-  const wire = { cookieFree: true, minimalEvents: true, roomEvents: 0, roomMessageNotifications: 0, roomAccessNotifications: 0 };
+  const wire = { cookieFree: true, minimalEvents: true, roomEvents: 0, occupancyEvents: 0, roomMessageNotifications: 0, roomAccessNotifications: 0 };
   const observedRooms = new Set(Object.values(fixture.messageRooms).map(room => room.id));
   const outgoing = new Map<string, number>();
   let store: ReturnType<typeof createAuthenticationStore> | undefined;
@@ -118,6 +119,11 @@ export async function liveRoomBrowserFixture(t: TestContext) {
     instance.httpServer.on("upgrade", request => { wire.cookieFree &&= request.headers.cookie === undefined; });
     instance.io.on("connection", socket => socket.onAnyOutgoing((event, ...args: unknown[]) => {
       if (!event.startsWith("chat:room:")) return;
+      if (event === "chat:room:occupancy" || event === "chat:room:occupancy-unavailable") {
+        wire.occupancyEvents++;
+        wire.minimalEvents &&= args.length === 1 && (event === "chat:room:occupancy" ? isRoomOccupancySummary(args[0]) : isRoomOccupancyUnavailableEvent(args[0]));
+        return;
+      }
       wire.roomEvents++;
       outgoing.set(socket.data.userId!, (outgoing.get(socket.data.userId!) ?? 0) + 1);
       wire.minimalEvents &&= args.length === 1 && (event === "chat:room:unavailable" ? isRoomUnavailableEvent(args[0]) : ["chat:room:changed", "chat:room:access-changed"].includes(event) && isRoomChangedEvent(args[0]));
@@ -129,7 +135,7 @@ export async function liveRoomBrowserFixture(t: TestContext) {
   await startRealtime();
   const current = () => { assert(service); return service; };
   const stopRealtime = async () => { if (service && !service.isShuttingDown) await service.close(); };
-  const connectPeer = async (member: ChatMemberFixture) => {
+  const connectPeer = async (member: Pick<ChatMemberFixture, "userId" | "sessionId">) => {
     const ticket = createRealtimeTicket();
     await fixture.pool.query('INSERT INTO realtime_auth_ticket ("ticketHash","sessionId","expiresAt") VALUES ($1,$2,clock_timestamp()+interval \'1 minute\')', [ticket.ticketHash, member.sessionId]);
     const peer: Peer = io(realtime.origin, { autoConnect: false, reconnection: false, transports: ["websocket"], extraHeaders: { Origin: web.origin }, auth: { ticket: ticket.ticket } });

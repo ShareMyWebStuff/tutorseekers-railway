@@ -5,6 +5,7 @@ import { useRoomRealtime } from "@/components/realtime/realtime-bindings";
 import { isRoomChangedEvent, isRoomUnavailableEvent, type RoomSubscriptionInput } from "../../../shared/realtime/room-events";
 import type { RoomChatController } from "./controller";
 import { createRoomLiveRefresh } from "./live-refresh";
+import type { RoomOccupancySource } from "./room-occupancy-controller";
 
 type Options = {
   roomId: string; controller: RoomChatController; enabled: boolean; ready: boolean;
@@ -12,6 +13,7 @@ type Options = {
   beforeUpdate(): boolean;
   accessChanged(): void;
   unavailable(confirmed: boolean): void;
+  subscriptionChanged?(source: RoomOccupancySource | null): void;
 };
 
 export function useRealtimeRoomMessages(options: Options) {
@@ -24,7 +26,7 @@ export function useRealtimeRoomMessages(options: Options) {
 
   useEffect(() => {
     if (!options.enabled || !state.isConnected) return;
-    let stopped = false, subscribed = false, epoch = 0, retries = 0, requesting = false, pendingRetry = false;
+    let stopped = false, subscribed = false, epoch = 0, retries = 0, requesting = false, pendingRetry = false, sourceAnnounced = false;
     let retryTimer: ReturnType<typeof setTimeout> | undefined;
     const cancelRetry = () => { if (retryTimer) clearTimeout(retryTimer); retryTimer = undefined; pendingRetry = false; };
     const desired: RoomSubscriptionInput = { roomId: options.roomId, subscriptionId: crypto.randomUUID() };
@@ -45,7 +47,11 @@ export function useRealtimeRoomMessages(options: Options) {
       if (stopped || subscribed || retryTimer || retries >= 5) return;
       retryTimer = setTimeout(() => { retryTimer = undefined; if (requesting) pendingRetry = true; else attemptSubscription(); }, 1_000 * 2 ** retries++);
     };
-    const connected = () => { subscribed = true; retries = 0; cancelRetry(); refresh.signal(); };
+    const connected = () => {
+      subscribed = true; retries = 0; cancelRetry();
+      if (!sourceAnnounced) { sourceAnnounced = true; latest.current.subscriptionChanged?.({ ...desired, scope }); }
+      refresh.signal();
+    };
     const wakeSubscription = () => {
       if (subscribed) refresh.signal();
       else if (!requesting && !retryTimer) { retries = 0; attemptSubscription(); }
@@ -61,7 +67,7 @@ export function useRealtimeRoomMessages(options: Options) {
       }),
       subscribeEvent("chat:room:unavailable", value => {
         if (stopped || !isRoomUnavailableEvent(value) || !matches(value)) return;
-        epoch++; subscribed = false; setSubscription("unavailable"); latest.current.unavailable(value.reason === "access");
+        epoch++; subscribed = false; sourceAnnounced = false; latest.current.subscriptionChanged?.(null); setSubscription("unavailable"); latest.current.unavailable(value.reason === "access");
         if (value.reason === "access") cancelRetry(); else retry();
       }),
     ];
@@ -91,6 +97,7 @@ export function useRealtimeRoomMessages(options: Options) {
     window.addEventListener("focus", foreground);
     return () => {
       stopped = true; epoch++; refresh.stop(); cancelRetry();
+      latest.current.subscriptionChanged?.(null);
       window.removeEventListener("focus", foreground);
       if (wake.current === wakeSubscription) wake.current = null;
       for (const cleanup of cleanups) cleanup();

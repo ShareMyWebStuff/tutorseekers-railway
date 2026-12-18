@@ -55,6 +55,7 @@
     "chat:test:messages": "node --import tsx --test --test-reporter=tap tests/browser/chat-messages-browser.test.ts",
     "chat:test:live": "node --import tsx --test --test-reporter=tap tests/browser/chat-live-browser.test.ts",
     "chat:test:reliability": "node --import tsx --test --test-reporter=tap tests/browser/chat-live-reliability-browser.test.ts",
+    "chat:test:occupancy": "node --import tsx --test --test-reporter=tap tests/browser/chat-occupancy-browser.test.ts",
     "chat:seed:local": "node --env-file-if-exists=.env --import tsx scripts/seed-local-chat-rooms.ts",
     "chat:benchmark": "node --import tsx benchmarks/chat-rooms.ts",
     "chat:benchmark:contention": "node --import tsx benchmarks/chat-room-contention.ts",

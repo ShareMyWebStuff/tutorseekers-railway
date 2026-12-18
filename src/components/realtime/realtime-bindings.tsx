@@ -8,6 +8,7 @@ import type { RealtimeEventMap, RealtimeEventName } from "../../lib/realtime/cli
 import type { PresencePublication } from "../../lib/realtime/client";
 import type { AuthInvalidationAction } from "./auth-invalidation";
 import type { RoomSubscriptionInput, RoomSubscriptionAcknowledgement } from "../../../shared/realtime/room-events";
+import type { RoomOccupancyVisibility, RoomParticipantsInput, RoomParticipantsAcknowledgement } from "../../../shared/realtime/room-occupancy-events";
 import { connectionState } from "../../lib/realtime/connection-state";
 
 export type RealtimeProviderAuthentication = RealtimeAuthentication;
@@ -24,6 +25,8 @@ type RealtimeFacade<Events extends RealtimeEventMap<Events>> = Pick<RealtimeReac
   publishPresence(value: PresencePublication): boolean;
   subscribeRoom(value: RoomSubscriptionInput): Promise<RoomSubscriptionAcknowledgement | null>;
   unsubscribeRoom(value: RoomSubscriptionInput): boolean;
+  publishRoomVisibility(value: RoomOccupancyVisibility): boolean;
+  getRoomParticipants(value: RoomParticipantsInput): Promise<RoomParticipantsAcknowledgement | null>;
 };
 const unavailableRoomState = connectionState("disabled");
 const noSubscription = () => () => undefined;
@@ -54,6 +57,8 @@ export function createRealtimeBindings<Events extends RealtimeEventMap<Events>>(
       publishPresence: (value) => controller.publishPresence?.(value) === true,
       subscribeRoom: (value) => controller.subscribeRoom?.(value) ?? Promise.resolve(null),
       unsubscribeRoom: (value) => controller.unsubscribeRoom?.(value) === true,
+      publishRoomVisibility: (value) => controller.publishRoomVisibility?.(value) === true,
+      getRoomParticipants: (value) => controller.getRoomParticipants?.(value) ?? Promise.resolve(null),
     }), [controller, onAuthInvalidation]);
 
     useEffect(() => {
@@ -124,6 +129,8 @@ export function createRealtimeBindings<Events extends RealtimeEventMap<Events>>(
     const bridge = useMemo(() => ({
       subscribeRoom: (input: RoomSubscriptionInput) => value && value.getScope() === scope ? value.subscribeRoom(input) : Promise.resolve(null),
       unsubscribeRoom: (input: RoomSubscriptionInput) => !!value && value.getScope() === scope && value.unsubscribeRoom(input),
+      publishRoomVisibility: (input: RoomOccupancyVisibility) => !!value && value.getScope() === scope && value.publishRoomVisibility(input),
+      getRoomParticipants: (input: RoomParticipantsInput) => value && value.getScope() === scope ? value.getRoomParticipants(input) : Promise.resolve(null),
       subscribeEvent<Event extends RealtimeEventName<Events>>(event: Event, listener: (...args: Parameters<Events[Event]>) => void) {
         return value && value.getScope() === scope ? value.subscribeEvent(event, listener) : () => undefined;
       },

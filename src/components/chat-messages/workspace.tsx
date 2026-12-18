@@ -16,6 +16,9 @@ import { createRoomChatTransport } from "./transport";
 import { RoomMessageHistory, type ChatClock } from "./message-history";
 import { useRealtimeRoomMessages } from "./use-realtime-room-messages";
 import { RejectedMessageRecovery } from "./rejected-messages";
+import type { RoomOccupancySource } from "./room-occupancy-controller";
+import { useRoomOccupancy } from "./use-room-occupancy";
+import { RoomOnlineButton, RoomParticipantsPanel } from "./room-participants";
 
 async function sessionScope(userId: string, sessionId: string) {
   const bytes = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(["chat-directory-v1", userId, sessionId])));
@@ -31,6 +34,9 @@ export function RoomChatWorkspace({ roomId, shell, scope, query }: { roomId: str
   const session = authClient.useSession();
   const [clock, setClock] = useState<ChatClock>(null);
   const [jump, setJump] = useState(false);
+  const [occupancySource, setOccupancySource] = useState<RoomOccupancySource | null>(null);
+  const [peopleOpen, setPeopleOpen] = useState(false);
+  const peopleTrigger = useRef<HTMLButtonElement>(null);
   const history = useRef<HTMLDivElement>(null), textarea = useRef<HTMLTextAreaElement>(null), protectedContent = useRef<HTMLDivElement>(null);
   const suspended = useRef(false), validated = useRef<string | null>(null), mountEpoch = useRef(0);
   const verification = useRef({ running: false, pending: false, mounted: true, abort: null as AbortController | null, timeout: null as ReturnType<typeof setTimeout> | null });
@@ -112,6 +118,7 @@ export function RoomChatWorkspace({ roomId, shell, scope, query }: { roomId: str
   };
   const liveStatus = useRealtimeRoomMessages({
     roomId, controller, enabled: state.access !== "denied", ready: state.access === "ready",
+    subscriptionChanged: setOccupancySource,
     canRefresh: () => !suspended.current && document.visibilityState !== "hidden" && controller.getSnapshot().access === "ready",
     beforeUpdate: () => capture("newer", true),
     accessChanged: () => {
@@ -178,7 +185,7 @@ export function RoomChatWorkspace({ roomId, shell, scope, query }: { roomId: str
     // history operation completes, including a tab returning after midnight.
     queueMicrotask(() => { if (!stopped) setClock({ now: Date.now(), timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone }); });
     return () => { stopped = true; };
-  }, [state.access, state.revision]);
+  }, [state.access, state.revision, peopleOpen]);
 
   useLayoutEffect(() => {
     if (state.access !== "ready") return;
@@ -202,7 +209,10 @@ export function RoomChatWorkspace({ roomId, shell, scope, query }: { roomId: str
   }, [state.draft, state.access]);
 
   const ready = state.access === "ready";
+  const occupancyEligible = ready && (state.room?.status === "active" || state.room?.status === "locked");
+  const occupancy = useRoomOccupancy({ roomId, source: occupancySource, enabled: occupancyEligible, opened: peopleOpen });
   const canAct = () => controller.getSnapshot().access === "ready" && !suspended.current;
+  const changePeopleOpen = (open: boolean) => { if (open && !canAct()) return; capture("verify", true); setPeopleOpen(open); };
   const run = (kind: ScrollPosition["kind"], action: () => Promise<void>) => { if (!canAct()) return; capture(kind); void action(); };
   const send = () => { if (controller.getSnapshot().sendCooldownUntil === null) run("sent", controller.send); };
   const count = [...state.draft].length;
@@ -226,7 +236,10 @@ export function RoomChatWorkspace({ roomId, shell, scope, query }: { roomId: str
         <header className="max-h-[38dvh] shrink-0 space-y-3 overflow-y-auto overscroll-contain rounded-2xl border border-border bg-card p-3 sm:p-5">
           <div className="flex min-w-0 flex-col items-start justify-between gap-3 sm:flex-row"><div className="min-w-0 flex-1"><a href={backHref} className="mb-2 inline-flex min-h-9 items-center gap-2 rounded text-xs font-medium underline-offset-4 hover:underline"><ArrowLeft className="size-4" aria-hidden="true" />Back to Chat Rooms</a><h1 className="break-words text-xl leading-tight font-semibold [overflow-wrap:anywhere] sm:text-2xl">{room.name}</h1><p className="mt-1 break-words text-xs text-muted-foreground [overflow-wrap:anywhere]">{[room.subject, room.educationLevel].filter(Boolean).join(" · ") || "Group discussion"}</p></div><Button type="button" variant="outline" className="min-h-11 shrink-0 self-start" disabled={state.sending || state.historyLoading} onClick={() => run("newer", controller.refresh)}><RefreshCw className="size-4" aria-hidden="true" /><span>Refresh messages</span></Button></div>
           <div className="flex flex-wrap items-center justify-between gap-2"><p className="flex items-center gap-1.5 text-xs text-muted-foreground"><Users className="size-4" aria-hidden="true" />{room.activeMembers} of {room.maxMembers} members<span className="ml-2 rounded-full border px-2 py-0.5 capitalize">{room.status}</span></p><details className="group w-full rounded-lg border border-border bg-secondary/35 p-2.5"><summary className="min-h-7 cursor-pointer text-sm font-semibold focus-visible:outline-2 focus-visible:outline-offset-2">Room information</summary><div className="space-y-3 pt-3 text-sm leading-relaxed"><p className="break-words whitespace-pre-wrap [overflow-wrap:anywhere]">{room.description || "No description provided."}</p><dl className="grid gap-3 sm:grid-cols-2"><div><dt className="text-xs text-muted-foreground">Subject</dt><dd>{room.subject || "General discussion"}</dd></div><div><dt className="text-xs text-muted-foreground">Education level</dt><dd>{room.educationLevel || "All levels"}</dd></div><div><dt className="text-xs text-muted-foreground">Membership capacity</dt><dd>{room.activeMembers} of {room.maxMembers} members</dd></div><div><dt className="text-xs text-muted-foreground">Visibility</dt><dd className="capitalize">{room.visibility.replaceAll("_", " ")}</dd></div><div><dt className="text-xs text-muted-foreground">Posting permissions</dt><dd>{room.postingMode === "all_members" ? "All members" : room.postingMode === "owner_only" ? "Room owner only" : "Tutor and moderators"}</dd></div></dl><div><h2 className="font-semibold">Room rules</h2><p className="mt-1 break-words whitespace-pre-wrap [overflow-wrap:anywhere]">{room.rules || "No additional room rules have been provided."}</p></div><div className="flex flex-wrap gap-3">{room.canManage && <Button asChild variant="outline" className="min-h-11"><a href={`/tutor/chat-rooms/${room.id}`}>Manage room</a></Button>}{room.canLeave && shell.departure && <LeaveRoomButton roomId={roomId} roomName={room.name} token={shell.departure.leaveToken} moderator={shell.departure.moderator} requiresInvitation={room.visibility !== "public"} returnHref={departureHref} />}</div></div></details></div>
+          {occupancyEligible && <RoomOnlineButton occupancy={occupancy} open={peopleOpen} onClick={() => changePeopleOpen(!peopleOpen)} trigger={peopleTrigger} />}
         </header>
+        <div className="flex min-h-0 flex-1 gap-3">
+        <div className="flex min-h-0 min-w-0 flex-1 flex-col gap-3">
         <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden rounded-2xl border border-border bg-card shadow-sm">
           <div ref={history} role="region" aria-label="Room message history" tabIndex={0} className="min-h-0 flex-1 space-y-3 overflow-y-auto overscroll-contain p-3 focus-visible:outline-2 focus-visible:outline-inset sm:p-5" onScroll={() => { const element = history.current; if (element) setJump(element.scrollHeight - element.scrollTop - element.clientHeight > 90); }}>
             {state.olderCursor && <div className="text-center"><Button type="button" variant="outline" className="min-h-11" disabled={state.sending || state.historyLoading} onClick={() => run("older", controller.older)}>Load older messages</Button></div>}
@@ -243,6 +256,9 @@ export function RoomChatWorkspace({ roomId, shell, scope, query }: { roomId: str
           {state.failed.length > 0 && <div role="group" aria-label="Unconfirmed messages" aria-describedby="room-unconfirmed-help" className="max-h-40 space-y-2 overflow-y-auto"><p id="room-unconfirmed-help" className="text-xs text-muted-foreground">These messages may already have been saved. Dismiss reminder removes the reminder only and does not delete a saved message.</p>{state.failed.map(attempt => <div key={attempt.id} className="flex min-w-0 flex-wrap items-center gap-2 rounded-lg border border-border p-2"><p className="min-w-0 flex-1 truncate text-xs">{attempt.body}</p><Button type="button" variant="outline" className="min-h-11 shrink-0" disabled={state.sending || state.historyLoading || sendCoolingDown || !room.canSend} onClick={() => run("sent", () => controller.retry(attempt.id))}>Retry message</Button><Button type="button" variant="ghost" className="min-h-11 shrink-0" onClick={() => controller.dismissFailed(attempt.id)}>Dismiss reminder</Button></div>)}</div>}
           {room.canSend ? <form onSubmit={event => { event.preventDefault(); send(); }}><label htmlFor="room-message" className="mb-1.5 block text-sm font-semibold">Message</label><div className="flex items-end gap-2"><textarea id="room-message" ref={textarea} rows={2} maxLength={20000} value={state.draft} onChange={event => controller.setDraft(event.target.value)} onCompositionStart={() => { composing.current = true; }} onCompositionEnd={() => { composing.current = false; }} onKeyDown={event => { if (event.key === "Enter" && !event.shiftKey && !composing.current && !event.nativeEvent.isComposing && event.keyCode !== 229) { event.preventDefault(); send(); } }} placeholder="Write a message…" className="min-h-12 min-w-0 flex-1 resize-none rounded-xl border border-input bg-background px-3 py-2.5 text-base leading-relaxed focus-visible:outline-2 focus-visible:outline-offset-2" aria-describedby="room-message-help" /><Button type="submit" aria-label={state.sending ? "Sending…" : "Send message"} aria-busy={state.sending} className="min-h-12 min-w-12 shrink-0 px-3 sm:px-5" disabled={state.sending || state.historyLoading || sendCoolingDown || rejectedLimitReached || !state.draft.trim() || count > 10000}><Send className="size-4" aria-hidden="true" /><span className="hidden min-[375px]:inline">{state.sending ? "Sending…" : "Send message"}</span></Button></div><p id="room-message-help" className="mt-2 flex flex-wrap justify-between gap-1 text-[11px] text-muted-foreground"><span>Enter to send · Shift + Enter for a new line</span><span>{count.toLocaleString("en-GB")}/10,000</span></p></form> : <div className="space-y-2"><p role="status" className="rounded-xl bg-secondary p-3 text-sm leading-relaxed">{room.readOnlyMessage || "This room is read only."}</p>{state.draft && <div><label htmlFor="room-readonly-draft" className="block text-sm font-semibold">Unsent draft</label><textarea id="room-readonly-draft" ref={textarea} readOnly value={state.draft} rows={2} aria-describedby="room-readonly-draft-help" className="mt-1 w-full resize-y rounded-xl border border-input bg-background px-3 py-2 text-base" /><p id="room-readonly-draft-help" className="mt-1 text-xs text-muted-foreground">Your current draft is kept here for selection and copying. Posting is unavailable.</p></div>}</div>}
           <p role="status" aria-live="polite" className="text-[10px] text-muted-foreground">{liveStatus}</p>
+        </div>
+        </div>
+        <RoomParticipantsPanel occupancy={occupancy} open={peopleOpen} ready={occupancyEligible} changeOpen={changePeopleOpen} trigger={peopleTrigger} />
         </div>
       </section>}
     </div>

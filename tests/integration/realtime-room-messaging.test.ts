@@ -82,8 +82,12 @@ test("real PostgreSQL and authenticated Socket.IO enforce active room views, cur
   });
 
   await t.test("blocked-only author activity is suppressed while unrelated members receive the committed signal", async () => {
+    const affected = [studentView, studentTab, guardianView], beforeBlock = affected.map(view => view.changed.length);
     const privateMessaging = createMessagingRepository(pool); await privateMessaging.blockUser(s, guardian.userId);
     await waitForChatCondition(() => studentView.access.length > 0 && guardianView.access.length > 0, "A room-only block did not invalidate both affected active accounts."); await settled();
+    // Server queue completion means emitted, not received. Establish the
+    // required forced post-block catch-up barrier before testing a later send.
+    await waitForChatCondition(() => affected.every((view, index) => view.changed.length > beforeBlock[index]), "Post-block catch-up hints did not reach every affected room view.");
     const hidden = [studentView.changed.length, studentTab.changed.length], permitted = ownerView.changed.length;
     await send(g, shared.id, "Fictional blocked author activity");
     await waitForChatCondition(() => ownerView.changed.length > permitted, "Unrelated permitted member did not receive an update."); await settled();

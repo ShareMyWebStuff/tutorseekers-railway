@@ -30,7 +30,8 @@ const readinessQuery = `
           ('chat_room_member','roomId'),('chat_room_member','identityId'),('chat_room_member','membershipRole'),
           ('chat_room_member','membershipStatus'),('chat_room_member','leftAt'),('chat_room_member','joinedAt'),('chat_room_member','membershipGeneration'),
           ('chat_room_member','restrictionRevision'),('chat_room_member','historyStartSequence'),
-          ('chat_room_message','id'),('chat_room_message','roomId'),('chat_room_message','senderIdentityId'),('chat_room_message','messageSequence')
+          ('chat_room_message','id'),('chat_room_message','roomId'),('chat_room_message','senderIdentityId'),('chat_room_message','messageSequence'),
+          ('account_presence_preference','shareRoomPresence'),('"user"','name')
         ) required(relation,column_name)
         WHERE NOT has_column_privilege(current_user,required.relation,required.column_name,'SELECT')
       )

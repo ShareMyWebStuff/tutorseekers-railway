@@ -67,6 +67,7 @@ export function createSocketServer<Events extends EventContract<Events> = Server
   });
   const rooms = createRoomSubscriptionManager({
     lookup: (roomId, userId, sessionId) => store.rooms?.lookup(roomId, userId, sessionId) ?? Promise.resolve(null),
+    occupancyLookup: (roomId, candidates) => store.rooms?.lookupOccupancy(roomId, candidates) ?? Promise.resolve(null),
     isHealthy: () => !isShuttingDown() && typingHealthy(),
     async join(socketId, roomId) {
       const socket = io.sockets.sockets.get(socketId);
@@ -116,7 +117,12 @@ export function createSocketServer<Events extends EventContract<Events> = Server
         if (typeof acknowledge === "function" && connections.canWriteToSocket(activeSocket.id, 128)) acknowledge({ success: true, timestamp: Date.now() });
       };
       let presenceExplicitDisconnect = false;
-      const onDisconnect = (reason: string) => { presenceExplicitDisconnect = reason === "server namespace disconnect"; logger.debug("client_disconnected"); };
+      let roomUnexpectedDisconnect = false;
+      const onDisconnect = (reason: string) => {
+        presenceExplicitDisconnect = reason === "server namespace disconnect";
+        roomUnexpectedDisconnect = ["transport close", "transport error", "ping timeout"].includes(reason);
+        logger.debug("client_disconnected");
+      };
       const onError = () => logger.warn("socket_error");
       const unregisterTyping = typing.register({ ...activeSocket.data, socketId: activeSocket.id, isCurrent: () => connections.isReady(activeSocket) });
       const roomIdentity = { ...activeSocket.data, socketId: activeSocket.id, isCurrent: () => connections.isReady(activeSocket) };
@@ -136,6 +142,12 @@ export function createSocketServer<Events extends EventContract<Events> = Server
       const onPresenceVisibility = (payload: unknown) => { presence.visibility(activeSocket.id, payload); };
       const onRoomSubscribe = (payload: unknown, acknowledge: unknown) => rooms.subscribe(activeSocket.id, payload, acknowledge, roomIdentity);
       const onRoomUnsubscribe = (payload: unknown) => rooms.unsubscribe(activeSocket.id, payload);
+      const onRoomVisibility = (payload: unknown) => rooms.visibility(activeSocket.id, payload);
+      const onRoomParticipants = (payload: unknown, acknowledge: unknown) => rooms.participants(activeSocket.id, payload,
+        typeof acknowledge === "function" ? (response: unknown) => {
+          const bytes = Buffer.byteLength(JSON.stringify(response), "utf8");
+          if (connections.canWriteToSocket(activeSocket.id, bytes)) acknowledge(response);
+        } : acknowledge);
       activeSocket.on("system:ping", onPing);
       activeSocket.on("conversation:typing-start", onTypingStart);
       activeSocket.on("conversation:typing-stop", onTypingStop);
@@ -144,12 +156,14 @@ export function createSocketServer<Events extends EventContract<Events> = Server
       activeSocket.on("presence:visibility", onPresenceVisibility);
       activeSocket.on("chat:room:subscribe", onRoomSubscribe);
       activeSocket.on("chat:room:unsubscribe", onRoomUnsubscribe);
+      activeSocket.on("chat:room:occupancy-visibility", onRoomVisibility);
+      activeSocket.on("chat:room:participants", onRoomParticipants);
       activeSocket.on("disconnect", onDisconnect);
       activeSocket.on("error", onError);
       logger.debug("client_connected");
       return () => {
         unregisterTyping();
-        unregisterRoom();
+        unregisterRoom(!activeSocket.connected && roomUnexpectedDisconnect);
         // Lifecycle.remove runs before an explicit server disconnect, and after
         // connected=false for a transport loss. Confirmed revocations also
         // synchronously mark the manager contribution as ineligible for grace.
@@ -161,6 +175,8 @@ export function createSocketServer<Events extends EventContract<Events> = Server
         activeSocket.off("presence:visibility", onPresenceVisibility);
         activeSocket.off("chat:room:subscribe", onRoomSubscribe);
         activeSocket.off("chat:room:unsubscribe", onRoomUnsubscribe);
+        activeSocket.off("chat:room:occupancy-visibility", onRoomVisibility);
+        activeSocket.off("chat:room:participants", onRoomParticipants);
         activeSocket.off("system:ping", onPing);
         activeSocket.off("disconnect", onDisconnect);
         activeSocket.off("error", onError);
