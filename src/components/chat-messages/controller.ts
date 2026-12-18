@@ -8,7 +8,7 @@ type Block = Readonly<{ items: readonly RoomChatMessage[]; before: string | null
 export type RoomChatState = Readonly<{
   access: "checking" | "ready" | "temporary" | "denied";
   room: RoomChatRoom | null; messages: readonly RoomChatMessage[]; ownMessages: readonly RoomChatMessage[];
-  draft: string; failed: readonly ChatAttempt[]; sending: boolean; historyLoading: boolean;
+  draft: string; failed: readonly ChatAttempt[]; sending: boolean; historyLoading: boolean; livePending: boolean;
   olderCursor: string | null; newerCursor: string | null; hasMoreNewer: boolean;
   error: string; notice: string; revision: number; movement: "initial" | "older" | "newer" | "sent" | "none";
 }>;
@@ -34,7 +34,7 @@ export function createRoomChatController(initial: RoomChatSeed, transport: ChatT
   let activeAttempt: ChatAttempt | null = null;
   let activeHistory: Promise<void> | null = null;
   let state: RoomChatState = {
-    access: "checking", room: initial.room ?? null, messages: unique(initial.page?.items ?? []), ownMessages: [], draft: "", failed: [], sending: false, historyLoading: false,
+    access: "checking", room: initial.room ?? null, messages: unique(initial.page?.items ?? []), ownMessages: [], draft: "", failed: [], sending: false, historyLoading: false, livePending: false,
     olderCursor: initial.page?.olderCursor ?? null, newerCursor: initial.page?.newerCursor ?? null, hasMoreNewer: initial.page?.hasMoreNewer ?? false,
     error: "", notice: "", revision: 0, movement: "initial",
   };
@@ -49,7 +49,7 @@ export function createRoomChatController(initial: RoomChatSeed, transport: ChatT
   const deny = () => {
     generation++; for (const request of requests) request.abort(); requests.clear(); blocks = [];
     sending = false; activeAttempt = null; activeHistory = null;
-    publish({ access: "denied", room: null, messages: [], ownMessages: [], draft: "", failed: [], sending: false, historyLoading: false, olderCursor: null, newerCursor: null, hasMoreNewer: false, error: "", notice: "", revision: state.revision + 1 });
+    publish({ access: "denied", room: null, messages: [], ownMessages: [], draft: "", failed: [], sending: false, historyLoading: false, livePending: false, olderCursor: null, newerCursor: null, hasMoreNewer: false, error: "", notice: "", revision: state.revision + 1 });
   };
   const conceal = () => {
     if (state.access === "denied" || stopped) return;
@@ -73,7 +73,7 @@ export function createRoomChatController(initial: RoomChatSeed, transport: ChatT
   const replace = (page: RoomMessagePage) => {
     blocks = page.items.length ? [blockFor(page)] : []; visibilityKey = page.visibilityKey;
     requiresInitialRead = false;
-    publish({ room: page.room, messages: unique(page.items), ownMessages: [], olderCursor: page.olderCursor, newerCursor: page.newerCursor, hasMoreNewer: page.hasMoreNewer, movement: "initial", revision: state.revision + 1 });
+    publish({ room: page.room, messages: unique(page.items), ownMessages: [], olderCursor: page.olderCursor, newerCursor: page.newerCursor, hasMoreNewer: page.hasMoreNewer, livePending: false, movement: "initial", revision: state.revision + 1 });
   };
   const apply = (page: RoomMessagePage, direction: "older" | "newer") => {
     const existing = new Set(state.messages.map(message => message.id));
@@ -85,18 +85,20 @@ export function createRoomChatController(initial: RoomChatSeed, transport: ChatT
     const canonicalIds = new Set(blocks.flatMap(block => block.items.map(message => message.id)));
     publish({ room: page.room, ownMessages: state.ownMessages.filter(message => !canonicalIds.has(message.id)),
       ...(direction === "older" ? { olderCursor: page.olderCursor } : { newerCursor: page.newerCursor, hasMoreNewer: page.hasMoreNewer }),
-      movement: direction, revision: state.revision + 1 });
+      livePending: direction === "newer" ? false : state.livePending, movement: direction, revision: state.revision + 1 });
     trim(direction === "older" ? "newest" : "oldest");
   };
-  const verifyHistory = (direction: "verify" | "older" | "newer" | "initial"): Promise<void> => {
+  const verifyHistory = (direction: "verify" | "older" | "newer" | "initial", silent = false, preserveWindow = false, beforeApply?: () => boolean): Promise<void> => {
     if (state.access === "denied" || stopped) return Promise.resolve();
     // A focus check or send reconciliation arriving during a history request
     // must run afterwards; returning the earlier promise could skip the newer
     // permission check or the peer messages that preceded a saved own message.
-    if (activeHistory) { const queuedGeneration = generation; return activeHistory.then(() => generation === queuedGeneration ? verifyHistory(direction) : undefined); }
+    if (activeHistory) { const queuedGeneration = generation; return activeHistory.then(() => generation === queuedGeneration ? verifyHistory(direction, silent, preserveWindow, beforeApply) : undefined); }
     const epoch = generation;
     const controller = new AbortController(); requests.add(controller);
-    publish({ access: "checking", historyLoading: true, error: "", notice: "" });
+    // Routine live reconciliation keeps the mounted composer and focus intact.
+    // Policy signals conceal synchronously before invoking the same operation.
+    if (!silent || state.access !== "ready") publish({ access: "checking", historyLoading: true, error: "", notice: "" });
     const work = (async () => {
       try {
         // The production shell contains no private room metadata or bodies.
@@ -111,6 +113,7 @@ export function createRoomChatController(initial: RoomChatSeed, transport: ChatT
         }
         const authority = await transport.authority(allIds(), controller.signal);
         if (!current(epoch) || controller.signal.aborted) return;
+        if (silent && beforeApply) preserveWindow = beforeApply();
         const allowed = new Set(authority.allowedIds);
         blocks = blocks.map(block => ({ ...block, items: block.items.filter(message => allowed.has(message.id)) }));
         publish({ room: authority.room, messages: unique(blocks.flatMap(block => block.items)), ownMessages: state.ownMessages.filter(message => allowed.has(message.id)) });
@@ -120,17 +123,23 @@ export function createRoomChatController(initial: RoomChatSeed, transport: ChatT
           const page = await transport.read({}, controller.signal);
           if (!current(epoch) || controller.signal.aborted) return;
           replace(page);
-        } else if (direction !== "verify") {
+        } else if (direction !== "verify" && !(silent && preserveWindow && state.livePending)) {
           const cursor = direction === "older" ? state.olderCursor : state.newerCursor;
           if (direction !== "older" || cursor) {
             let page = await transport.read(cursor ? direction === "older" ? { before: cursor } : { after: cursor } : {}, controller.signal);
             if (!current(epoch) || controller.signal.aborted) return;
+            if (silent && beforeApply) preserveWindow = beforeApply();
             if (page.visibilityKey !== visibilityKey) {
               requiresInitialRead = true;
               blocks = []; publish({ messages: [], ownMessages: [] });
               page = await transport.read({}, controller.signal);
               if (!current(epoch) || controller.signal.aborted) return;
               replace(page);
+            } else if (silent && preserveWindow && direction === "newer" && state.messages.length + state.ownMessages.length + page.items.filter(item => !state.messages.some(existing => existing.id === item.id)).length > maximum) {
+              // Retain the reader's bounded history/anchor rather than evicting
+              // it during a burst. The original cursor remains reachable;
+              // Jump to latest performs a deliberate latest-page replacement.
+              publish({ room: page.room, livePending: true });
             } else if (!cursor) replace(page); else apply(page, direction);
           }
         }
@@ -180,6 +189,7 @@ export function createRoomChatController(initial: RoomChatSeed, transport: ChatT
     getServerSnapshot: () => state,
     verify: () => verifyHistory("verify"),
     refresh: () => verifyHistory("newer"),
+    reconcileLive: (preserveWindow = false, beforeApply?: () => boolean) => verifyHistory("newer", true, preserveWindow, beforeApply),
     older: () => verifyHistory("older"),
     latest: () => verifyHistory("initial"),
     conceal,

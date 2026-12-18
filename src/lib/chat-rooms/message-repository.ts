@@ -15,9 +15,14 @@ const denied = (): never => { throw new ChatRoomError("UNAVAILABLE", "ROOM_UNAVA
 const conflict = (): never => { throw new ChatRoomError("CONFLICT"); };
 const fence = (tx: ChatRoomTransaction): RoomMessageFence => {
   const member = tx.context.membership ?? denied();
-  return { generation: member.membershipGeneration, history: member.historyStartSequence, revision: member.restrictionRevision };
+  return { generation: member.membershipGeneration, history: member.historyStartSequence, revision: member.restrictionRevision, admission: member.joinedAt };
 };
-const sameFence = (first: RoomMessageFence, second: RoomMessageFence) => first.generation === second.generation && first.history === second.history && first.revision === second.revision;
+// Role changes advance the canonical mutation generation, but preserve the
+// database-managed joinedAt of a continuous admission. Leave/rejoin always
+// replaces joinedAt, even when no message advanced the history boundary.
+// Legacy contexts without admission retain the original exact-generation fence.
+const sameFence = (first: RoomMessageFence, second: RoomMessageFence) => first.history === second.history && first.revision === second.revision
+  && (first.admission !== undefined ? first.admission === second.admission && BigInt(first.generation) <= BigInt(second.generation) : first.generation === second.generation);
 function readable(tx: ChatRoomTransaction) {
   if (!canReadRoomMessages(tx.context).allowed) denied();
 }
@@ -66,7 +71,9 @@ export function createRoomMessageRepository(pool: Pick<Pool, "connect">, options
     // neither identifiers nor block counts leave the server.
     const { digest } = (await tx.client.query<{ digest: string }>(`SELECT md5(COALESCE(string_agg("blockerIdentityId"::text||':'||"blockedIdentityId"::text,','
       ORDER BY "blockerIdentityId","blockedIdentityId"),'')) AS digest FROM user_block WHERE "blockerIdentityId"=$1 OR "blockedIdentityId"=$1`, [tx.actor.identityId])).rows[0];
-    return createHmac("sha256", secret()).update(JSON.stringify(["room-message-visibility-v1", getMessagingActorIdentity(actor), roomId, fence(tx), digest])).digest("base64url");
+    const current = fence(tx);
+    return createHmac("sha256", secret()).update(JSON.stringify(["room-message-visibility-v1", getMessagingActorIdentity(actor), roomId,
+      { admission: current.admission, history: current.history, revision: current.revision }, digest])).digest("base64url");
   };
   const page = async (actor: TrustedMessagingActor, roomId: string, tx: ChatRoomTransaction, input: Readonly<{ before?: string; after?: string; limit?: number }>): Promise<RoomMessagePage> => {
     readable(tx);
@@ -113,7 +120,8 @@ export function createRoomMessageRepository(pool: Pick<Pool, "connect">, options
       return withChatRoomTransaction(pool, actor, { roomId, write: true }, async tx => {
         const original = context(actor, roomId, tx, input.context);
         if (!canSendRoomMessage(tx.context).allowed) throw new ChatRoomError("NOT_AUTHORIZED", "POSTING_RESTRICTED");
-        const saved = await persistRoomMessageInTransaction(tx, { roomId, generation: original.generation, body, key });
+        const saved = await persistRoomMessageInTransaction(tx, { roomId, generation: fence(tx).generation, body, key,
+          ...(original.admission === undefined ? {} : { replayGenerationFloor: original.generation }) });
         return { message: (await projectMessages(tx, [saved.message]))[0], idempotent: saved.idempotent };
       });
     },

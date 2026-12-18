@@ -474,13 +474,19 @@ export async function admitApprovedMemberInTransaction(
 
 /** Shared canonical message bodies. Inputs are validated before entering the
  * existing authoritative transaction; caller projections remain separate. */
-export async function persistRoomMessageInTransaction(tx: ChatRoomTransaction, input: Readonly<{ roomId: string; generation: string; body: string; key: string | null }>) {
+export async function persistRoomMessageInTransaction(tx: ChatRoomTransaction, input: Readonly<{ roomId: string; generation: string; body: string; key: string | null;
+  /** Only a verified continuous-admission context may supply this replay floor.
+   * Public canonical operations keep their existing exact-generation rule. */
+  replayGenerationFloor?: string }>) {
   allow(canSendRoomMessage({ ...tx.context, expectedGeneration: undefined }));
   currentGeneration(currentMember(tx.context), input.generation);
   if (input.key) {
     const existing = (await tx.client.query<ChatRoomMessage>(`SELECT ${messageColumns} FROM chat_room_message WHERE "senderIdentityId"=$1 AND "clientMessageId"=$2`, [tx.actor.identityId, input.key])).rows[0];
     if (existing) {
-      if (existing.roomId !== input.roomId || existing.body !== input.body || existing.senderMembershipGeneration !== input.generation || BigInt(existing.messageSequence) < BigInt(currentMember(tx.context).historyStartSequence)) throw new ChatRoomError("IDEMPOTENCY_CONFLICT");
+      const sameAdmissionReplay = input.replayGenerationFloor !== undefined
+        && BigInt(existing.senderMembershipGeneration) >= BigInt(input.replayGenerationFloor)
+        && BigInt(existing.senderMembershipGeneration) <= BigInt(input.generation);
+      if (existing.roomId !== input.roomId || existing.body !== input.body || (existing.senderMembershipGeneration !== input.generation && !sameAdmissionReplay) || BigInt(existing.messageSequence) < BigInt(currentMember(tx.context).historyStartSequence)) throw new ChatRoomError("IDEMPOTENCY_CONFLICT");
       return { message: existing, idempotent: true };
     }
   }

@@ -19,7 +19,7 @@ export function NavbarAuthButton() {
   const { data: session, isPending } = authClient.useSession();
   const [signingOut, setSigningOut] = useState(false);
   const [error, setError] = useState("");
-  const pathname = usePathname();
+  const pathname = usePathname() ?? "";
   const navigation = [
     { href: "/dashboard", label: "Dashboard" },
     { href: "/messages", label: "Messages" },

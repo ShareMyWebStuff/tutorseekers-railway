@@ -127,12 +127,43 @@ export async function tutorBrowserFixture(t: TestContext) {
   // An ordinary membership in another tutor's room must not enter owned lists.
   await repository.addMember(members.tutorB.actor, { roomId: rooms.otherPrivate.id, userId: members.tutor.userId });
   const diagnostics = { webErrors: 0, pageErrors: 0, sessionStatuses: {} as Record<string, number>, apiStatuses: {} as Record<string, number> };
+  const safeErrors: { source: "web" | "client"; category: string; file?: string; line?: number; column?: number }[] = [];
+  const navigationStatuses = new Map<Page, number>();
+  const errorCategory = (text: string): string => {
+    const react = /Minified React error #(\d+)/.exec(text);
+    if (react) return `react-${react[1]}`;
+    if (/Maximum update depth exceeded/i.test(text)) return "react-update-depth";
+    if (/get(?:Server)?Snapshot.*cached/i.test(text)) return "react-unstable-snapshot";
+    if (/Cannot update.*while rendering/i.test(text)) return "react-render-phase-update";
+    if (/hydration/i.test(text)) return "react-hydration";
+    if (/ReferenceError/.test(text)) return "ReferenceError";
+    if (/TypeError/.test(text)) return "TypeError";
+    if (/RangeError/.test(text)) return "RangeError";
+    if (/SyntaxError/.test(text)) return "SyntaxError";
+    if (/error|exception/i.test(text)) return "Error";
+    return "console-error";
+  };
+  const recordError = (source: "web" | "client", text: string, location?: { url: string; lineNumber: number; columnNumber: number }) => {
+    const item: typeof safeErrors[number] = { source, category: errorCategory(text) };
+    if (location) {
+      try {
+        const path = new URL(location.url).pathname;
+        if (path.startsWith("/_next/static/") && /\.[cm]?js$/.test(path)) {
+          item.file = path.split("/").at(-1); item.line = location.lineNumber; item.column = location.columnNumber;
+        }
+      } catch { /* A diagnostic location is optional and never raw-logged. */ }
+    }
+    if (safeErrors.length < 16 && !safeErrors.some(previous => JSON.stringify(previous) === JSON.stringify(item))) safeErrors.push(item);
+  };
   const child = resources.web = spawn(process.execPath, ["node_modules/next/dist/bin/next", "start", "--hostname", "127.0.0.1", "--port", web.port], {
     cwd: workspace,
     env: { ...process.env, NODE_ENV: "production", DATABASE_URL: database.connectionString, BETTER_AUTH_URL: web.origin, BETTER_AUTH_SECRET: secret, GOOGLE_CLIENT_ID: "", GOOGLE_CLIENT_SECRET: "", WEB_PUSH_ENABLED: "false", EMAIL_NOTIFICATIONS_ENABLED: "false", EMAIL_PROVIDER: "log", RESEND_API_KEY: "" },
     stdio: ["ignore", "pipe", "pipe"],
   });
-  const observeWeb = (chunk: Buffer) => { if (/error|exception|unavailable/i.test(chunk.toString("utf8"))) diagnostics.webErrors++; };
+  const observeWeb = (chunk: Buffer) => {
+    const text = chunk.toString("utf8");
+    if (/error|exception|unavailable/i.test(text)) { diagnostics.webErrors++; recordError("web", text); }
+  };
   child.stdout?.on("data", observeWeb); child.stderr?.on("data", observeWeb);
   await untilTutor(async () => {
     assert.equal(child.exitCode, null, "The owned tutor web process exited before readiness.");
@@ -145,8 +176,12 @@ export async function tutorBrowserFixture(t: TestContext) {
   const observe = (page: Page) => {
     page.setDefaultTimeout(20_000); page.setDefaultNavigationTimeout(25_000);
     page.on("pageerror", () => { diagnostics.pageErrors++; });
+    page.on("console", message => {
+      if (message.type() === "error" || message.type() === "warning" && /Minified React error|Maximum update depth|get(?:Server)?Snapshot.*cached/i.test(message.text())) recordError("client", message.text(), message.location());
+    });
     page.on("response", response => {
       const path = new URL(response.url()).pathname;
+      if (response.request().isNavigationRequest() && response.frame() === page.mainFrame()) navigationStatuses.set(page, response.status());
       if (path === "/api/auth/get-session") { const status = String(response.status()); diagnostics.sessionStatuses[status] = (diagnostics.sessionStatuses[status] ?? 0) + 1; }
       if (path.startsWith("/api/tutor/chat-rooms") || path.startsWith("/api/admin/chat-rooms")) { const key = `${response.request().method()}:${path.endsWith("/authority") ? "authority" : path.endsWith("/status") ? "status" : "room"}:${response.status()}`; diagnostics.apiStatuses[key] = (diagnostics.apiStatuses[key] ?? 0) + 1; }
     });
@@ -206,9 +241,9 @@ export async function tutorBrowserFixture(t: TestContext) {
     const states = [];
     for (const [account, { page }] of contexts) {
       const state = await page.evaluate(() => ({ pathKind: location.pathname.endsWith("/edit") ? "edit" : location.pathname.endsWith("/new") ? "create" : location.pathname === "/tutor/chat-rooms" ? "overview" : location.pathname.startsWith("/tutor/chat-rooms/") ? "detail" : "other", hasAlert: Boolean(document.querySelector('[role="alert"]')), hasDialog: Boolean(document.querySelector('[role="alertdialog"]')), hasEditableDescription: document.querySelector<HTMLInputElement>("#description")?.disabled === false, hasSignOut: [...document.querySelectorAll("button")].some(node => node.getClientRects().length && node.textContent?.trim() === "Sign Out") })).catch(() => ({ unavailableDuringNavigation: true }));
-      states.push({ account, state }); await screenshot(page, `failure-${scenario}-${account}`).catch(() => undefined);
+      states.push({ account, state, documentStatus: navigationStatuses.get(page) ?? null }); await screenshot(page, `failure-${scenario}-${account}`).catch(() => undefined);
     }
-    const value = { scenario, states, diagnostics };
+    const value = { scenario, states, diagnostics, safeErrors };
     console.log("Sanitized tutor browser failure:", JSON.stringify(value));
     await writeFile(resolve(screenshots, `failure-${scenario}-diagnostics.json`), `${JSON.stringify(value, null, 2)}\n`);
   };

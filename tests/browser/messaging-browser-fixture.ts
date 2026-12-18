@@ -60,11 +60,27 @@ async function stop(child?: ChildProcess) {
   const closed = once(child, "exit"); child.kill(); await closed;
 }
 const badgeName = (count: string) => count === "0" ? "Messages, no unread messages" : `Messages, ${count} unread message${count === "1" ? "" : "s"}`;
-export const messagesLink = (page: Page) => page.locator("header").getByRole("link", { name: /^Messages/ });
+export const messagesLink = (page: Page) => page.locator("header").getByRole("link", { name: /^Messages/ })
+  .or(page.getByRole("menu").getByRole("menuitem", { name: /^Messages/ }));
+export async function openAccountMenu(page: Page) {
+  const trigger = page.getByRole("button", { name: "Open account menu", exact: true });
+  if (!await trigger.isVisible() || await trigger.getAttribute("aria-expanded") === "true") return false;
+  await trigger.click(); await page.getByRole("menu").waitFor(); return true;
+}
 export async function badge(page: Page, count: string) {
-  await until(async () => await messagesLink(page).getAttribute("aria-label") === badgeName(count), "The navigation badge did not converge to the authoritative unread total.");
-  const visible = (await messagesLink(page).locator('[aria-hidden="true"]').last().innerText()).trim();
-  assert.equal(visible, BigInt(count) > BigInt(99) ? "99+" : count);
+  const priorFocus = await page.evaluateHandle(() => document.activeElement);
+  const opened = !await messagesLink(page).isVisible() && await openAccountMenu(page);
+  try {
+    await until(async () => await messagesLink(page).count() === 1 && await messagesLink(page).getAttribute("aria-label") === badgeName(count), "The navigation badge did not converge to the authoritative unread total.");
+    const visible = (await messagesLink(page).locator('[aria-hidden="true"]').last().innerText()).trim();
+    assert.equal(visible, BigInt(count) > BigInt(99) ? "99+" : count);
+  } finally {
+    if (opened) {
+      if (await page.getByRole("menu").isVisible()) await page.keyboard.press("Escape");
+      await priorFocus.evaluate(node => { if (node instanceof HTMLElement && node.isConnected) node.focus({ preventScroll: true }); });
+    }
+    await priorFocus.dispose();
+  }
 }
 export async function count(context: BrowserContext, origin: string) {
   const response = await context.request.get(`${origin}/api/messaging/unread-count`);

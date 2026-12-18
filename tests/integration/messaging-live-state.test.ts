@@ -54,7 +54,13 @@ test("real committed live messaging, private state events and targeted summary p
   const barrier = async () => {
     const marker = await publishRealtimeEvent(pool, { type: "message.created", conversationId: randomUUID(), messageId: randomUUID() });
     await waitForMessagingCondition(() => seen.has(marker.eventId), "The listener did not receive the committed barrier.");
-    await waitForMessagingCondition(() => { const state = service.notifications.dispatcher.getDiagnostics(); return state.active === 0 && state.pending === 0 && !state.reconciling && !state.reconciliationNeeded; }, "Live state handlers did not finish.");
+    // User-access notifications also schedule the presence manager's own
+    // preference lookup. Dispatcher idle alone does not fence its socket emit.
+    await waitForMessagingCondition(() => {
+      const state = service.notifications.dispatcher.getDiagnostics(), presence = service.presence.getDiagnostics();
+      return state.active === 0 && state.pending === 0 && !state.reconciling && !state.reconciliationNeeded
+        && presence.activeLookups === 0 && presence.pending === 0;
+    }, "Live state and presence handlers did not finish.");
     await Promise.all(connections.filter((connection) => connection.socket.connected).map((connection) => connection.socket.timeout(3_000).emitWithAck("system:ping")));
   };
   const of = (connection: typeof tutorTab, name: string) => connection.events.filter((event) => event.name === name).map((event) => event.payload);

@@ -125,7 +125,9 @@ test("persistent room message workspace preserves permissions, safe projections,
       await assert.rejects(send(s, room.id, opened.context, "Restricted posting"), error => error instanceof ChatRoomError && error.reason === "POSTING_RESTRICTED");
       const ownerView = await messages.open(o, { roomId: room.id }); await send(o, room.id, ownerView.context, "Owner is permitted");
       const current = ownChatMembership(await core.getMembership(s, { roomId: room.id })); await core.changeMembership(o, { roomId: room.id, userId: student.userId, expectedGeneration: current.membershipGeneration, expectedVersion: current.version, membershipRole: "moderator" });
-      await assert.rejects(messages.read(s, { roomId: room.id, context: opened.context }), denied("CONFLICT"));
+      const continuous = await messages.read(s, { roomId: room.id, context: opened.context });
+      assert.equal(continuous.room.canSend, postingMode === "moderators_only", "Role-only changes preserve readable history and use current posting policy.");
+      await assert.rejects(core.listMessages(s, { roomId: room.id, expectedGeneration: current.membershipGeneration }), denied("CONFLICT"));
       const moderatorView = await messages.open(s, { roomId: room.id }); assert.equal(moderatorView.room.canSend, postingMode === "moderators_only");
       if (postingMode === "moderators_only") await send(s, room.id, moderatorView.context, "Current moderator is permitted");
     }

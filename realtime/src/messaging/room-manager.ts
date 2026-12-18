@@ -1,0 +1,204 @@
+import { setImmediate } from "node:timers/promises";
+import type { AccountRole, RoomChangedEvent, RoomSubscriptionAcknowledgement, RoomUnavailableEvent } from "../../../shared/realtime";
+import { isRoomSubscriptionInput, roomRealtimeTiming } from "../../../shared/realtime";
+import type { RoomPermissionState } from "../notifications/room-store";
+import { ExpiryQueue } from "../auth/expiry-queue";
+
+type Identity = Readonly<{ socketId: string; userId: string; sessionId: string; role: AccountRole; isCurrent(): boolean }>;
+type Acknowledge = (value: RoomSubscriptionAcknowledgement) => void;
+type View = { roomId: string; subscriptionId: string; revision: number; state?: RoomPermissionState; joined: boolean; unavailable: boolean };
+type Source = { identity: Identity; view?: View; tokens: number; tokenAt: number };
+type Entry = { view: View; revision: number; force: boolean; acknowledgements: Acknowledge[] };
+type Work = { key: string; roomId: string; userId: string; sessionId: string; entries: Map<Source, Entry> };
+type Payloads = { "chat:room:changed": RoomChangedEvent; "chat:room:access-changed": RoomChangedEvent; "chat:room:unavailable": RoomUnavailableEvent };
+
+/** Only active local views are indexed. One shared queue, indexed expiry heap
+ * and timer serve every socket; no persistent-member fan-out or body lookup. */
+export function createRoomSubscriptionManager(options: {
+  lookup(roomId: string, userId: string, sessionId: string): Promise<RoomPermissionState | null>;
+  emit<Event extends keyof Payloads>(socketId: string, event: Event, payload: Payloads[Event]): void;
+  join(socketId: string, roomId: string): Promise<void>;
+  leave(socketId: string, roomId: string): Promise<void>;
+  isHealthy(): boolean;
+  now?: () => number;
+  concurrency?: number;
+  queueMax?: number;
+  maxSources?: number;
+  permissionLeaseMs?: number;
+}) {
+  const now = options.now ?? Date.now, concurrency = options.concurrency ?? 4, queueMax = options.queueMax ?? 1_000;
+  const maxSources = options.maxSources ?? 20_000, lease = options.permissionLeaseMs ?? roomRealtimeTiming.permissionLeaseMs;
+  if (![concurrency, queueMax, maxSources, lease].every(value => Number.isSafeInteger(value) && value > 0) || concurrency > 8 || queueMax > 10_000 || maxSources > 20_000 || lease > 30_000) throw new Error("Invalid room subscription limits.");
+  const sources = new Map<string, Source>(), byRoom = new Map<string, Set<Source>>(), byUser = new Map<string, Set<Source>>(), bySession = new Map<string, Set<Source>>();
+  const pending = new Map<string, Work>(), running = new Set<string>(), expiries = new ExpiryQueue<Source>();
+  let stopped = false, active = 0, admissionRevision = 0, timer: ReturnType<typeof setTimeout> | undefined, coalesce: ReturnType<typeof setTimeout> | undefined;
+  const counts = { received: 0, rejected: 0, queries: 0, outgoing: 0, maximumActive: 0, maximumPending: 0 };
+  const current = (source: Source, view = source.view, revision = view?.revision) => !stopped && !!view && sources.get(source.identity.socketId) === source && source.view === view && view.revision === revision && source.identity.isCurrent();
+  const index = (map: Map<string, Set<Source>>, key: string, source: Source) => { const entries = map.get(key) ?? new Set<Source>(); entries.add(source); map.set(key, entries); };
+  const unindex = (map: Map<string, Set<Source>>, key: string, source: Source) => { const entries = map.get(key); entries?.delete(source); if (!entries?.size) map.delete(key); };
+  const payload = (view: View): RoomChangedEvent => ({ version: 1, roomId: view.roomId, subscriptionId: view.subscriptionId });
+  const emit = <Event extends keyof Payloads>(source: Source, view: View, event: Event, value: Payloads[Event]) => {
+    if (!current(source, view)) return;
+    if (event === "chat:room:changed" && (!options.isHealthy() || !view.state || view.state.sessionExpiresAt <= now() || view.state.expiresAt !== null && view.state.expiresAt <= now())) return;
+    try { options.emit(source.identity.socketId, event, value); counts.outgoing++; } catch { /* HTTP remains authoritative. */ }
+  };
+  const acknowledge = (callback: Acknowledge, response: RoomSubscriptionAcknowledgement) => { try { callback(response); } catch { /* Untrusted acknowledgement handlers cannot break the queue. */ } };
+  const unrelate = (source: Source, view: View) => { for (const userId of view.state?.relatedUserIds ?? []) if (userId !== source.identity.userId) unindex(byUser, userId, source); };
+  const leave = (source: Source, view: View) => {
+    view.revision++; unrelate(source, view); unindex(byRoom, view.roomId, source); expiries.delete(source);
+    const key = JSON.stringify([view.roomId, source.identity.userId, source.identity.sessionId]), waiting = pending.get(key);
+    waiting?.entries.delete(source); if (waiting?.entries.size === 0) pending.delete(key);
+    if (pending.size === 0 && coalesce) { clearTimeout(coalesce); coalesce = undefined; }
+    if (source.view === view) source.view = undefined;
+    void options.leave(source.identity.socketId, view.roomId).catch(() => undefined);
+    arm();
+  };
+  const unavailable = (source: Source, view: View, reason: "access" | "temporary") => {
+    if (!current(source, view)) return;
+    if (reason === "access" || !view.unavailable) emit(source, view, "chat:room:unavailable", { ...payload(view), reason });
+    view.unavailable = true;
+    if (reason === "access") leave(source, view);
+  };
+  function schedule(source: Source, delay = lease) {
+    const view = source.view;
+    if (!view || stopped) return;
+    const state = view.state;
+    expiries.set(source, Math.max(now() + 10, Math.min(now() + delay, state?.sessionExpiresAt ?? Infinity, state?.expiresAt ?? Infinity)));
+    arm();
+  }
+  function arm() {
+    if (timer) clearTimeout(timer); timer = undefined;
+    if (stopped || !expiries.peek()) return;
+    timer = setTimeout(() => {
+      timer = undefined;
+      for (let count = 0; count < 500; count++) {
+        const next = expiries.peek(); if (!next || next.deadline > now()) break;
+        expiries.delete(next.key);
+        if (current(next.key)) enqueue(next.key, false); else if (next.key.view) leave(next.key, next.key.view);
+      }
+      arm();
+    }, Math.max(0, expiries.peek()!.deadline - now()));
+    timer.unref?.();
+  }
+  function enqueue(source: Source, force: boolean, callback?: Acknowledge) {
+    const view = source.view;
+    if (!current(source, view)) { if (callback) acknowledge(callback, { ok: false, code: "NOT_AVAILABLE" }); return; }
+    if (!options.isHealthy()) {
+      unavailable(source, view!, "temporary"); if (callback) acknowledge(callback, { ok: false, code: "UNAVAILABLE" }); schedule(source); return;
+    }
+    const key = JSON.stringify([view!.roomId, source.identity.userId, source.identity.sessionId]);
+    let work = pending.get(key);
+    if (!work && pending.size >= queueMax) { unavailable(source, view!, "temporary"); if (callback) acknowledge(callback, { ok: false, code: "UNAVAILABLE" }); schedule(source, 1_000); return; }
+    if (!work) { work = { key, roomId: view!.roomId, userId: source.identity.userId, sessionId: source.identity.sessionId, entries: new Map() }; pending.set(key, work); }
+    const previous = work.entries.get(source);
+    if (previous && previous.view === view && previous.revision === view!.revision) {
+      previous.force ||= force;
+      if (callback) { if (previous.acknowledgements.length < 12) previous.acknowledgements.push(callback); else acknowledge(callback, { ok: false, code: "UNAVAILABLE" }); }
+    }
+    else work.entries.set(source, { view: view!, revision: view!.revision, force, acknowledgements: callback ? [callback] : [] });
+    counts.maximumPending = Math.max(counts.maximumPending, pending.size);
+    if (!coalesce) { coalesce = setTimeout(() => { coalesce = undefined; pump(); }, roomRealtimeTiming.coalesceMs); coalesce.unref?.(); }
+  }
+  async function execute(work: Work) {
+    const valid = () => [...work.entries].some(([source, entry]) => current(source, entry.view, entry.revision));
+    if (!valid()) return;
+    const expectedAdmissionRevision = admissionRevision;
+    let state: RoomPermissionState | null;
+    try { counts.queries++; state = await options.lookup(work.roomId, work.userId, work.sessionId); }
+    catch {
+      for (const [source, entry] of work.entries) if (current(source, entry.view, entry.revision)) {
+        unavailable(source, entry.view, "temporary"); schedule(source);
+        for (const callback of entry.acknowledgements) acknowledge(callback, { ok: false, code: "UNAVAILABLE" });
+      }
+      return;
+    }
+    for (const [source, entry] of work.entries) {
+      const view = entry.view;
+      if (!current(source, view, entry.revision) || !options.isHealthy()) continue;
+      // Before the first lookup discovers its owner dependencies, an owner
+      // invalidation cannot find this view in byUser. Fence that first grant
+      // against all access hints and retry in the existing bounded queue.
+      const retryInitial = () => {
+        if (view.state || expectedAdmissionRevision === admissionRevision) return false;
+        if (entry.acknowledgements.length) for (const callback of entry.acknowledgements) enqueue(source, entry.force, callback);
+        else enqueue(source, entry.force);
+        return true;
+      };
+      if (retryInitial()) continue;
+      if (!state || state.role !== source.identity.role || state.sessionExpiresAt <= now() || state.expiresAt !== null && state.expiresAt <= now() || view.state && view.state.fence !== state.fence) {
+        for (const callback of entry.acknowledgements) acknowledge(callback, { ok: false, code: "NOT_AVAILABLE" });
+        unavailable(source, view, "access"); continue;
+      }
+      const old = view.state, recovered = view.unavailable;
+      if (!view.joined) {
+        try { await options.join(source.identity.socketId, view.roomId); }
+        catch { unavailable(source, view, "temporary"); schedule(source); for (const callback of entry.acknowledgements) acknowledge(callback, { ok: false, code: "UNAVAILABLE" }); continue; }
+        if (!current(source, view, entry.revision)) { if (source.view?.roomId !== view.roomId) void options.leave(source.identity.socketId, view.roomId).catch(() => undefined); continue; }
+        view.joined = true;
+      }
+      if (retryInitial()) continue;
+      if (state.sessionExpiresAt <= now() || state.expiresAt !== null && state.expiresAt <= now()) {
+        for (const callback of entry.acknowledgements) acknowledge(callback, { ok: false, code: "NOT_AVAILABLE" });
+        unavailable(source, view, "access"); continue;
+      }
+      unrelate(source, view); view.state = state; view.unavailable = false;
+      for (const userId of state.relatedUserIds ?? []) index(byUser, userId, source);
+      schedule(source);
+      for (const callback of entry.acknowledgements) acknowledge(callback, { ok: true, roomId: view.roomId, subscriptionId: view.subscriptionId });
+      if (old && (old.visibilityKey !== state.visibilityKey || old.canSend !== state.canSend) || recovered) emit(source, view, "chat:room:access-changed", payload(view));
+      // The independent initial hint also closes the HTTP/subscription gap if
+      // an otherwise successful acknowledgement times out or is discarded.
+      if (!old || entry.force || recovered || BigInt(state.visibleSequence) > BigInt(old.visibleSequence)) emit(source, view, "chat:room:changed", payload(view));
+    }
+  }
+  function pump() {
+    if (stopped) return;
+    while (active < concurrency) {
+      const next = [...pending].find(([key]) => !running.has(key)); if (!next) return;
+      pending.delete(next[0]); running.add(next[0]); active++; counts.maximumActive = Math.max(counts.maximumActive, active);
+      void execute(next[1]).catch(() => { for (const [source, entry] of next[1].entries) if (current(source, entry.view, entry.revision)) { unavailable(source, entry.view, "temporary"); schedule(source); } })
+        .finally(() => { running.delete(next[0]); active--; pump(); });
+    }
+  }
+  const invalidate = (entries: Iterable<Source>, force: boolean, suspend: boolean) => {
+    for (const source of entries) {
+      const view = source.view; if (!view || !current(source, view)) continue;
+      if (suspend) { view.revision++; if (view.state) emit(source, view, "chat:room:access-changed", payload(view)); }
+      enqueue(source, force);
+    }
+  };
+  return {
+    register(identity: Identity) {
+      if (stopped || sources.size >= maxSources || sources.has(identity.socketId)) return () => undefined;
+      const source: Source = { identity, tokens: 12, tokenAt: now() }; sources.set(identity.socketId, source);
+      index(byUser, identity.userId, source); index(bySession, identity.sessionId, source);
+      return () => { if (sources.get(identity.socketId) !== source) return; if (source.view) leave(source, source.view); sources.delete(identity.socketId); unindex(byUser, identity.userId, source); unindex(bySession, identity.sessionId, source); };
+    },
+    subscribe(socketId: string, input: unknown, callback: unknown) {
+      counts.received++;
+      if (typeof callback !== "function") { counts.rejected++; return; }
+      const ack = callback as Acknowledge, source = sources.get(socketId);
+      if (!isRoomSubscriptionInput(input)) { counts.rejected++; acknowledge(ack, { ok: false, code: "INVALID_INPUT" }); return; }
+      if (!source || !source.identity.isCurrent()) { counts.rejected++; acknowledge(ack, { ok: false, code: "NOT_AVAILABLE" }); return; }
+      source.tokens = Math.min(12, source.tokens + Math.max(0, now() - source.tokenAt) / 2_000); source.tokenAt = now();
+      if (source.tokens < 1) { counts.rejected++; acknowledge(ack, { ok: false, code: "RATE_LIMITED" }); return; } source.tokens--;
+      if (!source.view || source.view.roomId !== input.roomId || source.view.subscriptionId !== input.subscriptionId) {
+        if (source.view) leave(source, source.view);
+        source.view = { ...input, revision: 0, joined: false, unavailable: false }; index(byRoom, input.roomId, source);
+      }
+      enqueue(source, false, ack);
+    },
+    unsubscribe(socketId: string, input: unknown) { const source = sources.get(socketId); if (source?.view && isRoomSubscriptionInput(input) && source.view.roomId === input.roomId && source.view.subscriptionId === input.subscriptionId) leave(source, source.view); },
+    changed(roomId: string) { invalidate(byRoom.get(roomId) ?? [], false, false); },
+    invalidateRoom(roomId: string) { admissionRevision++; invalidate(byRoom.get(roomId) ?? [], true, true); },
+    invalidateUser(userId: string) { admissionRevision++; invalidate(byUser.get(userId) ?? [], true, true); },
+    invalidateSession(sessionId: string) { admissionRevision++; invalidate(bySession.get(sessionId) ?? [], true, true); },
+    async reconcile() { let index = 0; for (const source of sources.values()) { invalidate([source], true, true); if (++index % 100 === 0) await setImmediate(); } },
+    unavailable() { for (const source of sources.values()) if (source.view && current(source)) { source.view.revision++; unavailable(source, source.view, "temporary"); schedule(source); } },
+    getDiagnostics: () => Object.freeze({ ...counts, sources: sources.size, subscriptions: [...sources.values()].filter(source => source.view).length, pending: pending.size, pendingSources: [...pending.values()].reduce((count, work) => count + work.entries.size, 0), active, timerCount: Number(!!timer) + Number(!!coalesce), expiryEntries: expiries.size }),
+    stop() { if (stopped) return; for (const source of sources.values()) if (source.view) leave(source, source.view); stopped = true; if (timer) clearTimeout(timer); if (coalesce) clearTimeout(coalesce); timer = coalesce = undefined; sources.clear(); byRoom.clear(); byUser.clear(); bySession.clear(); pending.clear(); expiries.clear(); },
+  };
+}
+
+/** Never accepted from a packet. It is selected only after current authority. */
+export const roomSocketName = (roomId: string) => `chat-room:${Buffer.from(roomId).toString("base64url")}`;

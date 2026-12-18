@@ -8,3 +8,5 @@ export type { PresenceStatus, PresenceSubscribe, PresenceActivity, PresenceVisib
 export { presenceTiming, presenceLimits, isPresenceSubscribe, isPresenceActivity, isPresenceVisibility, isPresenceSnapshot, isPresenceChanged, isPresenceRemoved, isPresencePreference } from "./presence-events";
 export type { ConversationReceiptsChanged, ReceiptPreference } from "./receipt-events";
 export { isConversationReceiptsChanged, isReceiptPreference } from "./receipt-events";
+export type { RoomSubscriptionInput, RoomSubscriptionAcknowledgement, RoomChangedEvent, RoomUnavailableEvent } from "./room-events";
+export { roomRealtimeTiming, isRoomSubscriptionInput, isRoomSubscriptionAcknowledgement, isRoomChangedEvent, isRoomUnavailableEvent } from "./room-events";

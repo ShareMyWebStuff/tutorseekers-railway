@@ -6,11 +6,35 @@ import { consumeTicket } from "./auth/consume-ticket";
 import { validateSessions } from "./auth/session-validator";
 import { cleanupExpiredTickets } from "./auth/ticket-cleanup";
 import { createMessagingNotificationStore } from "./notifications/messaging-store";
+import { createRoomNotificationStore } from "./notifications/room-store";
 
 // The probe checks actual query access and delete privileges without modifying
 // data. Column grants suffice; credentials need no user/account write access.
 const readinessQuery = `
   SELECT
+    CASE WHEN to_regclass('chat_room') IS NULL THEN true ELSE
+      NOT EXISTS (
+        SELECT 1 FROM (VALUES
+          ('chat_room_message','chat_room_live_message_changed'),
+          ('chat_room','chat_room_live_configuration_changed'),
+          ('chat_room_member','chat_room_live_membership_changed'),
+          ('user_block','chat_room_live_block_changed'),
+          ('messaging_identity','chat_room_live_identity_changed')
+        ) required(relation,trigger_name)
+        WHERE NOT EXISTS (SELECT 1 FROM pg_catalog.pg_trigger WHERE tgrelid=to_regclass(required.relation) AND tgname=required.trigger_name AND tgenabled IN ('O','A'))
+      ) AND NOT EXISTS (
+        SELECT 1 FROM (VALUES
+          ('chat_room','id'),('chat_room','ownershipType'),('chat_room','ownerIdentityId'),('chat_room','createdByIdentityId'),
+          ('chat_room','visibility'),('chat_room','audience'),('chat_room','status'),('chat_room','postingMode'),
+          ('chat_room','maxMembers'),('chat_room','nextMessageSequence'),('chat_room','version'),('chat_room','expiresAt'),
+          ('chat_room_member','roomId'),('chat_room_member','identityId'),('chat_room_member','membershipRole'),
+          ('chat_room_member','membershipStatus'),('chat_room_member','leftAt'),('chat_room_member','joinedAt'),('chat_room_member','membershipGeneration'),
+          ('chat_room_member','restrictionRevision'),('chat_room_member','historyStartSequence'),
+          ('chat_room_message','id'),('chat_room_message','roomId'),('chat_room_message','senderIdentityId'),('chat_room_message','messageSequence')
+        ) required(relation,column_name)
+        WHERE NOT has_column_privilege(current_user,required.relation,required.column_name,'SELECT')
+      )
+    END AND
     has_table_privilege(current_user, 'realtime_auth_ticket', 'DELETE') AND
     has_table_privilege(current_user, 'realtime_ticket_rate_limit', 'DELETE') AND
     EXISTS (SELECT 1 FROM pg_catalog.pg_trigger WHERE tgrelid = 'session'::regclass AND tgname = 'realtime_session_revoked' AND tgenabled IN ('O', 'A')) AND
@@ -112,6 +136,7 @@ export function createAuthenticationStore(config: RealtimeConfig, logger: Logger
   return {
     getPoolDiagnostics: () => Object.freeze({ total: pool.totalCount, idle: pool.idleCount, waiting: pool.waitingCount, max: config.dbPoolMax }),
     messaging: createMessagingNotificationStore(pool),
+    rooms: createRoomNotificationStore(pool),
     consumeTicket: (ticketHash) => consumeTicket(pool, ticketHash),
     validateSessions: (sessionIds) => validateSessions(pool, sessionIds),
     cleanupExpiredTickets: (batchSize) => cleanupExpiredTickets(pool, batchSize),

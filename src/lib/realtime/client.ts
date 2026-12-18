@@ -2,6 +2,7 @@ import { io, type Socket } from "socket.io-client";
 import type { ClientToServerEvents, PingAcknowledgement, ServerToClientEvents } from "../../../shared/realtime";
 import { isConversationTypingInput } from "../../../shared/realtime/typing-events";
 import { isPresenceActivity, isPresenceSubscribe, isPresenceVisibility, type PresenceActivity, type PresenceSubscribe, type PresenceVisibility } from "../../../shared/realtime/presence-events";
+import { isRoomSubscriptionInput, isRoomSubscriptionAcknowledgement, type RoomSubscriptionInput, type RoomSubscriptionAcknowledgement } from "../../../shared/realtime/room-events";
 
 export type PresencePublication = { event: "presence:subscribe"; payload: PresenceSubscribe } | { event: "presence:activity"; payload: PresenceActivity } | { event: "presence:visibility"; payload: PresenceVisibility };
 export function isPresencePublication(value: unknown): value is PresencePublication {
@@ -25,6 +26,8 @@ export type RealtimeSocketPort<Events extends RealtimeEventMap<Events> = ServerT
   ping(): Promise<PingAcknowledgement>;
   publishTyping?(conversationId: string, isTyping: boolean): boolean;
   publishPresence?(value: PresencePublication): boolean;
+  subscribeRoom?(value: RoomSubscriptionInput): Promise<RoomSubscriptionAcknowledgement | null>;
+  unsubscribeRoom?(value: RoomSubscriptionInput): boolean;
 };
 
 export function createRealtimeSocket<Events extends RealtimeEventMap<Events> = ServerToClientEvents>(url: string): RealtimeSocketPort<Events> {
@@ -57,6 +60,16 @@ export function createRealtimeSocket<Events extends RealtimeEventMap<Events> = S
       if (value.event === "presence:subscribe") socket.emit(value.event, value.payload);
       else if (value.event === "presence:activity") socket.volatile.emit(value.event, value.payload);
       else socket.emit(value.event, value.payload);
+      return true;
+    },
+    async subscribeRoom(value) {
+      if (!socket.connected || !isRoomSubscriptionInput(value)) return null;
+      const response: unknown = await socket.timeout(5_000).emitWithAck("chat:room:subscribe", value);
+      return isRoomSubscriptionAcknowledgement(response) ? response : null;
+    },
+    unsubscribeRoom(value) {
+      if (!socket.connected || !isRoomSubscriptionInput(value)) return false;
+      socket.emit("chat:room:unsubscribe", value);
       return true;
     },
   };

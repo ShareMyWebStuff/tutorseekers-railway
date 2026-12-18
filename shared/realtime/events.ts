@@ -2,8 +2,11 @@ import type { PingAcknowledgement } from "./types";
 import type { ConversationTypingChanged, ConversationTypingInput } from "./typing-events";
 import type { PresenceSubscribe, PresenceActivity, PresenceVisibility, PresenceSnapshot, PresenceChanged, PresenceRemoved, PresencePreference } from "./presence-events";
 import type { ConversationReceiptsChanged, ReceiptPreference } from "./receipt-events";
+import type { RoomSubscriptionInput, RoomSubscriptionAcknowledgement, RoomChangedEvent, RoomUnavailableEvent } from "./room-events";
 
 export interface ClientToServerEvents {
+  "chat:room:subscribe": (payload: RoomSubscriptionInput, acknowledge: (response: RoomSubscriptionAcknowledgement) => void) => void;
+  "chat:room:unsubscribe": (payload: RoomSubscriptionInput) => void;
   "system:ping": (acknowledge: (response: PingAcknowledgement) => void) => void;
   "conversation:typing-start": (payload: ConversationTypingInput) => void;
   "conversation:typing-stop": (payload: ConversationTypingInput) => void;
@@ -18,6 +21,9 @@ export type ConversationReadPositionChangedEvent = Readonly<{ version: 1; conver
 export type ConversationChangedEvent = Readonly<{ version: 1; conversationId: string | null }>;
 
 export interface ServerToClientEvents {
+  "chat:room:changed": (payload: RoomChangedEvent) => void;
+  "chat:room:access-changed": (payload: RoomChangedEvent) => void;
+  "chat:room:unavailable": (payload: RoomUnavailableEvent) => void;
   "conversation:receipts-changed": (payload: ConversationReceiptsChanged) => void;
   "receipts:preference": (payload: ReceiptPreference) => void;
   "message:unread-count-changed": (payload: UnreadCountChanged) => void;

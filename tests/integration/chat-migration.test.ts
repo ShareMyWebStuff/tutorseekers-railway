@@ -65,6 +65,7 @@ test("populated016 upgrade preserves accounts, private history/unread, receipt/p
   await f.applyMigration("022_chat_room_member_rate_limit.sql");
   await f.applyMigration("023_chat_room_invitations_and_requests.sql");
   await f.applyMigration("024_chat_room_message_rate_limit.sql");
+  await f.applyMigration("025_chat_room_live_notifications.sql");
   const after = await snapshots(f.pool, f.schema);
   assert.deepEqual(after.filter(row => !tables.includes(row.table)), before);
   assert.deepEqual(await messages.getUnreadCounts(s), unreadBefore);
@@ -112,7 +113,7 @@ test("chat tables/functions do not grant PUBLIC, realtime or notification reader
   const functions = (await f.pool.query<{ name: string; definer: boolean; settings: string[]; publicExecute: boolean }>(`SELECT p.proname AS name,p.prosecdef AS definer,p.proconfig AS settings,
     EXISTS(SELECT 1 FROM aclexplode(COALESCE(p.proacl,acldefault('f',p.proowner))) a WHERE a.grantee=0 AND a.privilege_type='EXECUTE') AS "publicExecute"
     FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname=$1 AND p.proname LIKE 'chat_room_%'`, [f.schema])).rows;
-  assert.equal(functions.length, 11);
+  assert.equal(functions.length, 16);
   for (const item of functions) { assert.equal(item.definer, false); assert.equal(item.publicExecute, false); assert(item.settings.includes("search_path=pg_catalog")); }
   for (const lane of ["realtime", "push", "email"] as const) {
     const role = `chat_test_${lane}_${randomUUID().replaceAll("-", "")}`; assert.match(role, /^chat_test_[a-z]+_[a-f0-9]{32}$/);
@@ -150,7 +151,7 @@ test("an explicitly restricted web writer can create/persist chat while account 
       GRANT UPDATE(name,description,subject,"educationLevel",visibility,audience,status,"postingMode","maxMembers",rules,"expiresAt","nextMessageSequence") ON chat_room TO "${role}";
       GRANT UPDATE("membershipStatus","membershipRole","lastReadSequence","restrictionRevision") ON chat_room_member TO "${role}";
       GRANT UPDATE("restrictionStatus","imposedByIdentityId",source,active,"clearedByIdentityId") ON chat_room_restriction TO "${role}";
-      GRANT EXECUTE ON FUNCTION messaging_trim(text),chat_room_plain_text(text),chat_room_audit_metadata_valid(jsonb),chat_room_guard_room(),chat_room_guard_member(),chat_room_check_owner_membership(),chat_room_guard_message(),chat_room_guard_audit(),chat_room_guard_restriction(),chat_room_sync_restriction() TO "${role}"`);
+      GRANT EXECUTE ON FUNCTION messaging_trim(text),chat_room_plain_text(text),chat_room_audit_metadata_valid(jsonb),chat_room_guard_room(),chat_room_guard_member(),chat_room_check_owner_membership(),chat_room_guard_message(),chat_room_guard_audit(),chat_room_guard_restriction(),chat_room_sync_restriction(),chat_room_publish_live_change(text,uuid,uuid,text),chat_room_live_message_changed(),chat_room_live_configuration_changed(),chat_room_live_membership_changed(),chat_room_live_account_changed() TO "${role}"`);
     const scoped = new URL(f.connectionString); scoped.searchParams.set("options", `-c search_path=${f.schema} -c role=${role}`);
     restricted = new Pool({ connectionString: scoped.toString(), max: 2, connectionTimeoutMillis: 2_000, statement_timeout: 10_000 });
     const repository = createChatRoomRepository(restricted);
