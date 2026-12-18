@@ -472,6 +472,40 @@ export async function admitApprovedMemberInTransaction(
   return updated;
 }
 
+/** Shared canonical message bodies. Inputs are validated before entering the
+ * existing authoritative transaction; caller projections remain separate. */
+export async function persistRoomMessageInTransaction(tx: ChatRoomTransaction, input: Readonly<{ roomId: string; generation: string; body: string; key: string | null }>) {
+  allow(canSendRoomMessage({ ...tx.context, expectedGeneration: undefined }));
+  currentGeneration(currentMember(tx.context), input.generation);
+  if (input.key) {
+    const existing = (await tx.client.query<ChatRoomMessage>(`SELECT ${messageColumns} FROM chat_room_message WHERE "senderIdentityId"=$1 AND "clientMessageId"=$2`, [tx.actor.identityId, input.key])).rows[0];
+    if (existing) {
+      if (existing.roomId !== input.roomId || existing.body !== input.body || existing.senderMembershipGeneration !== input.generation || BigInt(existing.messageSequence) < BigInt(currentMember(tx.context).historyStartSequence)) throw new ChatRoomError("IDEMPOTENCY_CONFLICT");
+      return { message: existing, idempotent: true };
+    }
+  }
+  try {
+    const result = await tx.client.query<ChatRoomMessage>(`INSERT INTO chat_room_message ("roomId","senderIdentityId","senderMembershipGeneration",body,"clientMessageId") VALUES ($1,$2,$3,$4,$5) RETURNING ${messageColumns}`, [input.roomId, tx.actor.identityId, input.generation, input.body, input.key]);
+    return { message: result.rows[0], idempotent: false };
+  } catch (error) {
+    if (error && typeof error === "object" && "code" in error && error.code === "23505") throw new ChatRoomError("IDEMPOTENCY_CONFLICT");
+    throw error;
+  }
+}
+
+export async function listRoomMessagesInTransaction(tx: ChatRoomTransaction, input: Readonly<{ roomId: string; generation: string; limit: number; before: string | null; after: string | null }>): Promise<ChatRoomPage<ChatRoomMessage>> {
+  allow(canReadRoomMessages({ ...tx.context, expectedGeneration: undefined }));
+  currentGeneration(currentMember(tx.context), input.generation);
+  const result = await tx.client.query<ChatRoomMessage>(`SELECT ${messageColumns} FROM chat_room_message
+    WHERE "roomId"=$1 AND "messageSequence">=$2::bigint AND ($3::bigint IS NULL OR "messageSequence"<$3)
+      AND ($4::bigint IS NULL OR "messageSequence">$4) AND ${unblockedIdentityPredicate('chat_room_message."senderIdentityId"', '$6::uuid')}
+    ORDER BY chat_room_message."messageSequence" ${input.after === null ? "DESC" : "ASC"} LIMIT $5`,
+  [input.roomId, currentMember(tx.context).historyStartSequence, input.before, input.after, input.limit + 1, tx.actor.identityId]);
+  const selected = result.rows.slice(0, input.limit);
+  const nextCursor = result.rows.length > input.limit ? selected.at(-1)!.messageSequence : null;
+  return { items: input.after === null ? selected.reverse() : selected, nextCursor };
+}
+
 export function createChatRoomRepository(pool: Pick<Pool, "connect">) {
   const create = (actor: TrustedMessagingActor, input: CreateRoomInput, ownershipType: RoomOwnershipType) => withChatRoomTransaction(pool, actor, { write: true }, tx => createRoomInTransaction(tx, input, ownershipType));
   return Object.freeze({
@@ -827,33 +861,7 @@ export function createChatRoomRepository(pool: Pick<Pool, "connect">) {
       const generation = validateMembershipGeneration(input.expectedGeneration);
       const body = validateRoomMessageBody(input.body);
       const key = input.clientMessageId === undefined ? null : validateRoomUuid(input.clientMessageId);
-      return withChatRoomTransaction(pool, actor, { roomId, write: true, expectedGeneration: generation }, async (tx) => {
-        allow(canSendRoomMessage({ ...tx.context, expectedGeneration: undefined }));
-        currentGeneration(currentMember(tx.context), generation);
-
-        if (key) {
-          const existing = (await tx.client.query<ChatRoomMessage>(`SELECT ${messageColumns} FROM chat_room_message WHERE "senderIdentityId"=$1 AND "clientMessageId"=$2`, [tx.actor.identityId, key])).rows[0];
-
-          if (existing) {
-            if (existing.roomId !== roomId || existing.body !== body || existing.senderMembershipGeneration !== generation || BigInt(existing.messageSequence) < BigInt(currentMember(tx.context).historyStartSequence)) {
-              throw new ChatRoomError("IDEMPOTENCY_CONFLICT");
-            }
-
-            return { message: existing, idempotent: true };
-          }
-        }
-
-        try {
-          const result = await tx.client.query<ChatRoomMessage>(`INSERT INTO chat_room_message ("roomId","senderIdentityId","senderMembershipGeneration",body,"clientMessageId") VALUES ($1,$2,$3,$4,$5) RETURNING ${messageColumns}`, [roomId, tx.actor.identityId, generation, body, key]);
-          return { message: result.rows[0], idempotent: false };
-        } catch (error) {
-          if (error && typeof error === "object" && "code" in error && error.code === "23505") {
-            throw new ChatRoomError("IDEMPOTENCY_CONFLICT");
-          }
-
-          throw error;
-        }
-      });
+      return withChatRoomTransaction(pool, actor, { roomId, write: true, expectedGeneration: generation }, tx => persistRoomMessageInTransaction(tx, { roomId, generation, body, key }));
     },
 
     listMessages(actor: TrustedMessagingActor, input: HistoryInput): Promise<ChatRoomPage<ChatRoomMessage>> {
@@ -868,21 +876,7 @@ export function createChatRoomRepository(pool: Pick<Pool, "connect">) {
 
       const before = input.beforeSequence === undefined ? null : validateRoomSequence(input.beforeSequence, false);
       const after = input.afterSequence === undefined ? null : validateRoomSequence(input.afterSequence);
-      return withChatRoomTransaction(pool, actor, { roomId, expectedGeneration: generation }, async (tx) => {
-        allow(canReadRoomMessages({ ...tx.context, expectedGeneration: undefined }));
-        currentGeneration(currentMember(tx.context), generation);
-        const result = await tx.client.query<ChatRoomMessage>(`SELECT ${messageColumns}
-          FROM chat_room_message
-          WHERE "roomId"=$1 AND "messageSequence">=$2::bigint
-            AND ($3::bigint IS NULL OR "messageSequence"<$3)
-            AND ($4::bigint IS NULL OR "messageSequence">$4)
-            AND ${unblockedIdentityPredicate('chat_room_message."senderIdentityId"', '$6::uuid')}
-          ORDER BY chat_room_message."messageSequence" ${after === null ? "DESC" : "ASC"}
-          LIMIT $5`, [roomId, currentMember(tx.context).historyStartSequence, before, after, limit + 1, tx.actor.identityId]);
-        const selected = result.rows.slice(0, limit);
-        const nextCursor = result.rows.length > limit ? selected.at(-1)!.messageSequence : null;
-        return { items: after === null ? selected.reverse() : selected, nextCursor };
-      });
+      return withChatRoomTransaction(pool, actor, { roomId, expectedGeneration: generation }, tx => listRoomMessagesInTransaction(tx, { roomId, generation, limit, before, after }));
     },
 
     advanceRead(actor: TrustedMessagingActor, input: MemberScope & Readonly<{

@@ -12,7 +12,7 @@ import { DEFAULT_EMAIL_POLICY } from "../../shared/server/email-config.js";
 import { DEFAULT_PUSH_POLICY } from "../../shared/server/push-config.js";
 import { chatActorFor, chatFixture, rejectedChatTransaction, seedChatMember } from "../chat-test-helpers.js";
 
-const tables = ["chat_room", "chat_room_member", "chat_room_message", "chat_room_audit_event", "chat_room_restriction", "chat_room_admin_create_request", "chat_room_admin_rate_limit", "chat_room_tutor_create_request", "chat_room_tutor_rate_limit", "chat_room_member_rate_limit", "chat_room_membership_request", "chat_room_invitation", "chat_room_workflow_rate_limit"];
+const tables = ["chat_room", "chat_room_member", "chat_room_message", "chat_room_audit_event", "chat_room_restriction", "chat_room_admin_create_request", "chat_room_admin_rate_limit", "chat_room_tutor_create_request", "chat_room_tutor_rate_limit", "chat_room_member_rate_limit", "chat_room_membership_request", "chat_room_invitation", "chat_room_workflow_rate_limit", "chat_room_message_rate_limit"];
 async function snapshots(pool: Pool, schema: string) {
   const relations = (await pool.query<{ name: string }>('SELECT tablename AS name FROM pg_tables WHERE schemaname=$1 ORDER BY tablename', [schema])).rows;
   return Promise.all(relations.map(async ({ name }) => {
@@ -64,6 +64,7 @@ test("populated016 upgrade preserves accounts, private history/unread, receipt/p
   await f.applyMigration("021_chat_room_lifecycle_and_audit_corrections.sql");
   await f.applyMigration("022_chat_room_member_rate_limit.sql");
   await f.applyMigration("023_chat_room_invitations_and_requests.sql");
+  await f.applyMigration("024_chat_room_message_rate_limit.sql");
   const after = await snapshots(f.pool, f.schema);
   assert.deepEqual(after.filter(row => !tables.includes(row.table)), before);
   assert.deepEqual(await messages.getUnreadCounts(s), unreadBefore);

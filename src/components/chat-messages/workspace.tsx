@@ -1,0 +1,189 @@
+"use client";
+
+import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
+import { flushSync } from "react-dom";
+import { ArrowLeft, ArrowDown, RefreshCw, Send, Users } from "lucide-react";
+import { authClient } from "@/lib/auth-client";
+import type { RoomChatShell } from "@/lib/chat-rooms/message-types";
+import type { DirectoryQuery } from "@/lib/chat-rooms/directory-types";
+import { directoryQueryParams } from "@/lib/chat-rooms/directory-validation";
+import { subscribeLocalAuthInvalidation } from "@/components/realtime/auth-invalidation";
+import { DirectorySessionActionsContext } from "@/components/chat-directory/membership-context";
+import { LeaveRoomButton } from "@/components/chat-directory/membership-actions";
+import { Button } from "@/components/ui/button";
+import { createRoomChatController } from "./controller";
+import { createRoomChatTransport } from "./transport";
+import { RoomMessageHistory, type ChatClock } from "./message-history";
+
+async function sessionScope(userId: string, sessionId: string) {
+  const bytes = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(["chat-directory-v1", userId, sessionId])));
+  return btoa(String.fromCharCode(...new Uint8Array(bytes))).replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "");
+}
+type ScrollPosition = { id: string | null; top: number; scrollTop: number; nearBottom: boolean; kind: "older" | "newer" | "initial" | "verify" | "sent" };
+
+/** All protected metadata and bodies arrive through the client transport. The
+ * server shell contains neither, so a confirmed loss removes every DOM copy. */
+export function RoomChatWorkspace({ roomId, shell, scope, query }: { roomId: string; shell: RoomChatShell; scope: string; query: DirectoryQuery }) {
+  const [controller] = useState(() => createRoomChatController(shell, createRoomChatTransport(roomId, shell.context)));
+  const state = useSyncExternalStore(controller.subscribe, controller.getSnapshot, controller.getServerSnapshot);
+  const session = authClient.useSession();
+  const [clock, setClock] = useState<ChatClock>(null);
+  const [jump, setJump] = useState(false);
+  const history = useRef<HTMLDivElement>(null), textarea = useRef<HTMLTextAreaElement>(null), protectedContent = useRef<HTMLDivElement>(null);
+  const suspended = useRef(false), validated = useRef<string | null>(null), checkingSession = useRef(false), mountEpoch = useRef(0);
+  const authEpoch = useRef(0), composing = useRef(false), scroll = useRef<ScrollPosition | null>(null);
+  const focusedComposer = useRef(false);
+  const userId = session.data?.user.id, sessionId = session.data?.session.id;
+  const pending = session.isPending, errorStatus = session.error?.status, failedSession = !!session.error;
+  const returnParams = directoryQueryParams(query).toString();
+  const backHref = `/chat-rooms${returnParams ? `?${returnParams}` : ""}`;
+  const firstParams = directoryQueryParams({ ...query, cursor: undefined }).toString();
+  const departureHref = `/chat-rooms${firstParams ? `?${firstParams}` : ""}`;
+
+  const capture = (kind: ScrollPosition["kind"]) => {
+    const element = history.current;
+    if (!element || element.offsetHeight === 0) return;
+    const bounds = element.getBoundingClientRect();
+    const anchor = [...element.querySelectorAll<HTMLElement>("article[data-message-id]")].find(item => item.getBoundingClientRect().bottom > bounds.top + 3);
+    scroll.current = { id: anchor?.dataset.messageId ?? null, top: anchor?.getBoundingClientRect().top ?? 0, scrollTop: element.scrollTop, nearBottom: element.scrollHeight - element.scrollTop - element.clientHeight < 90, kind };
+    focusedComposer.current = document.activeElement === textarea.current;
+  };
+  const conceal = () => {
+    capture("verify");
+    const element = protectedContent.current;
+    if (element) { element.hidden = true; element.inert = true; element.setAttribute("aria-hidden", "true"); }
+    controller.conceal();
+  };
+  const deny = () => { authEpoch.current++; suspended.current = true; controller.deny(); };
+  const verifySession = async () => {
+    if (checkingSession.current || controller.getSnapshot().access === "denied") return;
+    checkingSession.current = true;
+    const epoch = ++authEpoch.current;
+    conceal();
+    try {
+      const result = await authClient.getSession({ query: { disableCookieCache: true }, fetchOptions: { signal: AbortSignal.timeout(10_000) } });
+      if (epoch !== authEpoch.current) return;
+      if (result.error) {
+        if ([401, 403].includes(result.error.status)) deny(); else controller.temporary();
+        return;
+      }
+      if (!result.data?.user.id || !result.data.session.id) { deny(); return; }
+      const observedScope = await sessionScope(result.data.user.id, result.data.session.id);
+      if (epoch !== authEpoch.current || document.visibilityState === "hidden") return;
+      if (observedScope !== scope) { deny(); return; }
+      suspended.current = false;
+      validated.current = JSON.stringify([result.data.user.id, result.data.session.id]);
+      await controller.verify();
+    } catch { if (epoch === authEpoch.current) controller.temporary(); }
+    finally { checkingSession.current = false; }
+  };
+
+  useLayoutEffect(() => {
+    let stopped = false;
+    const identity = userId && sessionId ? JSON.stringify([userId, sessionId]) : null;
+    if ([401, 403].includes(errorStatus ?? 0) || (validated.current && identity && validated.current !== identity) || (!pending && !failedSession && !identity)) {
+      deny();
+    } else if (failedSession) {
+      conceal(); controller.temporary();
+    } else if (!pending && userId && sessionId && !suspended.current) {
+      const epoch = ++authEpoch.current;
+      void sessionScope(userId, sessionId).then(observed => {
+        if (stopped || epoch !== authEpoch.current) return;
+        if (observed !== scope) deny();
+        else { validated.current = identity; void controller.verify(); }
+      }).catch(() => { if (!stopped) controller.temporary(); });
+    }
+    return () => { stopped = true; };
+    // Only public account/session changes trigger this check; no background poll.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [scope, userId, sessionId, pending, failedSession, errorStatus, controller]);
+
+  useEffect(() => {
+    const mounted = ++mountEpoch.current;
+    const unsubscribe = subscribeLocalAuthInvalidation(action => { if (action === "suspend") flushSync(deny); });
+    const hide = () => { suspended.current = true; authEpoch.current++; flushSync(conceal); };
+    const show = () => { if (suspended.current && document.visibilityState !== "hidden") void verifySession(); };
+    const pageshow = (event: PageTransitionEvent) => { if (event.persisted) { hide(); show(); } };
+    const visibility = () => { if (document.visibilityState === "hidden") hide(); else show(); };
+    window.addEventListener("pagehide", hide); window.addEventListener("pageshow", pageshow);
+    window.addEventListener("blur", hide); window.addEventListener("focus", show); document.addEventListener("visibilitychange", visibility);
+    return () => {
+      unsubscribe(); window.removeEventListener("pagehide", hide); window.removeEventListener("pageshow", pageshow);
+      window.removeEventListener("blur", hide); window.removeEventListener("focus", show); document.removeEventListener("visibilitychange", visibility);
+      // These lifecycle counters intentionally remain live across StrictMode's
+      // setup/cleanup rehearsal; only the final unmount disposes the store.
+      // eslint-disable-next-line react-hooks/exhaustive-deps
+      queueMicrotask(() => { if (mountEpoch.current === mounted) { authEpoch.current++; controller.stop(); } });
+    };
+    // Event handlers deliberately read the live controller and lifecycle refs.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [controller]);
+
+  useEffect(() => {
+    if (state.access !== "ready") return;
+    let stopped = false;
+    // Refresh relative day labels whenever a successful user-driven access or
+    // history operation completes, including a tab returning after midnight.
+    queueMicrotask(() => { if (!stopped) setClock({ now: Date.now(), timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone }); });
+    return () => { stopped = true; };
+  }, [state.access, state.revision]);
+
+  useLayoutEffect(() => {
+    if (state.access !== "ready") return;
+    const element = history.current;
+    if (!element) return;
+    const saved = scroll.current;
+    if (!saved || saved.kind === "initial" || saved.kind === "sent" || (saved.kind === "newer" && saved.nearBottom)) {
+      element.scrollTop = element.scrollHeight;
+    } else {
+      const anchor = saved.id ? [...element.querySelectorAll<HTMLElement>("article[data-message-id]")].find(item => item.dataset.messageId === saved.id) : null;
+      element.scrollTop = anchor ? element.scrollTop + anchor.getBoundingClientRect().top - saved.top : saved.scrollTop;
+    }
+    setJump(element.scrollHeight - element.scrollTop - element.clientHeight > 90);
+    if (focusedComposer.current) textarea.current?.focus({ preventScroll: true });
+    scroll.current = null;
+  }, [state.access, state.revision]);
+
+  useLayoutEffect(() => {
+    const element = textarea.current;
+    if (element) { element.style.height = "0px"; element.style.height = `${Math.min(Math.max(element.scrollHeight, 46), Math.min(160, window.innerHeight * .24))}px`; }
+  }, [state.draft, state.access]);
+
+  const ready = state.access === "ready";
+  const canAct = () => controller.getSnapshot().access === "ready" && !suspended.current;
+  const run = (kind: ScrollPosition["kind"], action: () => Promise<void>) => { if (!canAct()) return; capture(kind); void action(); };
+  const send = () => run("sent", controller.send);
+  const count = [...state.draft].length;
+  if (state.access === "denied") return <RoomChatUnavailable href={backHref} />;
+  const room = state.room;
+  return <DirectorySessionActionsContext.Provider value={{ ready, canAct, clearProtectedRoom: () => flushSync(deny), announce: controller.announce, notice: state.notice, membershipChanged: false }}>
+    {!ready && <div role="status" className="mx-auto max-w-xl space-y-4 px-5 py-12"><h1 className="text-2xl font-semibold">Room chat</h1><p>{state.access === "temporary" ? "We couldn't check room access just now. Your unsent text has been kept in this tab." : "Checking your room access…"}</p><Button type="button" className="min-h-11" onClick={() => void verifySession()}>Check access again</Button><a className="block py-2 text-sm underline" href={backHref}>Back to Chat Rooms</a></div>}
+    <div ref={protectedContent} hidden={!ready} inert={!ready} aria-hidden={!ready ? true : undefined}>
+      {room && <section className="mx-auto flex h-[calc(100dvh-5.25rem)] min-h-0 max-w-7xl flex-col gap-3 px-3 py-3 sm:px-6 sm:py-5 lg:h-[calc(100dvh-7rem)]" aria-label="Room chat workspace">
+        <header className="max-h-[38dvh] shrink-0 space-y-3 overflow-y-auto overscroll-contain rounded-2xl border border-border bg-card p-3 sm:p-5">
+          <div className="flex min-w-0 flex-col items-start justify-between gap-3 sm:flex-row"><div className="min-w-0 flex-1"><a href={backHref} className="mb-2 inline-flex min-h-9 items-center gap-2 rounded text-xs font-medium underline-offset-4 hover:underline"><ArrowLeft className="size-4" aria-hidden="true" />Back to Chat Rooms</a><h1 className="break-words text-xl leading-tight font-semibold [overflow-wrap:anywhere] sm:text-2xl">{room.name}</h1><p className="mt-1 break-words text-xs text-muted-foreground [overflow-wrap:anywhere]">{[room.subject, room.educationLevel].filter(Boolean).join(" · ") || "Group discussion"}</p></div><Button type="button" variant="outline" className="min-h-11 shrink-0 self-start" disabled={state.sending || state.historyLoading} onClick={() => run("newer", controller.refresh)}><RefreshCw className="size-4" aria-hidden="true" /><span>Refresh messages</span></Button></div>
+          <div className="flex flex-wrap items-center justify-between gap-2"><p className="flex items-center gap-1.5 text-xs text-muted-foreground"><Users className="size-4" aria-hidden="true" />{room.activeMembers} of {room.maxMembers} members<span className="ml-2 rounded-full border px-2 py-0.5 capitalize">{room.status}</span></p><details className="group w-full rounded-lg border border-border bg-secondary/35 p-2.5"><summary className="min-h-7 cursor-pointer text-sm font-semibold focus-visible:outline-2 focus-visible:outline-offset-2">Room information</summary><div className="space-y-3 pt-3 text-sm leading-relaxed"><p className="break-words whitespace-pre-wrap [overflow-wrap:anywhere]">{room.description || "No description provided."}</p><dl className="grid gap-3 sm:grid-cols-2"><div><dt className="text-xs text-muted-foreground">Subject</dt><dd>{room.subject || "General discussion"}</dd></div><div><dt className="text-xs text-muted-foreground">Education level</dt><dd>{room.educationLevel || "All levels"}</dd></div><div><dt className="text-xs text-muted-foreground">Membership capacity</dt><dd>{room.activeMembers} of {room.maxMembers} members</dd></div><div><dt className="text-xs text-muted-foreground">Visibility</dt><dd className="capitalize">{room.visibility.replaceAll("_", " ")}</dd></div><div><dt className="text-xs text-muted-foreground">Posting permissions</dt><dd>{room.postingMode === "all_members" ? "All members" : room.postingMode === "owner_only" ? "Room owner only" : "Tutor and moderators"}</dd></div></dl><div><h2 className="font-semibold">Room rules</h2><p className="mt-1 break-words whitespace-pre-wrap [overflow-wrap:anywhere]">{room.rules || "No additional room rules have been provided."}</p></div><div className="flex flex-wrap gap-3">{room.canManage && <Button asChild variant="outline" className="min-h-11"><a href={`/tutor/chat-rooms/${room.id}`}>Manage room</a></Button>}{room.canLeave && shell.departure && <LeaveRoomButton roomId={roomId} roomName={room.name} token={shell.departure.leaveToken} moderator={shell.departure.moderator} requiresInvitation={room.visibility !== "public"} returnHref={departureHref} />}</div></div></details></div>
+        </header>
+        <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden rounded-2xl border border-border bg-card shadow-sm">
+          <div ref={history} role="region" aria-label="Room message history" tabIndex={0} className="min-h-0 flex-1 space-y-3 overflow-y-auto overscroll-contain p-3 focus-visible:outline-2 focus-visible:outline-inset sm:p-5" onScroll={() => { const element = history.current; if (element) setJump(element.scrollHeight - element.scrollTop - element.clientHeight > 90); }}>
+            {state.olderCursor && <div className="text-center"><Button type="button" variant="outline" className="min-h-11" disabled={state.sending || state.historyLoading} onClick={() => run("older", controller.older)}>Load older messages</Button></div>}
+            {!state.messages.length && !state.ownMessages.length && <p className="py-10 text-center text-sm text-muted-foreground">No messages are available in your current history.</p>}
+            <RoomMessageHistory messages={state.messages} clock={clock} /><RoomMessageHistory messages={state.ownMessages} clock={clock} provisional />
+            {state.hasMoreNewer && <div className="text-center"><Button type="button" variant="outline" className="min-h-11" disabled={state.sending || state.historyLoading} onClick={() => run("newer", controller.refresh)}>Load newer messages</Button></div>}
+          </div>
+          {(jump || state.hasMoreNewer) && <Button type="button" variant="secondary" className="absolute right-4 bottom-3 min-h-11 shadow-md" disabled={state.sending || state.historyLoading} onClick={() => { if (state.hasMoreNewer) run("initial", controller.latest); else if (history.current) { history.current.scrollTop = history.current.scrollHeight; setJump(false); } }}><ArrowDown className="size-4" aria-hidden="true" />Jump to latest</Button>}
+        </div>
+        <div className="shrink-0 space-y-2 rounded-2xl border border-border bg-card p-3 sm:p-4">
+          <div role="status" aria-live="polite" className="text-xs text-muted-foreground">{state.error || state.notice}</div>
+          {state.failed.length > 0 && <div aria-label="Unconfirmed messages" className="max-h-28 space-y-2 overflow-y-auto">{state.failed.map(attempt => <div key={attempt.id} className="flex min-w-0 items-center gap-2 rounded-lg border border-border p-2"><p className="min-w-0 flex-1 truncate text-xs">{attempt.body}</p><Button type="button" variant="outline" className="min-h-11 shrink-0" disabled={state.sending || state.historyLoading || !room.canSend} onClick={() => run("sent", () => controller.retry(attempt.id))}>Retry message</Button></div>)}</div>}
+          {room.canSend ? <form onSubmit={event => { event.preventDefault(); send(); }}><label htmlFor="room-message" className="mb-1.5 block text-sm font-semibold">Message</label><div className="flex items-end gap-2"><textarea id="room-message" ref={textarea} rows={2} maxLength={20000} value={state.draft} onChange={event => controller.setDraft(event.target.value)} onCompositionStart={() => { composing.current = true; }} onCompositionEnd={() => { composing.current = false; }} onKeyDown={event => { if (event.key === "Enter" && !event.shiftKey && !composing.current && !event.nativeEvent.isComposing && event.keyCode !== 229) { event.preventDefault(); send(); } }} placeholder="Write a message…" className="min-h-12 min-w-0 flex-1 resize-none rounded-xl border border-input bg-background px-3 py-2.5 text-base leading-relaxed focus-visible:outline-2 focus-visible:outline-offset-2" aria-describedby="room-message-help" /><Button type="submit" aria-label={state.sending ? "Sending…" : "Send message"} aria-busy={state.sending} className="min-h-12 min-w-12 shrink-0 px-3 sm:px-5" disabled={state.sending || state.historyLoading || !state.draft.trim() || count > 10000}><Send className="size-4" aria-hidden="true" /><span className="hidden min-[375px]:inline">{state.sending ? "Sending…" : "Send message"}</span></Button></div><p id="room-message-help" className="mt-2 flex flex-wrap justify-between gap-1 text-[11px] text-muted-foreground"><span>Enter to send · Shift + Enter for a new line</span><span>{count.toLocaleString("en-GB")}/10,000</span></p></form> : <p role="status" className="rounded-xl bg-secondary p-3 text-sm leading-relaxed">{room.readOnlyMessage || "This room is read only."}</p>}
+          <p className="text-[10px] text-muted-foreground">Messages update when you send, refresh or load history. Up to 200 messages stay open at once; use the history controls to move through older and newer messages.</p>
+        </div>
+      </section>}
+    </div>
+  </DirectorySessionActionsContext.Provider>;
+}
+
+export function RoomChatUnavailable({ href = "/chat-rooms" }: { href?: string }) {
+  return <section className="mx-auto max-w-3xl space-y-5 px-5 py-12"><h1 className="text-2xl font-semibold">Room chat unavailable</h1><p className="text-sm text-muted-foreground">This room is unavailable or you no longer have access.</p><Button asChild variant="outline" className="min-h-11"><a href={href}>Back to Chat Rooms</a></Button></section>;
+}

@@ -68,17 +68,17 @@ function useMembershipRequest(action: "join" | "leave", roomId: string, token: s
   return { submit, pending, error, session };
 }
 
-export function JoinRoomButton({ roomId, roomName, token }: { roomId: string; roomName: string; token: string }) {
+export function JoinRoomButton({ roomId, roomName, token, chatHref }: { roomId: string; roomName: string; token: string; chatHref?: string }) {
   const router = useRouter();
   const { submit, pending, error, session } = useMembershipRequest("join", roomId, token);
   const [joined, setJoined] = useState(false);
   return <div className="space-y-3">
-    {joined ? <span className="inline-flex min-h-11 items-center gap-2 text-sm font-semibold"><Check className="size-4" aria-hidden="true" />Joined</span>
+    {joined ? <div className="space-y-2"><span className="inline-flex min-h-11 items-center gap-2 text-sm font-semibold"><Check className="size-4" aria-hidden="true" />Joined</span>{chatHref && <Button asChild className="min-h-11 w-full"><a href={chatHref}>Open chat</a></Button>}</div>
       : <Button type="button" className="min-h-11 w-full gap-2" disabled={pending || !session.ready} aria-busy={pending} onClick={async () => {
         if (await submit()) {
           if (!session.canAct()) return;
           setJoined(true);
-          session.announce(`You have joined ${roomName}.`);
+          session.announce(`You have joined ${roomName}.`, chatHref ? { href: chatHref, label: "Open chat" } : undefined);
           router.refresh();
         }
       }}><Plus className="size-4" aria-hidden="true" />{pending ? "Joining…" : "Join room"}</Button>}
@@ -115,7 +115,7 @@ export function MembershipCursorRecovery({ href }: { href: string }) {
   const session = useDirectorySessionActions();
   useEffect(() => {
     let stopped = false;
-    if (session.membershipChanged && session.canAct()) {
+    if (session.membershipChanged && !session.noticeAction && session.canAct()) {
       queueMicrotask(() => {
         if (!stopped && session.canAct()) {
           session.clearProtectedRoom();

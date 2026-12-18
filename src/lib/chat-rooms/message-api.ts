@@ -1,0 +1,126 @@
+import type { TrustedMessagingActor } from "../messaging/actor";
+import { MessagingError } from "../messaging/types";
+import type { createRoomMessageRepository } from "./message-repository";
+import { roomMessageLimits } from "./message-config";
+import type { RoomChatMessage, RoomChatRoom, RoomMessagePage, RoomMessageSendResult } from "./message-types";
+import { assertManagementRequestOrigin, ManagementRequestError, managementResponseHeaders, managementSearchParameters, readManagementJson } from "./management-http";
+import { ChatRoomError } from "./types";
+import { validateRoomFields, validateRoomMessageBody, validateRoomUuid } from "./validation";
+
+export type RoomMessageApiService = Readonly<{
+  actor: TrustedMessagingActor;
+  repository: Pick<ReturnType<typeof createRoomMessageRepository>, "read" | "send" | "validateVisible" | "rateLimit">;
+}>;
+type Dependencies = Readonly<{ getService(headers: Headers): Promise<RoomMessageApiService>; trustedOrigins(): readonly string[] }>;
+const messages = {
+  AUTHENTICATION_REQUIRED: "Please sign in again to open this conversation.",
+  FORBIDDEN: "This conversation is unavailable for your account.",
+  NOT_AVAILABLE: "This room conversation is unavailable or you no longer have access.",
+  POSTING_FORBIDDEN: "Posting permissions have changed. Check current room access before sending again.",
+  CONFLICT: "Your room membership has changed. Reopen the conversation to check current access.",
+  IDEMPOTENCY_CONFLICT: "This message identifier was already used for a different submission. Your text has been retained.",
+  INVALID_INPUT: "Check the message or page request and try again.",
+  RATE_LIMITED: "Please wait before trying again.",
+  PAYLOAD_TOO_LARGE: "This message request is too large.",
+  UNAVAILABLE: "The conversation is temporarily unavailable. Please try again.",
+} as const;
+type ErrorCode = keyof typeof messages;
+class MessageHttpError extends Error {
+  constructor(readonly status: number, readonly code: ErrorCode, readonly retryAfter?: number) { super(messages[code]); }
+}
+const json = (body: unknown, status = 200) => Response.json(body, { status, headers: managementResponseHeaders });
+function mapError(error: unknown, sending: boolean): MessageHttpError {
+  if (error instanceof MessageHttpError) return error;
+  if (error instanceof ManagementRequestError) return new MessageHttpError(error.status, error.code);
+  if ((error instanceof MessagingError || error instanceof ChatRoomError) && error.code === "AUTHENTICATION_REQUIRED") return new MessageHttpError(401, "AUTHENTICATION_REQUIRED");
+  if (!(error instanceof ChatRoomError)) return new MessageHttpError(503, "UNAVAILABLE");
+  if (error.code === "INVALID_INPUT") return new MessageHttpError(400, "INVALID_INPUT");
+  if (error.code === "CONFLICT") return new MessageHttpError(409, "CONFLICT");
+  if (error.code === "IDEMPOTENCY_CONFLICT") return new MessageHttpError(409, "IDEMPOTENCY_CONFLICT");
+  if (sending && error.code === "NOT_AUTHORIZED" && error.reason === "POSTING_RESTRICTED") return new MessageHttpError(403, "POSTING_FORBIDDEN");
+  if (error.code === "NOT_AUTHORIZED" && ["ACCOUNT_RESTRICTED", "AGE_NOT_CONFIRMED", "MESSAGING_NOT_ENABLED", "TUTOR_NOT_VERIFIED"].includes(error.reason ?? "")) return new MessageHttpError(403, "FORBIDDEN");
+  return error.reason || error.code === "NOT_AUTHORIZED" ? new MessageHttpError(404, "NOT_AVAILABLE") : new MessageHttpError(503, "UNAVAILABLE");
+}
+function roomId(value: string): string {
+  try { return validateRoomUuid(value); } catch { throw new MessageHttpError(404, "NOT_AVAILABLE"); }
+}
+function opaque(value: unknown, context = false): string {
+  if (typeof value !== "string" || !/^[A-Za-z0-9._-]{16,4096}$/.test(value)) throw new MessageHttpError(context ? 409 : 400, context ? "CONFLICT" : "INVALID_INPUT");
+  return value;
+}
+function projectRoom(room: RoomChatRoom): RoomChatRoom {
+  return { id: room.id, name: room.name, description: room.description, subject: room.subject, educationLevel: room.educationLevel,
+    rules: room.rules, visibility: room.visibility, audience: room.audience, status: room.status, postingMode: room.postingMode,
+    expiresAt: room.expiresAt, activeMembers: room.activeMembers, maxMembers: room.maxMembers, canSend: room.canSend,
+    readOnlyMessage: room.readOnlyMessage, canLeave: room.canLeave, canManage: room.canManage };
+}
+function projectMessage(message: RoomChatMessage): RoomChatMessage {
+  return { id: message.id, body: message.body, createdAt: message.createdAt, displayName: message.displayName, isOwnMessage: message.isOwnMessage };
+}
+function projectPage(page: RoomMessagePage): RoomMessagePage {
+  if (!Array.isArray(page.items) || page.items.length > roomMessageLimits.maximumPage || !["initial", "older", "newer"].includes(page.direction)) throw new MessageHttpError(503, "UNAVAILABLE");
+  return { direction: page.direction, items: page.items.map(projectMessage), olderCursor: page.olderCursor, newerCursor: page.newerCursor,
+    rangeBeforeCursor: page.rangeBeforeCursor, rangeAfterCursor: page.rangeAfterCursor, hasMoreNewer: page.hasMoreNewer,
+    visibilityKey: page.visibilityKey, room: projectRoom(page.room) };
+}
+function projectSend(result: RoomMessageSendResult): RoomMessageSendResult {
+  if (typeof result.idempotent !== "boolean") throw new MessageHttpError(503, "UNAVAILABLE");
+  // A saved send is deliberately not an incremental retrieval checkpoint.
+  return { message: projectMessage(result.message), idempotent: result.idempotent };
+}
+
+/** Context is carried in a header rather than a logged query string. Its
+ * authenticated encryption binds the account/session/room/original membership.
+ * No sender, generation, read cursor or role is accepted from the browser. */
+export function createRoomMessageApi(dependencies: Dependencies) {
+  async function execute(request: Request, method: "GET" | "POST", sending: boolean, operation: (service: RoomMessageApiService, context: string) => Promise<Response>) {
+    try {
+      if (request.method !== method) {
+        const response = json({ ok: false, error: { code: "FORBIDDEN", message: messages.FORBIDDEN } }, 405);
+        response.headers.set("Allow", method); return response;
+      }
+      assertManagementRequestOrigin(request, method, dependencies.trustedOrigins());
+      const service = await dependencies.getService(request.headers);
+      const rate = await service.repository.rateLimit(service.actor, { action: sending ? "message-send" : "message-read" });
+      if (!rate.allowed) {
+        if (!Number.isFinite(rate.retryAfter) || rate.retryAfter < 0) throw new MessageHttpError(503, "UNAVAILABLE");
+        throw new MessageHttpError(429, "RATE_LIMITED", Math.max(1, Math.ceil(rate.retryAfter)));
+      }
+      return await operation(service, opaque(request.headers.get("X-Chat-Context"), true));
+    } catch (error) {
+      const mapped = mapError(error, sending), response = json({ ok: false, error: { code: mapped.code, message: mapped.message } }, mapped.status);
+      if (mapped.retryAfter !== undefined) response.headers.set("Retry-After", String(mapped.retryAfter));
+      return response;
+    }
+  }
+  return Object.freeze({
+    read: (request: Request, id: string) => execute(request, "GET", false, async (service, context) => {
+      const query = managementSearchParameters(request, ["before", "after", "limit"]);
+      if (query.has("before") && query.has("after")) throw new MessageHttpError(400, "INVALID_INPUT");
+      const limit = query.get("limit");
+      if (limit !== null && (!/^[1-9][0-9]{0,2}$/.test(limit) || Number(limit) > roomMessageLimits.maximumPage)) throw new MessageHttpError(400, "INVALID_INPUT");
+      const page = await service.repository.read(service.actor, { roomId: roomId(id), context,
+        ...(query.has("before") ? { before: opaque(query.get("before")) } : {}),
+        ...(query.has("after") ? { after: opaque(query.get("after")) } : {}), ...(limit === null ? {} : { limit: Number(limit) }) });
+      return json({ ok: true, page: projectPage(page) });
+    }),
+    send: (request: Request, id: string) => execute(request, "POST", true, async (service, context) => {
+      managementSearchParameters(request, []);
+      const body = validateRoomFields(await readManagementJson(request), ["body", "clientMessageId"]);
+      const result = await service.repository.send(service.actor, { roomId: roomId(id), context,
+        body: validateRoomMessageBody(body.body), clientMessageId: validateRoomUuid(body.clientMessageId) });
+      return json({ ok: true, result: projectSend(result) });
+    }),
+    authority: (request: Request, id: string) => execute(request, "POST", false, async (service, context) => {
+      managementSearchParameters(request, []);
+      const body = validateRoomFields(await readManagementJson(request), ["ids"]);
+      if (!Array.isArray(body.ids) || body.ids.length > roomMessageLimits.visibleIds) throw new MessageHttpError(400, "INVALID_INPUT");
+      const ids = body.ids.map(value => validateRoomUuid(value));
+      const allowed = new Set(ids);
+      if (allowed.size !== ids.length) throw new MessageHttpError(400, "INVALID_INPUT");
+      const result = await service.repository.validateVisible(service.actor, { roomId: roomId(id), context, ids });
+      if (!Array.isArray(result.allowedIds) || result.allowedIds.length > ids.length || result.allowedIds.some(value => !allowed.has(value))) throw new MessageHttpError(503, "UNAVAILABLE");
+      return json({ ok: true, result: { allowedIds: result.allowedIds, visibilityKey: result.visibilityKey, room: projectRoom(result.room) } });
+    }),
+  });
+}

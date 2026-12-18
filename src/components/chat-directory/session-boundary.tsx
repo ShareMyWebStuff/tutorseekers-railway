@@ -22,6 +22,7 @@ export function DirectorySessionBoundary({ scope, children }: { scope: string; c
   const [documentScope] = useState(scope);
   const [confirmedIdentity, setConfirmedIdentity] = useState<string | null>(null);
   const [notice, setNotice] = useState("");
+  const [noticeAction, setNoticeAction] = useState<Readonly<{ href: string; label: string }> | undefined>();
   const [membershipChanged, setMembershipChanged] = useState(false);
   const actionsAllowed = useRef(false);
   const container = useRef<HTMLDivElement>(null);
@@ -126,9 +127,10 @@ export function DirectorySessionBoundary({ scope, children }: { scope: string; c
   return <DirectorySessionActionsContext.Provider value={{
     ready,
     canAct: () => actionsAllowed.current && !suspended.current && !needsFreshRequest.current && !reloadPending.current,
-    clearProtectedRoom: () => { actionsAllowed.current = false; suspended.current = true; flushSync(() => { setNotice(""); setState("cleared"); }); },
-    announce: message => { if (actionsAllowed.current) { setNotice(message); setMembershipChanged(true); } },
+    clearProtectedRoom: () => { actionsAllowed.current = false; suspended.current = true; flushSync(() => { setNotice(""); setNoticeAction(undefined); setState("cleared"); }); },
+    announce: (message, action) => { if (actionsAllowed.current) { setNotice(message); setNoticeAction(action); setMembershipChanged(true); } },
     notice,
+    noticeAction,
     membershipChanged,
   }}>
     {state !== "ready" && <div role="status" className="mx-auto w-full max-w-xl space-y-4 px-5 py-12">
