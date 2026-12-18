@@ -51,6 +51,44 @@ test("only currently authenticated canonical read grants become server-selected 
   for (const event of h.events) assert(isRoomChangedEvent(event.payload) || isRoomUnavailableEvent(event.payload));
 });
 
+test("capacity is temporary and the same authenticated socket recovers lazily without retaining rejected sources", async t => {
+  let lookups = 0;
+  const manager = createRoomSubscriptionManager({ maxSources: 1, lookup: async () => { lookups++; return state(); }, isHealthy: () => true,
+    emit() {}, async join() {}, async leave() {} });
+  t.after(() => manager.stop());
+  const identity = (socketId: string) => ({ socketId, userId: socketId, sessionId: socketId, role: "tutor" as const, isCurrent: () => true });
+  const first = identity("first"), second = identity("second");
+  const releaseFirst = manager.register(first), releaseSecond = manager.register(second);
+  const request = input();
+  const subscribe = (value = second) => new Promise<RoomSubscriptionAcknowledgement>(resolve => manager.subscribe(value.socketId, request, resolve, value));
+  assert.deepEqual(await subscribe(), { ok: false, code: "UNAVAILABLE" });
+  for (let index = 0; index < 50; index++) {
+    const rejected = identity(`rejected-${index}`), release = manager.register(rejected);
+    assert.deepEqual(await subscribe(rejected), { ok: false, code: "UNAVAILABLE" }); release();
+  }
+  assert.equal(lookups, 0);
+  assert.equal(manager.getDiagnostics().sources, 1); assert.equal(manager.getDiagnostics().subscriptions, 0);
+  assert.equal(manager.getDiagnostics().pending, 0); assert.equal(manager.getDiagnostics().timerCount, 0);
+  releaseFirst();
+  assert.deepEqual(await subscribe(), { ok: true, ...request });
+  assert.equal(lookups, 1); assert.equal(manager.getDiagnostics().sources, 1);
+  releaseSecond();
+  assert.equal(manager.getDiagnostics().sources, 0); assert.equal(manager.getDiagnostics().subscriptions, 0);
+  assert.equal(manager.getDiagnostics().expiryEntries, 0); assert.equal(manager.getDiagnostics().pendingSources, 0); assert.equal(manager.getDiagnostics().timerCount, 0);
+});
+
+test("a rejected capacity socket whose authentication expires cannot use lazy registration", async t => {
+  let current = true, lookups = 0;
+  const manager = createRoomSubscriptionManager({ maxSources: 1, lookup: async () => { lookups++; return state(); }, isHealthy: () => true,
+    emit() {}, async join() {}, async leave() {} });
+  t.after(() => manager.stop());
+  const release = manager.register({ socketId: "first", userId: "first", sessionId: "first", role: "tutor", isCurrent: () => true });
+  const second = { socketId: "second", userId: "second", sessionId: "second", role: "tutor" as const, isCurrent: () => current };
+  manager.register(second); current = false; release();
+  assert.deepEqual(await new Promise(resolve => manager.subscribe("second", input(), resolve, second)), { ok: false, code: "NOT_AVAILABLE" });
+  assert.equal(lookups, 0); assert.equal(manager.getDiagnostics().sources, 0);
+});
+
 test("a successful initial view emits a catch-up hint even when its late acknowledgement is discarded", async t => {
   let release: ((value: RoomPermissionState) => void) | undefined;
   const h = harness(t, { lookup: () => new Promise<RoomPermissionState>(resolve => { release = resolve; }) });

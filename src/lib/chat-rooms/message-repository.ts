@@ -4,7 +4,7 @@ import { getMessagingActorIdentity, type TrustedMessagingActor } from "../messag
 import { createRoomMemberActionCodec } from "./member-action-token";
 import { roomMessageLimits } from "./message-config";
 import { createRoomMessageTokenCodec, type RoomMessageFence } from "./message-token";
-import type { RoomChatBootstrap, RoomChatMessage, RoomChatRoom, RoomChatShell, RoomMessagePage, RoomMessageRateAction, RoomMessageReadInput, RoomMessageSendResult, RoomMessageVisibility } from "./message-types";
+import type { RoomChatBootstrap, RoomChatMessage, RoomChatRoom, RoomChatShell, RoomMessagePage, RoomMessageRateAction, RoomMessageReadInput, RoomMessageReconcileInput, RoomMessageReconciliation, RoomMessageSendResult, RoomMessageVisibility } from "./message-types";
 import { canLeaveRoom, canManageRoom, canReadRoomMessages, canSendRoomMessage } from "./permissions";
 import { listRoomMessagesInTransaction, persistRoomMessageInTransaction } from "./repository";
 import { unblockedIdentityPredicate, withChatRoomTransaction, type ChatRoomTransaction } from "./transactions";
@@ -75,7 +75,7 @@ export function createRoomMessageRepository(pool: Pick<Pool, "connect">, options
     return createHmac("sha256", secret()).update(JSON.stringify(["room-message-visibility-v1", getMessagingActorIdentity(actor), roomId,
       { admission: current.admission, history: current.history, revision: current.revision }, digest])).digest("base64url");
   };
-  const page = async (actor: TrustedMessagingActor, roomId: string, tx: ChatRoomTransaction, input: Readonly<{ before?: string; after?: string; limit?: number }>): Promise<RoomMessagePage> => {
+  const page = async (actor: TrustedMessagingActor, roomId: string, tx: ChatRoomTransaction, input: Readonly<{ before?: string; after?: string; limit?: number }>, currentVisibilityKey?: string): Promise<RoomMessagePage> => {
     readable(tx);
     const hasBefore = input.before !== undefined, hasAfter = input.after !== undefined;
     const current = fence(tx), direction = hasBefore ? "older" : hasAfter ? "newer" : "initial";
@@ -91,7 +91,7 @@ export function createRoomMessageRepository(pool: Pick<Pool, "connect">, options
       newerCursor: direction === "older" ? null : encode("after", direction === "newer" && result.nextCursor && last ? last.messageSequence : upper),
       hasMoreNewer: direction === "newer" && result.nextCursor !== null,
       rangeBeforeCursor: first ? encode("before", first.messageSequence) : null, rangeAfterCursor: last ? encode("after", last.messageSequence) : null,
-      visibilityKey: await visibilityKey(actor, roomId, tx), room: await roomProjection(tx) };
+      visibilityKey: currentVisibilityKey ?? await visibilityKey(actor, roomId, tx), room: await roomProjection(tx) };
   };
   const shell = (actor: TrustedMessagingActor, roomId: string, tx: ChatRoomTransaction): RoomChatShell => {
     readable(tx); const member = tx.context.membership!;
@@ -114,6 +114,32 @@ export function createRoomMessageRepository(pool: Pick<Pool, "connect">, options
       validateRoomFields(input, ["roomId", "context", "before", "after", "limit"]); const roomId = validateRoomUuid(input.roomId); pageLimit(input.limit);
       if (input.before !== undefined && input.after !== undefined) throw new ChatRoomError("INVALID_INPUT");
       return withChatRoomTransaction(pool, actor, { roomId }, async tx => { context(actor, roomId, tx, input.context); return page(actor, roomId, tx, input); });
+    },
+    reconcile(actor: TrustedMessagingActor, input: RoomMessageReconcileInput): Promise<RoomMessageReconciliation> {
+      validateRoomFields(input, ["roomId", "context", "ids", "before", "after", "limit", "visibilityKey"]);
+      const roomId = validateRoomUuid(input.roomId); pageLimit(input.limit);
+      if (input.before !== undefined && input.after !== undefined || !Array.isArray(input.ids) || input.ids.length > roomMessageLimits.visibleIds
+        || input.visibilityKey !== undefined && !/^[A-Za-z0-9_-]{43}$/.test(input.visibilityKey)) throw new ChatRoomError("INVALID_INPUT");
+      const ids = input.ids.map(validateRoomUuid);
+      if (new Set(ids).size !== ids.length) throw new ChatRoomError("INVALID_INPUT");
+      // Canonical actor, session, identity, room and admission locks also fence
+      // block writes. Retained-ID authority and paging share that transaction;
+      // a changed visibility stamp replaces the window without a second read.
+      return withChatRoomTransaction(pool, actor, { roomId }, async tx => {
+        const original = context(actor, roomId, tx, input.context), key = await visibilityKey(actor, roomId, tx);
+        const reset = input.visibilityKey !== undefined && input.visibilityKey !== key;
+        if (reset && (input.before !== undefined || input.after !== undefined)) {
+          // A reset may discard a valid checkpoint, never bypass its actor,
+          // session, direction, room or continuous-admission authentication.
+          const cursor = codec().decode(actor, roomId, input.before !== undefined ? "before" : "after", input.before ?? input.after);
+          const current = fence(tx);
+          if (!sameFence(cursor, current) || BigInt(cursor.position!) < BigInt(current.history) - BigInt(1)
+            || BigInt(cursor.position!) >= BigInt(tx.context.room!.nextMessageSequence)) conflict();
+        }
+        const allowed = ids.length ? (await tx.client.query<{ id: string }>(`SELECT id FROM chat_room_message WHERE "roomId"=$1 AND id=ANY($2::uuid[])
+          AND "messageSequence">=$3::bigint AND ${unblockedIdentityPredicate('chat_room_message."senderIdentityId"', '$4::uuid')}`, [roomId, ids, original.history, tx.actor.identityId])).rows : [];
+        return { allowedIds: allowed.map(row => row.id), reset, page: await page(actor, roomId, tx, reset ? {} : input, key) };
+      });
     },
     send(actor: TrustedMessagingActor, input: Readonly<{ roomId: string; context: string; body: string; clientMessageId: string }>): Promise<RoomMessageSendResult> {
       validateRoomFields(input, ["roomId", "context", "body", "clientMessageId"]); const roomId = validateRoomUuid(input.roomId), body = validateRoomMessageBody(input.body), key = validateRoomUuid(input.clientMessageId);

@@ -156,6 +156,41 @@ test("posting denial preserves readable history and switches to authoritative re
   await view.controller.send(); assert.equal(view.attempts.length, 1);
 });
 
+test("confirmed acknowledgement is not retained as unknown when a later history check is concealed", async () => {
+  const view = fixture(); await view.controller.verify(); view.controller.setDraft("Already saved");
+  const history = deferred<RoomMessagePage>(); view.read(() => history.promise);
+  const operation = view.controller.send();
+  for (let step = 0; step < 5; step++) await Promise.resolve();
+  view.controller.conceal();
+  assert.equal(view.controller.getSnapshot().failed.length, 0);
+  history.resolve(page(101, 102, "newer")); await operation;
+});
+
+test("confirmed rate limits do not consume unknown message allowance", async () => {
+  const view = fixture(); await view.controller.verify();
+  view.send(async () => { throw new RoomChatRequestError(429, "RATE_LIMITED"); });
+  view.controller.setDraft("Keep editable"); await view.controller.send();
+  assert.equal(view.controller.getSnapshot().failed.length, 0);
+  assert.equal(view.controller.getSnapshot().draft, "Keep editable");
+  view.controller.stop();
+});
+
+test("an oversized seed recovers with an initial read instead of exchanging opaque cursor kinds", async () => {
+  const before = Buffer.from(JSON.stringify({ kind: "before", position: "first" })).toString("base64url");
+  const after = Buffer.from(JSON.stringify({ kind: "after", position: "last" })).toString("base64url");
+  const view = fixture(page(1, 200, "initial", { rangeBeforeCursor: before, rangeAfterCursor: after }));
+  await view.controller.verify(); view.controller.setDraft("Own acknowledgement");
+  view.send(async () => ({ message: message(201, true), idempotent: false }));
+  const history = deferred<RoomMessagePage>(); view.read(query => { assert.deepEqual(query, {}); return history.promise; });
+  const operation = view.controller.send();
+  for (let step = 0; step < 6; step++) await Promise.resolve();
+  const state = view.controller.getSnapshot();
+  assert(state.messages.length + state.ownMessages.length <= 200);
+  assert.equal(state.ownMessages[0]?.id, "message-201");
+  assert.equal(state.olderCursor, null); assert.equal(state.newerCursor, null);
+  history.resolve(page(152, 201)); await operation; view.controller.stop();
+});
+
 test("a failed visibility reset must reload its initial window even if the block key returns to its earlier value", async () => {
   for (const resetDuringPage of [false, true]) {
     const view = fixture(); await view.controller.verify(); view.controller.setDraft("Keep this draft");

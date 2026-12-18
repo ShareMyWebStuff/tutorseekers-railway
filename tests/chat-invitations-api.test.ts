@@ -147,8 +147,17 @@ test("recipient lookup requires a bounded name search and returns only display n
   assert.deepEqual(await response.json(), { ok: true, page: { items: [{ displayName: "Fictional recipient", accountType: "student", inviteToken: token }], nextCursor: "opaque-next-page" } });
   assert.deepEqual(f.calls.at(-1), { name: "recipients", input: { roomId, search: "Fictional", limit: 5, cursor: "opaque-page" } });
   const count = f.calls.filter(call => call.name === "recipients").length;
-  for (const query of ["", "?search=a", "?search=", "?search=" + "x".repeat(101), "?search=ab%0A", "?search=ab&limit=11", "?search=ab&email=other", "?search=ab&search=cd"]) assert.equal((await f.api.recipients(f.get(query), roomId)).status, 400);
+  for (const query of ["", "?search=a", "?search=", "?search=" + "x".repeat(101), "?search=ab%01", "?search=ab&limit=11", "?search=ab&email=other", "?search=ab&search=cd"]) assert.equal((await f.api.recipients(f.get(query), roomId)).status, 400);
   assert.equal(f.calls.filter(call => call.name === "recipients").length, count);
+});
+
+test("recipient HTTP lookup uses canonical Unicode and whitespace criteria without treating punctuation as patterns", async () => {
+  const f = await fixture();
+  const raw = " \tE\u0301lodie\u00a0  O'Brien 100%_\n ";
+  assert.equal((await f.api.recipients(f.get("?" + new URLSearchParams({ search: raw })), roomId)).status, 200);
+  assert.deepEqual(f.calls.at(-1), { name: "recipients", input: { roomId, search: "\u00c9lodie O'Brien 100%_" } });
+  assert.equal((await f.api.recipients(f.get("?" + new URLSearchParams({ search: "e\u0301".repeat(100) })), roomId)).status, 200);
+  assert.equal((f.calls.at(-1)!.input as { search: string }).search, "\u00e9".repeat(100));
 });
 
 test("workflow read, write and invitation budgets return Retry-After without operations", async () => {

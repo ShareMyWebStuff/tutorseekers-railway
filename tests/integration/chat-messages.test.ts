@@ -47,6 +47,26 @@ test("persistent room message workspace preserves permissions, safe projections,
     const serialized = JSON.stringify(reloaded); for (const hidden of [owner.identityId, student.identityId, peer.identityId, owner.userId, student.userId, "@example.test", "messageSequence", "nextMessageSequence", "membershipGeneration", "historyStartSequence", "lastReadSequence"]) assert(!serialized.includes(hidden));
     await assert.rejects(messages.open(stranger, { roomId: room.id }), denied("UNAVAILABLE")); await assert.rejects(messages.open(a, { roomId: room.id }), denied("UNAVAILABLE"));
   });
+  await t.test("one reconciliation validates retained IDs and advances history or replaces changed visibility under canonical fences", async () => {
+    const room = await create("Combined consistent reconciliation"), opened = await messages.open(s, { roomId: room.id });
+    const first = await core.persistMessage(o, { roomId: room.id, expectedGeneration: "0", body: "A permitted tutor explanation" });
+    const second = await core.persistMessage(p, { roomId: room.id, expectedGeneration: "0", body: "A peer explanation" });
+    const current = await messages.reconcile(s, { roomId: room.id, context: opened.context, ids: [], after: opened.page.newerCursor!, visibilityKey: opened.page.visibilityKey });
+    assert.equal(current.reset, false); assert.deepEqual(current.page.items.map(item => item.id), [first.message.id, second.message.id]);
+    const ids = current.page.items.map(item => item.id), privateMessages = createMessagingRepository(f.pool);
+    await privateMessages.blockUser(s, peer.userId);
+    const peerWindow = await messages.open(p, { roomId: room.id });
+    await assert.rejects(messages.reconcile(s, { roomId: room.id, context: opened.context, ids, after: peerWindow.page.newerCursor!, visibilityKey: opened.page.visibilityKey }), denied("CONFLICT"));
+    await assert.rejects(messages.reconcile(s, { roomId: room.id, context: opened.context, ids, before: current.page.newerCursor!, visibilityKey: opened.page.visibilityKey }), denied("CONFLICT"));
+    const filtered = await messages.reconcile(s, { roomId: room.id, context: opened.context, ids, after: current.page.newerCursor!, visibilityKey: current.page.visibilityKey });
+    assert.equal(filtered.reset, true); assert.equal(filtered.page.direction, "initial");
+    assert.deepEqual(filtered.allowedIds, [first.message.id]); assert.deepEqual(filtered.page.items.map(item => item.id), [first.message.id]);
+    await privateMessages.unblockUser(s, peer.userId);
+    const unblocked = await messages.reconcile(s, { roomId: room.id, context: opened.context, ids: filtered.allowedIds, after: filtered.page.newerCursor!, visibilityKey: filtered.page.visibilityKey });
+    assert.equal(unblocked.reset, true); assert.deepEqual(unblocked.page.items.map(item => item.id), ids);
+    await assert.rejects(messages.reconcile(stranger, { roomId: room.id, context: opened.context, ids }), denied());
+    await assert.rejects(async () => messages.reconcile(s, { roomId: room.id, context: opened.context, ids: Array(201).fill(first.message.id) }), denied("INVALID_INPUT"));
+  });
   await t.test("lost-response retries and concurrent duplicate submissions persist one logical message", async () => {
     const room = await create("Idempotent group submission"), opened = await messages.open(s, { roomId: room.id }), key = randomUUID();
     const first = await send(s, room.id, opened.context, "A single persisted submission", key), retry = await send(s, room.id, opened.context, "A single persisted submission", key);
@@ -137,6 +157,7 @@ test("persistent room message workspace preserves permissions, safe projections,
       const room = await create(`Membership ${state}`), opened = await messages.open(s, { roomId: room.id }); const saved = await send(s, room.id, opened.context, "Retained protected body"); const current = ownChatMembership(await core.getMembership(s, { roomId: room.id }));
       if (state === "left") await core.leaveRoom(s, { roomId: room.id, expectedGeneration: current.membershipGeneration, expectedVersion: current.version }); else await core.changeMembership(o, { roomId: room.id, userId: student.userId, expectedGeneration: current.membershipGeneration, expectedVersion: current.version, membershipStatus: state });
       await assert.rejects(messages.read(s, { roomId: room.id, context: opened.context }), denied("UNAVAILABLE")); await assert.rejects(send(s, room.id, opened.context, "Denied"), denied("UNAVAILABLE")); await assert.rejects(messages.validateVisible(s, { roomId: room.id, context: opened.context, ids: [saved.message.id] }), denied("UNAVAILABLE"));
+      await assert.rejects(messages.reconcile(s, { roomId: room.id, context: opened.context, ids: [saved.message.id] }), denied("UNAVAILABLE"));
     }
   });
   await t.test("leaving and rejoining invalidates old context, pages and idempotency keys and starts a new history boundary", async () => {
@@ -144,6 +165,7 @@ test("persistent room message workspace preserves permissions, safe projections,
     const current = ownChatMembership(await core.getMembership(s, { roomId: room.id })); await core.leaveRoom(s, { roomId: room.id, expectedGeneration: current.membershipGeneration, expectedVersion: current.version }); await core.persistMessage(o, { roomId: room.id, expectedGeneration: "0", body: "Sent while absent" });
     const prior = (await f.pool.query('SELECT "membershipGeneration"::text FROM chat_room_member WHERE "roomId"=$1 AND "identityId"=$2', [room.id, student.identityId])).rows[0]; await core.joinRoom(s, { roomId: room.id, expectedGeneration: prior.membershipGeneration });
     await assert.rejects(messages.read(s, { roomId: room.id, context: opened.context }), denied("CONFLICT")); await assert.rejects(send(s, room.id, opened.context, "Old generation", key), denied("CONFLICT"));
+    await assert.rejects(messages.reconcile(s, { roomId: room.id, context: opened.context, ids: [] }), denied("CONFLICT"));
     const fresh = await messages.open(s, { roomId: room.id }); assert.deepEqual(fresh.page.items, []);
     await assert.rejects(send(s, room.id, fresh.context, "Old generation", key), denied("IDEMPOTENCY_CONFLICT"));
     const later = await send(s, room.id, fresh.context, "New generation"); assert.deepEqual((await messages.open(s, { roomId: room.id })).page.items.map(message => message.id), [later.message.id]);
@@ -151,11 +173,14 @@ test("persistent room message workspace preserves permissions, safe projections,
   await t.test("account switching, renewed sessions, revoked sessions and incompatible cursor directions fail closed", async () => {
     const room = await create("Session and cursor fence"), opened = await messages.open(s, { roomId: room.id }); await send(s, room.id, opened.context, "Owned draft outcome");
     await assert.rejects(messages.read(p, { roomId: room.id, context: opened.context }), denied("CONFLICT")); await assert.rejects(send(p, room.id, opened.context, "Wrong account"), denied("CONFLICT"));
+    await assert.rejects(messages.reconcile(p, { roomId: room.id, context: opened.context, ids: [] }), denied("CONFLICT"));
     const initial = await messages.read(s, { roomId: room.id, context: opened.context }); await assert.rejects(messages.read(s, { roomId: room.id, context: opened.context, before: initial.newerCursor! }), denied("CONFLICT"));
     const sessionId = randomUUID(); await f.pool.query('INSERT INTO session (id,token,"expiresAt","updatedAt","userId") VALUES ($1,$2,clock_timestamp()+interval \'1 hour\',clock_timestamp(),$3)', [sessionId, randomUUID(), student.userId]);
     await assert.rejects(messages.read(await chatActorFor({ userId: student.userId, sessionId }), { roomId: room.id, context: opened.context }), denied("CONFLICT"));
+    await assert.rejects(messages.reconcile(await chatActorFor({ userId: student.userId, sessionId }), { roomId: room.id, context: opened.context, ids: [] }), denied("CONFLICT"));
     const victim = await seedChatMember(f.pool), actor = await chatActorFor(victim); await core.joinRoom(actor, { roomId: room.id }); const view = await messages.open(actor, { roomId: room.id }); await f.pool.query('DELETE FROM session WHERE id=$1', [victim.sessionId]);
     await assert.rejects(messages.read(actor, { roomId: room.id, context: view.context }), denied("AUTHENTICATION_REQUIRED"));
+    await assert.rejects(messages.reconcile(actor, { roomId: room.id, context: view.context, ids: [] }), denied("AUTHENTICATION_REQUIRED"));
   });
   await t.test("room suspension, expiry, owner verification loss and ineligible accounts revoke current reading", async () => {
     for (const loss of ["suspension", "expiry", "owner verification"] as const) {

@@ -25,17 +25,20 @@ test("TS-CHAT-009 live rooms use the existing authenticated connection and autho
   const people = { student, tutor, guardian }, pages = [student.page, tutor.page, guardian.page];
   const rooms = fixture.messageRooms;
   const accounts = new Map<Page, Account>(pages.map((page, index) => [page, (["student", "tutor", "guardian"] as const)[index]]));
-  const statistics = new Map<Page, { gets: number; active: Set<BrowserRequest>; maximum: number; websockets: number }>();
+  const statistics = new Map<Page, { reads: number; active: Set<BrowserRequest>; maximum: number; websockets: number }>();
   const rendered = new Map<Page, Map<string, number>>();
   const latency: { submitToRenderMs: number; acceptedToRenderMs: number; renderedBeforeAck: boolean }[] = [];
   const observe = async (page: Page) => {
     if (statistics.has(page)) return;
-    const state = { gets: 0, active: new Set<BrowserRequest>(), maximum: 0, websockets: 0 };
+    const state = { reads: 0, active: new Set<BrowserRequest>(), maximum: 0, websockets: 0 };
     const seen = new Map<string, number>(); statistics.set(page, state); rendered.set(page, seen);
     await page.exposeBinding("__tsChatLiveRendered", (_source, id: unknown) => { if (typeof id === "string" && !seen.has(id)) seen.set(id, performance.now()); });
     page.on("request", request => {
-      if (request.method() !== "GET" || !/^\/api\/chat-rooms\/[^/]+\/messages$/.test(new URL(request.url()).pathname)) return;
-      state.gets++; state.active.add(request); state.maximum = Math.max(state.maximum, state.active.size);
+      const path = new URL(request.url()).pathname;
+      const protectedRead = request.method() === "GET" && /^\/api\/chat-rooms\/[^/]+\/messages$/.test(path)
+        || request.method() === "POST" && /^\/api\/chat-rooms\/[^/]+\/messages\/(?:reconcile|authority)$/.test(path);
+      if (!protectedRead) return;
+      state.reads++; state.active.add(request); state.maximum = Math.max(state.maximum, state.active.size);
     });
     const finished = (request: BrowserRequest) => { state.active.delete(request); };
     page.on("requestfinished", finished); page.on("requestfailed", finished);
@@ -87,8 +90,7 @@ test("TS-CHAT-009 live rooms use the existing authenticated connection and autho
         if (matches) acceptedAt = performance.now();
         return matches;
       });
-      if (attempt === 0) await page.getByRole("button", { name: "Send message", exact: true }).click();
-      else await page.getByRole("button", { name: "Retry message", exact: true }).click();
+      await page.getByRole("button", { name: "Send message", exact: true }).click();
       const response = await result;
       if (response.status() === 429) { await honourTutorRetryAfter(response); continue; }
       assert.equal(response.status(), 200); await privateResponse(response);
@@ -136,10 +138,10 @@ test("TS-CHAT-009 live rooms use the existing authenticated connection and autho
   });
   await scenario("B active room subscriptions isolate activity from a different room", async () => {
     await open(guardian.page, "history");
-    const old = await ids(guardian.page), gets = statistics.get(guardian.page)!.gets, outgoing = fixture.outgoing.get(fixture.members.guardian.userId) ?? 0;
+    const old = await ids(guardian.page), reads = statistics.get(guardian.page)!.reads, outgoing = fixture.outgoing.get(fixture.members.guardian.userId) ?? 0;
     const body = "A room-isolated live explanation.";
     await send(tutor.page, "shared", body); await visible(student.page, body); await drain();
-    assert.equal(statistics.get(guardian.page)!.gets, gets);
+    assert.equal(statistics.get(guardian.page)!.reads, reads);
     assert.equal(fixture.outgoing.get(fixture.members.guardian.userId) ?? 0, outgoing, "Unrelated room activity was disclosed to another subscription.");
     await foregroundIfConcealed(guardian.page); await history(guardian.page).waitFor();
     assert.deepEqual(await ids(guardian.page), old);

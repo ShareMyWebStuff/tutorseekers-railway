@@ -3,11 +3,13 @@ import { randomUUID } from "node:crypto";
 import type { TrustedMessagingActor } from "../messaging/actor";
 import { conversationAccessSql } from "../messaging/access-sql";
 import { canViewMemberRoomDetails } from "./directory-policy";
+import { normalizeDirectoryText } from "./directory-validation";
 import { validateRoomInvitationOptions, type RoomInvitationOptions } from "./invitation-config";
 import { createRoomWorkflowTokenCodec, type WorkflowTokenData } from "./invitation-token";
 import { roomWorkflowActions, type InvitationRecipient, type InvitationRoom, type RoomInvitationSummary, type RoomRequestActions, type RoomRequestSummary, type RoomWorkflowAction, type RoomWorkflowPage, type RoomWorkflowRateAction, type WorkflowMutationResult } from "./invitation-types";
 import { canAccessRoomDirectory, canApproveMembership, canInviteMember, canParticipateInRoom, canRequestMembership } from "./permissions";
 import { admitApprovedMemberInTransaction, assertRoomCapacityInTransaction, resolvePendingAdmissionWorkflows } from "./repository";
+import { normalizedChatSearchSql } from "./search-normalization";
 import { hasOwnerBlockConflict, loadMember, memberColumns, roomColumns, withChatRoomTransaction, type ChatRoomTransaction } from "./transactions";
 import { ChatRoomError, type ChatRoom, type ChatRoomAccount, type ChatRoomMember, type ChatRoomPage, type RoomPolicyContext } from "./types";
 import { validateRoomEnum, validateRoomFields, validateRoomUuid, validateRoomVersion } from "./validation";
@@ -203,8 +205,9 @@ export function createRoomInvitationRepository(pool: Pick<Pool, "connect">, opti
 
     searchRecipients(actor: TrustedMessagingActor, input: Readonly<{ roomId: string; search: string; cursor?: string; limit?: number }>): Promise<ChatRoomPage<InvitationRecipient>> {
       validateRoomFields(input, ["roomId", "search", "cursor", "limit"]); const roomId = validateRoomUuid(input.roomId), size = limit(input.limit, 10);
-      if (typeof input.search !== "string" || [...input.search.trim()].length < 2 || [...input.search].length > 100 || /\u0000|\p{Cs}/u.test(input.search)) throw new ChatRoomError("INVALID_INPUT");
-      const search = input.search.trim().normalize("NFC"), scope = `recipients:${roomId}:${search}`, cursor = cursorId(actor, scope, input.cursor);
+      const search = normalizeDirectoryText(input.search);
+      if ([...search].length < 2) throw new ChatRoomError("INVALID_INPUT");
+      const scope = `recipients:${roomId}:${search}`, cursor = cursorId(actor, scope, input.cursor);
       return withChatRoomTransaction(pool, actor, { roomId }, async tx => {
         requireManager(tx.context); await assertRoomCapacityInTransaction(tx);
         const rows = (await tx.client.query<{ identityId: string; userId: string; displayName: string; role: ChatRoomAccount["role"]; generation: string | null; memberVersion: string | null; restrictionRevision: string | null; priorId: string | null; priorVersion: string | null }>(`SELECT target.id AS "identityId",u.id AS "userId",COALESCE(NULLIF(left(btrim(u.name),100),''),'Member') AS "displayName",u.role,
@@ -212,7 +215,7 @@ export function createRoomInvitationRepository(pool: Pick<Pool, "connect">, opti
           FROM messaging_identity target JOIN "user" u ON u.id=target."userId" JOIN messaging_profile p ON p."userId"=u.id
           LEFT JOIN chat_room_member m ON m."roomId"=$3 AND m."identityId"=target.id
           LEFT JOIN LATERAL (SELECT prior.id,prior.version FROM chat_room_invitation prior WHERE prior."roomId"=$3 AND prior."recipientIdentityId"=target.id ORDER BY prior."createdAt" DESC,prior.id DESC LIMIT 1) latest ON true
-          WHERE target.id<>$2 AND ($4::uuid IS NULL OR target.id>$4) AND strpos(lower(left(btrim(u.name),100)),lower($5))>0
+          WHERE target.id<>$2 AND ($4::uuid IS NULL OR target.id>$4) AND strpos(lower(${normalizedChatSearchSql("left(btrim(u.name),100)")}),lower($5))>0
             AND u.role IN ('student','parent_guardian','tutor') AND p."ageCategory"='adult' AND p."messagingStatus"='enabled'
             AND (u.role<>'tutor' OR p."tutorVerificationStatus"='verified') AND (u.banned IS DISTINCT FROM TRUE OR u."banExpires"<=clock_timestamp())
             AND (m."roomId" IS NULL OR m."membershipStatus"='left')

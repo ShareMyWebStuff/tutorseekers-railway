@@ -108,7 +108,7 @@ async function fixture(t: TestContext) {
     return createElement("p", null, value);
   }
   const render = async () => act(async () => { root.render(createElement(StrictMode, null, createElement(RealtimeControllerProvider, { controller: realtime, authentication: { status: "authenticated", userId: "one", sessionId: "one", expiresAt: Date.now() + 60_000 } }, createElement(Probe)))); await flushWork(); });
-  const settle = async () => act(async () => { await new Promise(resolve => setTimeout(resolve, 130)); await flushWork(); });
+  const settle = async (milliseconds = 130) => act(async () => { await new Promise(resolve => setTimeout(resolve, milliseconds)); await flushWork(); });
   t.after(async () => { await act(async () => root.unmount()); controller.stop(); dom.window.close(); for (const [key, value] of previous) { if (value) Object.defineProperty(globalThis, key, value); else Reflect.deleteProperty(globalThis, key); } });
   return { realtime, controller, reads, render, settle, root, dom, page(value: RoomMessagePage) { currentPage = value; }, async room(value: string) { selected = value; await render(); } };
 }
@@ -129,10 +129,10 @@ test("duplicate/out-of-order room hints coalesce; reconnect catches up without a
   const view = await fixture(t); await view.render(); await view.settle(); view.reads.length = 0;
   const current = view.realtime.requests.at(-1)!; view.controller.setDraft("Draft stays in this conversation"); view.page(page(103));
   await act(async () => { for (let index = 0; index < 30; index++) view.realtime.emit("chat:room:changed", { version: 1, ...current }); await flushWork(); });
-  await view.settle(); assert.equal(view.reads.length, 1); assert.equal(view.controller.getSnapshot().draft, "Draft stays in this conversation");
+  await view.settle(2_200); assert.equal(view.reads.length, 1); assert.equal(view.controller.getSnapshot().draft, "Draft stays in this conversation");
   assert.equal(view.controller.getSnapshot().messages.at(-1)?.id, "message-103");
   await act(async () => view.realtime.connection(false)); view.page(page(104));
-  await act(async () => view.realtime.connection(true)); await view.settle();
+  await act(async () => view.realtime.connection(true)); await view.settle(2_200);
   assert.equal(view.controller.getSnapshot().messages.at(-1)?.id, "message-104"); assert.equal(view.realtime.eventCount, 3);
 });
 
@@ -160,6 +160,58 @@ test("an explicit current subscription access denial remains terminal after an e
   await act(async () => { ack.resolve({ ok: false, code: "NOT_AVAILABLE" }); await flushWork(); });
   assert.equal(view.controller.getSnapshot().access, "denied");
   assert.equal(view.controller.getSnapshot().draft, ""); assert.equal(view.controller.getSnapshot().messages.length, 0);
+});
+
+for (const code of ["UNAVAILABLE", "RATE_LIMITED", "INVALID_INPUT"] as const) {
+  test(`temporary or invalid-input ${code} acknowledgement preserves authorised HTTP content and draft`, async t => {
+    const view = await fixture(t);
+    view.realtime.acknowledge = async () => ({ ok: false, code });
+    view.controller.setDraft("Safe HTTP draft");
+    await view.render();
+    assert.equal(view.controller.getSnapshot().access, "ready");
+    assert.equal(view.controller.getSnapshot().draft, "Safe HTTP draft");
+    assert.equal(view.controller.getSnapshot().messages[0]?.body, "Body 100");
+    assert.match(view.dom.window.document.body.textContent!, /temporarily unavailable/);
+  });
+}
+
+test("a capacity acknowledgement retries on the same connection and catches up after capacity is released", async t => {
+  const view = await fixture(t);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let available = false;
+  view.realtime.acknowledge = async value => available ? { ok: true, ...value } : { ok: false, code: "UNAVAILABLE" };
+  view.controller.setDraft("Kept during capacity recovery");
+  await view.render();
+  const request = view.realtime.requests.at(-1)!;
+  const count = view.realtime.requests.length;
+  assert.equal(view.controller.getSnapshot().access, "ready");
+  available = true;
+  await act(async () => { t.mock.timers.tick(1_000); await flushWork(); t.mock.timers.tick(150); await flushWork(); });
+  assert.equal(view.realtime.requests.length, count + 1);
+  assert.deepEqual(view.realtime.requests.at(-1), request);
+  assert.equal(view.controller.getSnapshot().messages.at(-1)?.id, "message-101");
+  assert.equal(view.controller.getSnapshot().draft, "Kept during capacity recovery");
+  assert.match(view.dom.window.document.body.textContent!, /Live updates connected/);
+  await act(async () => view.root.unmount());
+  const finalCount = view.realtime.requests.length;
+  await act(async () => { t.mock.timers.tick(120_000); await flushWork(); });
+  assert.equal(view.realtime.requests.length, finalCount); assert.equal(view.realtime.eventCount, 0);
+});
+
+test("realtime temporary recovery stops after five retries and foreground action can restart it", async t => {
+  const view = await fixture(t);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  view.realtime.acknowledge = async () => ({ ok: false, code: "UNAVAILABLE" });
+  await view.render();
+  const initial = view.realtime.requests.length;
+  for (let count = 0; count < 7; count++) await act(async () => { t.mock.timers.tick(32_000); await flushWork(); });
+  assert.equal(view.realtime.requests.length, initial + 5);
+  await act(async () => { t.mock.timers.tick(120_000); await flushWork(); });
+  assert.equal(view.realtime.requests.length, initial + 5);
+  view.realtime.acknowledge = async value => ({ ok: true, ...value });
+  await act(async () => { view.dom.window.dispatchEvent(new view.dom.window.Event("focus")); await flushWork(); t.mock.timers.tick(150); await flushWork(); });
+  assert.equal(view.realtime.requests.length, initial + 6);
+  assert.match(view.dom.window.document.body.textContent!, /Live updates connected/);
 });
 
 test("confirmed live access loss clears messages and draft and ignores a stale success acknowledgement", async t => {

@@ -167,18 +167,32 @@ export function createRoomSubscriptionManager(options: {
       enqueue(source, force);
     }
   };
+  const admit = (identity: Identity) => {
+    if (stopped || sources.size >= maxSources || !identity.isCurrent()) return undefined;
+    const source: Source = { identity, tokens: 12, tokenAt: now() };
+    sources.set(identity.socketId, source); index(byUser, identity.userId, source); index(bySession, identity.sessionId, source);
+    return source;
+  };
   return {
     register(identity: Identity) {
-      if (stopped || sources.size >= maxSources || sources.has(identity.socketId)) return () => undefined;
-      const source: Source = { identity, tokens: 12, tokenAt: now() }; sources.set(identity.socketId, source);
-      index(byUser, identity.userId, source); index(bySession, identity.sessionId, source);
-      return () => { if (sources.get(identity.socketId) !== source) return; if (source.view) leave(source, source.view); sources.delete(identity.socketId); unindex(byUser, identity.userId, source); unindex(bySession, identity.sessionId, source); };
+      if (!sources.has(identity.socketId)) admit(identity);
+      // The authenticated socket already owns this identity. Keep no rejected
+      // socket index: the same cleanup also removes a later lazy admission.
+      return () => { const source = sources.get(identity.socketId); if (source?.identity !== identity) return; if (source.view) leave(source, source.view); sources.delete(identity.socketId); unindex(byUser, identity.userId, source); unindex(bySession, identity.sessionId, source); };
     },
-    subscribe(socketId: string, input: unknown, callback: unknown) {
+    subscribe(socketId: string, input: unknown, callback: unknown, identity?: Identity) {
       counts.received++;
       if (typeof callback !== "function") { counts.rejected++; return; }
-      const ack = callback as Acknowledge, source = sources.get(socketId);
+      const ack = callback as Acknowledge;
       if (!isRoomSubscriptionInput(input)) { counts.rejected++; acknowledge(ack, { ok: false, code: "INVALID_INPUT" }); return; }
+      // This optional identity is supplied by socket.ts, never by a packet.
+      // A capacity rejection is temporary; retry can admit this healthy socket
+      // when another socket releases its source slot.
+      let source = sources.get(socketId);
+      if (!source && identity?.socketId === socketId && identity.isCurrent() && !stopped) {
+        source = admit(identity);
+        if (!source) { counts.rejected++; acknowledge(ack, { ok: false, code: "UNAVAILABLE" }); return; }
+      }
       if (!source || !source.identity.isCurrent()) { counts.rejected++; acknowledge(ack, { ok: false, code: "NOT_AVAILABLE" }); return; }
       source.tokens = Math.min(12, source.tokens + Math.max(0, now() - source.tokenAt) / 2_000); source.tokenAt = now();
       if (source.tokens < 1) { counts.rejected++; acknowledge(ack, { ok: false, code: "RATE_LIMITED" }); return; } source.tokens--;

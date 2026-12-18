@@ -24,7 +24,9 @@ export function useRealtimeRoomMessages(options: Options) {
 
   useEffect(() => {
     if (!options.enabled || !state.isConnected) return;
-    let stopped = false, subscribed = false, epoch = 0;
+    let stopped = false, subscribed = false, epoch = 0, retries = 0, requesting = false, pendingRetry = false;
+    let retryTimer: ReturnType<typeof setTimeout> | undefined;
+    const cancelRetry = () => { if (retryTimer) clearTimeout(retryTimer); retryTimer = undefined; pendingRetry = false; };
     const desired: RoomSubscriptionInput = { roomId: options.roomId, subscriptionId: crypto.randomUUID() };
     const matches = (value: { roomId: string; subscriptionId: string }) => value.roomId === desired.roomId && value.subscriptionId === desired.subscriptionId;
     const refresh = createRoomLiveRefresh(async () => {
@@ -37,37 +39,58 @@ export function useRealtimeRoomMessages(options: Options) {
       if (snapshot.access === "ready") setSubscription("connected");
       return snapshot.access === "ready" && snapshot.hasMoreNewer && !snapshot.livePending;
     });
-    wake.current = refresh.signal;
+    const retry = () => {
+      if (stopped || subscribed || retryTimer || retries >= 5) return;
+      retryTimer = setTimeout(() => { retryTimer = undefined; if (requesting) pendingRetry = true; else attemptSubscription(); }, 1_000 * 2 ** retries++);
+    };
+    const connected = () => { subscribed = true; retries = 0; cancelRetry(); refresh.signal(); };
+    const wakeSubscription = () => {
+      if (subscribed) refresh.signal();
+      else if (!requesting && !retryTimer) { retries = 0; attemptSubscription(); }
+    };
+    wake.current = wakeSubscription;
     // Register before subscribing: an event preceding the acknowledgement must
     // not fall into the initial-load/subscription gap.
     const cleanups = [
-      subscribeEvent("chat:room:changed", value => { if (!stopped && isRoomChangedEvent(value) && matches(value)) { subscribed = true; refresh.signal(); } }),
+      subscribeEvent("chat:room:changed", value => { if (!stopped && isRoomChangedEvent(value) && matches(value)) connected(); }),
       subscribeEvent("chat:room:access-changed", value => {
         if (stopped || !isRoomChangedEvent(value) || !matches(value)) return;
-        subscribed = true; latest.current.accessChanged(); refresh.signal();
+        connected(); latest.current.accessChanged();
       }),
       subscribeEvent("chat:room:unavailable", value => {
         if (stopped || !isRoomUnavailableEvent(value) || !matches(value)) return;
         epoch++; subscribed = false; setSubscription("unavailable"); latest.current.unavailable(value.reason === "access");
+        if (value.reason === "access") cancelRetry(); else retry();
       }),
     ];
     queueMicrotask(() => { if (!stopped) setSubscription("pending"); });
-    const attempt = epoch;
-    void subscribeRoom(desired).then(result => {
-      if (stopped || attempt !== epoch) return;
-      if (result?.ok && matches(result)) { subscribed = true; refresh.signal(); }
-      else {
-        // A revision fence may retire the original ACK while a newer current
-        // signal has already proved this desired subscription and caught up.
-        // Transport timeout is not a later authoritative access denial.
-        if (result === null && subscribed) return;
-        setSubscription("unavailable");
-        if (result && !result.ok && ["NOT_AVAILABLE", "INVALID_INPUT"].includes(result.code)) latest.current.unavailable(true);
-      }
-    }).catch(() => { if (!stopped && attempt === epoch && !subscribed) setSubscription("unavailable"); });
+    function attemptSubscription() {
+      if (stopped || requesting) return;
+      requesting = true;
+      const attempt = epoch;
+      void subscribeRoom(desired).then(result => {
+        if (stopped || attempt !== epoch) return;
+        if (result?.ok && matches(result)) connected();
+        else {
+          // An ACK timeout cannot downgrade a newer authorised room hint.
+          if (result === null && subscribed) return;
+          setSubscription("unavailable");
+          if (result && !result.ok && result.code === "NOT_AVAILABLE") { cancelRetry(); latest.current.unavailable(true); }
+          else {
+            if (retries === 0) latest.current.unavailable(false);
+            if (!result || !result.ok && result.code !== "INVALID_INPUT") retry();
+          }
+        }
+      }).catch(() => { if (!stopped && attempt === epoch && !subscribed) { setSubscription("unavailable"); retry(); } })
+        .finally(() => { requesting = false; if (pendingRetry) { pendingRetry = false; attemptSubscription(); } });
+    }
+    attemptSubscription();
+    const foreground = () => { if (document.visibilityState !== "hidden") wakeSubscription(); };
+    window.addEventListener("focus", foreground);
     return () => {
-      stopped = true; epoch++; refresh.stop();
-      if (wake.current === refresh.signal) wake.current = null;
+      stopped = true; epoch++; refresh.stop(); cancelRetry();
+      window.removeEventListener("focus", foreground);
+      if (wake.current === wakeSubscription) wake.current = null;
       for (const cleanup of cleanups) cleanup();
       unsubscribeRoom(desired);
     };

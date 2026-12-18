@@ -15,7 +15,7 @@ type WorkloadContext = {
   fixture: Awaited<ReturnType<typeof liveRoomBrowserFixture>>;
   pages: Page[]; tutor: Page; rooms: Record<string, ChatRoom>;
   accounts: Map<Page, "student" | "tutor" | "guardian">;
-  statistics: Map<Page, { gets: number; active: Set<BrowserRequest>; maximum: number; websockets: number }>;
+  statistics: Map<Page, { reads: number; active: Set<BrowserRequest>; maximum: number; websockets: number }>;
   rendered: Map<Page, Map<string, number>>; latency: Sample[];
   open(page: Page, key: string): Promise<void>;
   send(page: Page, key: string, body: string): Promise<Submission>;
@@ -78,13 +78,13 @@ export async function verifyLiveRoomWorkloads(context: WorkloadContext) {
       await untilTutor(() => peers.every((peer, index) => peer.signals > before[index]), "A controlled authenticated socket missed the room change.");
       await drain();
       await untilTutor(() => pages.every(page => statistics.get(page)!.active.size === 0), "The ordinary delivery has not finished its observed history request before the burst measurement.");
-      const initialGets = pages.reduce((sum, page) => sum + statistics.get(page)!.gets, 0), notifications = fixture.wire.roomMessageNotifications, events = fixture.wire.roomEvents;
+      const initialReads = pages.reduce((sum, page) => sum + statistics.get(page)!.reads, 0), notifications = fixture.wire.roomMessageNotifications, events = fixture.wire.roomEvents;
       const burstSize = 12, bodies = [];
       for (let index = 0; index < burstSize; index++) { const burst = `Controlled burst ${size}/${index + 1}: a fictional mathematical explanation.`; bodies.push(burst); await fixture.send(room.id, burst); }
       for (const page of pages) { await visible(page, bodies.at(-1)!); await assertOrder(page, room.id); }
       await untilTutor(() => fixture.wire.roomMessageNotifications === notifications + burstSize, "A newly persisted burst did not produce exactly one database signal per message.");
       await drain();
-      const requests = pages.reduce((sum, page) => sum + statistics.get(page)!.gets, 0) - initialGets;
+      const requests = pages.reduce((sum, page) => sum + statistics.get(page)!.reads, 0) - initialReads;
       assert(requests > 0 && requests < burstSize * pages.length, "A notification burst caused one history request per message per browser.");
       for (const page of pages) assert.equal(statistics.get(page)!.maximum, 1, "An active room ran concurrent incremental history retrievals.");
       const usage = await fixture.connectionUsage(); assert(usage.connections <= 5, "Realtime allocated connections per room member.");
