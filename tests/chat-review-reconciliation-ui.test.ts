@@ -134,8 +134,107 @@ async function fixture(t: TestContext, initialRows = 0) {
     element.scrollTop = 0;
     return element;
   };
-  return { dom, clock, realtime, rows, queries, add, response, type, click, visibleIds, unmount, readingPosition, get active() { return active; }, get maximum() { return maximum; }, reconcile: (value: typeof reconcile) => { reconcile = value; }, switchAccount: async () => act(async () => { atom.set({ ...atom.get(), data: { ...authData, user: { ...authData.user, id: "replacement-account" } } }); await flush(); }) };
+  return { dom, clock, realtime, rows, queries, add, response, type, click, visibleIds, unmount, readingPosition, position: (value: string | undefined) => value === undefined ? undefined : cursors.get(value), get active() { return active; }, get maximum() { return maximum; }, reconcile: (value: typeof reconcile) => { reconcile = value; }, switchAccount: async () => act(async () => { atom.set({ ...atom.get(), data: { ...authData, user: { ...authData.user, id: "replacement-account" } } }); await flush(); }) };
 }
+
+test("R11 queued Load older survives a live signal during a genuine five-second cooldown and displays all151 rows", async t => {
+  const view = await fixture(t, 150), element = view.readingPosition();
+  await act(async () => { element.scrollTop = 200; element.dispatchEvent(new view.dom.window.Event("scroll", { bubbles: true })); await flush(); });
+  const anchorId = view.visibleIds()[10], anchor = () => view.dom.window.document.querySelector<HTMLElement>(`article[data-message-id="${anchorId}"]`)!;
+  const originalTop = anchor().getBoundingClientRect().top;
+  let limited = false;
+  view.reconcile(async query => {
+    if (!limited) { limited = true; return Response.json({ ok: false, error: { code: "RATE_LIMITED", message: "Please wait before reading again." } }, { status: 429, headers: { "Retry-After": "5" } }); }
+    return view.response(query);
+  });
+  await act(async () => { view.realtime.acknowledge(); await flush(); }); await view.clock.advance(100); assert(limited);
+  const limitedAt = view.queries.at(-1)!.at, beforeRecovery = view.queries.length;
+  await view.click("Load older messages"); view.add(1);
+  await act(async () => { view.realtime.emit("chat:room:changed"); await flush(); });
+  await view.clock.advance(4_999); assert.equal(view.queries.length, beforeRecovery, "The live signal must not bypass Retry-After.");
+  await view.clock.advance(10_000);
+  const recovered = view.queries.slice(beforeRecovery);
+  assert(recovered.length > 0); assert(recovered[0].at >= limitedAt + 5_000);
+  assert.equal(view.position(recovered[0].query.before), 101, "The first allowed request must retain the originally queued before101 navigation.");
+  assert.equal(recovered[0].query.after, undefined);
+  assert.deepEqual(view.visibleIds(), view.rows.map(row => row.id), "The explicit older page and single newer row must both appear without another signal.");
+  assert.equal(view.visibleIds().length, 151); assert.equal(new Set(view.visibleIds()).size, 151);
+  assert.equal(anchor().getBoundingClientRect().top, originalTop, "Recovery must preserve the original reading anchor.");
+  assert.equal(view.maximum, 1); assert.equal(view.active, 0); assert.equal(view.clock.timers.size, 0);
+});
+
+async function queuedOlderCooldown(t: TestContext, seed = 150, priorOlderPages = 0) {
+  const view = await fixture(t, seed), element = view.readingPosition();
+  for (let index = 0; index < priorOlderPages; index++) await view.click("Load older messages");
+  await act(async () => { element.scrollTop = 200; element.dispatchEvent(new view.dom.window.Event("scroll", { bubbles: true })); await flush(); });
+  const anchorId = view.visibleIds()[10], anchor = () => view.dom.window.document.querySelector<HTMLElement>(`article[data-message-id="${anchorId}"]`)!;
+  const originalTop = anchor().getBoundingClientRect().top;
+  let limited = false;
+  view.reconcile(async query => {
+    if (!limited) { limited = true; return Response.json({ ok: false, error: { code: "RATE_LIMITED", message: "Please wait before reading again." } }, { status: 429, headers: { "Retry-After": "5" } }); }
+    return view.response(query);
+  });
+  await act(async () => { view.realtime.acknowledge(); await flush(); }); await view.clock.advance(100); assert(limited);
+  const limitedAt = view.queries.at(-1)!.at, beforeRecovery = view.queries.length;
+  await view.click("Load older messages");
+  return Object.assign(view, { element, anchorId, anchor, originalTop, limitedAt, beforeRecovery });
+}
+
+for (const signals of [0, 40]) {
+  test(`R11 ${signals} incoming signals preserve queued older navigation and bounded automatic recovery`, async t => {
+    const view = await queuedOlderCooldown(t); view.add(1); const queuedTimers = view.clock.timers.size;
+    await act(async () => { for (let index = 0; index < signals; index++) view.realtime.emit("chat:room:changed"); await flush(); });
+    assert(view.clock.timers.size <= queuedTimers + (signals ? 1 : 0), "Signals must share the existing cooldown/coalescer timers.");
+    await view.clock.advance(4_999); assert.equal(view.queries.length, view.beforeRecovery);
+    await view.clock.advance(15_000);
+    const recovered = view.queries.slice(view.beforeRecovery);
+    assert.equal(view.position(recovered[0]?.query.before), 101); assert.equal(recovered[0].query.after, undefined);
+    assert(recovered[0].at >= view.limitedAt + 5_000);
+    assert.deepEqual(view.visibleIds(), view.rows.map(row => row.id)); assert.equal(view.visibleIds().length, 151);
+    assert.equal(view.anchor().getBoundingClientRect().top, view.originalTop);
+    assert(recovered.length <= 3, "Live activity must be coalesced instead of issuing one request per signal.");
+    assert.equal(view.maximum, 1); assert.equal(view.active, 0); assert.equal(view.clock.timers.size, 0);
+    const reads = view.queries.length; await view.clock.advance(60_000); assert.equal(view.queries.length, reads);
+  });
+}
+
+test("R11 explicit Jump to latest supersedes queued older navigation despite further cooldown signals", async t => {
+  const view = await queuedOlderCooldown(t); view.add(1);
+  await view.click("Jump to latest");
+  await act(async () => { for (let index = 0; index < 40; index++) view.realtime.emit("chat:room:changed"); await flush(); });
+  await view.clock.advance(4_999); assert.equal(view.queries.length, view.beforeRecovery); await view.clock.advance(15_000);
+  const recovered = view.queries.slice(view.beforeRecovery); assert(recovered.length > 0);
+  assert(recovered.every(request => request.query.before === undefined), "Obsolete older navigation must not execute after a newer explicit Jump decision.");
+  assert.equal(recovered[0].query.after, undefined); assert.deepEqual(view.visibleIds(), view.rows.slice(-50).map(row => row.id));
+  assert.equal(view.maximum, 1); assert.equal(view.active, 0); assert.equal(view.clock.timers.size, 0);
+});
+
+test("R11 confirmed revocation clears queued older and live activity before the cooldown expires", async t => {
+  const view = await queuedOlderCooldown(t); await view.type("Protected draft during R11 cooldown"); view.add(1);
+  await act(async () => { view.realtime.emit("chat:room:changed"); await flush(); });
+  await view.clock.advance(1_000);
+  await act(async () => { view.realtime.emit("chat:room:unavailable", { reason: "access" }); await flush(); });
+  await view.clock.advance(60_000);
+  assert.equal(view.queries.length, view.beforeRecovery); assert.equal(view.visibleIds().length, 0);
+  assert(!view.dom.serialize().includes("Protected draft during R11 cooldown")); assert(!view.dom.serialize().includes("Authorised explanation"));
+  assert.equal(view.dom.window.document.querySelector("textarea"), null);
+  assert.equal(view.maximum, 1); assert.equal(view.active, 0); assert.equal(view.clock.timers.size, 0);
+});
+
+test("R11 a full200-row reading window keeps its available anchor when queued older recovery and live backlog exceed retention", async t => {
+  const view = await queuedOlderCooldown(t, 350, 2); assert.equal(view.visibleIds().length, 200); view.add(120);
+  await act(async () => { for (let index = 0; index < 40; index++) view.realtime.emit("chat:room:changed"); await flush(); });
+  await view.clock.advance(20_000);
+  const recovered = view.queries.slice(view.beforeRecovery); assert.equal(view.position(recovered[0]?.query.before), 101);
+  assert.equal(view.visibleIds().length, 200); assert(view.visibleIds().includes(view.anchorId));
+  assert.equal(view.anchor().getBoundingClientRect().top, view.originalTop);
+  assert.deepEqual(view.visibleIds(), view.rows.slice(0, 200).map(row => row.id));
+  assert(view.dom.window.document.body.textContent?.includes("Jump to latest"));
+  assert.equal(view.maximum, 1); assert.equal(view.active, 0); assert.equal(view.clock.timers.size, 0);
+  await view.click("Jump to latest"); await view.clock.advance(10_000);
+  assert.deepEqual(view.visibleIds(), view.rows.slice(-50).map(row => row.id));
+  assert.equal(view.active, 0); assert.equal(view.clock.timers.size, 0);
+});
 
 test("deferred final subscription ACK completes 120 rows after send-driven reconciliation without another hint", async t => {
   const view = await fixture(t);

@@ -234,7 +234,7 @@ export function RoomChatWorkspace({ roomId, shell, scope, query }: { roomId: str
             <RoomMessageHistory messages={state.messages} clock={clock} /><RoomMessageHistory messages={state.ownMessages} clock={clock} provisional />
             {state.hasMoreNewer && <div className="text-center"><Button type="button" variant="outline" className="min-h-11" disabled={state.sending || state.historyLoading} onClick={() => run("newer", controller.refresh)}>Load newer messages</Button></div>}
           </div>
-          {(jump || state.hasMoreNewer || state.livePending) && <Button type="button" variant="secondary" className="absolute right-4 bottom-3 min-h-11 shadow-md" disabled={state.sending || state.historyLoading} onClick={() => { if (state.hasMoreNewer || state.livePending) run("initial", controller.latest); else if (history.current) { history.current.scrollTop = history.current.scrollHeight; setJump(false); } }}><ArrowDown className="size-4" aria-hidden="true" />Jump to latest</Button>}
+          {(jump || state.hasMoreNewer || state.livePending) && <Button type="button" variant="secondary" className="absolute right-4 bottom-3 min-h-11 shadow-md" disabled={state.sending || state.historyLoading} onClick={() => run("initial", controller.latest)}><ArrowDown className="size-4" aria-hidden="true" />Jump to latest</Button>}
         </div>
         <div className="shrink-0 space-y-2 rounded-2xl border border-border bg-card p-3 sm:p-4">
           <div role="status" aria-live="polite" className="text-xs text-muted-foreground">{state.error || state.notice}</div>

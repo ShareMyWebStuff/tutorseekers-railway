@@ -56,6 +56,7 @@ export function createRoomChatController(initial: RoomChatSeed, transport: ChatT
   let activeHistory: Promise<void> | null = null;
   type HistoryIntent = { direction: "verify" | "older" | "newer" | "initial"; silent: boolean; preserveWindow: boolean; beforeApply?: () => boolean };
   let pendingHistory: HistoryIntent | null = null;
+  let deferredNewer: HistoryIntent | null = null;
   let readCooldownUntil = 0, automaticNextAt = 0, recoveringRead = false, readTimer: Timer | undefined, sendTimer: Timer | undefined;
   let state: RoomChatState = {
     access: "checking", room: initial.room ?? null, messages: unique(initial.page?.items ?? []), ownMessages: [], draft: "", failed: [], rejected: [], sending: false, historyLoading: false, livePending: false,
@@ -70,6 +71,29 @@ export function createRoomChatController(initial: RoomChatSeed, transport: ChatT
   };
   const current = (epoch: number) => !stopped && state.access !== "denied" && generation === epoch;
   const allIds = () => [...new Set([...state.messages, ...state.ownMessages].map(message => message.id))];
+  const queueHistory = (incoming: HistoryIntent, retry = false) => {
+    const previous = pendingHistory;
+    // A failed in-flight request predates any later explicit queued choice.
+    if (retry && previous && !previous.silent) {
+      if (incoming.direction === "newer") deferredNewer ??= { ...incoming, silent: true };
+      return;
+    }
+    if (incoming.direction === "initial") {
+      if (previous?.direction !== "initial") deferredNewer = null;
+      pendingHistory = incoming; return;
+    }
+    // Preserve the whole explicit intent, including its anchor and non-silent
+    // presentation. Live hints occupy one coalesced slot behind navigation.
+    if (previous?.direction === "initial" || previous && !previous.silent && incoming.silent && incoming.direction === "newer") {
+      if (incoming.silent && incoming.direction === "newer") deferredNewer = incoming;
+      return;
+    }
+    if (incoming.direction === "verify" && previous) {
+      pendingHistory = previous.direction === "older" ? previous : { ...incoming, direction: previous.direction }; return;
+    }
+    if (previous?.silent && previous.direction === "newer" && !incoming.silent) deferredNewer = previous;
+    pendingHistory = incoming;
+  };
   const clearTimers = () => {
     if (readTimer !== undefined) clock.clearTimeout(readTimer);
     if (sendTimer !== undefined) clock.clearTimeout(sendTimer);
@@ -87,12 +111,12 @@ export function createRoomChatController(initial: RoomChatSeed, transport: ChatT
   };
   const deny = () => {
     generation++; for (const request of requests) request.abort(); requests.clear(); blocks = [];
-    sending = false; activeAttempt = null; activeHistory = null; pendingHistory = null; readCooldownUntil = 0; recoveringRead = false; clearTimers();
+    sending = false; activeAttempt = null; activeHistory = null; pendingHistory = null; deferredNewer = null; readCooldownUntil = 0; recoveringRead = false; clearTimers();
     publish({ access: "denied", room: null, messages: [], ownMessages: [], draft: "", failed: [], rejected: [], sending: false, historyLoading: false, livePending: false, olderCursor: null, newerCursor: null, hasMoreNewer: false, error: "", notice: "", sendFailure: "access-lost", sendCooldownUntil: null, revision: state.revision + 1 });
   };
   const conceal = () => {
     if (state.access === "denied" || stopped) return;
-    generation++; for (const request of requests) request.abort(); requests.clear(); activeHistory = null; pendingHistory = null; sending = false; clearTimers();
+    generation++; for (const request of requests) request.abort(); requests.clear(); activeHistory = null; pendingHistory = null; deferredNewer = null; sending = false; clearTimers();
     const failed = activeAttempt && !state.failed.some(item => item.id === activeAttempt?.id) ? [...state.failed, activeAttempt] : state.failed;
     activeAttempt = null;
     publish({ access: "checking", failed, sending: false, historyLoading: false });
@@ -144,10 +168,14 @@ export function createRoomChatController(initial: RoomChatSeed, transport: ChatT
     if (automatic && page.hasMoreNewer) automaticPages++;
   };
   const continueAutomatic = (page: RoomMessagePage, intent: HistoryIntent) => {
+    if (page.direction === "newer" && page.hasMoreNewer && pendingHistory?.direction === "older") {
+      deferredNewer ??= { ...intent, direction: "newer", silent: true };
+      recoveringRead = false; return;
+    }
     if ((intent.silent || recoveringRead) && page.direction === "newer" && page.hasMoreNewer && !state.livePending && !readingOlder) {
       if (pendingHistory?.direction === "older" || pendingHistory?.direction === "initial") { recoveringRead = false; return; }
       if (automaticPages >= maximumAutomaticPages) {
-        pendingHistory = null; recoveringRead = false;
+        pendingHistory = null; deferredNewer = null; recoveringRead = false;
         temporary("Automatic catch-up paused after a bounded number of pages. Your messages remain saved. Check access again to continue."); return;
       }
       recoveringRead = true;
@@ -253,12 +281,12 @@ export function createRoomChatController(initial: RoomChatSeed, transport: ChatT
       else if (error instanceof RoomChatRequestError && error.status === 429 && error.code === "RATE_LIMITED") {
         readCooldownUntil = clock.now() + Math.max(1_000, Math.min(300_000, Number.isFinite(error.retryAfterMs) ? error.retryAfterMs : roomRetryFallbackMs));
         recoveringRead = true;
-        if (pendingHistory?.direction !== "older" && pendingHistory?.direction !== "initial") pendingHistory = { direction, silent, preserveWindow, beforeApply };
+        queueHistory({ direction, silent, preserveWindow, beforeApply }, true);
         // A routine rate limit does not invalidate already checked authority.
         // A permission signal conceals first, so that path remains masked.
         publish({ access: silent && state.access === "ready" ? "ready" : "temporary", historyLoading: false,
           error: "", notice: "Message updates are paused briefly. They will catch up automatically." });
-      } else { pendingHistory = null; recoveringRead = false; temporary(); }
+      } else { pendingHistory = null; deferredNewer = null; recoveringRead = false; temporary(); }
     } finally { requests.delete(controller); }
   };
   const scheduleReadRecovery = () => {
@@ -273,20 +301,22 @@ export function createRoomChatController(initial: RoomChatSeed, transport: ChatT
   };
   const verifyHistory = (direction: HistoryIntent["direction"], silent = false, preserveWindow = false, beforeApply?: () => boolean): Promise<void> => {
     if (state.access === "denied" || stopped) return Promise.resolve();
-    if (!activeHistory && !pendingHistory) automaticPages = 0;
-    const previous = pendingHistory;
-    pendingHistory = { direction: previous?.direction === "initial" ? "initial" : direction === "verify" && previous ? previous.direction : direction,
-      silent: silent && (previous?.silent ?? true), preserveWindow, beforeApply };
+    if (!activeHistory && !pendingHistory && !deferredNewer) automaticPages = 0;
+    queueHistory({ direction, silent, preserveWindow, beforeApply });
+    if (!pendingHistory) return Promise.resolve();
     armSendCooldown();
     if (activeHistory) return activeHistory;
     if (clock.now() < Math.max(readCooldownUntil, pendingHistory.silent ? automaticNextAt : 0)) { scheduleReadRecovery(); return Promise.resolve(); }
     if (readTimer !== undefined) { clock.clearTimeout(readTimer); readTimer = undefined; }
     const epoch = generation;
     const work = async () => {
-      // Only one pending intent is retained, regardless of the hint count.
+      // One primary intent and one coalesced live follow-up bound pending work.
       while (pendingHistory && current(epoch) && clock.now() >= Math.max(readCooldownUntil, pendingHistory.silent ? automaticNextAt : 0)) {
         const intent = pendingHistory; pendingHistory = null;
         await performHistory(intent);
+        if (current(epoch) && state.access === "ready" && !pendingHistory && deferredNewer) {
+          pendingHistory = deferredNewer; deferredNewer = null;
+        }
       }
     };
     const active = work().finally(() => {

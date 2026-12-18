@@ -272,9 +272,15 @@ for (const queued of ["older", "initial"] as const) {
     assert.equal(view.active(), 0); assert.equal(view.clock.timers.size, 1);
     await view.clock.advance(4_999); assert.equal(view.queries.length, count);
     await view.clock.advance(1);
-    const last = view.queries.at(-1)!;
+    const first = view.queries[count]!;
+    const recovered = view.queries.slice(count);
+    assert(recovered.length <= 2, "Navigation and its coalesced newer follow-up stay bounded.");
+    if (recovered[1]) {
+      assert.equal(recovered[1].before, undefined);
+      assert.equal(position(recovered[1].after), queued === "older" ? 250 : 600);
+    }
     if (queued === "older") {
-      assert.equal(position(last.before), 201); assert.equal(last.after, undefined);
+      assert.equal(position(first.before), 201); assert.equal(first.after, undefined);
       assert.equal(view.controller.getSnapshot().messages[0]?.id, "message-101");
       assert.equal(view.controller.getSnapshot().messages.at(-1)?.id, "message-250");
       await view.controller.reconcileLive(); await view.clock.advance(30_000);
@@ -282,7 +288,7 @@ for (const queued of ["older", "initial"] as const) {
       assert.equal(view.controller.getSnapshot().messages.at(-1)?.id, "message-250");
       assert.equal(view.controller.getSnapshot().livePending, true);
     } else {
-      assert.equal(last.before, undefined); assert.equal(last.after, undefined); assert.equal(last.limit, 50);
+      assert.equal(first.before, undefined); assert.equal(first.after, undefined); assert.equal(first.limit, 50);
       assert.equal(view.controller.getSnapshot().messages[0]?.id, "message-551");
       assert.equal(view.controller.getSnapshot().messages.at(-1)?.id, "message-600");
       await view.clock.advance(30_000);
@@ -522,3 +528,148 @@ test("R10 an unexpected changed fingerprint cannot retain a late ACK behind a pa
   assert.deepEqual(visible(view.controller), []); assert.equal(view.controller.getSnapshot().access, "temporary");
   assert.equal(view.clock.timers.size, 0); view.controller.stop();
 });
+
+test("R11-A an automatic cooldown signal preserves queued older navigation and its subsequent incoming message", async () => {
+  const view = fixture(page(Array.from({ length: 50 }, (_, index) => message(index + 201)), { olderCursor: "before:201:seed" }));
+  view.rows.unshift(...Array.from({ length: 200 }, (_, index) => message(index + 1))); await view.controller.verify();
+  const held = deferred<RoomMessageReconciliation>(); let calls = 0;
+  view.reconcile(async (query, signal) => { calls++; return calls === 1 ? held.promise : view.normal(query, signal); });
+  const automatic = view.controller.reconcileLive(); await flush(); const older = view.controller.older();
+  held.reject(new RoomChatRequestError(429, "RATE_LIMITED", 5_000)); await automatic; await older;
+  view.rows.push(message(251)); await view.controller.reconcileLive();
+  const count = view.queries.length;
+  try {
+    assert.equal(view.clock.timers.size, 1); await view.clock.advance(4_999); assert.equal(view.queries.length, count);
+    await view.clock.advance(1);
+    const first = view.queries[count]; assert(first);
+    assert.equal(position(first.before), 201); assert.equal(first.after, undefined);
+    await view.clock.advance(20_000);
+    assert.deepEqual(view.controller.getSnapshot().messages.map(row => row.id), Array.from({ length: 151 }, (_, index) => `message-${index + 101}`));
+    assert.equal(view.maximumActive(), 1); assert.equal(view.active(), 0); assert.equal(view.clock.timers.size, 0);
+  } finally { view.controller.stop(); }
+});
+
+async function r11Cooldown(view: ReturnType<typeof fixture>) {
+  const held = deferred<RoomMessageReconciliation>(); let calls = 0;
+  view.reconcile(async (query, signal) => {
+    calls++; if (calls === 1) return held.promise;
+    if (!query.before && !query.after) return { page: page(view.rows.slice(-50), { direction: "initial" }), allowedIds: query.ids, reset: false };
+    return view.normal(query, signal);
+  });
+  const automatic = view.controller.reconcileLive(); await flush(); const older = view.controller.older();
+  held.reject(new RoomChatRequestError(429, "RATE_LIMITED", 5_000)); await automatic; await older;
+}
+
+test("R11-C forty cooldown signals coalesce behind older navigation and finish all 151 messages without another signal", async () => {
+  const view = fixture(page(Array.from({ length: 50 }, (_, index) => message(index + 101)), { olderCursor: "before:101:seed" }));
+  view.rows.unshift(...Array.from({ length: 100 }, (_, index) => message(index + 1))); await view.controller.verify();
+  await r11Cooldown(view); view.rows.push(message(151));
+  const before = view.queries.length;
+  for (let n = 0; n < 40; n++) await view.controller.reconcileLive();
+  assert.equal(view.queries.length, before); assert.equal(view.clock.timers.size, 1);
+  await view.clock.advance(4_999); assert.equal(view.queries.length, before);
+  await view.clock.advance(1); await view.clock.advance(30_000);
+  assert.equal(position(view.queries[before]?.before), 101); assert.equal(view.queries[before]?.after, undefined);
+  assert.deepEqual(view.controller.getSnapshot().messages.map(row => row.id), Array.from({ length: 151 }, (_, index) => `message-${index + 1}`));
+  assert.equal(view.queries.length, before + 2); assert.equal(view.maximumActive(), 1);
+  assert.equal(view.active(), 0); assert.equal(view.clock.timers.size, 0);
+  const idleCount = view.queries.length; await view.clock.advance(60_000); assert.equal(view.queries.length, idleCount);
+  view.controller.stop();
+});
+
+test("R11-D an explicit Jump to latest replaces queued older navigation despite further automatic cooldown activity", async () => {
+  const view = fixture(page(Array.from({ length: 50 }, (_, index) => message(index + 201)), { olderCursor: "before:201:seed" }));
+  view.rows.unshift(...Array.from({ length: 200 }, (_, index) => message(index + 1))); await view.controller.verify();
+  await r11Cooldown(view);
+  for (let n = 251; n <= 260; n++) view.rows.push(message(n));
+  await view.clock.advance(1_000);
+  for (let n = 0; n < 10; n++) await view.controller.reconcileLive();
+  await view.controller.latest();
+  for (let n = 0; n < 30; n++) await view.controller.reconcileLive();
+  const before = view.queries.length;
+  assert.equal(view.clock.timers.size, 1); await view.clock.advance(3_999); assert.equal(view.queries.length, before);
+  await view.clock.advance(1); await view.clock.advance(30_000);
+  const first = view.queries[before]; assert(first);
+  assert.equal(first.before, undefined); assert.equal(first.after, undefined); assert.equal(first.limit, 50);
+  assert(view.queries.slice(before).every(query => !query.before));
+  assert.deepEqual(view.controller.getSnapshot().messages.map(row => row.id), Array.from({ length: 50 }, (_, index) => `message-${index + 211}`));
+  assert.equal(view.controller.getSnapshot().livePending, false); assert.equal(view.clock.timers.size, 0);
+  assert.equal(view.maximumActive(), 1); assert.equal(view.active(), 0); view.controller.stop();
+});
+
+test("R11-E confirmed denial cancels older and coalesced newer recovery and clears all protected authored copies", async () => {
+  const view = fixture(page(Array.from({ length: 50 }, (_, index) => message(index + 201)), { olderCursor: "before:201:seed" }));
+  view.rows.unshift(...Array.from({ length: 200 }, (_, index) => message(index + 1))); await view.controller.verify();
+  view.controller.setDraft("Unknown protected body"); view.send(async () => { throw new TypeError("Uncertain persistence"); }); await view.controller.send();
+  const rejection = deferred<Awaited<ReturnType<ChatTransport["send"]>>>(); view.send(() => rejection.promise);
+  view.controller.setDraft("Rejected protected body"); const submitted = view.controller.send(); view.controller.setDraft("New protected draft");
+  rejection.reject(new RoomChatRequestError(400, "INVALID_INPUT")); await submitted;
+  assert.equal(view.controller.getSnapshot().failed.length, 1); assert.equal(rejected(view.controller).length, 1);
+  await r11Cooldown(view); view.rows.push(message(251)); await view.controller.reconcileLive();
+  const callbacks = [...view.clock.timers.values()].map(timer => timer.callback), before = view.queries.length;
+  assert.equal(callbacks.length, 1); view.controller.deny(); await view.clock.advance(60_000);
+  for (const callback of callbacks) callback(); await view.controller.reconcileLive(); await flush();
+  assert.equal(view.queries.length, before); assert.equal(view.controller.getSnapshot().access, "denied");
+  assert.deepEqual(visible(view.controller), []); assert.equal(view.controller.getSnapshot().draft, "");
+  assert.deepEqual(view.controller.getSnapshot().failed, []); assert.deepEqual(rejected(view.controller), []);
+  assert.equal(view.clock.timers.size, 0); assert.equal(view.active(), 0);
+});
+
+test("R11-F an older recovery at the 200-message boundary preserves its anchor until an explicit latest request", async () => {
+  const view = fixture(page(Array.from({ length: 50 }, (_, index) => message(index + 501)), { olderCursor: "before:501:seed" }));
+  view.rows.unshift(...Array.from({ length: 500 }, (_, index) => message(index + 1))); await view.controller.verify();
+  await view.controller.older(); await view.controller.older();
+  assert.equal(view.controller.getSnapshot().messages.length, 200); assert.equal(view.controller.getSnapshot().messages[0]?.id, "message-301");
+  await r11Cooldown(view);
+  for (let n = 551; n <= 900; n++) view.rows.push(message(n));
+  const before = view.queries.length;
+  for (let n = 0; n < 40; n++) await view.controller.reconcileLive();
+  await view.clock.advance(30_000);
+  assert.equal(position(view.queries[before]?.before), 301); assert.equal(view.queries[before]?.after, undefined);
+  const retained = view.controller.getSnapshot();
+  assert.deepEqual(retained.messages.map(row => row.id), Array.from({ length: 200 }, (_, index) => `message-${index + 201}`));
+  assert.equal(position(retained.newerCursor), 400); assert.equal(retained.livePending, true);
+  assert.equal(view.queries.length, before + 2); assert.equal(view.clock.timers.size, 0);
+  await view.controller.latest();
+  assert.deepEqual(view.controller.getSnapshot().messages.map(row => row.id), Array.from({ length: 50 }, (_, index) => `message-${index + 851}`));
+  assert.equal(view.controller.getSnapshot().livePending, false); assert.equal(view.clock.timers.size, 0);
+  assert.equal(view.maximumActive(), 1); assert.equal(view.active(), 0); view.controller.stop();
+});
+
+test("R11-G disposal cancels the single cooldown timer and stale dirty callbacks cannot restart the workspace", async () => {
+  const view = fixture(page(Array.from({ length: 50 }, (_, index) => message(index + 201)), { olderCursor: "before:201:seed" }));
+  view.rows.unshift(...Array.from({ length: 200 }, (_, index) => message(index + 1))); await view.controller.verify();
+  await r11Cooldown(view); view.rows.push(message(251));
+  for (let n = 0; n < 40; n++) await view.controller.reconcileLive();
+  const callbacks = [...view.clock.timers.values()].map(timer => timer.callback), before = view.queries.length;
+  assert.equal(callbacks.length, 1); view.controller.stop(); await view.clock.advance(60_000);
+  for (const callback of callbacks) callback(); await view.controller.reconcileLive(); await flush();
+  assert.equal(view.queries.length, before); assert.deepEqual(visible(view.controller), []);
+  assert.equal(view.clock.timers.size, 0); assert.equal(view.active(), 0); assert.equal(view.maximumActive(), 1);
+});
+
+for (const later of ["older", "refresh"] as const) {
+  test(`R11 a failed earlier explicit operation cannot replace a later queued ${later} decision`, async () => {
+    const view = fixture(page(Array.from({ length: 50 }, (_, index) => message(index + 201)), { olderCursor: "before:201:seed" }));
+    view.rows.unshift(...Array.from({ length: 200 }, (_, index) => message(index + 1))); await view.controller.verify();
+    const held = deferred<RoomMessageReconciliation>(); let calls = 0;
+    view.reconcile(async (query, signal) => { calls++; return calls === 1 ? held.promise : view.normal(query, signal); });
+    const active = later === "older" ? view.controller.refresh() : view.controller.older(); await flush();
+    const manual = later === "older" ? view.controller.older() : view.controller.refresh();
+    held.reject(new RoomChatRequestError(429, "RATE_LIMITED", 5_000)); await active; await manual;
+    view.rows.push(message(251)); const before = view.queries.length;
+    assert.equal(view.clock.timers.size, 1); await view.clock.advance(4_999); assert.equal(view.queries.length, before);
+    await view.clock.advance(1); await view.clock.advance(30_000);
+    const recovered = view.queries.slice(before); assert(recovered[0]);
+    if (later === "older") {
+      assert.equal(position(recovered[0].before), 201); assert.equal(recovered[0].after, undefined);
+      assert.equal(recovered.length, 2); assert.equal(recovered[1].before, undefined); assert.equal(position(recovered[1].after), 250);
+      assert.deepEqual(view.controller.getSnapshot().messages.map(row => row.id), Array.from({ length: 151 }, (_, index) => `message-${index + 101}`));
+    } else {
+      assert.equal(recovered.length, 1); assert.equal(recovered[0].before, undefined); assert.equal(position(recovered[0].after), 250);
+      assert.deepEqual(view.controller.getSnapshot().messages.map(row => row.id), Array.from({ length: 51 }, (_, index) => `message-${index + 201}`));
+    }
+    assert.equal(view.controller.getSnapshot().access, "ready"); assert.equal(view.maximumActive(), 1);
+    assert.equal(view.active(), 0); assert.equal(view.clock.timers.size, 0); view.controller.stop();
+  });
+}
