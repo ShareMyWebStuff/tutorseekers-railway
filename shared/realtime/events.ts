@@ -4,8 +4,11 @@ import type { PresenceSubscribe, PresenceActivity, PresenceVisibility, PresenceS
 import type { ConversationReceiptsChanged, ReceiptPreference } from "./receipt-events";
 import type { RoomSubscriptionInput, RoomSubscriptionAcknowledgement, RoomChangedEvent, RoomUnavailableEvent } from "./room-events";
 import type { RoomOccupancyVisibility, RoomVisibilityAcknowledgement, RoomOccupancySummary, RoomOccupancyUnavailableEvent, RoomParticipantsInput, RoomParticipantsAcknowledgement } from "./room-occupancy-events";
+import type { RoomTypingInput, RoomTypingChanged, RoomTypingAcknowledgement } from "./room-typing-events";
 
 export interface ClientToServerEvents {
+  "chat:room:typing-start": (payload: RoomTypingInput, acknowledge?: (response: RoomTypingAcknowledgement) => void) => void;
+  "chat:room:typing-stop": (payload: RoomTypingInput) => void;
   "chat:room:occupancy-visibility": (payload: RoomOccupancyVisibility, acknowledge?: (response: RoomVisibilityAcknowledgement) => void) => void;
   "chat:room:participants": (payload: RoomParticipantsInput, acknowledge: (response: RoomParticipantsAcknowledgement) => void) => void;
   "chat:room:subscribe": (payload: RoomSubscriptionInput, acknowledge: (response: RoomSubscriptionAcknowledgement) => void) => void;
@@ -24,6 +27,7 @@ export type ConversationReadPositionChangedEvent = Readonly<{ version: 1; conver
 export type ConversationChangedEvent = Readonly<{ version: 1; conversationId: string | null }>;
 
 export interface ServerToClientEvents {
+  "chat:room:typing-changed": (payload: RoomTypingChanged) => void;
   "chat:room:occupancy": (payload: RoomOccupancySummary) => void;
   "chat:room:occupancy-unavailable": (payload: RoomOccupancyUnavailableEvent) => void;
   "chat:room:changed": (payload: RoomChangedEvent) => void;

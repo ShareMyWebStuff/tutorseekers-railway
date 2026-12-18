@@ -12,3 +12,5 @@ export type { RoomSubscriptionInput, RoomSubscriptionAcknowledgement, RoomChange
 export { roomRealtimeTiming, isRoomSubscriptionInput, isRoomSubscriptionAcknowledgement, isRoomChangedEvent, isRoomUnavailableEvent } from "./room-events";
 export type { RoomOccupancyVisibility, RoomVisibilityAcknowledgement, RoomParticipant, RoomOccupancySummary, RoomOccupancyUnavailableEvent, RoomParticipantsInput, RoomParticipantsAcknowledgement } from "./room-occupancy-events";
 export { roomOccupancyLimits, isRoomOccupancyVisibility, isRoomVisibilityAcknowledgement, isRoomParticipant, isRoomOccupancySummary, isRoomOccupancyUnavailableEvent, isRoomParticipantsInput, isRoomParticipantsAcknowledgement } from "./room-occupancy-events";
+export type { RoomTypingInput, RoomTypingChanged, RoomTypingAcknowledgement } from "./room-typing-events";
+export { roomTypingTiming, roomTypingLimits, isRoomTypingInput, isRoomTypingChanged, isRoomTypingAcknowledgement } from "./room-typing-events";

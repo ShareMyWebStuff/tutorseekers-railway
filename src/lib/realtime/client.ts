@@ -4,6 +4,7 @@ import { isConversationTypingInput } from "../../../shared/realtime/typing-event
 import { isPresenceActivity, isPresenceSubscribe, isPresenceVisibility, type PresenceActivity, type PresenceSubscribe, type PresenceVisibility } from "../../../shared/realtime/presence-events";
 import { isRoomSubscriptionInput, isRoomSubscriptionAcknowledgement, type RoomSubscriptionInput, type RoomSubscriptionAcknowledgement } from "../../../shared/realtime/room-events";
 import { isRoomOccupancyVisibility, isRoomVisibilityAcknowledgement, isRoomParticipantsInput, isRoomParticipantsAcknowledgement, type RoomOccupancyVisibility, type RoomVisibilityAcknowledgement, type RoomParticipantsInput, type RoomParticipantsAcknowledgement } from "../../../shared/realtime/room-occupancy-events";
+import { isRoomTypingInput, type RoomTypingInput } from "../../../shared/realtime/room-typing-events";
 
 export type PresencePublication = { event: "presence:subscribe"; payload: PresenceSubscribe } | { event: "presence:activity"; payload: PresenceActivity } | { event: "presence:visibility"; payload: PresenceVisibility };
 export function isPresencePublication(value: unknown): value is PresencePublication {
@@ -30,6 +31,7 @@ export type RealtimeSocketPort<Events extends RealtimeEventMap<Events> = ServerT
   subscribeRoom?(value: RoomSubscriptionInput): Promise<RoomSubscriptionAcknowledgement | null>;
   unsubscribeRoom?(value: RoomSubscriptionInput): boolean;
   publishRoomVisibility?(value: RoomOccupancyVisibility): boolean;
+  publishRoomTyping?(value: RoomTypingInput, isTyping: boolean): boolean;
   syncRoomVisibility?(value: RoomOccupancyVisibility): Promise<RoomVisibilityAcknowledgement | null>;
   getRoomParticipants?(value: RoomParticipantsInput): Promise<RoomParticipantsAcknowledgement | null>;
 };
@@ -79,6 +81,12 @@ export function createRealtimeSocket<Events extends RealtimeEventMap<Events> = S
     publishRoomVisibility(value) {
       if (!socket.connected || !isRoomOccupancyVisibility(value)) return false;
       socket.emit("chat:room:occupancy-visibility", value); return true;
+    },
+    publishRoomTyping(value, isTyping) {
+      if (!socket.connected || !isRoomTypingInput(value) || typeof isTyping !== "boolean") return false;
+      if (isTyping) socket.volatile.emit("chat:room:typing-start", value);
+      else socket.volatile.emit("chat:room:typing-stop", value);
+      return true;
     },
     async syncRoomVisibility(value) {
       if (!socket.connected || !isRoomOccupancyVisibility(value)) return null;

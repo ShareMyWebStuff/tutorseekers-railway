@@ -1,11 +1,11 @@
-import { accountPrivacyVersionHeader, isAccountPrivacyUpdate, isAccountPrivacyUpdateV2, isAccountPrivacyUpdateV3 } from "../../../shared/account-privacy";
+import { accountPrivacyVersionHeader, isAccountPrivacyUpdate, isAccountPrivacyUpdateV2, isAccountPrivacyUpdateV3, isAccountPrivacyUpdateV4 } from "../../../shared/account-privacy";
 import { messagingExpectedSessionHeader, messagingExpectedUserHeader } from "../../../shared/messaging";
 import { getMessagingActorIdentity, type TrustedMessagingActor } from "../messaging/actor";
 import { MessagingError } from "../messaging/types";
 import { AccountPrivacyError, accountPrivacyRateLimits, type AccountPrivacyRateAction, type createAccountPrivacyRepository } from "./repository";
 
 type PrivacyRepository = ReturnType<typeof createAccountPrivacyRepository>;
-export type AccountPrivacyService = Readonly<{ actor: TrustedMessagingActor; repository: Pick<PrivacyRepository, "get" | "update" | "rateLimit"> & Partial<Pick<PrivacyRepository, "getV2" | "updateV2" | "getV3" | "updateV3">> }>;
+export type AccountPrivacyService = Readonly<{ actor: TrustedMessagingActor; repository: Pick<PrivacyRepository, "get" | "update" | "rateLimit"> & Partial<Pick<PrivacyRepository, "getV2" | "updateV2" | "getV3" | "updateV3" | "getV4" | "updateV4">> }>;
 type Dependencies = Readonly<{ getService(headers: Headers): Promise<AccountPrivacyService>; trustedOrigins(): readonly string[]; limits?: Partial<typeof accountPrivacyRateLimits> }>;
 const headers = { "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff", "Vary": "Cookie" };
 const json = (value: unknown, status = 200) => Response.json(value, { status, headers });
@@ -45,9 +45,10 @@ export function createAccountPrivacyApi(dependencies: Dependencies) {
       if (request.method !== method) { const result = json({ error: { code: "INVALID_INPUT", message: "This request is not permitted." } }, 405); result.headers.set("Allow", "GET, PATCH"); return result; }
       if ([...new URL(request.url).searchParams].length) return invalid();
       const version = request.headers.get(accountPrivacyVersionHeader);
-      if (version !== null && version !== "2" && version !== "3") return invalid();
+      if (version !== null && version !== "2" && version !== "3" && version !== "4") return invalid();
       const v2 = version === "2";
       const v3 = version === "3";
+      const v4 = version === "4";
       const origin = request.headers.get("origin"), origins = dependencies.trustedOrigins();
       if (request.headers.get("sec-fetch-site") === "cross-site" || origin !== null && !origins.includes(origin) || request.method === "PATCH" && origin === null) throw new AccountPrivacyError(403, "FORBIDDEN");
       if (request.method === "PATCH" && !/^application\/json(?:\s*;\s*charset=utf-8)?$/i.test(request.headers.get("content-type") ?? "")) throw new AccountPrivacyError(415, "INVALID_INPUT");
@@ -58,11 +59,13 @@ export function createAccountPrivacyApi(dependencies: Dependencies) {
       const rate = await service.repository.rateLimit(service.actor, action, limits[action]);
       if (!rate.allowed) throw new AccountPrivacyError(429, "RATE_LIMITED", rate.retryAfter);
       if (request.method === "GET") {
+        if (v4) { if (!service.repository.getV4) throw new AccountPrivacyError(503, "UNAVAILABLE"); return json(await service.repository.getV4(service.actor)); }
         if (v3) { if (!service.repository.getV3) throw new AccountPrivacyError(503, "UNAVAILABLE"); return json(await service.repository.getV3(service.actor)); }
         if (v2 && !service.repository.getV2) throw new AccountPrivacyError(503, "UNAVAILABLE");
         return json(v2 ? await service.repository.getV2!(service.actor) : await service.repository.get(service.actor));
       }
       const input = await body(request);
+      if (v4) { if (!isAccountPrivacyUpdateV4(input)) return invalid(); if (!service.repository.updateV4) throw new AccountPrivacyError(503, "UNAVAILABLE"); return json(await service.repository.updateV4(service.actor, input)); }
       if (v3) { if (!isAccountPrivacyUpdateV3(input)) return invalid(); if (!service.repository.updateV3) throw new AccountPrivacyError(503, "UNAVAILABLE"); return json(await service.repository.updateV3(service.actor, input)); }
       if (v2) { if (!isAccountPrivacyUpdateV2(input)) return invalid(); if (!service.repository.updateV2) throw new AccountPrivacyError(503, "UNAVAILABLE"); return json(await service.repository.updateV2(service.actor, input)); }
       if (!isAccountPrivacyUpdate(input)) return invalid();

@@ -84,6 +84,7 @@ Realtime runs at http://localhost:3001 with process health at http://localhost:3
 | `npm run chat:test:db` | Run serialized isolated PostgreSQL chat, administrator/tutor, migration and concurrency tests |
 | `npm run chat:test:admin` | Real authenticated administrator browser scenarios A–O against the built application and guarded disposable PostgreSQL fixtures |
 | `npm run chat:test:tutor` | Real authenticated tutor browser scenarios A–S, ownership/session boundaries, responsive states and reflow against guarded disposable PostgreSQL fixtures |
+| `npm run chat:test:typing` | Real authenticated room typing consent, safeguarding, lifecycle, responsive layouts and controlled 3/10/25/50-account workloads against disposable PostgreSQL fixtures |
 | `npm run chat:seed:local` | Explicit fictional chat fixtures in the separate guarded local development database |
 | `npm run chat:benchmark` | Existing guarded chat foundation query benchmark |
 | `npm run chat:benchmark:contention` | Existing bounded room cursor/writer contention measurements |

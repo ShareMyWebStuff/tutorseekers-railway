@@ -142,6 +142,11 @@ export function createSocketServer<Events extends EventContract<Events> = Server
       const onPresenceVisibility = (payload: unknown) => { presence.visibility(activeSocket.id, payload); };
       const onRoomSubscribe = (payload: unknown, acknowledge: unknown) => rooms.subscribe(activeSocket.id, payload, acknowledge, roomIdentity);
       const onRoomUnsubscribe = (payload: unknown) => rooms.unsubscribe(activeSocket.id, payload);
+      const onRoomTypingStart = (payload: unknown, acknowledge?: unknown) => rooms.typingStart(activeSocket.id, payload,
+        typeof acknowledge === "function" ? (response: unknown) => {
+          if (connections.canWriteToSocket(activeSocket.id, Buffer.byteLength(JSON.stringify(response), "utf8"))) acknowledge(response);
+        } : undefined);
+      const onRoomTypingStop = (payload: unknown) => rooms.typingStop(activeSocket.id, payload);
       const onRoomVisibility = (payload: unknown, acknowledge: unknown) => rooms.visibility(activeSocket.id, payload,
         typeof acknowledge === "function" ? (response: unknown) => {
           if (connections.canWriteToSocket(activeSocket.id, Buffer.byteLength(JSON.stringify(response), "utf8"))) acknowledge(response);
@@ -159,6 +164,8 @@ export function createSocketServer<Events extends EventContract<Events> = Server
       activeSocket.on("presence:visibility", onPresenceVisibility);
       activeSocket.on("chat:room:subscribe", onRoomSubscribe);
       activeSocket.on("chat:room:unsubscribe", onRoomUnsubscribe);
+      activeSocket.on("chat:room:typing-start", onRoomTypingStart);
+      activeSocket.on("chat:room:typing-stop", onRoomTypingStop);
       activeSocket.on("chat:room:occupancy-visibility", onRoomVisibility);
       activeSocket.on("chat:room:participants", onRoomParticipants);
       activeSocket.on("disconnect", onDisconnect);
@@ -178,6 +185,8 @@ export function createSocketServer<Events extends EventContract<Events> = Server
         activeSocket.off("presence:visibility", onPresenceVisibility);
         activeSocket.off("chat:room:subscribe", onRoomSubscribe);
         activeSocket.off("chat:room:unsubscribe", onRoomUnsubscribe);
+        activeSocket.off("chat:room:typing-start", onRoomTypingStart);
+        activeSocket.off("chat:room:typing-stop", onRoomTypingStop);
         activeSocket.off("chat:room:occupancy-visibility", onRoomVisibility);
         activeSocket.off("chat:room:participants", onRoomParticipants);
         activeSocket.off("system:ping", onPing);
