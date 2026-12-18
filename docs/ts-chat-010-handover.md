@@ -117,11 +117,11 @@ For automated browser verification, use the existing disposable `CHAT_TEST_DATAB
 
 ## Executed validation
 
-Current local verification uses Node 24, PostgreSQL 17 in one disposable container restricted to two CPUs/512 MiB, and the installed Chromium browser. The normal developer databases and five pre-existing containers were excluded. Logs, credentials, screenshots and generated measurements stay in ignored `dist/ts-chat-010/`.
+Current local verification uses Node 24, PostgreSQL 17 in two sequential disposable containers restricted to two CPUs/512 MiB (at most one active), and the installed Chromium browser. The normal developer databases and five pre-existing containers were excluded. Logs, credentials, screenshots and generated measurements stay in ignored `dist/ts-chat-010/` and `dist/ts-chat-010-ci-fix/`.
 
 | Check | Result | Wall time |
 | --- | --- | --- |
-| `npm run chat:typecheck` | PASS | 14.58 s |
+| `npm run chat:typecheck` | PASS, including expanded migration regressions | 11.62 s |
 | `npm run realtime:typecheck` | PASS, production and server-test projects | 10.13 s |
 | `npm run realtime:client:typecheck` | PASS | 11.57 s |
 | `npm run chat:test` | 695 passed; zero failures/skips | 59.23 s |
@@ -130,7 +130,7 @@ Current local verification uses Node 24, PostgreSQL 17 in one disposable contain
 | `npm run build` | PASS | 26.68 s |
 | `npm run realtime:build` | PASS | 2.95 s |
 
-PostgreSQL checks passed: the new occupancy policy suite (10), additive migration/privacy suite (2), affected private-presence suite (16), existing account privacy suite (18), and corrected existing live-room suite (9). The migration tests cover populated 025 upgrades, clean installation through 026, unchanged existing row fingerprints, default-off behaviour, legacy v1/v2 contracts, independent preferences and optimistic versions. Restricted-role tests and real browser-service startup verify the narrow grants, deny contact/history/secret columns and deny preference writes.
+PostgreSQL checks passed: the new occupancy policy suite (10), additive migration/privacy suite (3), affected private-presence suite (16), existing account privacy suite (18), and corrected existing live-room suite (9). The migration tests cover populated 025 upgrades, clean installation through 026, unchanged existing row fingerprints, default-off behaviour, legacy v1/v2 contracts, independent preferences and optimistic versions. Restricted-role tests and real browser-service startup verify the narrow grants, deny contact/history/secret columns and deny preference writes.
 
 Development runs found and corrected two availability/efficiency defects: an unchanged cached lease could be rejected after explicit room resynchronisation, and repeated panel toggles discarded/re-requested the same authorised page. Regressions now cover per-view resynchronisation without signalling other viewers, stale cursors, monotonic leases, bounded cached pages, hidden/scope changes, delayed acknowledgements and unmounted participant DOM. An existing PostgreSQL block test also needed an explicit client delivery barrier before recording its baseline; its no-blocked-message assertion is unchanged and its full suite subsequently passed. Initial browser/test setup and validation-wrapper failures were corrected, including privacy-page navigation, confirmed-only checkbox handling, effective default-off comparisons and separating paced block recovery from occupancy-only measurements. No existing policy assertion or admission limit was relaxed.
 
@@ -154,6 +154,8 @@ Screenshots at **320, 375, 390, 768, 1024 and 1440 px** were inspected. The mobi
 `npm run chat:test:live` passed **12/12**, with zero failures/skips, in **66.30 s**, reusing the same compatible production build. This includes ordered live delivery, multiple tabs, room isolation, blocked-author suppression, reconnection, access loss, locking, listener recovery and its existing controlled workloads. Affected private-presence/read-receipt React checks also passed (38/38); the unrelated full private-browser journey was not repeated.
 
 Guarded cleanup passed: all three isolated databases had zero remaining client backends, fixture schemas and temporary roles. Exactly the labelled owned container was stopped once, and its anonymous volume disappeared. All five original containers retained their recorded identity, running/start state and resource settings; the cached image remained. Ports 64889/3100/3101/3102 were free. No database operation ran after the owned container stopped. Final local checks have no unresolved failure or skipped test.
+
+Initial GitHub verification passed the application job but failed 25 of 269 messaging database checks: migration 026 had inadvertently replaced the newer notification-aware privacy guard with older guard semantics, and one legacy test treated newly supported API version 3 as unknown. The correction retains the complete migration 016 guard plus room consent, including both notification flags in shared versions and independent email/read generations. The legacy unknown-version assertion now uses version 4. The migration regression now tests all five consent fields, post-upgrade updates/no-ops, generation independence, notification behaviour and marker protection; it also has an explicit CI step. A new disposable database run passed **96/96** directly affected migration, room occupancy, push, email and receipt checks in **61.23 s**, with zero failures/skips. Its subsequent guarded cleanup also passed with all five original containers preserved and no database operation after stopping the new owned container.
 
 ## GitHub delivery
 

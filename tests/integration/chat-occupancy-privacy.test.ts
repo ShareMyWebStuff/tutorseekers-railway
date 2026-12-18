@@ -22,8 +22,9 @@ test("migration026 upgrades populated025 with independent default-off room conse
   assert.deepEqual((await f.pool.query('SELECT "userId","shareOnlinePresence","sendReadReceipts","readReceiptGeneration"::text,version::text FROM account_presence_preference WHERE "userId"=$1', [student.userId])).rows[0], preference);
   assert.deepEqual(await privacy.getV3(actor), { eligible: true, shareOnlinePresence: true, sendReadReceipts: true, shareRoomPresence: false, version: "1" });
   assert.deepEqual(await privacy.getV3(await chatActorFor(fresh)), { eligible: true, shareOnlinePresence: false, sendReadReceipts: false, shareRoomPresence: false, version: "0" });
-  const events: Record<string, unknown>[] = [], listener = new Client({ connectionString: f.connectionString }); await listener.connect(); t.after(() => listener.end());
-  listener.on("notification", event => { if (!event.payload) return; const payload = JSON.parse(event.payload); if (payload.userId === student.userId) events.push(payload); }); await listener.query("LISTEN tutorseekers_realtime");
+  const events: Record<string, unknown>[] = [], barriers = new Set<string>(), listener = new Client({ connectionString: f.connectionString }); await listener.connect(); t.after(() => listener.end());
+  listener.on("notification", event => { if (!event.payload) return; const payload = JSON.parse(event.payload); if (typeof payload.barrier === "string") barriers.add(payload.barrier); if (payload.userId === student.userId) events.push(payload); }); await listener.query("LISTEN tutorseekers_realtime");
+  const barrier = async () => { const marker = randomUUID(); await f.pool.query("SELECT pg_notify('tutorseekers_realtime',$1)", [JSON.stringify({ barrier: marker })]); await waitForChatCondition(() => barriers.has(marker), "Preference notifications did not reach the test listener."); };
   const enabled = await privacy.updateV3(actor, { shareRoomPresence: true, version: "1" }); assert.equal(enabled.version, "2"); assert(enabled.shareOnlinePresence && enabled.sendReadReceipts && enabled.shareRoomPresence);
   await waitForChatCondition(() => events.some(event => event.type === "presence.preference_changed"), "Room consent did not reuse the existing invalidation.");
   assert(!events.some(event => event.type === "receipts.preference_changed"));
@@ -34,7 +35,37 @@ test("migration026 upgrades populated025 with independent default-off room conse
   const current = await privacy.getV3(actor); await privacy.updateV3(actor, { shareRoomPresence: false, version: current.version });
   const privateState = await privacy.getV2(actor); assert.equal("shareRoomPresence" in privateState, false);
   assert.equal(await snapshot(), before, "Room consent changes must preserve complete account and private-message state.");
+  await barrier(); const notificationsBefore = events.length;
+  const notificationState = async () => (await f.pool.query<{ version: string; read: string; email: string; browser: boolean; emailEnabled: boolean; room: boolean; presence: boolean; receipts: boolean }>(`SELECT version::text,"readReceiptGeneration"::text AS read,"emailNotificationGeneration"::text AS email,
+    "browserNotificationsEnabled" AS browser,"emailNotificationsEnabled" AS "emailEnabled","shareRoomPresence" AS room,"shareOnlinePresence" AS presence,"sendReadReceipts" AS receipts FROM account_presence_preference WHERE "userId"=$1`, [student.userId])).rows[0];
+  const originalNotifications = await notificationState(); let expectedVersion = BigInt(originalNotifications.version);
+  for (const field of ["browserNotificationsEnabled", "emailNotificationsEnabled"] as const) {
+    for (const enabled of [true, false]) {
+      const previous = await notificationState();
+      await f.pool.query(`UPDATE account_presence_preference SET "${field}"=$2 WHERE "userId"=$1`, [student.userId, enabled]);
+      const updated = await notificationState(); expectedVersion++;
+      assert.equal(updated.version, String(expectedVersion), "Every legacy notification consent transition must advance the shared optimistic version.");
+      assert.equal(updated.read, originalNotifications.read, "Browser and email consent must not advance read receipt consent.");
+      assert.equal(updated.email, String(BigInt(previous.email) + (field === "emailNotificationsEnabled" ? BigInt(1) : BigInt(0))));
+      assert.equal(updated.room, originalNotifications.room); assert.equal(updated.presence, originalNotifications.presence); assert.equal(updated.receipts, originalNotifications.receipts);
+      await f.pool.query(`UPDATE account_presence_preference SET "${field}"=$2 WHERE "userId"=$1`, [student.userId, enabled]);
+      assert.deepEqual(await notificationState(), updated, "No-op notification updates must preserve versions and both consent generations.");
+    }
+  }
+  await barrier(); assert.equal(events.length, notificationsBefore, "Browser and email settings must not emit private/room presence or read receipt preference notifications.");
   const minor = await seedChatMember(f.pool, { ageCategory: "under_18" }); await assert.rejects(privacy.updateV3(await chatActorFor(minor), { shareRoomPresence: true, version: "0" }), error => error instanceof AccountPrivacyError && error.status === 403);
+});
+
+test("migration026 initializes every baseline consent version and keeps receipt/email generations independent", async t => {
+  const f = await chatFixture(t);
+  for (const field of ["shareOnlinePresence", "sendReadReceipts", "browserNotificationsEnabled", "emailNotificationsEnabled", "shareRoomPresence"] as const) {
+    const member = await seedChatMember(f.pool);
+    const state = (await f.pool.query<{ version: string; read: string; email: string }>(`INSERT INTO account_presence_preference ("userId","${field}") VALUES ($1,true)
+      RETURNING version::text,"readReceiptGeneration"::text AS read,"emailNotificationGeneration"::text AS email`, [member.userId])).rows[0];
+    assert.deepEqual(state, { version: "1", read: field === "sendReadReceipts" ? "1" : "0", email: field === "emailNotificationsEnabled" ? "1" : "0" }, `Initial ${field} consent must preserve baseline version/generation semantics.`);
+    await f.pool.query('UPDATE account_presence_preference SET version=0,"readReceiptGeneration"=0,"emailNotificationGeneration"=0 WHERE "userId"=$1', [member.userId]);
+    assert.deepEqual((await f.pool.query('SELECT version::text,"readReceiptGeneration"::text AS read,"emailNotificationGeneration"::text AS email FROM account_presence_preference WHERE "userId"=$1', [member.userId])).rows[0], state, "A metadata-only update cannot reset any preference marker.");
+  }
 });
 
 test("clean room-consent installation preserves restrictive column grants and does not authorize preference writes", async t => {

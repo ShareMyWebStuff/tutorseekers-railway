@@ -9,16 +9,18 @@ DECLARE account_exists boolean;
 BEGIN
   IF TG_OP='DELETE' THEN
     EXECUTE pg_catalog.format('SELECT EXISTS(SELECT 1 FROM %I."user" WHERE id=$1)',TG_TABLE_SCHEMA) INTO account_exists USING OLD."userId";
-    IF account_exists THEN RAISE EXCEPTION USING ERRCODE='23514',MESSAGE='Presence preference ownership cannot be reset.'; END IF;
+    IF account_exists THEN RAISE EXCEPTION USING ERRCODE='23514',MESSAGE='Preference ownership cannot be reset.'; END IF;
     RETURN OLD;
   END IF;
   IF TG_OP='INSERT' THEN
-    NEW.version:=CASE WHEN NEW."shareOnlinePresence" OR NEW."sendReadReceipts" OR NEW."shareRoomPresence" THEN 1 ELSE 0 END;
+    NEW.version:=CASE WHEN NEW."shareOnlinePresence" OR NEW."sendReadReceipts" OR NEW."browserNotificationsEnabled" OR NEW."emailNotificationsEnabled" OR NEW."shareRoomPresence" THEN 1 ELSE 0 END;
     NEW."readReceiptGeneration":=CASE WHEN NEW."sendReadReceipts" THEN 1 ELSE 0 END;
+    NEW."emailNotificationGeneration":=CASE WHEN NEW."emailNotificationsEnabled" THEN 1 ELSE 0 END;
   ELSE
-    IF OLD."userId" IS DISTINCT FROM NEW."userId" THEN RAISE EXCEPTION USING ERRCODE='23514',MESSAGE='Presence preference ownership cannot be rewritten.'; END IF;
-    NEW.version:=OLD.version+CASE WHEN OLD."shareOnlinePresence" IS DISTINCT FROM NEW."shareOnlinePresence" OR OLD."sendReadReceipts" IS DISTINCT FROM NEW."sendReadReceipts" OR OLD."shareRoomPresence" IS DISTINCT FROM NEW."shareRoomPresence" THEN 1 ELSE 0 END;
+    IF OLD."userId" IS DISTINCT FROM NEW."userId" THEN RAISE EXCEPTION USING ERRCODE='23514',MESSAGE='Preference ownership cannot be rewritten.'; END IF;
+    NEW.version:=OLD.version+CASE WHEN OLD."shareOnlinePresence" IS DISTINCT FROM NEW."shareOnlinePresence" OR OLD."sendReadReceipts" IS DISTINCT FROM NEW."sendReadReceipts" OR OLD."browserNotificationsEnabled" IS DISTINCT FROM NEW."browserNotificationsEnabled" OR OLD."emailNotificationsEnabled" IS DISTINCT FROM NEW."emailNotificationsEnabled" OR OLD."shareRoomPresence" IS DISTINCT FROM NEW."shareRoomPresence" THEN 1 ELSE 0 END;
     NEW."readReceiptGeneration":=OLD."readReceiptGeneration"+CASE WHEN OLD."sendReadReceipts" IS DISTINCT FROM NEW."sendReadReceipts" THEN 1 ELSE 0 END;
+    NEW."emailNotificationGeneration":=OLD."emailNotificationGeneration"+CASE WHEN OLD."emailNotificationsEnabled" IS DISTINCT FROM NEW."emailNotificationsEnabled" THEN 1 ELSE 0 END;
   END IF;
   RETURN NEW;
 END;
