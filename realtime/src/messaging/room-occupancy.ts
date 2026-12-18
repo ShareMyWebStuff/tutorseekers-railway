@@ -5,7 +5,8 @@ import { ExpiryQueue } from "../auth/expiry-queue";
 
 type Timer = ReturnType<typeof setTimeout> | number;
 export type RoomOccupancyClock = Readonly<{ now(): number; setTimeout(callback: () => void, delay: number): Timer; clearTimeout(timer: Timer): void }>;
-export type RoomOccupancyStamp = { revision: bigint; fingerprint: string; available?: boolean; lastSentAt?: number; lastSentRevision?: string };
+export type RoomOccupancyStamp = { revision: bigint; fingerprint: string; available?: boolean; lastSentAt?: number; lastSentRevision?: string;
+  leaseUntil?: number; lastSentLeaseUntil?: number; resynchronize?: boolean; authorized?: boolean };
 export type RoomOccupancySource = RoomOccupancyCandidate & Readonly<{
   socketId: string; roomId: string; subscriptionId: string; visible: boolean; noGrace: boolean;
   sessionExpiresAt: number; expiresAt: number | null; stamp: RoomOccupancyStamp; current(): boolean;
@@ -13,12 +14,15 @@ export type RoomOccupancySource = RoomOccupancyCandidate & Readonly<{
 export type RoomOccupancyPayloads = { "chat:room:occupancy": RoomOccupancySummary; "chat:room:occupancy-unavailable": RoomOccupancyUnavailableEvent };
 type Grace = RoomOccupancyCandidate & { kind: "grace"; key: string; roomId: string; deadline: number };
 type Cache = { members: Map<string, RoomOccupancyMember>; grants: Map<string, RoomOccupancyGrant>; blocks: Map<string, Set<string>>; freshUntil: number; expiresAt: number | null };
-type Room = { id: string; epoch: number; needsLookup: boolean; cache?: Cache; graces: Map<string, Grace> };
-type Work = { kind: "work"; room: Room; epoch: number; expired: boolean };
+type Room = { kind: "room"; id: string; epoch: number; needsLookup: boolean; cache?: Cache; graces: Map<string, Grace>; renewAt: number; renewalDue: boolean };
+type Work = { kind: "work"; room: Room; epoch: number; expired: boolean; startedAt: number; renewal: boolean; views: ReadonlyMap<RoomOccupancyStamp, string> };
 type PopulationMember = { userId: string; value: Omit<RoomParticipant, "isSelf">; digest: Buffer };
 type Population = { members: Map<string, PopulationMember>; digest: Buffer };
 const keyFor = (value: Pick<RoomOccupancyCandidate, "userId" | "sessionId" | "fence">) => JSON.stringify([value.userId, value.sessionId, value.fence]);
 const xor = (target: Buffer, value: Buffer) => { for (let index = 0; index < target.length; index++) target[index] ^= value[index]; };
+const renewalInterval = 30_000, renewalMargin = 15_000;
+// Calendar boundaries disclose no earlier occupant's arrival or publication.
+const nextRenewalBoundary = (time: number) => (Math.floor(time / renewalInterval) + 1) * renewalInterval;
 
 /** Ephemeral single-replica room occupancy. Live sources remain owned/indexed by
  * the existing room manager. Only shared authorised snapshots and bounded,
@@ -36,7 +40,7 @@ export function createRoomOccupancyManager(options: {
   if (![concurrency, queueMax, maxRooms, maxGraces].every(value => Number.isSafeInteger(value) && value > 0)
     || concurrency > 4 || queueMax > 1_000 || maxRooms > 20_000 || maxGraces > 20_000) throw new Error("Invalid room occupancy limits.");
   const secret = randomBytes(32), rooms = new Map<string, Room>(), pending = new Map<string, Room>(), running = new Map<string, Work>();
-  const graceByUser = new Map<string, Set<Grace>>(), graceBySession = new Map<string, Set<Grace>>(), expiries = new ExpiryQueue<Grace | Work>();
+  const graceByUser = new Map<string, Set<Grace>>(), graceBySession = new Map<string, Set<Grace>>(), expiries = new ExpiryQueue<Grace | Work | Room>();
   let stopped = false, timer: Timer | undefined, coalesce: Timer | undefined, graceCount = 0;
   const counts = { queries: 0, outgoing: 0, rejected: 0, maximumActive: 0, maximumPending: 0 };
   const now = () => clock.now();
@@ -47,7 +51,7 @@ export function createRoomOccupancyManager(options: {
     try {
       options.emit(source.socketId, event, value); counts.outgoing++;
       source.stamp.available = event === "chat:room:occupancy";
-      if (event === "chat:room:occupancy") { source.stamp.lastSentAt = now(); source.stamp.lastSentRevision = (value as RoomOccupancySummary).revision; }
+      if (event === "chat:room:occupancy") { source.stamp.lastSentAt = now(); source.stamp.lastSentRevision = (value as RoomOccupancySummary).revision; source.stamp.lastSentLeaseUntil = (value as RoomOccupancySummary).validUntil; }
     } catch { /* Occupancy cannot interrupt chat. */ }
   };
   const unavailable = (roomId: string) => { for (const source of live(roomId)) emit(source, "chat:room:occupancy-unavailable", { version: 1, roomId, subscriptionId: source.subscriptionId }); };
@@ -55,7 +59,7 @@ export function createRoomOccupancyManager(options: {
   const validCache = (entry: Room) => entry.cache && entry.cache.freshUntil > now() && (entry.cache.expiresAt === null || entry.cache.expiresAt > now()) ? entry.cache : undefined;
   const population = (entry: Room, cache: Cache): Population => {
     const users = new Set<string>();
-    for (const source of live(entry.id)) if (source.visible && source.sessionExpiresAt > now() && grant(cache, source)) users.add(source.userId);
+    for (const source of live(entry.id)) if (source.visible && source.stamp.authorized === true && source.sessionExpiresAt > now() && grant(cache, source)) users.add(source.userId);
     for (const grace of entry.graces.values()) if (grace.deadline > now() && grant(cache, grace)) users.add(grace.userId);
     const members = new Map<string, PopulationMember>(), digest = Buffer.alloc(32);
     for (const userId of users) {
@@ -67,28 +71,45 @@ export function createRoomOccupancyManager(options: {
     }
     return { members, digest };
   };
-  const summary = (source: RoomOccupancySource, cache: Cache, current: Population): RoomOccupancySummary | undefined => {
+  const desiredLease = (source: RoomOccupancySource, cache: Cache, authority: RoomOccupancyGrant) => Math.floor(Math.min(nextRenewalBoundary(now()) + renewalMargin,
+    cache.expiresAt ?? Infinity, authority.sessionExpiresAt, source.sessionExpiresAt, source.expiresAt ?? Infinity));
+  const summary = (source: RoomOccupancySource, cache: Cache, current: Population, renewing = false): RoomOccupancySummary | undefined => {
     const authority = grant(cache, source), member = cache.members.get(source.userId);
-    if (!source.visible || !source.current() || !authority || !member) return undefined;
+    if (!source.visible || !source.current() || source.stamp.authorized !== true || !authority || !member) return undefined;
+    const desired = desiredLease(source, cache, authority);
+    // A shared cache warm-up is not a viewer renewal. Only a fixed boundary,
+    // first grant or the viewer's own accepted resynchronisation may mint one.
+    if ((renewing || source.stamp.leaseUntil === undefined || source.stamp.resynchronize) && cache.freshUntil >= desired) {
+      source.stamp.leaseUntil = desired; source.stamp.resynchronize = false;
+    }
+    if (source.stamp.leaseUntil !== undefined) source.stamp.leaseUntil = Math.min(source.stamp.leaseUntil, cache.freshUntil,
+      cache.expiresAt ?? Infinity, authority.sessionExpiresAt, source.sessionExpiresAt, source.expiresAt ?? Infinity);
+    if (source.stamp.leaseUntil === undefined || source.stamp.leaseUntil <= now()) return undefined;
     let onlineCount = current.members.size;
     const digest = Buffer.from(current.digest);
     for (const userId of cache.blocks.get(source.userId) ?? []) { const hidden = current.members.get(userId); if (hidden) { onlineCount--; xor(digest, hidden.digest); } }
     const fingerprint = createHash("sha256").update(digest).update(JSON.stringify([onlineCount, member.shareRoomPresence])).digest("base64url");
     if (source.stamp.fingerprint !== fingerprint) { source.stamp.fingerprint = fingerprint; source.stamp.revision++; }
     return { version: 1, roomId: source.roomId, subscriptionId: source.subscriptionId, revision: String(source.stamp.revision), onlineCount,
-      sharing: member.shareRoomPresence, validUntil: Math.floor(Math.min(cache.freshUntil, cache.expiresAt ?? Infinity, authority.sessionExpiresAt, source.sessionExpiresAt)) };
+      sharing: member.shareRoomPresence, validUntil: source.stamp.leaseUntil };
   };
-  const publish = (entry: Room) => {
+  const publish = (entry: Room, renewing = false) => {
     const cache = validCache(entry);
-    if (!cache || !options.isHealthy()) { unavailable(entry.id); return; }
+    if (!cache || !options.isHealthy()) { unavailable(entry.id); return false; }
     const current = population(entry, cache);
+    let needsFreshAuthority = false;
     for (const source of live(entry.id)) {
       if (!source.visible) continue;
-      const value = summary(source, cache, current);
+      const authority = grant(cache, source);
+      if (authority && cache.members.has(source.userId) && (renewing || source.stamp.leaseUntil === undefined || source.stamp.resynchronize)
+        && cache.freshUntil < desiredLease(source, cache, authority)) needsFreshAuthority = true;
+      const value = summary(source, cache, current, renewing);
       if (value) {
-        if (source.stamp.available !== true || source.stamp.lastSentRevision !== value.revision || now() - (source.stamp.lastSentAt ?? 0) >= 30_000) emit(source, "chat:room:occupancy", value);
+        if (source.stamp.available !== true || source.stamp.lastSentRevision !== value.revision || source.stamp.lastSentLeaseUntil !== value.validUntil) emit(source, "chat:room:occupancy", value);
       } else emit(source, "chat:room:occupancy-unavailable", { version: 1, roomId: source.roomId, subscriptionId: source.subscriptionId });
     }
+    if (needsFreshAuthority) refresh(entry.id, true);
+    return needsFreshAuthority;
   };
   const unindexGrace = (map: Map<string, Set<Grace>>, id: string, grace: Grace) => { const entries = map.get(id); entries?.delete(grace); if (!entries?.size) map.delete(id); };
   const removeGrace = (grace: Grace) => {
@@ -97,17 +118,24 @@ export function createRoomOccupancyManager(options: {
     unindexGrace(graceByUser, grace.userId, grace); unindexGrace(graceBySession, grace.sessionId, grace);
   };
   const removeRoom = (entry: Room) => {
-    entry.epoch++; entry.cache = undefined; pending.delete(entry.id);
+    entry.epoch++; entry.cache = undefined; pending.delete(entry.id); expiries.delete(entry);
     for (const grace of [...entry.graces.values()]) removeGrace(grace);
     if (rooms.get(entry.id) === entry) rooms.delete(entry.id);
     if (!pending.size && coalesce !== undefined) { clock.clearTimeout(coalesce); coalesce = undefined; }
   };
   const candidates = (entry: Room) => {
     const unique = new Map<string, RoomOccupancyCandidate>();
-    for (const source of live(entry.id)) if (source.visible) unique.set(keyFor(source), { userId: source.userId, sessionId: source.sessionId, role: source.role, fence: source.fence });
+    for (const source of live(entry.id)) if (source.visible && source.sessionExpiresAt > now() && (source.expiresAt === null || source.expiresAt > now())) unique.set(keyFor(source), { userId: source.userId, sessionId: source.sessionId, role: source.role, fence: source.fence });
     for (const grace of entry.graces.values()) if (grace.deadline > now()) unique.set(grace.key, { userId: grace.userId, sessionId: grace.sessionId, role: grace.role, fence: grace.fence });
     return [...unique.values()];
   };
+  function scheduleRoom(entry: Room) {
+    if (stopped || rooms.get(entry.id) !== entry) return;
+    const visible = live(entry.id).filter(source => source.visible && source.sessionExpiresAt > now() && (source.expiresAt === null || source.expiresAt > now()));
+    if (!visible.length) { expiries.delete(entry); if (!entry.graces.size) removeRoom(entry); return; }
+    const safety = Math.min(...visible.flatMap(source => source.stamp.leaseUntil !== undefined && source.stamp.leaseUntil > now() ? [source.stamp.leaseUntil] : []));
+    expiries.set(entry, Math.min(entry.renewAt, safety));
+  }
   function arm() {
     if (timer !== undefined) clock.clearTimeout(timer); timer = undefined;
     if (stopped || !expiries.peek()) return;
@@ -117,16 +145,22 @@ export function createRoomOccupancyManager(options: {
         const next = expiries.peek(); if (!next || next.deadline > now()) break;
         expiries.delete(next.key);
         if (next.key.kind === "grace") { const roomId = next.key.roomId; removeGrace(next.key); refresh(roomId); }
-        else { next.key.expired = true; next.key.room.cache = undefined; unavailable(next.key.room.id); }
+        else if (next.key.kind === "work") { next.key.expired = true; publish(next.key.room); scheduleRoom(next.key.room); }
+        else if (rooms.get(next.key.id) === next.key) {
+          const entry = next.key;
+          publish(entry);
+          if (entry.renewAt <= now()) { entry.renewAt = nextRenewalBoundary(now()); entry.renewalDue = true; refresh(entry.id, true); }
+          scheduleRoom(entry);
+        }
       }
       arm();
     }, Math.max(0, expiries.peek()!.deadline - now()));
     if (typeof timer !== "number") timer.unref?.();
   }
-  const cacheFor = (snapshot: RoomOccupancySnapshot): Cache => {
+  const cacheFor = (snapshot: RoomOccupancySnapshot, observedAt: number): Cache => {
     const blocks = new Map<string, Set<string>>();
     for (const [first, second] of snapshot.blockedPairs) { const a = blocks.get(first) ?? new Set<string>(), b = blocks.get(second) ?? new Set<string>(); a.add(second); b.add(first); blocks.set(first, a); blocks.set(second, b); }
-    return { members: new Map(snapshot.members.map(value => [value.userId, value])), grants: new Map(snapshot.grants.map(value => [keyFor(value), value])), blocks, freshUntil: now() + 45_000, expiresAt: snapshot.expiresAt };
+    return { members: new Map(snapshot.members.map(value => [value.userId, value])), grants: new Map(snapshot.grants.map(value => [keyFor(value), value])), blocks, freshUntil: observedAt + renewalInterval + renewalMargin, expiresAt: snapshot.expiresAt };
   };
   function pump() {
     if (stopped) return;
@@ -136,31 +170,41 @@ export function createRoomOccupancyManager(options: {
       pending.delete(entry.id);
       const current = candidates(entry);
       if (!current.length) { removeRoom(entry); continue; }
-      if (current.length > 2_000 || new Set(current.map(value => value.userId)).size > 1_000 || !options.isHealthy()) { entry.cache = undefined; unavailable(entry.id); continue; }
+      if (current.length > 2_000 || new Set(current.map(value => value.userId)).size > 1_000 || !options.isHealthy()) { publish(entry); scheduleRoom(entry); arm(); continue; }
       const cache = validCache(entry);
-      if (cache && !entry.needsLookup && current.every(source => grant(cache, source))) { publish(entry); continue; }
+      if (cache && !entry.needsLookup && current.every(source => grant(cache, source)) && live(entry.id).every(source => !source.visible || source.stamp.authorized === true)) { publish(entry); scheduleRoom(entry); arm(); continue; }
       entry.needsLookup = false;
-      const work: Work = { kind: "work", room: entry, epoch: entry.epoch, expired: false };
+      const work: Work = { kind: "work", room: entry, epoch: entry.epoch, expired: false, startedAt: now(), renewal: entry.renewalDue,
+        views: new Map(live(entry.id).filter(source => source.visible).map(source => [source.stamp, keyFor(source)])) };
       running.set(entry.id, work); counts.queries++; counts.maximumActive = Math.max(counts.maximumActive, running.size);
       expiries.set(work, now() + 2_500); arm();
       void Promise.resolve().then(() => options.lookup(entry.id, current)).then(snapshot => {
         if (stopped || work.expired || rooms.get(entry.id) !== entry || entry.epoch !== work.epoch || !options.isHealthy()) return;
-        entry.cache = snapshot ? cacheFor(snapshot) : undefined; publish(entry);
-      }).catch(() => { if (!stopped && rooms.get(entry.id) === entry && entry.epoch === work.epoch) { entry.cache = undefined; unavailable(entry.id); } })
+        entry.cache = snapshot ? cacheFor(snapshot, work.startedAt) : undefined;
+        // An exact view must have participated in this authority snapshot.
+        // An identity/session cache hit cannot approve a replacement view
+        // after departure and an unobserved consent change while absent.
+        for (const source of live(entry.id)) source.stamp.authorized = !!entry.cache && work.views.get(source.stamp) === keyFor(source) && !!grant(entry.cache, source);
+        const needsFreshAuthority = publish(entry, work.renewal);
+        if (work.renewal && !needsFreshAuthority) entry.renewalDue = false;
+        scheduleRoom(entry);
+      }).catch(() => { if (!stopped && rooms.get(entry.id) === entry && entry.epoch === work.epoch) { publish(entry); scheduleRoom(entry); } })
         .finally(() => { if (running.get(entry.id) === work) running.delete(entry.id); expiries.delete(work); pump(); arm(); });
     }
+    if (!pending.size && coalesce !== undefined) { clock.clearTimeout(coalesce); coalesce = undefined; }
   }
   function refresh(roomId: string, force = false) {
     if (stopped) return;
     let entry = rooms.get(roomId);
     if (!entry) {
       if (rooms.size >= maxRooms) { unavailable(roomId); return; }
-      entry = { id: roomId, epoch: 0, needsLookup: false, graces: new Map() }; rooms.set(roomId, entry);
+      entry = { kind: "room", id: roomId, epoch: 0, needsLookup: false, graces: new Map(), renewAt: nextRenewalBoundary(now()), renewalDue: false }; rooms.set(roomId, entry);
     }
     if (!candidates(entry).length) { removeRoom(entry); arm(); return; }
     entry.needsLookup ||= force;
-    if (!pending.has(roomId) && pending.size >= queueMax) { entry.cache = undefined; unavailable(roomId); return; }
+    if (!pending.has(roomId) && pending.size >= queueMax) { publish(entry); scheduleRoom(entry); arm(); return; }
     pending.set(roomId, entry); counts.maximumPending = Math.max(counts.maximumPending, pending.size);
+    scheduleRoom(entry); arm();
     if (coalesce === undefined) {
       coalesce = clock.setTimeout(() => { coalesce = undefined; pump(); }, 40);
       if (typeof coalesce !== "number") coalesce.unref?.();
@@ -169,8 +213,23 @@ export function createRoomOccupancyManager(options: {
   const invalidateRoom = (roomId: string) => {
     const entry = rooms.get(roomId); if (!entry) { refresh(roomId, true); return; }
     entry.epoch++; entry.cache = undefined;
+    for (const source of live(roomId)) source.stamp.authorized = false;
     for (const grace of [...entry.graces.values()]) removeGrace(grace);
     unavailable(roomId); refresh(roomId, true); arm();
+  };
+  const retire = (roomId: string, matches: (value: Pick<RoomOccupancyCandidate, "userId" | "sessionId">) => boolean) => {
+    const entry = rooms.get(roomId); if (!entry) return;
+    // A known subject change fences old work without retiring another viewer's
+    // still-valid proof. In particular, blocked subjects cannot emit an
+    // availability transition or move a lease for an unaffected viewer.
+    entry.epoch++;
+    for (const grace of [...entry.graces.values()]) if (matches(grace)) removeGrace(grace);
+    for (const [key, value] of entry.cache?.grants ?? []) if (matches(value)) entry.cache!.grants.delete(key);
+    for (const source of live(roomId)) if (matches(source)) {
+      source.stamp.authorized = false;
+      emit(source, "chat:room:occupancy-unavailable", { version: 1, roomId, subscriptionId: source.subscriptionId });
+    }
+    publish(entry); refresh(roomId, true); arm();
   };
   const cursorScope = (source: RoomOccupancySource, revision: string) => Buffer.from(JSON.stringify([source.roomId, source.userId, source.sessionId, source.subscriptionId, source.fence, revision]));
   const encodeCursor = (source: RoomOccupancySource, revision: string, offset: number) => {
@@ -190,16 +249,23 @@ export function createRoomOccupancyManager(options: {
     refresh,
     invalidateRoom,
     invalidateAll() { for (const entry of [...rooms.values()]) invalidateRoom(entry.id); },
-    invalidateUser(userId: string) { const roomIds = new Set<string>(); for (const grace of [...graceByUser.get(userId) ?? []]) { roomIds.add(grace.roomId); removeGrace(grace); } for (const roomId of roomIds) invalidateRoom(roomId); arm(); },
-    invalidateSession(sessionId: string) { const roomIds = new Set<string>(); for (const grace of [...graceBySession.get(sessionId) ?? []]) { roomIds.add(grace.roomId); removeGrace(grace); } for (const roomId of roomIds) invalidateRoom(roomId); arm(); },
+    invalidateUser(userId: string, affectedRooms: readonly string[] = []) {
+      const roomIds = new Set([...affectedRooms, ...[...graceByUser.get(userId) ?? []].map(grace => grace.roomId)]);
+      for (const roomId of roomIds) retire(roomId, value => value.userId === userId);
+    },
+    invalidateSession(sessionId: string, affectedRooms: readonly string[] = []) {
+      const roomIds = new Set([...affectedRooms, ...[...graceBySession.get(sessionId) ?? []].map(grace => grace.roomId)]);
+      for (const roomId of roomIds) retire(roomId, value => value.sessionId === sessionId);
+    },
     hide(source: RoomOccupancySource) {
+      source.stamp.authorized = false;
       const entry = rooms.get(source.roomId);
       for (const grace of [...entry?.graces.values() ?? []]) if (grace.userId === source.userId && grace.sessionId === source.sessionId) removeGrace(grace);
       emit(source, "chat:room:occupancy-unavailable", { version: 1, roomId: source.roomId, subscriptionId: source.subscriptionId }); refresh(source.roomId); arm();
     },
     disconnect(source: RoomOccupancySource, unexpected: boolean) {
       const entry = rooms.get(source.roomId), cache = entry && validCache(entry), authority = cache && grant(cache, source);
-      if (entry && cache && unexpected && !source.noGrace && source.visible && authority && cache.members.get(source.userId)?.shareRoomPresence && graceCount < maxGraces) {
+      if (entry && cache && unexpected && !source.noGrace && source.visible && source.stamp.authorized === true && authority && cache.members.get(source.userId)?.shareRoomPresence && graceCount < maxGraces) {
         const key = keyFor(source), previous = entry.graces.get(key); if (previous) removeGrace(previous);
         const grace: Grace = { kind: "grace", key, roomId: source.roomId, userId: source.userId, sessionId: source.sessionId, role: source.role, fence: source.fence,
           deadline: Math.min(now() + 7_500, authority.sessionExpiresAt, cache.freshUntil, cache.expiresAt ?? Infinity) };

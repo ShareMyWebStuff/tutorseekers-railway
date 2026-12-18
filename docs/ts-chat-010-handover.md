@@ -4,6 +4,8 @@ This ticket adds supplementary, privacy-aware occupancy to the existing room con
 
 The feature branch is `feature/ts-chat-010-room-occupancy-and-participants`, based on merged TS-CHAT-009A commit `02fd7b2bbddebbe1a2ce67b2c2d5d32f71b9c64d`. Validation below describes this ticket's executed checks, rather than results inherited from earlier tickets.
 
+**Corrective follow-up:** [TS-CHAT-010A](ts-chat-010a-handover.md) records subsequently reproduced metadata-expiry, renewal, visibility-admission and panel/shutdown defects and their corrections on this same branch/PR. Its exact-view pinned leases, fixed wall-clock renewal, dedicated positive-visibility acknowledgement/recovery and unaffected-authority retention supersede the corresponding original design descriptions below. This document preserves TS-CHAT-010's original implementation and validation history; those results are not claims that the later corrective checks passed.
+
 ## Architecture
 
 The existing authenticated Socket.IO connection, room subscription and `subscriptionId` carry occupancy. There is no second socket, independent room subscription, HTTP participant endpoint, Redis service or browser polling loop. PostgreSQL remains authoritative for account/session eligibility, membership admission, restrictions, room lifecycle, ownership, blocks and consent. Live occupancy and participant projections exist only in realtime-process memory.

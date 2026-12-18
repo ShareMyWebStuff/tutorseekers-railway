@@ -1,4 +1,5 @@
-import { isRoomOccupancySummary, isRoomOccupancyUnavailableEvent, isRoomParticipantsAcknowledgement, type RoomOccupancySummary, type RoomOccupancyVisibility, type RoomParticipant, type RoomParticipantsAcknowledgement, type RoomParticipantsInput } from "../../../shared/realtime/room-occupancy-events";
+import { isRoomOccupancySummary, isRoomOccupancyUnavailableEvent, isRoomParticipantsAcknowledgement, type RoomOccupancySummary, type RoomOccupancyVisibility, type RoomVisibilityAcknowledgement, type RoomParticipant, type RoomParticipantsAcknowledgement, type RoomParticipantsInput } from "../../../shared/realtime/room-occupancy-events";
+import { createRoomVisibilitySynchronizer } from "./room-visibility-synchronizer";
 
 export type RoomOccupancySource = Readonly<{ roomId: string; subscriptionId: string; scope: number }>;
 export type RoomOccupancyState = Readonly<{
@@ -7,7 +8,7 @@ export type RoomOccupancyState = Readonly<{
   nextCursor: string | null; offset: number; loading: boolean; error: string;
 }>;
 type Clock = Readonly<{ now(): number; setTimeout(callback: () => void, delay: number): ReturnType<typeof setTimeout>; clearTimeout(timer: ReturnType<typeof setTimeout>): void }>;
-type Port = Readonly<{ publish(input: RoomOccupancyVisibility): boolean; participants(input: RoomParticipantsInput): Promise<RoomParticipantsAcknowledgement | null> }>;
+type Port = Readonly<{ publish(input: RoomOccupancyVisibility): boolean; synchronise?(input: RoomOccupancyVisibility): Promise<RoomVisibilityAcknowledgement | null>; participants(input: RoomParticipantsInput): Promise<RoomParticipantsAcknowledgement | null> }>;
 const initial: RoomOccupancyState = { source: "", status: "checking", summary: null, participants: [], nextCursor: null, offset: 0, loading: false, error: "" };
 const key = (source: RoomOccupancySource | null) => source ? JSON.stringify([source.scope, source.roomId, source.subscriptionId]) : "";
 const defaultClock: Clock = { now: () => Date.now(), setTimeout: (callback, delay) => globalThis.setTimeout(callback, delay), clearTimeout: timer => globalThis.clearTimeout(timer) };
@@ -33,6 +34,9 @@ export function createRoomOccupancyController(initialPort: Port, clock: Clock = 
     epoch++; pageEpoch++; pending = false; awaitingSummary = false; staleRefreshUsed = false; cancelLease();
     publish({ status, summary: null, participants: [], nextCursor: null, offset: 0, loading: false, error: "" });
   };
+  const visibility = createRoomVisibilitySynchronizer(() => port, clock,
+    () => { if (!state.summary) publish({ status: "unavailable" }); }, () => clear("unavailable"));
+  const synchronise = () => { if (visible && source) visibility.request({ roomId: source.roomId, subscriptionId: source.subscriptionId, visible: true }); };
   const requestPage = async (cursor?: string, offset = 0): Promise<void> => {
     if (disposed || !visible || !opened || !source || !state.summary || state.summary.onlineCount === 0 || state.summary.validUntil <= clock.now()) return;
     if (active) { if (!cursor) { pending = true; publish({ loading: true }); } return; }
@@ -49,7 +53,7 @@ export function createRoomOccupancyController(initialPort: Port, clock: Clock = 
           pageEpoch++; publish({ participants: [], nextCursor: null, offset: 0, error: "The online list changed. Updating online information…" });
           if (!staleRefreshUsed) {
             staleRefreshUsed = true; awaitingSummary = true;
-            port.publish({ roomId: current.roomId, subscriptionId: current.subscriptionId, visible: true });
+            synchronise();
           } else publish({ error: "The online list changed. Try online information again." });
           return;
         }
@@ -71,6 +75,7 @@ export function createRoomOccupancyController(initialPort: Port, clock: Clock = 
   const dispose = () => {
     if (disposed) return;
     if (source && visible) port.publish({ roomId: source.roomId, subscriptionId: source.subscriptionId, visible: false });
+    visibility.dispose();
     clear("unavailable"); disposed = true; listeners.clear(); source = null; opened = false;
   };
   return Object.freeze({
@@ -83,12 +88,13 @@ export function createRoomOccupancyController(initialPort: Port, clock: Clock = 
       if (disposed) return;
       const changed = key(next) !== key(source), wasVisible = visible;
       if (!changed && enabled === visible) return;
+      visibility.cancel();
       if (source && wasVisible) port.publish({ roomId: source.roomId, subscriptionId: source.subscriptionId, visible: false });
       source = next; visible = enabled && !!next;
       if (changed) { floorRevision = null; floorLease = 0; }
       clear(reconnecting ? "reconnecting" : visible ? "checking" : "unavailable");
       publish({ source: key(next) });
-      if (visible && source && !port.publish({ roomId: source.roomId, subscriptionId: source.subscriptionId, visible: true })) clear("unavailable");
+      synchronise();
     },
     summary(value: unknown) {
       if (disposed || !visible || !isRoomOccupancySummary(value) || !matches(value) || value.validUntil <= clock.now() || value.validUntil > clock.now() + maximumLeaseMs) return;
@@ -118,7 +124,8 @@ export function createRoomOccupancyController(initialPort: Port, clock: Clock = 
     },
     next() { if (state.nextCursor && !state.loading) void requestPage(state.nextCursor, state.offset + state.participants.length); },
     first() { if (!state.loading) { pageEpoch++; void requestPage(); } },
-    retry() { if (visible && source) { staleRefreshUsed = false; awaitingSummary = true; port.publish({ roomId: source.roomId, subscriptionId: source.subscriptionId, visible: true }); } },
+    retry() { if (visible && source) { staleRefreshUsed = false; awaitingSummary = true; synchronise(); } },
+    getVisibilityDiagnostics: visibility.getDiagnostics,
     dispose,
   });
 }

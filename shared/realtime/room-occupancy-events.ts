@@ -2,6 +2,10 @@ import { isRoomSubscriptionInput, type RoomSubscriptionInput } from "./room-even
 
 export const roomOccupancyLimits = Object.freeze({ pageSize: 50, maximumOnline: 10_000, maximumCursorLength: 2_048 });
 export type RoomOccupancyVisibility = RoomSubscriptionInput & Readonly<{ visible: boolean }>;
+export type RoomVisibilityAcknowledgement =
+  | (RoomOccupancyVisibility & Readonly<{ ok: true }>)
+  | Readonly<{ ok: false; code: "RATE_LIMITED"; retryAfterMs: number }>
+  | Readonly<{ ok: false; code: "INVALID_INPUT" | "NOT_AVAILABLE" | "UNAVAILABLE" }>;
 export type RoomParticipant = Readonly<{ participantId: string; displayName: string; roomRole: "owner" | "moderator" | "member"; isSelf: boolean }>;
 export type RoomOccupancySummary = RoomSubscriptionInput & Readonly<{ version: 1; revision: string; onlineCount: number; sharing: boolean; validUntil: number }>;
 export type RoomOccupancyUnavailableEvent = RoomSubscriptionInput & Readonly<{ version: 1 }>;
@@ -23,6 +27,11 @@ const expiry = (value: unknown): value is number => typeof value === "number" &&
 const cursor = (value: unknown): value is string => typeof value === "string" && /^[A-Za-z0-9._-]{16,2048}$/.test(value);
 export function isRoomOccupancyVisibility(value: unknown): value is RoomOccupancyVisibility {
   return fields(value, ["roomId", "subscriptionId", "visible"]) && scope(value) && typeof value.visible === "boolean";
+}
+export function isRoomVisibilityAcknowledgement(value: unknown): value is RoomVisibilityAcknowledgement {
+  if (fields(value, ["ok", "roomId", "subscriptionId", "visible"]) && value.ok === true) return scope(value) && typeof value.visible === "boolean";
+  if (fields(value, ["ok", "code", "retryAfterMs"]) && value.ok === false && value.code === "RATE_LIMITED") return typeof value.retryAfterMs === "number" && Number.isSafeInteger(value.retryAfterMs) && value.retryAfterMs >= 1 && value.retryAfterMs <= 2_000;
+  return fields(value, ["ok", "code"]) && value.ok === false && ["INVALID_INPUT", "NOT_AVAILABLE", "UNAVAILABLE"].includes(String(value.code));
 }
 export function isRoomOccupancySummary(value: unknown): value is RoomOccupancySummary {
   return fields(value, ["version", "roomId", "subscriptionId", "revision", "onlineCount", "sharing", "validUntil"])

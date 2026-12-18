@@ -36,6 +36,7 @@ class Realtime implements RealtimeReactController<ServerToClientEvents> {
   async subscribeRoom(value: RoomSubscriptionInput) { this.desired = value; this.active.add(value.subscriptionId); this.maximumSubscriptions = Math.max(this.maximumSubscriptions, this.active.size); return { ok: true as const, ...value }; }
   unsubscribeRoom(value: RoomSubscriptionInput) { this.active.delete(value.subscriptionId); return true; }
   publishRoomVisibility(value: RoomOccupancyVisibility) { this.publications.push(value); if (value.visible) { this.current = { ...this.current, validUntil: Date.now() + 45_000 }; queueMicrotask(() => this.summary()); } return true; }
+  async syncRoomVisibility(value: RoomOccupancyVisibility) { this.publishRoomVisibility(value); return { ok: true as const, ...value }; }
   async getRoomParticipants(value: RoomParticipantsInput) { this.requests.push(value); this.activePages++; this.maximumPages = Math.max(this.maximumPages, this.activePages); try { return await this.response(value); } finally { this.activePages--; } }
   emit(name: string, value: unknown) { for (const listener of this.events.get(name) ?? []) listener(value); }
   summary(extra: Partial<RoomOccupancySummary> = {}) { if (this.desired) this.emit("chat:room:occupancy", { version: 1, ...this.desired, ...this.current, ...extra }); }

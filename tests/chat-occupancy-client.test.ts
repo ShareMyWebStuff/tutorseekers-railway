@@ -13,7 +13,7 @@ function fixture() {
   const summary = (extra: Partial<RoomOccupancySummary> = {}): RoomOccupancySummary => ({ version: 1, roomId: source.roomId, subscriptionId: source.subscriptionId, revision: "1", onlineCount: 2, sharing: false, validUntil: now + 45_000, ...extra });
   const page = (query: RoomParticipantsInput, participants = [person(1), person(2)], extra: Record<string, unknown> = {}): RoomParticipantsAcknowledgement => ({ ok: true, roomId: query.roomId, subscriptionId: query.subscriptionId, revision: query.revision, onlineCount: 2, participants, nextCursor: null, validUntil: now + 45_000, ...extra });
   let result: (query: RoomParticipantsInput) => Promise<RoomParticipantsAcknowledgement | null> = async query => page(query);
-  const controller = createRoomOccupancyController({ publish(value) { publications.push(value); return true; }, async participants(query) { requests.push(query); active++; maximum = Math.max(maximum, active); try { return await result(query); } finally { active--; } } }, {
+  const controller = createRoomOccupancyController({ publish(value) { publications.push(value); return true; }, async synchronise(value) { publications.push(value); return { ok: true, ...value }; }, async participants(query) { requests.push(query); active++; maximum = Math.max(maximum, active); try { return await result(query); } finally { active--; } } }, {
     now: () => now, setTimeout(run, delay) { const id = ++serial as unknown as ReturnType<typeof setTimeout>; timers.set(id, { at: now + delay, run }); return id; }, clearTimeout(id) { timers.delete(id); },
   });
   const advance = async (milliseconds: number) => { now += milliseconds; for (const [id, timer] of timers) if (timer.at <= now) { timers.delete(id); timer.run(); } await flush(); };

@@ -1,5 +1,6 @@
 import { createServer } from "node:http";
 import type { Socket as NetworkSocket } from "node:net";
+import type { Duplex } from "node:stream";
 import type { RealtimeConfig } from "./config";
 import { handleHealthRequest } from "./health";
 import { createLogger, operationalErrorCode } from "./logger";
@@ -44,6 +45,7 @@ export function createRealtimeServer<Events extends EventContract<Events> = Serv
   let startup: Promise<void> | undefined;
   let shutdown: Promise<void> | undefined;
   const connections = new Set<NetworkSocket>();
+  const upgradedConnections = new Set<Duplex>();
   const store = options.store ?? createAuthenticationStore(config, logger);
   const authenticator = createSocketAuthenticator<Events>(store, { authTimeoutMs: config.authTimeoutMs, isShuttingDown: () => shuttingDown, logger });
   const monitor = createSessionMonitor(store, { intervalMs: config.sessionCheckIntervalSeconds * 1_000, logger });
@@ -81,6 +83,11 @@ export function createRealtimeServer<Events extends EventContract<Events> = Serv
   httpServer.on("connection", (connection) => {
     connections.add(connection);
     connection.once("close", () => connections.delete(connection));
+  });
+  httpServer.on("upgrade", (_request, connection) => {
+    upgradedConnections.add(connection);
+    connection.once("close", () => upgradedConnections.delete(connection));
+    if (shuttingDown) connection.destroy();
   });
   httpServer.on("error", (error) => logger.error("server_error", { code: operationalErrorCode(error) }));
   const { io, connections: connectionManager, typing, presence, rooms } = createSocketServer<Events>(httpServer, config, logger, () => shuttingDown, authenticator, monitor, store, () => listener.isListening(), options.presenceClock);
@@ -142,28 +149,44 @@ export function createRealtimeServer<Events extends EventContract<Events> = Serv
   function close(): Promise<void> {
     if (shutdown) return shutdown;
     shuttingDown = true;
-    observability.stop();
-    logger.info("shutdown_initiated");
-    const listenerStopped = listener.stop();
-    const dispatcherStopped = dispatcher.stop();
-    // stop() synchronously removes schedules and rejects pending middleware;
-    // outstanding database operations are bounded by the driver's timeouts.
-    // End the pool concurrently: an in-flight cleanup can finish its current
-    // query, but cannot enqueue a second query after shutdown has begun.
-    const monitorStopped = monitor.stop();
-    typing.stop();
-    presence.stop();
-    rooms.stop();
-    connectionManager.stop();
-    const stopped = Promise.allSettled([listenerStopped, dispatcherStopped, authenticator.stop(), monitorStopped, cleanup.stop(), syncCleanup.stop(), push?.close(), email?.close(), store.close()]);
-    shutdown = (async () => {
+    // Assign the shared promise before invoking cleanup, including callbacks
+    // that can throw synchronously or re-enter close().
+    shutdown = Promise.resolve().then(async () => {
+      const attempt = (stop: () => unknown): Promise<unknown> => {
+        try { return Promise.resolve(stop()); }
+        catch (error) { return Promise.reject(error); }
+      };
+      logger.info("shutdown_initiated");
+      // Invoke every independent stop even if an earlier resource fails.
+      // Stop schedules before ending the pool, while awaiting all operations
+      // under the same network/background cleanup deadline.
+      const stopped = Promise.allSettled([
+        attempt(() => observability.stop()), attempt(() => listener.stop()),
+        attempt(() => dispatcher.stop()), attempt(() => monitor.stop()),
+        attempt(() => typing.stop()), attempt(() => presence.stop()),
+        attempt(() => rooms.stop()), attempt(() => connectionManager.stop()),
+        attempt(() => authenticator.stop()), attempt(() => cleanup.stop()),
+        attempt(() => syncCleanup.stop()), attempt(() => push?.close()),
+        attempt(() => email?.close()), attempt(() => store.close()),
+      ]);
+      // Namespace disconnect starts the application shutdown. An upgraded
+      // transport can then wait up to 30 seconds for an uncooperative peer's
+      // WebSocket close reply, even with no remaining Engine.IO clients.
+      // These TCP connections belong to this service and cannot delay close.
+      for (const connection of upgradedConnections) connection.destroy();
       await startup?.catch(() => undefined);
       await closeRealtimeResources(httpServer, io, connections, shutdownTimeoutMs, logger, async () => {
         const results = await stopped;
         if (results.some((result) => result.status === "rejected")) throw new Error("Realtime background cleanup failed.");
-      }, () => { listener.forceStop(); push?.forceClose(); email?.forceClose(); store.forceClose?.(); });
+      }, () => {
+        const failures: unknown[] = [];
+        for (const force of [() => listener.forceStop(), () => push?.forceClose(), () => email?.forceClose(), () => store.forceClose?.()]) {
+          try { force(); } catch (error) { failures.push(error); }
+        }
+        if (failures.length) throw new AggregateError(failures, "Realtime forced cleanup failed.");
+      });
       logger.info("shutdown_completed");
-    })();
+    });
     return shutdown;
   }
 

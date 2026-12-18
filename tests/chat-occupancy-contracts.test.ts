@@ -1,11 +1,18 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { roomPresenceDisplayName } from "../shared/room-occupancy";
-import { isRoomOccupancySummary, isRoomOccupancyUnavailableEvent, isRoomOccupancyVisibility, isRoomParticipant, isRoomParticipantsInput, isRoomParticipantsAcknowledgement } from "../shared/realtime/room-occupancy-events";
+import { isRoomOccupancySummary, isRoomOccupancyUnavailableEvent, isRoomOccupancyVisibility, isRoomVisibilityAcknowledgement, isRoomParticipant, isRoomParticipantsInput, isRoomParticipantsAcknowledgement } from "../shared/realtime/room-occupancy-events";
 
 const scope = { roomId: "00000000-0000-4000-8000-000000000010", subscriptionId: "00000000-0000-4000-8000-000000000011" };
 const summary = { version: 1, ...scope, revision: "3", onlineCount: 2, sharing: false, validUntil: 1_900_000_000_000 };
 const participant = { participantId: "a".repeat(43), displayName: "Élodie O'Brien", roomRole: "moderator", isSelf: false };
+test("R14 visibility acknowledgements contain only acceptance scope or bounded public retry information", () => {
+  for (const visible of [true, false]) assert(isRoomVisibilityAcknowledgement({ ok: true, ...scope, visible }));
+  for (const code of ["INVALID_INPUT", "NOT_AVAILABLE", "UNAVAILABLE"]) assert(isRoomVisibilityAcknowledgement({ ok: false, code }));
+  assert(isRoomVisibilityAcknowledgement({ ok: false, code: "RATE_LIMITED", retryAfterMs: 2_000 }));
+  for (const retryAfterMs of [0, -1, 2_001, 0.5, "2000", Infinity]) assert(!isRoomVisibilityAcknowledgement({ ok: false, code: "RATE_LIMITED", retryAfterMs }));
+  for (const value of [{ ok: true, ...scope, visible: 1 }, { ok: true, ...scope, visible: true, userId: "actor" }, { ok: false, code: "RATE_LIMITED" }, { ok: false, code: "NOT_AVAILABLE", retryAfterMs: 1 }]) assert(!isRoomVisibilityAcknowledgement(value));
+});
 test("occupancy summaries contain only the authorised count, own preference and subscription lease", () => {
   assert(isRoomOccupancySummary(summary)); assert(isRoomOccupancySummary({ ...summary, onlineCount: 0 }));
   for (const extra of ["userId", "sessionId", "socketId", "hiddenCount", "participants", "email", "lastSeen"]) assert(!isRoomOccupancySummary({ ...summary, [extra]: "protected" }));

@@ -76,8 +76,11 @@ export async function verifyOccupancyWorkloads({ fixture: f, pages, open, count,
   const showList = async (page: Page, size: number) => {
     await count(page, size);
     const list = page.getByRole("list", { name: "People currently sharing room presence", exact: true });
-    if (!await list.isVisible()) await page.getByRole("button", { name: `${size} online`, exact: true }).click();
-    await untilTutor(async () => await list.locator("li").count() === size, "A browser's authorised count and bounded roster disagree.");
+    const trigger = page.getByRole("button", { name: `${size} online`, exact: true });
+    // The expanded pane can temporarily have no list while its revised page
+    // is loading. Its trigger owns the open state; list visibility does not.
+    if (await trigger.getAttribute("aria-expanded") !== "true") await trigger.click();
+    await untilTutor(async () => await trigger.getAttribute("aria-expanded") === "true" && await list.isVisible() && await list.locator("li").count() === size, "A browser's authorised count and bounded roster disagree.");
     const values = (await list.locator("li").allTextContents()).map(value => value.trim());
     assert.equal(new Set(values).size, size, "The controlled browser roster contains duplicate display rows.");
     assert(values[0].includes("Rowan Chat Tutor") && values[0].includes("Owner"));
@@ -90,6 +93,7 @@ export async function verifyOccupancyWorkloads({ fixture: f, pages, open, count,
     const baseSockets = f.service().io.sockets.sockets.size;
     for (const size of [3, 10, 25, 50]) {
       const before = f.service().rooms.getOccupancyDiagnostics(), beforeRoom = f.service().rooms.getDiagnostics(), reads = totalReads(), notice = notifications;
+      const protocolBefore = f.occupancyProtocolMetrics(), visibilityBefore = f.service().rooms.getVisibilityDiagnostics();
       const started = performance.now(), memory = process.memoryUsage(), added = size - 3 - peers.length;
       const connecting = await Promise.allSettled(extra.slice(peers.length, size - 3).map(member => f.connectPeer(member)));
       const newPeers: Peer[] = [];
@@ -115,6 +119,9 @@ export async function verifyOccupancyWorkloads({ fixture: f, pages, open, count,
       }
       await settle();
       const after = f.service().rooms.getOccupancyDiagnostics(), afterRoom = f.service().rooms.getDiagnostics(), usage = await f.connectionUsage(), endMemory = process.memoryUsage();
+      const protocolAfter = f.occupancyProtocolMetrics(), visibilityAfter = f.service().rooms.getVisibilityDiagnostics();
+      const failures = (after: Record<string, number>, before: Record<string, number>) => Object.fromEntries(Object.entries(after).map(([code, count]) => [code, count - (before[code] ?? 0)]).filter(([, count]) => count !== 0));
+      const participantFailures = failures(protocolAfter.participants.failures, protocolBefore.participants.failures);
       assert.equal(after.subscriptions, size); assert.equal(peers.length + 3, size); assert.equal(f.service().io.sockets.sockets.size, baseSockets + peers.length);
       assert.equal(totalReads() - reads, 0, "An occupancy-only cohort change caused browser message-history requests.");
       assert.equal(notifications - notice, 0, "Ephemeral occupancy caused an unexpected PostgreSQL invalidation notification.");
@@ -122,12 +129,21 @@ export async function verifyOccupancyWorkloads({ fixture: f, pages, open, count,
       assert.deepEqual(await f.privateState(), privateBefore); assert.equal(await membershipCount(), 50);
       assert(usage.connections <= 5); assert.equal(usage.pool?.max, 4); assert.equal(usage.listener.connectionCount, 1);
       assert(after.maximumActive <= 4); assert(after.queries - before.queries <= added + 3, "Occupancy snapshot work grew beyond the bounded cohort changes.");
+      assert.deepEqual(participantFailures, {}, "A healthy cohort participant-page request failed admission or authority validation.");
       workloads.push({ scope: "controlled-local-single-replica-not-production-capacity", connectedRoomSources: size, distinctAccounts: size, renderingBrowsers: 3,
         additionalAuthenticatedSockets: peers.length, persistentMembers: 50, addedConnections: added, elapsedMs: Math.round((performance.now() - started) * 100) / 100,
         visibleCountsPerBrowser: pages.map(() => size), duplicateParticipants: 0, maximumParticipantPage: size, unexpectedMessageHistoryRequests: totalReads() - reads,
         postgresOccupancyNotifications: notifications - notice, durablePresenceRowChanges: 0, occupancySnapshotLookups: after.queries - before.queries,
         roomAuthorityBatchLookups: afterRoom.queries - beforeRoom.queries, occupancyEvents: after.outgoing - before.outgoing,
         maximumActiveOccupancyOperations: after.maximumActive, maximumPendingOccupancyRooms: after.maximumPending, occupancyRooms: after.rooms,
+        pendingOccupancyOperations: after.pending, activeOccupancyOperations: after.active, occupancyGraceEntries: after.graces, occupancyTimers: after.timerCount,
+        participantPageRequests: protocolAfter.participants.requests - protocolBefore.participants.requests, participantPageFailures: participantFailures,
+        visibilityRequests: visibilityAfter.received - visibilityBefore.received,
+        visibilityPositiveRequests: protocolAfter.visibility.positive - protocolBefore.visibility.positive, visibilityRateLimited: visibilityAfter.rateLimited - visibilityBefore.rateLimited,
+        visibilityRejected: visibilityAfter.rejected - visibilityBefore.rejected,
+        visibilityAcknowledgementFailures: failures(protocolAfter.visibility.failures, protocolBefore.visibility.failures),
+        visibilityRecoveryAttempts: protocolAfter.visibility.recoveryAttempts - protocolBefore.visibility.recoveryAttempts,
+        visibilityRecovered: protocolAfter.visibility.recovered - protocolBefore.visibility.recovered,
         realtimeDatabaseConnections: usage.connections, realtimePoolLimit: usage.pool.max, listenerConnections: usage.listener.connectionCount,
         runnerHeapBytesChange: endMemory.heapUsed - memory.heapUsed, runnerRssBytesChange: endMemory.rss - memory.rss,
         memoryScope: "test runner including embedded realtime service; excludes Next.js and browser processes; GC may change signed deltas" });

@@ -3,7 +3,7 @@ import type { ClientToServerEvents, PingAcknowledgement, ServerToClientEvents } 
 import { isConversationTypingInput } from "../../../shared/realtime/typing-events";
 import { isPresenceActivity, isPresenceSubscribe, isPresenceVisibility, type PresenceActivity, type PresenceSubscribe, type PresenceVisibility } from "../../../shared/realtime/presence-events";
 import { isRoomSubscriptionInput, isRoomSubscriptionAcknowledgement, type RoomSubscriptionInput, type RoomSubscriptionAcknowledgement } from "../../../shared/realtime/room-events";
-import { isRoomOccupancyVisibility, isRoomParticipantsInput, isRoomParticipantsAcknowledgement, type RoomOccupancyVisibility, type RoomParticipantsInput, type RoomParticipantsAcknowledgement } from "../../../shared/realtime/room-occupancy-events";
+import { isRoomOccupancyVisibility, isRoomVisibilityAcknowledgement, isRoomParticipantsInput, isRoomParticipantsAcknowledgement, type RoomOccupancyVisibility, type RoomVisibilityAcknowledgement, type RoomParticipantsInput, type RoomParticipantsAcknowledgement } from "../../../shared/realtime/room-occupancy-events";
 
 export type PresencePublication = { event: "presence:subscribe"; payload: PresenceSubscribe } | { event: "presence:activity"; payload: PresenceActivity } | { event: "presence:visibility"; payload: PresenceVisibility };
 export function isPresencePublication(value: unknown): value is PresencePublication {
@@ -30,6 +30,7 @@ export type RealtimeSocketPort<Events extends RealtimeEventMap<Events> = ServerT
   subscribeRoom?(value: RoomSubscriptionInput): Promise<RoomSubscriptionAcknowledgement | null>;
   unsubscribeRoom?(value: RoomSubscriptionInput): boolean;
   publishRoomVisibility?(value: RoomOccupancyVisibility): boolean;
+  syncRoomVisibility?(value: RoomOccupancyVisibility): Promise<RoomVisibilityAcknowledgement | null>;
   getRoomParticipants?(value: RoomParticipantsInput): Promise<RoomParticipantsAcknowledgement | null>;
 };
 
@@ -78,6 +79,14 @@ export function createRealtimeSocket<Events extends RealtimeEventMap<Events> = S
     publishRoomVisibility(value) {
       if (!socket.connected || !isRoomOccupancyVisibility(value)) return false;
       socket.emit("chat:room:occupancy-visibility", value); return true;
+    },
+    async syncRoomVisibility(value) {
+      if (!socket.connected || !isRoomOccupancyVisibility(value)) return null;
+      try {
+        const response: unknown = await socket.timeout(5_000).emitWithAck("chat:room:occupancy-visibility", value);
+        if (!isRoomVisibilityAcknowledgement(response) || response.ok && (response.roomId !== value.roomId || response.subscriptionId !== value.subscriptionId || response.visible !== value.visible)) return null;
+        return response;
+      } catch { return null; }
     },
     async getRoomParticipants(value) {
       if (!socket.connected || !isRoomParticipantsInput(value)) return null;

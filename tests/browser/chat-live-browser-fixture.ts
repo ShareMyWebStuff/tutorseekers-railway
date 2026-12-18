@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { randomBytes, randomUUID } from "node:crypto";
+import { performance } from "node:perf_hooks";
 import type { TestContext } from "node:test";
 import { Pool } from "pg";
 import { io, type Socket } from "socket.io-client";
@@ -10,7 +11,7 @@ import { createNotificationListener } from "../../realtime/src/notifications/lis
 import type { Logger } from "../../realtime/src/logger.js";
 import type { ClientToServerEvents, ServerToClientEvents, RoomSubscriptionAcknowledgement } from "../../shared/realtime/index.js";
 import { isRoomChangedEvent, isRoomUnavailableEvent, isRoomSubscriptionAcknowledgement } from "../../shared/realtime/index.js";
-import { isRoomOccupancySummary, isRoomOccupancyUnavailableEvent } from "../../shared/realtime/room-occupancy-events.js";
+import { isRoomOccupancySummary, isRoomOccupancyUnavailableEvent, isRoomParticipantsAcknowledgement, isRoomVisibilityAcknowledgement } from "../../shared/realtime/room-occupancy-events.js";
 import { createRealtimeTicket } from "../../shared/server/realtime-ticket.js";
 import { parseDatabaseRealtimeNotification } from "../../shared/realtime/database-events.js";
 import type { ChatMemberFixture } from "../chat-test-helpers.js";
@@ -37,6 +38,27 @@ export async function liveRoomBrowserFixture(t: TestContext) {
   assert.notEqual(web.hostname, realtime.hostname, "Separate loopback hostnames keep web cookies off the realtime connection.");
   const deferred: (() => unknown | Promise<unknown>)[] = [];
   const services = new Set<Service>(), peers = new Set<Peer>();
+  const closes = new Map<Service, Promise<void>>();
+  const shutdownMeasurements: { elapsedMs: number; completed: boolean; before: ReturnType<typeof shutdownState>; after: ReturnType<typeof shutdownState> }[] = [];
+  function shutdownState(instance: Service) {
+    return { sockets: instance.io.sockets.sockets.size, transports: instance.io.engine.clientsCount, listening: instance.httpServer.listening,
+      occupancy: instance.rooms.getOccupancyDiagnostics(), roomAuthority: instance.rooms.getDiagnostics(),
+      listener: instance.notifications.listener.getDiagnostics(), dispatcher: instance.notifications.dispatcher.getDiagnostics() };
+  }
+  function closeService(instance: Service) {
+    const existing = closes.get(instance); if (existing) return existing;
+    const started = performance.now(), before = shutdownState(instance);
+    const closing = (async () => {
+      let completed = false;
+      try { await instance.close(); completed = true; }
+      finally {
+        const measurement = { elapsedMs: Math.round((performance.now() - started) * 100) / 100, completed, before, after: shutdownState(instance) };
+        shutdownMeasurements.push(measurement);
+        console.log("Sanitised room realtime shutdown:", JSON.stringify(measurement));
+      }
+    })();
+    closes.set(instance, closing); return closing;
+  }
   let service: Service | undefined, roleCreated = false;
   let base: Awaited<ReturnType<typeof messagesBrowserFixture>> | undefined;
   const role = `chat_live_${randomUUID().replaceAll("-", "")}`;
@@ -44,7 +66,7 @@ export async function liveRoomBrowserFixture(t: TestContext) {
   assert.match(role, /^chat_live_[a-f0-9]{32}$/);
   t.after(() => cleanupBrowserFixture([
     { name: "room-live-peers", run: () => { for (const peer of peers) peer.disconnect(); } },
-    ...[...services].reverse().map(instance => ({ name: "room-live-realtime", run: () => instance.close() })),
+    ...[...services].reverse().map(instance => ({ name: "room-live-realtime", run: () => closeService(instance) })),
     { name: "room-live-role", run: async () => {
       if (!roleCreated || !base) return;
       await base.pool.query(`DROP OWNED BY "${role}"`);
@@ -98,6 +120,10 @@ export async function liveRoomBrowserFixture(t: TestContext) {
   const wire = { cookieFree: true, minimalEvents: true, roomEvents: 0, occupancyEvents: 0, roomMessageNotifications: 0, roomAccessNotifications: 0 };
   const observedRooms = new Set(Object.values(fixture.messageRooms).map(room => room.id));
   const outgoing = new Map<string, number>();
+  const protocolMetrics = {
+    participants: { requests: 0, accepted: 0, failures: {} as Record<string, number> },
+    visibility: { requests: 0, positive: 0, negative: 0, acknowledged: 0, accepted: 0, failures: {} as Record<string, number>, recoveryAttempts: 0, recovered: 0 },
+  };
   let store: ReturnType<typeof createAuthenticationStore> | undefined;
   const startRealtime = async () => {
     if (service && !service.isShuttingDown) return;
@@ -117,7 +143,41 @@ export async function liveRoomBrowserFixture(t: TestContext) {
     const instance = service; services.add(instance);
     instance.httpServer.prependListener("request", request => { if (request.url?.startsWith("/socket.io/")) wire.cookieFree &&= request.headers.cookie === undefined; });
     instance.httpServer.on("upgrade", request => { wire.cookieFree &&= request.headers.cookie === undefined; });
-    instance.io.on("connection", socket => socket.onAnyOutgoing((event, ...args: unknown[]) => {
+    instance.io.on("connection", socket => {
+      const rateLimitedSources = new Set<string>();
+      // Observe public requests and their real ACKs without changing admission,
+      // budgets, packet order or browser behavior. No scoped IDs are reported.
+      socket.use((packet, next) => {
+        const [event, input] = packet;
+        if (event !== "chat:room:participants" && event !== "chat:room:occupancy-visibility") { next(); return; }
+        const callback = packet[packet.length - 1];
+        const visibility = event === "chat:room:occupancy-visibility";
+        const visible = !!input && typeof input === "object" && "visible" in input && input.visible === true;
+        const source = !!input && typeof input === "object" && "subscriptionId" in input && typeof input.subscriptionId === "string" ? input.subscriptionId : null;
+        if (visibility) {
+          protocolMetrics.visibility.requests++;
+          if (visible) { protocolMetrics.visibility.positive++; if (source && rateLimitedSources.has(source)) protocolMetrics.visibility.recoveryAttempts++; }
+          else protocolMetrics.visibility.negative++;
+        } else protocolMetrics.participants.requests++;
+        if (typeof callback === "function") packet[packet.length - 1] = (value: unknown) => {
+          if (visibility && isRoomVisibilityAcknowledgement(value)) {
+            protocolMetrics.visibility.acknowledged++;
+            if (value.ok) {
+              protocolMetrics.visibility.accepted++;
+              if (visible && source && rateLimitedSources.delete(source)) protocolMetrics.visibility.recovered++;
+            } else {
+              protocolMetrics.visibility.failures[value.code] = (protocolMetrics.visibility.failures[value.code] ?? 0) + 1;
+              if (visible && source && value.code === "RATE_LIMITED") rateLimitedSources.add(source);
+            }
+          } else if (!visibility && isRoomParticipantsAcknowledgement(value)) {
+            if (value.ok) protocolMetrics.participants.accepted++;
+            else protocolMetrics.participants.failures[value.code] = (protocolMetrics.participants.failures[value.code] ?? 0) + 1;
+          }
+          callback(value);
+        };
+        next();
+      });
+      socket.onAnyOutgoing((event, ...args: unknown[]) => {
       if (!event.startsWith("chat:room:")) return;
       if (event === "chat:room:occupancy" || event === "chat:room:occupancy-unavailable") {
         wire.occupancyEvents++;
@@ -127,14 +187,15 @@ export async function liveRoomBrowserFixture(t: TestContext) {
       wire.roomEvents++;
       outgoing.set(socket.data.userId!, (outgoing.get(socket.data.userId!) ?? 0) + 1);
       wire.minimalEvents &&= args.length === 1 && (event === "chat:room:unavailable" ? isRoomUnavailableEvent(args[0]) : ["chat:room:changed", "chat:room:access-changed"].includes(event) && isRoomChangedEvent(args[0]));
-    }));
+      });
+    });
     await instance.listen();
     await untilTutor(() => instance.notifications.listener.isListening(), "The existing room realtime listener did not subscribe.");
     assert.equal(await store.readiness(), true, "Restricted room realtime readiness did not pass.");
   };
   await startRealtime();
   const current = () => { assert(service); return service; };
-  const stopRealtime = async () => { if (service && !service.isShuttingDown) await service.close(); };
+  const stopRealtime = async () => { if (service) await closeService(service); };
   const connectPeer = async (member: Pick<ChatMemberFixture, "userId" | "sessionId">) => {
     const ticket = createRealtimeTicket();
     await fixture.pool.query('INSERT INTO realtime_auth_ticket ("ticketHash","sessionId","expiresAt") VALUES ($1,$2,clock_timestamp()+interval \'1 minute\')', [ticket.ticketHash, member.sessionId]);
@@ -160,5 +221,5 @@ export async function liveRoomBrowserFixture(t: TestContext) {
     const result = await fixture.pool.query<{ count: number }>('SELECT count(*)::int AS count FROM pg_stat_activity WHERE usename=$1', [role]);
     return { connections: result.rows[0].count, pool: store?.getPoolDiagnostics?.(), listener: current().notifications.listener.getDiagnostics() };
   };
-  return { ...fixture, realtime, wire, outgoing, observeRoom: (roomId: string) => observedRooms.add(roomId), service: current, startRealtime, stopRealtime, connectPeer, subscribe, connectionUsage };
+  return { ...fixture, realtime, wire, outgoing, shutdownMeasurements, occupancyProtocolMetrics: () => structuredClone(protocolMetrics), observeRoom: (roomId: string) => observedRooms.add(roomId), service: current, startRealtime, stopRealtime, connectPeer, subscribe, connectionUsage };
 }

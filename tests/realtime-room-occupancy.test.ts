@@ -146,7 +146,7 @@ test("unexpected disconnect has one bounded grace timer and its expiry cannot re
   await view.clock.advance(5_000); const replacement = view.add("Alice", { userId: alice.userId, sessionId: "replacement-session" }); await view.clock.advance(40);
   await view.clock.advance(2_500); assert.equal(view.latest(watcher).onlineCount, 1); assert.equal(view.manager.getDiagnostics().graces, 0);
   view.remove(replacement, true); await view.clock.advance(7_500 + 40); assert.equal(view.latest(watcher).onlineCount, 0);
-  assert.equal(view.clock.timers.size, 0); view.manager.stop();
+  assert.equal(view.clock.timers.size, 1, "The remaining live viewer owns the shared renewal schedule."); view.manager.stop(); assert.equal(view.clock.timers.size, 0);
 });
 
 test("consent withdrawal, session revocation and explicit security removal do not retain disconnect grace", async () => {
@@ -157,7 +157,7 @@ test("consent withdrawal, session revocation and explicit security removal do no
     if (reason === "consent") { view.profiles.get(alice.userId)!.share = false; view.manager.invalidateUser(alice.userId); }
     if (reason === "session") { view.revokeSession(alice.sessionId); view.manager.invalidateSession(alice.sessionId); }
     await view.clock.advance(40); assert.equal(view.latest(watcher).onlineCount, 0); assert.equal(view.manager.getDiagnostics().graces, 0);
-    assert.equal(view.clock.timers.size, 0); view.manager.stop();
+    assert.equal(view.clock.timers.size, 1, "A live authorised viewer retains one shared renewal timer."); view.manager.stop(); assert.equal(view.clock.timers.size, 0);
   }
 });
 
@@ -177,7 +177,7 @@ test("lookup timeout and disposal clear timers and fence late results without cr
   const view = fixture(), source = view.add("Alice"), held = deferred<RoomOccupancySnapshot | null>();
   view.lookup(() => held.promise); await view.clock.advance(40); await view.clock.advance(2_500);
   assert.equal(view.manager.getDiagnostics().active, 1); assert.equal(view.summaries(source).length, 0);
-  assert.equal(view.clock.timers.size, 0); view.manager.stop(); held.resolve(await view.normal(view.roomId, [source])); await flush();
+  assert.equal(view.clock.timers.size, 1, "The bounded room renewal remains available after a lookup timeout."); view.manager.stop(); held.resolve(await view.normal(view.roomId, [source])); await flush();
   assert.equal(view.manager.getDiagnostics().active, 0); assert.equal(view.manager.getDiagnostics().rooms, 0); assert.equal(view.manager.getDiagnostics().graces, 0);
   assert.equal(view.clock.timers.size, 0); assert.equal(view.summaries(source).length, 0);
 });
@@ -216,10 +216,12 @@ for (const size of [3, 10, 25, 50]) {
 function subscriptionFixture() {
   const clock = new Clock(); clock.time = Date.now();
   const roomId = randomUUID(), shares = new Map<string, boolean>(), events: { socketId: string; event: string; value: unknown }[] = [];
+  let blocks: readonly (readonly [string, string])[] = [];
+  const revokedSessions = new Set<string>();
   const manager = createRoomSubscriptionManager({ now: clock.now, occupancyClock: clock, isHealthy: () => true,
-    lookup: async () => ({ role: "student", fence: "admission|1|0", sessionExpiresAt: clock.now() + 120_000, expiresAt: null, visibilityKey: "blocks", visibleSequence: "0", canSend: true, relatedUserIds: [] }),
+    lookup: async (_room, _user, sessionId) => revokedSessions.has(sessionId) ? null : ({ role: "student", fence: "admission|1|0", sessionExpiresAt: clock.now() + 600_000, expiresAt: null, visibilityKey: "blocks", visibleSequence: "0", canSend: true, relatedUserIds: [] }),
     occupancyLookup: async (_room, candidates) => ({ members: [...new Set(candidates.map(value => value.userId))].map(userId => ({ userId, shareRoomPresence: shares.get(userId) === true, displayName: shares.get(userId) ? "Approved member" : null, roomRole: "member" })),
-      grants: candidates.map(value => ({ ...value, sessionExpiresAt: clock.now() + 120_000 })), blockedPairs: [], expiresAt: null }),
+      grants: candidates.filter(value => !revokedSessions.has(value.sessionId)).map(value => ({ ...value, sessionExpiresAt: clock.now() + 600_000 })), blockedPairs: blocks, expiresAt: null }),
     async join() {}, async leave() {}, emit(socketId, event, value) { events.push({ socketId, event, value }); } });
   const add = async (userId: string, share = false) => {
     const socketId = randomUUID(), sessionId = randomUUID(), scope = { roomId, subscriptionId: randomUUID() }; let current = true;
@@ -230,7 +232,7 @@ function subscriptionFixture() {
   };
   const latest = (socketId: string) => { const event = events.filter(value => value.socketId === socketId && value.event === "chat:room:occupancy").at(-1); assert(event && isRoomOccupancySummary(event.value)); return event.value; };
   const participants = (socketId: string, input: unknown) => { let result: RoomParticipantsAcknowledgement | undefined; manager.participants(socketId, input, (value: RoomParticipantsAcknowledgement) => { result = value; }); assert(result); return result; };
-  return { manager, clock, roomId, shares, events, add, latest, participants };
+  return { manager, clock, roomId, shares, events, add, latest, participants, blocks(value: typeof blocks) { blocks = value; }, revokeSession(value: string) { revokedSessions.add(value); } };
 }
 
 test("existing room subscriptions require strict current visibility and scope; privacy invalidation never requests message history", async t => {
@@ -297,5 +299,161 @@ test("an explicit visible resynchronisation advances only its own revision withi
   assert.deepEqual(view.participants(first.socketId, { ...first.scope, revision: previous.revision, cursor: page.nextCursor, limit: 1 }), { ok: false, code: "STALE" });
   assert.deepEqual(view.participants(first.socketId, { ...first.scope, revision: next.revision, cursor: page.nextCursor, limit: 1 }), { ok: false, code: "INVALID_INPUT" });
   assert.deepEqual(view.latest(watcher.socketId), other); assert.equal(view.events.filter(value => value.socketId === watcher.socketId).length, otherEvents);
-  assert.equal(view.manager.getOccupancyDiagnostics().queries, queries); assert.equal(view.manager.getOccupancyDiagnostics().active, 0); assert.equal(view.manager.getOccupancyDiagnostics().timerCount, 0);
+  assert.equal(view.manager.getOccupancyDiagnostics().queries, queries); assert.equal(view.manager.getOccupancyDiagnostics().active, 0); assert.equal(view.manager.getOccupancyDiagnostics().timerCount, 1);
 });
+
+test("R12 hidden arrival cannot change a full authorised page acknowledgement or an existing cursor", async () => {
+  const view = fixture(), alice = view.add("Alice"), claire = view.add("Claire");
+  view.blocks([[alice.userId, "private-account-Bob"]]); await view.clock.advance(40);
+  const before = view.participants(alice, { limit: 1 }); assert(before.ok && before.nextCursor);
+  const events = view.events.filter(value => value.socketId === alice.socketId).length;
+  await view.clock.advance(5_000); view.add("Bob"); await view.clock.advance(40);
+  try {
+    const after = view.participants(alice, { limit: 1 }); assert(after.ok);
+    assert.deepEqual({ ...after, nextCursor: null }, { ...before, nextCursor: null });
+    const remaining = view.participants(alice, { revision: before.revision, cursor: before.nextCursor, limit: 1 }); assert(remaining.ok);
+    assert.equal(remaining.validUntil, before.validUntil); assert.equal(remaining.participants.length, 1);
+    assert.equal(view.events.filter(value => value.socketId === alice.socketId).length, events);
+    assert.equal(view.latest(claire).onlineCount, 3);
+  } finally { view.manager.stop(); }
+});
+
+test("R13 an idle authorised viewer renews automatically before its outstanding lease expires", async () => {
+  const view = fixture(), alice = view.add("Alice"); alice.sessionExpiresAt = view.clock.now() + 600_000;
+  await view.clock.advance(40); const initial = view.latest(alice);
+  await view.clock.advance(50_000);
+  try { assert(view.latest(alice).validUntil > view.clock.now()); assert(view.latest(alice).validUntil > initial.validUntil); }
+  finally { view.manager.stop(); }
+});
+
+test("R13 a T25 population publication cannot suppress the independent T30 lease renewal", async () => {
+  const view = fixture(), alice = view.add("Alice"), ben = view.add("Ben"); await view.clock.advance(40);
+  const original = view.latest(alice).validUntil;
+  await view.clock.advance(25_000); view.remove(ben); await view.clock.advance(40);
+  assert.equal(view.latest(alice).onlineCount, 1);
+  await view.clock.advance(5_000); view.manager.refresh(view.roomId); await view.clock.advance(40);
+  await view.clock.advance(20_000);
+  try { assert(view.latest(alice).validUntil > original); assert(view.latest(alice).validUntil > view.clock.now()); }
+  finally { view.manager.stop(); }
+});
+
+test("R12 targeted consent withdrawal preserves every observable field for an unaffected blocked viewer", async t => {
+  const view = subscriptionFixture(); t.after(() => view.manager.stop());
+  const alice = await view.add("Alice", true), bob = await view.add("Bob", true), claire = await view.add("Claire", true);
+  view.blocks([[alice.userId, bob.userId]]);
+  for (const member of [alice, bob, claire]) view.manager.visibility(member.socketId, { ...member.scope, visible: true });
+  await view.clock.advance(40);
+  const summary = view.latest(alice.socketId), before = view.participants(alice.socketId, { ...alice.scope, revision: summary.revision }); assert(before.ok);
+  const events = view.events.filter(value => value.socketId === alice.socketId).length;
+  view.shares.set(bob.userId, false); view.manager.invalidateOccupancyUser(bob.userId);
+  assert.deepEqual(view.participants(alice.socketId, { ...alice.scope, revision: summary.revision }), before);
+  await view.clock.advance(40);
+  assert.deepEqual(view.participants(alice.socketId, { ...alice.scope, revision: summary.revision }), before);
+  assert.equal(view.events.filter(value => value.socketId === alice.socketId).length, events);
+  assert.equal(view.latest(claire.socketId).onlineCount, 2); assert.equal(view.latest(bob.socketId).sharing, false);
+});
+
+test("R12 one revoked session does not signal hidden activity or remove another eligible source for that account", async t => {
+  const view = subscriptionFixture(); t.after(() => view.manager.stop());
+  const alice = await view.add("Alice", true), bob = await view.add("Bob", true), device = await view.add("Bob", true), claire = await view.add("Claire", true);
+  view.blocks([[alice.userId, bob.userId]]);
+  for (const member of [alice, bob, device, claire]) view.manager.visibility(member.socketId, { ...member.scope, visible: true });
+  await view.clock.advance(40);
+  const before = view.latest(alice.socketId), page = view.participants(alice.socketId, { ...alice.scope, revision: before.revision }); assert(page.ok);
+  const events = view.events.filter(value => value.socketId === alice.socketId).length;
+  view.revokeSession(bob.sessionId); view.manager.invalidateSession(bob.sessionId);
+  assert.deepEqual(view.participants(alice.socketId, { ...alice.scope, revision: before.revision }), page);
+  await view.clock.advance(40);
+  assert.deepEqual(view.participants(alice.socketId, { ...alice.scope, revision: before.revision }), page);
+  assert.equal(view.events.filter(value => value.socketId === alice.socketId).length, events);
+  assert.equal(view.latest(claire.socketId).onlineCount, 3); assert.equal(view.latest(device.socketId).onlineCount, 2);
+});
+
+for (const traffic of ["idle", "frequent unchanged checks"] as const) {
+  test(`R13 five complete lease cycles remain available in ${traffic} rooms without lookup amplification`, async () => {
+    const view = fixture(), alice = view.add("Alice"), claire = view.add("Claire");
+    for (const source of [alice, claire]) source.sessionExpiresAt = view.clock.now() + 600_000;
+    await view.clock.advance(40); const revision = view.latest(alice).revision;
+    for (let second = 1; second <= 225; second++) {
+      if (traffic !== "idle" && second % 2 === 0) view.manager.refresh(view.roomId);
+      await view.clock.advance(1_000);
+      assert(view.latest(alice).validUntil > view.clock.now()); assert(view.latest(claire).validUntil > view.clock.now());
+      assert.equal(view.latest(alice).revision, revision);
+    }
+    assert.equal(view.events.filter(value => value.event === "chat:room:occupancy-unavailable").length, 0);
+    assert.equal(view.manager.getDiagnostics().queries, 8, "One initial snapshot plus seven shared fixed-boundary renewals.");
+    assert.equal(view.manager.getDiagnostics().maximumActive, 1); assert.equal(view.manager.getDiagnostics().pending, 0);
+    assert.equal(view.clock.timers.size, 1); view.manager.stop(); assert.equal(view.clock.timers.size, 0);
+  });
+}
+
+test("R13 a real ordinary permission check at T20 cannot move occupancy past its original expiry", async t => {
+  const view = subscriptionFixture(); view.clock.time = Math.floor(view.clock.time / 30_000) * 30_000;
+  t.after(() => view.manager.stop()); const source = await view.add("Alice", true);
+  view.manager.visibility(source.socketId, { ...source.scope, visible: true }); await view.clock.advance(40);
+  const first = view.latest(source.socketId), queries = view.manager.getOccupancyDiagnostics().queries;
+  await view.clock.advance(20_000); view.manager.changed(view.roomId);
+  await new Promise<RoomSubscriptionAcknowledgement>(done => view.manager.subscribe(source.socketId, source.scope, done)); await view.clock.advance(40);
+  assert.equal(view.manager.getOccupancyDiagnostics().queries, queries);
+  await view.clock.advance(30_000);
+  assert(view.latest(source.socketId).validUntil > view.clock.now()); assert(view.latest(source.socketId).validUntil > first.validUntil);
+  assert.equal(view.manager.getOccupancyDiagnostics().queries, queries + 1);
+});
+
+test("R13 staggered viewers and churn share the public renewal grid while their published deadlines stay independent", async () => {
+  const view = fixture(), alice = view.add("Alice"); alice.sessionExpiresAt = view.clock.now() + 600_000;
+  await view.clock.advance(40); const first = view.latest(alice);
+  await view.clock.advance(5_000); const claire = view.add("Claire"); claire.sessionExpiresAt = view.clock.now() + 600_000;
+  await view.clock.advance(40); assert.equal(view.latest(alice).validUntil, first.validUntil); assert.equal(view.latest(claire).validUntil, first.validUntil);
+  for (let cycle = 0; cycle < 5; cycle++) {
+    const transient = view.add(`Transient ${cycle}`, { share: false }); await view.clock.advance(40);
+    view.remove(transient); await view.clock.advance(30_000);
+    assert(view.latest(alice).validUntil > view.clock.now()); assert(view.latest(claire).validUntil > view.clock.now());
+    assert.equal(view.latest(alice).validUntil, view.latest(claire).validUntil);
+  }
+  assert.equal(view.events.filter(value => value.event === "chat:room:occupancy-unavailable" && (value.socketId === alice.socketId || value.socketId === claire.socketId)).length, 0);
+  assert(view.manager.getDiagnostics().queries <= 13); view.manager.stop(); assert.equal(view.clock.timers.size, 0);
+});
+
+test("R13 a slow successful renewal keeps the old lease available and publishes a fresh bounded deadline before expiry", async () => {
+  const view = fixture(), alice = view.add("Alice"), held = deferred<RoomOccupancySnapshot | null>();
+  alice.sessionExpiresAt = view.clock.now() + 600_000; await view.clock.advance(40);
+  let snapshot: RoomOccupancySnapshot | null = null;
+  view.lookup(async (room, candidates) => { snapshot = await view.normal(room, candidates); return held.promise; });
+  const old = view.latest(alice); await view.clock.advance(30_000);
+  assert.equal(view.manager.getDiagnostics().active, 1); assert(view.latest(alice).validUntil > view.clock.now());
+  await view.clock.advance(2_000); assert(view.latest(alice).validUntil > view.clock.now());
+  held.resolve(snapshot); await flush();
+  assert(view.latest(alice).validUntil > old.validUntil); assert(view.latest(alice).validUntil <= view.clock.now() + 45_000);
+  assert.equal(view.events.filter(value => value.event === "chat:room:occupancy-unavailable").length, 0);
+  view.manager.stop(); assert.equal(view.clock.timers.size, 0);
+});
+
+test("R13 renewal failure preserves only existing valid proof and becomes unavailable at its actual deadline", async () => {
+  const view = fixture(), alice = view.add("Alice"); await view.clock.advance(40);
+  const first = view.latest(alice), page = view.participants(alice); assert(page.ok);
+  view.lookup(async () => { throw new Error("Controlled renewal failure"); });
+  await view.clock.advance(30_000);
+  assert.deepEqual(view.participants(alice), page); assert.equal(view.latest(alice).validUntil, first.validUntil);
+  assert.equal(view.events.filter(value => value.event === "chat:room:occupancy-unavailable").length, 0);
+  await view.clock.advance(15_000);
+  assert.deepEqual(view.participants(alice), { ok: false, code: "UNAVAILABLE" });
+  assert.equal(view.events.at(-1)?.event, "chat:room:occupancy-unavailable"); assert.equal(view.manager.getDiagnostics().queries, 2);
+  view.manager.stop(); assert.equal(view.clock.timers.size, 0);
+});
+
+for (const boundary of ["session", "room"] as const) {
+  test(`R13 ${boundary} expiry during renewal retires the view and fences its late successful result`, async () => {
+    const view = fixture(), alice = view.add("Alice"), held = deferred<RoomOccupancySnapshot | null>();
+    const expires = view.clock.now() + 31_000;
+    if (boundary === "session") alice.sessionExpiresAt = expires; else alice.expiresAt = expires;
+    await view.clock.advance(40);
+    let snapshot: RoomOccupancySnapshot | null = null;
+    view.lookup(async (room, candidates) => { snapshot = await view.normal(room, candidates); return held.promise; });
+    await view.clock.advance(30_000); assert.equal(view.manager.getDiagnostics().active, 1);
+    await view.clock.advance(960); assert.equal(view.events.at(-1)?.event, "chat:room:occupancy-unavailable");
+    held.resolve(snapshot); await flush(); await view.clock.advance(60_000);
+    assert.deepEqual(view.participants(alice), { ok: false, code: "UNAVAILABLE" });
+    assert.equal(view.manager.getDiagnostics().rooms, 0); assert.equal(view.manager.getDiagnostics().active, 0); assert.equal(view.clock.timers.size, 0); view.manager.stop();
+  });
+}

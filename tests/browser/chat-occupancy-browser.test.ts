@@ -70,7 +70,12 @@ test("TS-CHAT-010 room occupancy uses explicit consent, viewer-filtered lists an
   };
   const settle = () => untilTutor(() => { const state = f.service().rooms.getOccupancyDiagnostics(); return state.active === 0 && state.pending === 0 && [...statistics.values()].every(value => value.active.size === 0); }, "Owned occupancy or history operations did not settle.");
   const names = (page: Page) => peopleList(page).locator("li").allTextContents();
-  const list = async (page: Page, value: number) => { await count(page, value); if (!await peopleList(page).isVisible()) await online(page, value).click(); await untilTutor(async () => await peopleList(page).locator("li").count() === value, "The count and authorised roster population disagree."); };
+  const list = async (page: Page, value: number) => {
+    await count(page, value);
+    const trigger = online(page, value);
+    if (await trigger.getAttribute("aria-expanded") !== "true") await trigger.click();
+    await untilTutor(async () => await trigger.getAttribute("aria-expanded") === "true" && await peopleList(page).isVisible() && await peopleList(page).locator("li").count() === value, "The count and authorised roster population disagree.");
+  };
   const closeList = async (page: Page) => { const button = page.getByRole("button", { name: "Close people online", exact: true }); if (await button.isVisible()) await button.click(); };
   const readTotal = () => pages.reduce((sum, page) => sum + statistics.get(page)!.requests, 0);
   const assertWire = (value: unknown) => {
@@ -204,8 +209,15 @@ test("TS-CHAT-010 room occupancy uses explicit consent, viewer-filtered lists an
   await untilTutor(() => { const state = f.service().rooms.getOccupancyDiagnostics(); return state.subscriptions === 0 && state.rooms === 0 && state.active === 0 && state.pending === 0 && state.graces === 0 && state.timerCount === 0; }, "Room occupancy retained obsolete sources, timers or work after navigation cleanup.");
   const diagnostics = f.service().rooms.getOccupancyDiagnostics();
   assert(f.wire.cookieFree && f.wire.minimalEvents); assert.equal(f.diagnostics.pageErrors, 0); assert.deepEqual(f.directoryPageErrors, []);
+  // Complete and measure the real service shutdown inside the scenario result;
+  // fixture teardown independently reuses its same close promise afterwards.
+  const visibility = f.service().rooms.getVisibilityDiagnostics();
+  await f.stopRealtime();
   const result = { scope: "controlled-local-single-replica", counts: [3, 2, 3], duplicateParticipants: 0, unexpectedHistoryRequests, maximumActiveOccupancyOperations: diagnostics.maximumActive,
-    outstandingSubscriptions: diagnostics.subscriptions, outstandingTimers: diagnostics.timerCount, javascriptErrors: f.diagnostics.pageErrors + f.directoryPageErrors.length, workloads };
+    outstandingSubscriptions: diagnostics.subscriptions, outstandingTimers: diagnostics.timerCount, outstandingGraces: diagnostics.graces,
+    outstandingQueuedOperations: diagnostics.pending, outstandingActiveOperations: diagnostics.active,
+    participantProtocol: f.occupancyProtocolMetrics(), visibilityAdmission: visibility, shutdowns: f.shutdownMeasurements,
+    javascriptErrors: f.diagnostics.pageErrors + f.directoryPageErrors.length, workloads };
   assert.equal(unexpectedHistoryRequests, 0); assert(diagnostics.maximumActive <= 4);
   await writeFile(resolve(f.screenshots, "occupancy-measurements.json"), JSON.stringify(result, null, 2) + "\n");
   console.log("Sanitised room occupancy measurements:", JSON.stringify(result));

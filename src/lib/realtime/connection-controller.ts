@@ -12,7 +12,7 @@ import { RealtimeClientError, socketErrorCode, type RealtimeClientErrorCode } fr
 import { getRetryDelayMs } from "./retry";
 import { isConversationTypingInput } from "../../../shared/realtime/typing-events";
 import { isRoomSubscriptionInput, type RoomSubscriptionInput, type RoomSubscriptionAcknowledgement } from "../../../shared/realtime/room-events";
-import { isRoomOccupancyVisibility, isRoomParticipantsInput, type RoomOccupancyVisibility, type RoomParticipantsInput, type RoomParticipantsAcknowledgement } from "../../../shared/realtime/room-occupancy-events";
+import { isRoomOccupancyVisibility, isRoomParticipantsInput, type RoomOccupancyVisibility, type RoomVisibilityAcknowledgement, type RoomParticipantsInput, type RoomParticipantsAcknowledgement } from "../../../shared/realtime/room-occupancy-events";
 
 export type RealtimeAuthentication = { status: "loading" | "unauthenticated" | "error" } | ({ status: "authenticated" } & RealtimeSessionIdentity);
 export type RealtimeBrowserEvent = "online" | "offline" | "visible" | "pageshow" | "pagehide";
@@ -49,6 +49,7 @@ export interface RealtimeController<Events extends RealtimeEventMap<Events> = Se
   subscribeRoom?(value: RoomSubscriptionInput): Promise<RoomSubscriptionAcknowledgement | null>;
   unsubscribeRoom?(value: RoomSubscriptionInput): boolean;
   publishRoomVisibility?(value: RoomOccupancyVisibility): boolean;
+  syncRoomVisibility?(value: RoomOccupancyVisibility): Promise<RoomVisibilityAcknowledgement | null>;
   getRoomParticipants?(value: RoomParticipantsInput): Promise<RoomParticipantsAcknowledgement | null>;
 }
 
@@ -462,6 +463,15 @@ export function createRealtimeController<Events extends RealtimeEventMap<Events>
     publishRoomVisibility(value) {
       if (!available() || !online() || !identity || identity.expiresAt <= clock.now() || state.status !== "connected" || !port?.connected || !isRoomOccupancyVisibility(value)) return false;
       try { return port.publishRoomVisibility?.(value) === true; } catch { return false; }
+    },
+    async syncRoomVisibility(value) {
+      if (!available() || !online() || !identity || identity.expiresAt <= clock.now() || state.status !== "connected" || !port?.connected || !isRoomOccupancyVisibility(value)) return null;
+      const owner = port, expectedScope = scope, expectedGeneration = generation;
+      try {
+        const result = await owner.syncRoomVisibility?.(value);
+        if (port !== owner || scope !== expectedScope || generation !== expectedGeneration || !available() || !identity || identity.expiresAt <= clock.now() || !owner.connected || state.status !== "connected") return null;
+        return result ?? null;
+      } catch { return null; }
     },
     async getRoomParticipants(value) {
       if (!available() || !online() || !identity || identity.expiresAt <= clock.now() || state.status !== "connected" || !port?.connected || !isRoomParticipantsInput(value)) return null;

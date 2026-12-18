@@ -8,7 +8,7 @@ import type { RealtimeEventMap, RealtimeEventName } from "../../lib/realtime/cli
 import type { PresencePublication } from "../../lib/realtime/client";
 import type { AuthInvalidationAction } from "./auth-invalidation";
 import type { RoomSubscriptionInput, RoomSubscriptionAcknowledgement } from "../../../shared/realtime/room-events";
-import type { RoomOccupancyVisibility, RoomParticipantsInput, RoomParticipantsAcknowledgement } from "../../../shared/realtime/room-occupancy-events";
+import type { RoomOccupancyVisibility, RoomVisibilityAcknowledgement, RoomParticipantsInput, RoomParticipantsAcknowledgement } from "../../../shared/realtime/room-occupancy-events";
 import { connectionState } from "../../lib/realtime/connection-state";
 
 export type RealtimeProviderAuthentication = RealtimeAuthentication;
@@ -26,6 +26,7 @@ type RealtimeFacade<Events extends RealtimeEventMap<Events>> = Pick<RealtimeReac
   subscribeRoom(value: RoomSubscriptionInput): Promise<RoomSubscriptionAcknowledgement | null>;
   unsubscribeRoom(value: RoomSubscriptionInput): boolean;
   publishRoomVisibility(value: RoomOccupancyVisibility): boolean;
+  syncRoomVisibility?: (value: RoomOccupancyVisibility) => Promise<RoomVisibilityAcknowledgement | null>;
   getRoomParticipants(value: RoomParticipantsInput): Promise<RoomParticipantsAcknowledgement | null>;
 };
 const unavailableRoomState = connectionState("disabled");
@@ -58,6 +59,7 @@ export function createRealtimeBindings<Events extends RealtimeEventMap<Events>>(
       subscribeRoom: (value) => controller.subscribeRoom?.(value) ?? Promise.resolve(null),
       unsubscribeRoom: (value) => controller.unsubscribeRoom?.(value) === true,
       publishRoomVisibility: (value) => controller.publishRoomVisibility?.(value) === true,
+      syncRoomVisibility: controller.syncRoomVisibility ? (value) => controller.syncRoomVisibility!(value) : undefined,
       getRoomParticipants: (value) => controller.getRoomParticipants?.(value) ?? Promise.resolve(null),
     }), [controller, onAuthInvalidation]);
 
@@ -130,6 +132,7 @@ export function createRealtimeBindings<Events extends RealtimeEventMap<Events>>(
       subscribeRoom: (input: RoomSubscriptionInput) => value && value.getScope() === scope ? value.subscribeRoom(input) : Promise.resolve(null),
       unsubscribeRoom: (input: RoomSubscriptionInput) => !!value && value.getScope() === scope && value.unsubscribeRoom(input),
       publishRoomVisibility: (input: RoomOccupancyVisibility) => !!value && value.getScope() === scope && value.publishRoomVisibility(input),
+      syncRoomVisibility: value?.syncRoomVisibility ? (input: RoomOccupancyVisibility) => value.getScope() === scope ? value.syncRoomVisibility!(input) : Promise.resolve(null) : undefined,
       getRoomParticipants: (input: RoomParticipantsInput) => value && value.getScope() === scope ? value.getRoomParticipants(input) : Promise.resolve(null),
       subscribeEvent<Event extends RealtimeEventName<Events>>(event: Event, listener: (...args: Parameters<Events[Event]>) => void) {
         return value && value.getScope() === scope ? value.subscribeEvent(event, listener) : () => undefined;
