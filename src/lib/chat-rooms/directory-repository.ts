@@ -7,6 +7,7 @@ import { projectDirectoryRoomSummary } from "./directory-presentation";
 import type { DirectoryAccess, DirectoryFilterOptions, DirectoryQuery, DirectoryRoomDetail, DirectoryRoomPage, DirectoryRoomSummary, DirectorySection } from "./directory-types";
 import { directoryFilterOptionLimit, directoryQueryFingerprint, directoryRoomPageSize, effectiveDirectorySort, validateDirectoryQuery } from "./directory-validation";
 import { canCreatePlatformRoom, canCreateTutorRoom } from "./permissions";
+import { normalizedChatSearchSql } from "./search-normalization";
 import { unblockedIdentityPredicate, withChatRoomTransaction, type ChatRoomTransaction } from "./transactions";
 import { ChatRoomError } from "./types";
 import { validateRoomFields, validateRoomUuid } from "./validation";
@@ -18,10 +19,7 @@ const hostName = `CASE WHEN r."ownershipType"='platform' THEN 'TutorSeekers Comm
 
 /** Exactly the Unicode whitespace set used by JavaScript trim/\\s, followed
  * by NFC. This handles retained metadata without rewriting stored room data. */
-export function normalizedDirectorySql(expression: string): string {
-  return `normalize(btrim(regexp_replace(translate(COALESCE(${expression},''),
-    U&'\\0009\\000A\\000B\\000C\\000D\\00A0\\1680\\2000\\2001\\2002\\2003\\2004\\2005\\2006\\2007\\2008\\2009\\200A\\2028\\2029\\202F\\205F\\3000\\FEFF',repeat(' ',24)),' +',' ','g')),NFC)`;
-}
+export const normalizedDirectorySql = normalizedChatSearchSql;
 
 export function directoryQuerySqlValues(query: DirectoryQuery): readonly unknown[] {
   return [query.q ? query.q.split(" ") : null, query.subject ?? null, query.level ?? null,

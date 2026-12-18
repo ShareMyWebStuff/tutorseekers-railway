@@ -75,14 +75,17 @@ test("TS-CHAT-008 persistent group messages use real Next.js, Better Auth and Po
     assert(response.request().headers()["x-chat-context"], "A send did not carry the displayed session-bound context.");
     return { body: body.body, clientMessageId: body.clientMessageId };
   };
-  const request = async (page: Page, roomId: string, method: "GET" | "POST", operation: () => Promise<void>, retry = operation) => {
+  const request = async (page: Page, roomId: string, kind: "read" | "send", operation: () => Promise<void>) => {
     for (let attempt = 0; attempt < 4; attempt++) {
       await readHeadroom(page);
       let response: BrowserResponse | undefined;
-      const received = (value: BrowserResponse) => { if (new URL(value.url()).pathname === endpoint(roomId) && value.request().method() === method) response = value; };
+      const path = endpoint(roomId) + (kind === "read" ? "/reconcile" : "");
+      const received = (value: BrowserResponse) => { if (new URL(value.url()).pathname === path && value.request().method() === "POST") response = value; };
       page.on("response", received);
       try {
-        await (attempt === 0 ? operation() : retry());
+        // A definitive 429 keeps an editable draft. After its actual deadline,
+        // the user submits it with Send; ambiguous delivery alone has Retry.
+        await (attempt === 0 || kind === "read" ? operation() : page.getByRole("button", { name: "Send message", exact: true }).click());
         await untilTutor(() => Boolean(response), "The message control did not complete its authenticated HTTP request.");
         assert(response);
         if (response.status() !== 429) return response;
@@ -94,13 +97,13 @@ test("TS-CHAT-008 persistent group messages use real Next.js, Better Auth and Po
   const visible = async (page: Page, body: string) => history(page).getByText(body, { exact: true }).waitFor();
   const send = async (page: Page, key: string, body: string, keyboard = false) => {
     await composer(page).fill(body);
-    const response = await request(page, rooms[key].id, "POST", () => keyboard ? composer(page).press("Enter") : page.getByRole("button", { name: "Send message", exact: true }).click(), () => page.getByRole("button", { name: "Retry message", exact: true }).click());
+    const response = await request(page, rooms[key].id, "send", () => keyboard ? composer(page).press("Enter") : page.getByRole("button", { name: "Send message", exact: true }).click());
     assert.equal(response.status(), 200); assert.equal(submitted(response).body, body);
     await privateResponse(response); await visible(page, body);
     return response;
   };
   const refresh = async (page: Page, key: string) => {
-    const response = await request(page, rooms[key].id, "GET", () => page.getByRole("button", { name: "Refresh messages", exact: true }).click());
+    const response = await request(page, rooms[key].id, "read", () => page.getByRole("button", { name: "Refresh messages", exact: true }).click());
     assert.equal(response.status(), 200); await privateResponse(response);
     return response;
   };
@@ -180,7 +183,7 @@ test("TS-CHAT-008 persistent group messages use real Next.js, Better Auth and Po
     });
     const older = student.page.getByRole("button", { name: "Load older messages", exact: true });
     await older.evaluate(node => (node as HTMLElement).focus({ preventScroll: true }));
-    const response = await request(student.page, rooms.history.id, "GET", () => student.page.keyboard.press("Enter"));
+    const response = await request(student.page, rooms.history.id, "read", () => student.page.keyboard.press("Enter"));
     assert.equal(response.status(), 200); await privateResponse(response);
     await assertSharedHistory(student.page, stored.map(message => message.id));
     const after = await history(student.page).locator(`article[data-message-id="${anchor.id}"]`).boundingBox(); assert(after);
@@ -226,7 +229,7 @@ test("TS-CHAT-008 persistent group messages use real Next.js, Better Auth and Po
       assert.equal(await composer(student.page).inputValue(), body, "A temporary failure discarded unsent text.");
       assert(original); assert.equal((await fixture.messages(rooms.shared.id)).filter(message => message.clientMessageId === original!.clientMessageId).length, 1);
     } finally { await student.page.unroute(url, lose); }
-    const response = await request(student.page, rooms.shared.id, "POST", () => student.page.getByRole("button", { name: "Retry message", exact: true }).click());
+    const response = await request(student.page, rooms.shared.id, "send", () => student.page.getByRole("button", { name: "Retry message", exact: true }).click());
     assert.equal(response.status(), 200); assert.deepEqual(submitted(response), original);
     assert.equal((await response.json() as { result: { idempotent: boolean } }).result.idempotent, true);
     await visible(student.page, body);
@@ -246,7 +249,7 @@ test("TS-CHAT-008 persistent group messages use real Next.js, Better Auth and Po
     await student.page.route(url, hold);
     try {
       await composer(student.page).fill(pendingBody);
-      const pending = request(student.page, rooms.shared.id, "POST", () => student.page.getByRole("button", { name: "Send message", exact: true }).click());
+      const pending = request(student.page, rooms.shared.id, "send", () => student.page.getByRole("button", { name: "Send message", exact: true }).click());
       await untilTutor(() => held, "The actual saved submission did not remain pending for the typing check.");
       assert(await student.page.getByRole("button", { name: "Sending…", exact: true }).isDisabled());
       await composer(student.page).fill(newerDraft); release();
@@ -297,16 +300,16 @@ test("TS-CHAT-008 persistent group messages use real Next.js, Better Auth and Po
     await composer(student.page).fill(draft);
     const latePrivateBody = "A later private response that must never populate the replacement account.";
     await fixture.send(rooms.switch.id, latePrivateBody);
-    const url = fixture.web.origin + endpoint(rooms.switch.id);
+    const url = fixture.web.origin + endpoint(rooms.switch.id) + "/reconcile";
     let release!: () => void, captured = false;
     const gate = new Promise<void>(resolve => { release = resolve; });
     const hold = async (route: Route) => {
-      if (route.request().method() !== "GET") { await route.continue(); return; }
+      if (route.request().method() !== "POST") { await route.continue(); return; }
       const response = await route.fetch(); assert.equal(response.status(), 200);
       assert((await response.text()).includes(latePrivateBody), "The held read did not contain actual protected message content."); captured = true;
       await gate; await route.fulfill({ response }).catch(() => undefined);
     };
-    await student.page.route(url + "**", hold);
+    await student.page.route(url, hold);
     try {
       await student.page.getByRole("button", { name: "Refresh messages", exact: true }).click();
       await untilTutor(() => captured, "The old account's actual successful read was not held before switching.");
@@ -315,7 +318,7 @@ test("TS-CHAT-008 persistent group messages use real Next.js, Better Auth and Po
       await fixture.authenticate(student.page, "guardian");
       accounts.set(student.page, "guardian");
       await open(student.page, "shared");
-      release(); await student.page.unroute(url + "**", hold);
+      release(); await student.page.unroute(url, hold);
       await student.page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
       const text = await student.page.locator("body").innerText(); assert(!text.includes(fixture.switchedBody) && !text.includes(latePrivateBody) && !text.includes(draft));
       assert.equal(await composer(student.page).inputValue(), "");
@@ -324,28 +327,32 @@ test("TS-CHAT-008 persistent group messages use real Next.js, Better Auth and Po
       const concealed = await student.page.locator("body").innerText();
       for (const value of [rooms.switch.name, fixture.switchedBody, latePrivateBody, draft]) assert(!concealed.includes(value));
       assert.equal(await composer(student.page).count(), 0);
-    } finally { release(); await student.page.unroute(url + "**", hold); }
+    } finally { release(); await student.page.unroute(url, hold); }
     assert.deepEqual(await fixture.privateState(), privateBefore);
   });
 
   await scenario("H responsive composer supports Unicode, multiline, IME and plain long text", async () => {
     const page = guardian.page; await open(page, "shared");
-    const path = endpoint(rooms.shared.id); let posts = 0, gets = 0;
-    const observed = (response: BrowserResponse) => { if (new URL(response.url()).pathname === path) { if (response.request().method() === "POST") posts++; else if (response.request().method() === "GET") gets++; } };
+    const path = endpoint(rooms.shared.id); let sends = 0, reads = 0;
+    const observed = (response: BrowserResponse) => {
+      const actual = new URL(response.url()).pathname, method = response.request().method();
+      if (method === "POST" && actual === path) sends++;
+      else if (method === "GET" && actual === path || method === "POST" && [path + "/reconcile", path + "/authority"].includes(actual)) reads++;
+    };
     page.on("response", observed);
     try {
-      const initialGets = gets;
+      const initialReads = reads;
       await composer(page).fill("A multiline mathematical explanation 🙂");
       await composer(page).press("Shift+Enter"); await composer(page).press("End"); await composer(page).type("Second line: α + β = γ.");
-      const multiline = await composer(page).inputValue(); assert(multiline.includes("\n")); assert.equal(posts, 0);
+      const multiline = await composer(page).inputValue(); assert(multiline.includes("\n")); assert.equal(sends, 0);
       await composer(page).evaluate(node => {
         node.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true, data: "数" }));
         node.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, cancelable: true, key: "Enter", code: "Enter", isComposing: true }));
         node.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true, data: "数" }));
       });
       await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
-      assert.equal(posts, 0, "Enter submitted while an input method editor was composing."); assert.equal(gets, initialGets, "Typing started background room-history retrieval.");
-      const response = await request(page, rooms.shared.id, "POST", () => composer(page).press("Enter"));
+      assert.equal(sends, 0, "Enter submitted while an input method editor was composing."); assert.equal(reads, initialReads, "Typing started background room-history retrieval.");
+      const response = await request(page, rooms.shared.id, "send", () => composer(page).press("Enter"));
       assert.equal(response.status(), 200); assert.equal(submitted(response).body, multiline); await visible(page, multiline);
       await composer(page).fill(" "); assert(await page.getByRole("button", { name: "Send message", exact: true }).isDisabled());
       await composer(page).fill("x".repeat(10_001)); assert(await page.getByRole("button", { name: "Send message", exact: true }).isDisabled());

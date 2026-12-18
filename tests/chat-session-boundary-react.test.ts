@@ -183,6 +183,29 @@ function tutorConfiguration(version = initialVersion): TutorRoomDetail {
   };
 }
 
+test("tutor visibility errors describe the native radio group and retain keyboard-focusable choices", async t => {
+  const view = await fixture(t, "tutor");
+  const { TutorRoomForm } = await import("../src/components/chat-tutor/room-form.js");
+  await view.render({ children: createElement(AppRouterContext.Provider, { value: router }, createElement(TutorRoomForm, { requestId: initialRequest })) });
+  await view.setValue("Visibility validation example");
+  t.mock.method(globalThis, "fetch", async () => Response.json({ error: { code: "INVALID_INPUT", message: "Check your room visibility.", fieldErrors: { visibility: "Choose a supported room visibility." } } }, { status: 400 }));
+  await view.submit();
+  const group = view.container.querySelector<HTMLFieldSetElement>("fieldset#visibility")!;
+  assert(group); assert.match(group.querySelector("legend")!.textContent!, /Visibility.*required/);
+  assert.equal(group.getAttribute("aria-describedby"), "visibility-hint visibility-error");
+  assert.match(view.container.querySelector("#visibility-error")!.textContent!, /Choose a supported room visibility/);
+  const choices = [...group.querySelectorAll<HTMLInputElement>('input[type="radio"]')];
+  assert.equal(choices.length, 3); assert.equal(choices.filter(choice => choice.checked).length, 1);
+  for (const choice of choices) {
+    assert.equal(choice.name, "visibility"); assert.equal(choice.hasAttribute("aria-invalid"), false);
+    assert.equal(choice.getAttribute("aria-describedby"), "visibility-error");
+    assert(choice.closest("label")?.textContent?.trim()); assert.equal(choice.disabled, false);
+    choice.focus(); assert.equal(view.dom.window.document.activeElement, choice);
+  }
+  await act(async () => { choices[1].click(); await flush(); });
+  assert.equal(choices[1].checked, true); assert.equal(choices[0].checked, false);
+});
+
 for (const surface of ["admin", "tutor"] as const) {
   test(`${surface} actual edit form keeps its original version after recovery and fresh same-room props`, async t => {
     const view = await fixture(t, surface);

@@ -9,7 +9,7 @@ import { validateRoomFields, validateRoomMessageBody, validateRoomUuid } from ".
 
 export type RoomMessageApiService = Readonly<{
   actor: TrustedMessagingActor;
-  repository: Pick<ReturnType<typeof createRoomMessageRepository>, "read" | "send" | "validateVisible" | "rateLimit">;
+  repository: Pick<ReturnType<typeof createRoomMessageRepository>, "read" | "send" | "validateVisible" | "reconcile" | "rateLimit">;
 }>;
 type Dependencies = Readonly<{ getService(headers: Headers): Promise<RoomMessageApiService>; trustedOrigins(): readonly string[] }>;
 const messages = {
@@ -94,6 +94,20 @@ export function createRoomMessageApi(dependencies: Dependencies) {
     }
   }
   return Object.freeze({
+    reconcile: (request: Request, id: string) => execute(request, "POST", false, async (service, context) => {
+      managementSearchParameters(request, []);
+      const body = validateRoomFields(await readManagementJson(request), ["ids", "before", "after", "limit", "visibilityKey"]);
+      if (!Array.isArray(body.ids) || body.ids.length > roomMessageLimits.visibleIds || body.before !== undefined && body.after !== undefined
+        || body.limit !== undefined && (typeof body.limit !== "number" || !Number.isSafeInteger(body.limit) || body.limit < 1 || body.limit > roomMessageLimits.maximumPage)
+        || body.visibilityKey !== undefined && (typeof body.visibilityKey !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(body.visibilityKey))) throw new MessageHttpError(400, "INVALID_INPUT");
+      const ids = body.ids.map(value => validateRoomUuid(value)), requested = new Set(ids);
+      if (requested.size !== ids.length) throw new MessageHttpError(400, "INVALID_INPUT");
+      const result = await service.repository.reconcile(service.actor, { roomId: roomId(id), context, ids,
+        ...(body.before === undefined ? {} : { before: opaque(body.before) }), ...(body.after === undefined ? {} : { after: opaque(body.after) }),
+        ...(body.limit === undefined ? {} : { limit: body.limit as number }), ...(body.visibilityKey === undefined ? {} : { visibilityKey: body.visibilityKey as string }) });
+      if (typeof result.reset !== "boolean" || !Array.isArray(result.allowedIds) || result.allowedIds.length > ids.length || result.allowedIds.some(value => !requested.has(value))) throw new MessageHttpError(503, "UNAVAILABLE");
+      return json({ ok: true, result: { allowedIds: result.allowedIds, reset: result.reset, page: projectPage(result.page) } });
+    }),
     read: (request: Request, id: string) => execute(request, "GET", false, async (service, context) => {
       const query = managementSearchParameters(request, ["before", "after", "limit"]);
       if (query.has("before") && query.has("after")) throw new MessageHttpError(400, "INVALID_INPUT");

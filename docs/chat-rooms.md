@@ -48,6 +48,8 @@ Use the search area beneath the directory sections to submit a keyword with **Se
 
 Search accepts at most 100 Unicode characters after normalisation, trims surrounding whitespace and matches without case sensitivity. Apostrophes, Unicode and SQL wildcard characters are treated as literal text. Search and every selected filter apply together before the 12-room page limit.
 
+Unicode comparison requires a UTF8 database whose default locale passes `npm run chat:check:locale` on the intended `DATABASE_URL`. This read-only check reports database locale/provider, collation versions and actual NFC, accented/non-Latin case, option deduplication and literal-search probes. PostgreSQL 17 with `C.UTF-8` passes the verified configuration; plain `C` fails accented comparisons and is unsupported. Check the actual Railway database rather than assuming its locale. The command changes no collation or application data; assess an unsupported configuration separately before rollout.
+
 | Parameter | Meaning |
 | --- | --- |
 | `tab` | `my-rooms`, `community` or `tutors` |
@@ -144,6 +146,7 @@ Authority checks validate all retained message IDs before restoring protected pr
 | `GET /api/chat-rooms/[roomId]/messages` | `X-Chat-Context`; optional exclusive opaque `before` or `after`, bounded `limit`; chronological safe page |
 | `POST /api/chat-rooms/[roomId]/messages` | `X-Chat-Context`; only `{body,clientMessageId}`; current canonical posting authority and idempotent persistence |
 | `POST /api/chat-rooms/[roomId]/messages/authority` | `X-Chat-Context`; only `{ids}` for at most 200 unique retained message UUIDs; current allowed IDs and safe room permissions |
+| `POST /api/chat-rooms/[roomId]/messages/reconcile` | `X-Chat-Context`; `{ids,before?,after?,limit?,visibilityKey?}`; current allowed IDs and history in one canonical transaction, with an initial-page reset when visibility changes |
 
 All responses are private/no-store. Exact trusted Origin, JSON and session-bound context protect writes; bounded transport, strict field/query allowlists, current actor resolution and safe error projections follow existing conventions. Posting-only denial is distinguished from loss of room reading access and from an idempotency payload conflict. No HTTP read advances group/private read cursors, unread counts, receipts or notification state.
 
@@ -153,7 +156,9 @@ Additive migration `024_chat_room_message_rate_limit.sql` supplies only an indep
 
 The same authenticated per-tab realtime connection subscribes to one currently viewed room. HTTP remains the only send/history transport for bodies. Migration 025 publishes minimal room message/access signals through the existing PostgreSQL listener only after commit, with no per-recipient record. The realtime service verifies current canonical reading authority before subscription and every change delivery; expiry, session/account/owner changes and membership restrictions remove or revalidate local subscriptions. Blocked-only author activity produces no message hint for that viewer. Read-only locking and moderator demotion preserve permitted history.
 
-Subscription acknowledgement and reconnection trigger incremental catch-up, including PostgreSQL listener recovery. Stable message IDs, opaque HTTP checkpoints and a bounded 100ms client coalescer preserve authoritative ordering without one retrieval per signal. Incoming changes retain drafts, keyboard focus and older scroll anchors; Jump to latest remains available. Connection feedback is unobtrusive and safe HTTP sending/refresh continues during realtime outages. No additional socket, browser polling, presence, unread badge or receipt is introduced.
+Subscription acknowledgement and reconnection trigger incremental catch-up, including PostgreSQL listener recovery. Stable message IDs, opaque HTTP checkpoints and a bounded 100ms burst coalescer preserve authoritative ordering without one retrieval per signal. TS-CHAT-009A spaces automatic starts by at least 2.1 seconds and combines permission checks with paging in one protected request. A real `Retry-After` pauses requests and schedules catch-up; policy invalidation conceals immediately and confirmed access loss cancels recovery. Incoming changes retain drafts, keyboard focus and older scroll anchors; Jump to latest remains available. Connection feedback is unobtrusive and safe HTTP sending/refresh continues during realtime outages. No additional socket, browser polling, presence, unread badge or receipt is introduced.
+
+Send acknowledgements finish independently of history retrieval. Confirmed validation/rate/posting rejections retain editable text; only uncertain persistence retains an original UUID/body retry reminder. **Dismiss reminder** removes that local reminder and never deletes a saved message. Send cooldown expiry enables an explicit user action and never sends automatically. See the [TS-CHAT-009A handover](ts-chat-009a-handover.md) for recovery limits, verified results and review guidance.
 
 Exact database-managed admission timestamps extend opaque HTTP read fences so role-only mutation generations do not discard readable history. Leave/rejoin still invalidates original contexts, including an empty room whose history boundary did not change. Current posting policy is always rechecked. Public canonical membership mutation/idempotency rules remain unchanged.
 

@@ -24,6 +24,7 @@ async function fixture() {
     async read(current: TrustedMessagingActor, input: unknown) { record("read", current, input); return { direction: "initial", items: [message], olderCursor: cursor, newerCursor: cursor, rangeBeforeCursor: cursor, rangeAfterCursor: cursor, hasMoreNewer: false, visibilityKey: "safe-visibility-key", room, ...hidden }; },
     async send(current: TrustedMessagingActor, input: unknown) { record("send", current, input); return { message, idempotent, newerCursor: "must-not-advance-the-frontier", ...hidden }; },
     async validateVisible(current: TrustedMessagingActor, input: { ids: string[] }) { record("authority", current, input); return { allowedIds: extraAllowedId ? [randomUUID()] : input.ids, visibilityKey: "safe-visibility-key", room, ...hidden }; },
+    async reconcile(current: TrustedMessagingActor, input: { ids: string[] }) { record("reconcile", current, input); return { allowedIds: extraAllowedId ? [randomUUID()] : input.ids, reset: false, page: { direction: "newer", items: [message], olderCursor: null, newerCursor: cursor, rangeBeforeCursor: cursor, rangeAfterCursor: cursor, hasMoreNewer: false, visibilityKey: "safe-visibility-key", room, ...hidden }, ...hidden }; },
   } as unknown as RoomMessageApiService["repository"];
   const api = createRoomMessageApi({ trustedOrigins: () => [origin], async getService() { calls.push({ name: "authenticate" }); if (boundaryError) throw boundaryError; return { actor, repository }; } });
   const get = (query = "", headers: Record<string, string> = {}) => new Request(`${origin}/api/chat-rooms/${roomId}/messages${query}`, { headers: { "X-Chat-Context": context, ...headers } });
@@ -44,6 +45,25 @@ test("message HTTP uses current server actor and original context without exposi
   assert.deepEqual(f.calls.at(-1), { name: "read", input: { roomId, context } });
   await f.api.read(f.get(`?before=${cursor}&limit=100`), roomId); assert.deepEqual(f.calls.at(-1), { name: "read", input: { roomId, context, before: cursor, limit: 100 } });
   await f.api.read(f.get(`?after=${cursor}`), roomId); assert.deepEqual(f.calls.at(-1), { name: "read", input: { roomId, context, after: cursor } });
+});
+test("combined reconciliation consumes one read allowance and projects both authority and history safely", async () => {
+  const f = await fixture(), visibilityKey = "a".repeat(43), response = await f.api.reconcile(f.post({ ids: [messageId], after: cursor, limit: 100, visibilityKey }, {}, "/reconcile"), roomId);
+  assert.equal(response.status, 200); privateResponse(response);
+  const value = await response.json(); safeProjection(value);
+  assert.deepEqual(Object.keys(value.result).sort(), ["allowedIds", "page", "reset"]);
+  assert.deepEqual(value.result.allowedIds, [messageId]); assert.equal(value.result.page.items[0].id, messageId);
+  assert.deepEqual(f.calls.map(call => call.name), ["authenticate", "rate", "reconcile"]);
+  assert.deepEqual(f.calls.at(-1)?.input, { roomId, context, ids: [messageId], after: cursor, limit: 100, visibilityKey });
+  f.corruptAllowedIds(); assert.equal((await f.api.reconcile(f.post({ ids: [messageId] }), roomId)).status, 503);
+});
+test("combined reconciliation rejects unbounded or untrusted authority and cursor fields", async () => {
+  const f = await fixture();
+  for (const body of [{ ids: Array.from({ length: 201 }, () => randomUUID()) }, { ids: [messageId, messageId] }, { ids: ["bad"] }, { ids: [], before: cursor, after: cursor }, { ids: [], after: "bad" }, { ids: [], limit: 101 }, { ids: [], limit: 0 }, { ids: [], limit: 1.5 }, { ids: [], visibilityKey: "invalid" }, { ids: [], actor: "untrusted" }]) assert.equal((await f.api.reconcile(f.post(body), roomId)).status, 400);
+  assert(!f.calls.some(call => call.name === "reconcile"));
+  assert.equal((await f.api.reconcile(f.post({ ids: [] }, { Origin: "https://foreign.example.test" }), roomId)).status, 403);
+  assert.equal((await f.api.reconcile(f.post({ ids: [] }, { "Content-Length": "65537" }), roomId)).status, 413);
+  f.limit({ allowed: false, retryAfter: 7 }); const limited = await f.api.reconcile(f.post({ ids: [] }), roomId);
+  assert.equal(limited.status, 429); assert.equal(limited.headers.get("Retry-After"), "7");
 });
 test("send projection preserves saved identity/idempotency while never returning a retrieval checkpoint", async () => {
   const f = await fixture(), response = await f.api.send(f.post(), roomId); assert.equal(response.status, 200); privateResponse(response);

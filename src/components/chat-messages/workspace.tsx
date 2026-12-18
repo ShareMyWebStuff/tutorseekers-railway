@@ -11,10 +11,11 @@ import { subscribeLocalAuthInvalidation } from "@/components/realtime/auth-inval
 import { DirectorySessionActionsContext } from "@/components/chat-directory/membership-context";
 import { LeaveRoomButton } from "@/components/chat-directory/membership-actions";
 import { Button } from "@/components/ui/button";
-import { createRoomChatController } from "./controller";
+import { createRoomChatController, maximumRejectedMessages } from "./controller";
 import { createRoomChatTransport } from "./transport";
 import { RoomMessageHistory, type ChatClock } from "./message-history";
 import { useRealtimeRoomMessages } from "./use-realtime-room-messages";
+import { RejectedMessageRecovery } from "./rejected-messages";
 
 async function sessionScope(userId: string, sessionId: string) {
   const bytes = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(["chat-directory-v1", userId, sessionId])));
@@ -31,7 +32,8 @@ export function RoomChatWorkspace({ roomId, shell, scope, query }: { roomId: str
   const [clock, setClock] = useState<ChatClock>(null);
   const [jump, setJump] = useState(false);
   const history = useRef<HTMLDivElement>(null), textarea = useRef<HTMLTextAreaElement>(null), protectedContent = useRef<HTMLDivElement>(null);
-  const suspended = useRef(false), validated = useRef<string | null>(null), checkingSession = useRef(false), mountEpoch = useRef(0);
+  const suspended = useRef(false), validated = useRef<string | null>(null), mountEpoch = useRef(0);
+  const verification = useRef({ running: false, pending: false, mounted: true, abort: null as AbortController | null, timeout: null as ReturnType<typeof setTimeout> | null });
   const authEpoch = useRef(0), composing = useRef(false), scroll = useRef<ScrollPosition | null>(null);
   const focusedComposer = useRef(false);
   const userId = session.data?.user.id, sessionId = session.data?.session.id;
@@ -58,28 +60,55 @@ export function RoomChatWorkspace({ roomId, shell, scope, query }: { roomId: str
     if (element) { element.hidden = true; element.inert = true; element.setAttribute("aria-hidden", "true"); }
     controller.conceal();
   };
-  const deny = () => { authEpoch.current++; suspended.current = true; controller.deny(); };
+  const verifyHistoryAccess = () => {
+    capture("verify");
+    return controller.verify(scroll.current?.nearBottom === false);
+  };
+  const invalidateVerification = () => {
+    authEpoch.current++;
+    const work = verification.current;
+    work.abort?.abort();
+    if (work.timeout !== null) clearTimeout(work.timeout);
+    work.timeout = null;
+  };
+  const deny = () => { invalidateVerification(); verification.current.pending = false; suspended.current = true; controller.deny(); };
   const verifySession = async () => {
-    if (checkingSession.current || controller.getSnapshot().access === "denied") return;
-    checkingSession.current = true;
-    const epoch = ++authEpoch.current;
-    conceal();
+    const work = verification.current;
+    if (!work.mounted || controller.getSnapshot().access === "denied") return;
+    // A single pending bit replaces older focus requests. Aborting invalidated
+    // work does not start a second fetch until the first one has settled.
+    invalidateVerification(); work.pending = true;
+    if (work.running) return;
+    work.running = true;
+    const foreground = () => document.visibilityState !== "hidden";
     try {
-      const result = await authClient.getSession({ query: { disableCookieCache: true }, fetchOptions: { signal: AbortSignal.timeout(10_000) } });
-      if (epoch !== authEpoch.current) return;
-      if (result.error) {
-        if ([401, 403].includes(result.error.status)) deny(); else controller.temporary();
-        return;
+      while (work.pending && work.mounted && foreground() && controller.getSnapshot().access !== "denied") {
+        work.pending = false;
+        const epoch = authEpoch.current, abort = new AbortController();
+        work.abort = abort;
+        const timeout = setTimeout(() => abort.abort(), 10_000);
+        work.timeout = timeout;
+        const current = () => work.mounted && epoch === authEpoch.current && !abort.signal.aborted && document.visibilityState !== "hidden" && controller.getSnapshot().access !== "denied";
+        conceal();
+        try {
+          const result = await authClient.getSession({ query: { disableCookieCache: true }, fetchOptions: { signal: abort.signal } });
+          if (!current()) continue;
+          if (result.error) {
+            if ([401, 403].includes(result.error.status)) deny(); else controller.temporary();
+            continue;
+          }
+          if (!result.data?.user.id || !result.data.session.id) { deny(); continue; }
+          const observedScope = await sessionScope(result.data.user.id, result.data.session.id);
+          if (!current()) continue;
+          if (observedScope !== scope) { deny(); continue; }
+          suspended.current = false;
+          validated.current = JSON.stringify([result.data.user.id, result.data.session.id]);
+          await verifyHistoryAccess();
+        } catch {
+          if (work.mounted && epoch === authEpoch.current && foreground() && controller.getSnapshot().access !== "denied") controller.temporary();
+        } finally { clearTimeout(timeout); if (work.timeout === timeout) work.timeout = null; if (work.abort === abort) work.abort = null; }
       }
-      if (!result.data?.user.id || !result.data.session.id) { deny(); return; }
-      const observedScope = await sessionScope(result.data.user.id, result.data.session.id);
-      if (epoch !== authEpoch.current || document.visibilityState === "hidden") return;
-      if (observedScope !== scope) { deny(); return; }
-      suspended.current = false;
-      validated.current = JSON.stringify([result.data.user.id, result.data.session.id]);
-      await controller.verify();
-    } catch { if (epoch === authEpoch.current) controller.temporary(); }
-    finally { checkingSession.current = false; }
+    } finally { work.running = false; }
   };
   const liveStatus = useRealtimeRoomMessages({
     roomId, controller, enabled: state.access !== "denied", ready: state.access === "ready",
@@ -88,13 +117,13 @@ export function RoomChatWorkspace({ roomId, shell, scope, query }: { roomId: str
     accessChanged: () => {
       const visible = !suspended.current && document.visibilityState !== "hidden";
       flushSync(conceal);
-      if (visible) void controller.refresh();
+      if (visible) void verifyHistoryAccess();
     },
     unavailable: confirmed => {
       if (confirmed) { flushSync(deny); return; }
       const visible = !suspended.current && document.visibilityState !== "hidden";
       flushSync(conceal);
-      if (visible) void controller.verify();
+      if (visible) void verifyHistoryAccess();
     },
   });
 
@@ -104,13 +133,13 @@ export function RoomChatWorkspace({ roomId, shell, scope, query }: { roomId: str
     if ([401, 403].includes(errorStatus ?? 0) || (validated.current && identity && validated.current !== identity) || (!pending && !failedSession && !identity)) {
       deny();
     } else if (failedSession) {
-      conceal(); controller.temporary();
+      invalidateVerification(); conceal(); controller.temporary();
     } else if (!pending && userId && sessionId && !suspended.current) {
       const epoch = ++authEpoch.current;
       void sessionScope(userId, sessionId).then(observed => {
-        if (stopped || epoch !== authEpoch.current) return;
+        if (stopped || epoch !== authEpoch.current || suspended.current || document.visibilityState === "hidden") return;
         if (observed !== scope) deny();
-        else { validated.current = identity; void controller.verify(); }
+        else { validated.current = identity; void verifyHistoryAccess(); }
       }).catch(() => { if (!stopped) controller.temporary(); });
     }
     return () => { stopped = true; };
@@ -120,14 +149,17 @@ export function RoomChatWorkspace({ roomId, shell, scope, query }: { roomId: str
 
   useEffect(() => {
     const mounted = ++mountEpoch.current;
+    const work = verification.current;
+    work.mounted = true;
     const unsubscribe = subscribeLocalAuthInvalidation(action => { if (action === "suspend") flushSync(deny); });
-    const hide = () => { suspended.current = true; authEpoch.current++; flushSync(conceal); };
+    const hide = () => { suspended.current = true; verification.current.pending = false; invalidateVerification(); flushSync(conceal); };
     const show = () => { if (suspended.current && document.visibilityState !== "hidden") void verifySession(); };
     const pageshow = (event: PageTransitionEvent) => { if (event.persisted) { hide(); show(); } };
     const visibility = () => { if (document.visibilityState === "hidden") hide(); else show(); };
     window.addEventListener("pagehide", hide); window.addEventListener("pageshow", pageshow);
     window.addEventListener("blur", hide); window.addEventListener("focus", show); document.addEventListener("visibilitychange", visibility);
     return () => {
+      work.mounted = false; work.pending = false; invalidateVerification();
       unsubscribe(); window.removeEventListener("pagehide", hide); window.removeEventListener("pageshow", pageshow);
       window.removeEventListener("blur", hide); window.removeEventListener("focus", show); document.removeEventListener("visibilitychange", visibility);
       // These lifecycle counters intentionally remain live across StrictMode's
@@ -172,12 +204,23 @@ export function RoomChatWorkspace({ roomId, shell, scope, query }: { roomId: str
   const ready = state.access === "ready";
   const canAct = () => controller.getSnapshot().access === "ready" && !suspended.current;
   const run = (kind: ScrollPosition["kind"], action: () => Promise<void>) => { if (!canAct()) return; capture(kind); void action(); };
-  const send = () => run("sent", controller.send);
+  const send = () => { if (controller.getSnapshot().sendCooldownUntil === null) run("sent", controller.send); };
   const count = [...state.draft].length;
+  const sendCoolingDown = state.sendCooldownUntil !== null;
+  const rejectedLimitReached = state.rejected.length >= maximumRejectedMessages && !state.failed.some(attempt => attempt.body === state.draft);
+  const copyRejected = async (id: string) => {
+    if (!canAct()) return;
+    const attempt = controller.getSnapshot().rejected.find(item => item.id === id);
+    if (!attempt) return;
+    try {
+      await navigator.clipboard.writeText(attempt.body);
+      controller.announce("Rejected message text copied. Nothing has been sent.");
+    } catch { controller.announce("The text could not be copied. Select the rejected text and copy it manually."); }
+  };
   if (state.access === "denied") return <RoomChatUnavailable href={backHref} />;
   const room = state.room;
   return <DirectorySessionActionsContext.Provider value={{ ready, canAct, clearProtectedRoom: () => flushSync(deny), announce: controller.announce, notice: state.notice, membershipChanged: false }}>
-    {!ready && <div role="status" className="mx-auto max-w-xl space-y-4 px-5 py-12"><h1 className="text-2xl font-semibold">Room chat</h1><p>{state.access === "temporary" ? "We couldn't check room access just now. Your unsent text has been kept in this tab." : "Checking your room access…"}</p><Button type="button" className="min-h-11" onClick={() => void verifySession()}>Check access again</Button><a className="block py-2 text-sm underline" href={backHref}>Back to Chat Rooms</a></div>}
+    {!ready && <div role="status" className="mx-auto max-w-xl space-y-4 px-5 py-12"><h1 className="text-2xl font-semibold">Room chat</h1><p>{state.access === "temporary" ? state.error || "We couldn't check room access just now. Your unsent text has been kept in this tab." : "Checking your room access…"}</p><Button type="button" className="min-h-11" onClick={() => void verifySession()}>Check access again</Button><a className="block py-2 text-sm underline" href={backHref}>Back to Chat Rooms</a></div>}
     <div ref={protectedContent} hidden={!ready} inert={!ready} aria-hidden={!ready ? true : undefined}>
       {room && <section className="mx-auto flex h-[calc(100dvh-5.25rem)] min-h-0 max-w-7xl flex-col gap-3 px-3 py-3 sm:px-6 sm:py-5 lg:h-[calc(100dvh-7rem)]" aria-label="Room chat workspace">
         <header className="max-h-[38dvh] shrink-0 space-y-3 overflow-y-auto overscroll-contain rounded-2xl border border-border bg-card p-3 sm:p-5">
@@ -191,12 +234,14 @@ export function RoomChatWorkspace({ roomId, shell, scope, query }: { roomId: str
             <RoomMessageHistory messages={state.messages} clock={clock} /><RoomMessageHistory messages={state.ownMessages} clock={clock} provisional />
             {state.hasMoreNewer && <div className="text-center"><Button type="button" variant="outline" className="min-h-11" disabled={state.sending || state.historyLoading} onClick={() => run("newer", controller.refresh)}>Load newer messages</Button></div>}
           </div>
-          {(jump || state.hasMoreNewer || state.livePending) && <Button type="button" variant="secondary" className="absolute right-4 bottom-3 min-h-11 shadow-md" disabled={state.sending || state.historyLoading} onClick={() => { if (state.hasMoreNewer || state.livePending) run("initial", controller.latest); else if (history.current) { history.current.scrollTop = history.current.scrollHeight; setJump(false); } }}><ArrowDown className="size-4" aria-hidden="true" />Jump to latest</Button>}
+          {(jump || state.hasMoreNewer || state.livePending) && <Button type="button" variant="secondary" className="absolute right-4 bottom-3 min-h-11 shadow-md" disabled={state.sending || state.historyLoading} onClick={() => run("initial", controller.latest)}><ArrowDown className="size-4" aria-hidden="true" />Jump to latest</Button>}
         </div>
         <div className="shrink-0 space-y-2 rounded-2xl border border-border bg-card p-3 sm:p-4">
           <div role="status" aria-live="polite" className="text-xs text-muted-foreground">{state.error || state.notice}</div>
-          {state.failed.length > 0 && <div aria-label="Unconfirmed messages" className="max-h-28 space-y-2 overflow-y-auto">{state.failed.map(attempt => <div key={attempt.id} className="flex min-w-0 items-center gap-2 rounded-lg border border-border p-2"><p className="min-w-0 flex-1 truncate text-xs">{attempt.body}</p><Button type="button" variant="outline" className="min-h-11 shrink-0" disabled={state.sending || state.historyLoading || !room.canSend} onClick={() => run("sent", () => controller.retry(attempt.id))}>Retry message</Button></div>)}</div>}
-          {room.canSend ? <form onSubmit={event => { event.preventDefault(); send(); }}><label htmlFor="room-message" className="mb-1.5 block text-sm font-semibold">Message</label><div className="flex items-end gap-2"><textarea id="room-message" ref={textarea} rows={2} maxLength={20000} value={state.draft} onChange={event => controller.setDraft(event.target.value)} onCompositionStart={() => { composing.current = true; }} onCompositionEnd={() => { composing.current = false; }} onKeyDown={event => { if (event.key === "Enter" && !event.shiftKey && !composing.current && !event.nativeEvent.isComposing && event.keyCode !== 229) { event.preventDefault(); send(); } }} placeholder="Write a message…" className="min-h-12 min-w-0 flex-1 resize-none rounded-xl border border-input bg-background px-3 py-2.5 text-base leading-relaxed focus-visible:outline-2 focus-visible:outline-offset-2" aria-describedby="room-message-help" /><Button type="submit" aria-label={state.sending ? "Sending…" : "Send message"} aria-busy={state.sending} className="min-h-12 min-w-12 shrink-0 px-3 sm:px-5" disabled={state.sending || state.historyLoading || !state.draft.trim() || count > 10000}><Send className="size-4" aria-hidden="true" /><span className="hidden min-[375px]:inline">{state.sending ? "Sending…" : "Send message"}</span></Button></div><p id="room-message-help" className="mt-2 flex flex-wrap justify-between gap-1 text-[11px] text-muted-foreground"><span>Enter to send · Shift + Enter for a new line</span><span>{count.toLocaleString("en-GB")}/10,000</span></p></form> : <p role="status" className="rounded-xl bg-secondary p-3 text-sm leading-relaxed">{room.readOnlyMessage || "This room is read only."}</p>}
+          {sendCoolingDown && <p role="status" className="text-xs text-muted-foreground">Sending is paused briefly. Your text is kept here; choose Send message when sending becomes available.</p>}
+          <RejectedMessageRecovery attempts={state.rejected} limit={maximumRejectedMessages} restore={id => { if (canAct() && controller.restoreRejected(id)) textarea.current?.focus({ preventScroll: true }); }} copy={id => { void copyRejected(id); }} dismiss={id => { if (canAct()) controller.dismissRejected(id); }} />
+          {state.failed.length > 0 && <div role="group" aria-label="Unconfirmed messages" aria-describedby="room-unconfirmed-help" className="max-h-40 space-y-2 overflow-y-auto"><p id="room-unconfirmed-help" className="text-xs text-muted-foreground">These messages may already have been saved. Dismiss reminder removes the reminder only and does not delete a saved message.</p>{state.failed.map(attempt => <div key={attempt.id} className="flex min-w-0 flex-wrap items-center gap-2 rounded-lg border border-border p-2"><p className="min-w-0 flex-1 truncate text-xs">{attempt.body}</p><Button type="button" variant="outline" className="min-h-11 shrink-0" disabled={state.sending || state.historyLoading || sendCoolingDown || !room.canSend} onClick={() => run("sent", () => controller.retry(attempt.id))}>Retry message</Button><Button type="button" variant="ghost" className="min-h-11 shrink-0" onClick={() => controller.dismissFailed(attempt.id)}>Dismiss reminder</Button></div>)}</div>}
+          {room.canSend ? <form onSubmit={event => { event.preventDefault(); send(); }}><label htmlFor="room-message" className="mb-1.5 block text-sm font-semibold">Message</label><div className="flex items-end gap-2"><textarea id="room-message" ref={textarea} rows={2} maxLength={20000} value={state.draft} onChange={event => controller.setDraft(event.target.value)} onCompositionStart={() => { composing.current = true; }} onCompositionEnd={() => { composing.current = false; }} onKeyDown={event => { if (event.key === "Enter" && !event.shiftKey && !composing.current && !event.nativeEvent.isComposing && event.keyCode !== 229) { event.preventDefault(); send(); } }} placeholder="Write a message…" className="min-h-12 min-w-0 flex-1 resize-none rounded-xl border border-input bg-background px-3 py-2.5 text-base leading-relaxed focus-visible:outline-2 focus-visible:outline-offset-2" aria-describedby="room-message-help" /><Button type="submit" aria-label={state.sending ? "Sending…" : "Send message"} aria-busy={state.sending} className="min-h-12 min-w-12 shrink-0 px-3 sm:px-5" disabled={state.sending || state.historyLoading || sendCoolingDown || rejectedLimitReached || !state.draft.trim() || count > 10000}><Send className="size-4" aria-hidden="true" /><span className="hidden min-[375px]:inline">{state.sending ? "Sending…" : "Send message"}</span></Button></div><p id="room-message-help" className="mt-2 flex flex-wrap justify-between gap-1 text-[11px] text-muted-foreground"><span>Enter to send · Shift + Enter for a new line</span><span>{count.toLocaleString("en-GB")}/10,000</span></p></form> : <div className="space-y-2"><p role="status" className="rounded-xl bg-secondary p-3 text-sm leading-relaxed">{room.readOnlyMessage || "This room is read only."}</p>{state.draft && <div><label htmlFor="room-readonly-draft" className="block text-sm font-semibold">Unsent draft</label><textarea id="room-readonly-draft" ref={textarea} readOnly value={state.draft} rows={2} aria-describedby="room-readonly-draft-help" className="mt-1 w-full resize-y rounded-xl border border-input bg-background px-3 py-2 text-base" /><p id="room-readonly-draft-help" className="mt-1 text-xs text-muted-foreground">Your current draft is kept here for selection and copying. Posting is unavailable.</p></div>}</div>}
           <p role="status" aria-live="polite" className="text-[10px] text-muted-foreground">{liveStatus}</p>
         </div>
       </section>}

@@ -1,5 +1,6 @@
 import type { TrustedMessagingActor } from "../messaging/actor";
 import { MessagingError } from "../messaging/types";
+import { normalizeDirectoryText } from "./directory-validation";
 import type { createRoomInvitationRepository } from "./invitation-repository";
 import {
   roomInvitationStatuses, roomRequestStatuses, roomWorkflowActions,
@@ -131,8 +132,8 @@ export function createRoomInvitationApi(dependencies: Dependencies) {
       return json({ ok: true, page });
     }),
     recipients: (request: Request, id: string) => execute(request, "GET", "workflow-read", async service => {
-      const query = managementSearchParameters(request, ["search", "cursor", "limit"]), search = query.get("search");
-      if (search === null || [...search.trim()].length < 2 || [...search].length > 100 || /[\u0000-\u001f\u007f]/.test(search)) throw new WorkflowHttpError(400, "INVALID_INPUT");
+      const query = managementSearchParameters(request, ["search", "cursor", "limit"]), search = normalizeDirectoryText(query.get("search"));
+      if ([...search].length < 2) throw new WorkflowHttpError(400, "INVALID_INPUT");
       const page = await service.repository.searchRecipients(service.actor, { roomId: roomId(id), search, ...pagination(query, 10) });
       if (!Array.isArray(page.items) || page.items.length > 10) throw new WorkflowHttpError(503, "UNAVAILABLE");
       const projected: ChatRoomPage<InvitationRecipient> = { items: page.items.map(row => ({ displayName: row.displayName, accountType: row.accountType, inviteToken: row.inviteToken })), nextCursor: page.nextCursor };

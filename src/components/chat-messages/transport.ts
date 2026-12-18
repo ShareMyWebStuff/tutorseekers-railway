@@ -1,8 +1,14 @@
-import type { RoomChatMessage, RoomChatRoom, RoomMessagePage, RoomMessageSendResult, RoomMessageVisibility } from "@/lib/chat-rooms/message-types";
+import type { RoomChatMessage, RoomChatRoom, RoomMessagePage, RoomMessageReconciliation, RoomMessageSendResult, RoomMessageVisibility } from "@/lib/chat-rooms/message-types";
 import { RoomChatRequestError, type ChatTransport } from "./controller";
+import { roomRetryAfterMs } from "./retry-after";
 
 const record = (value: unknown): value is Record<string, unknown> => !!value && typeof value === "object" && !Array.isArray(value);
 const token = (value: unknown) => value === null || (typeof value === "string" && value.length <= 4096);
+const errorCodes: Readonly<Record<number, readonly string[]>> = {
+  400: ["INVALID_INPUT"], 401: ["AUTHENTICATION_REQUIRED"], 403: ["FORBIDDEN", "POSTING_FORBIDDEN"],
+  404: ["NOT_AVAILABLE"], 409: ["CONFLICT", "IDEMPOTENCY_CONFLICT"], 413: ["PAYLOAD_TOO_LARGE"],
+  429: ["RATE_LIMITED"], 503: ["UNAVAILABLE"],
+};
 function message(value: unknown): value is RoomChatMessage {
   return record(value) && typeof value.id === "string" && typeof value.body === "string" && [...value.body].length <= 10000
     && typeof value.displayName === "string" && value.displayName.length <= 500 && typeof value.isOwnMessage === "boolean"
@@ -32,13 +38,28 @@ export function createRoomChatTransport(roomId: string, context: string): ChatTr
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     });
     let value: unknown;
-    try { value = await response.json(); } catch { throw new RoomChatRequestError(response.ok ? 503 : response.status); }
+    try { value = await response.json(); } catch { throw new RoomChatRequestError(503); }
     if (!response.ok || !record(value) || value.ok !== true) {
-      throw new RoomChatRequestError(response.ok ? 503 : response.status, record(value) && record(value.error) && typeof value.error.code === "string" ? value.error.code : "UNAVAILABLE");
+      if (!response.ok && record(value) && value.ok === false && record(value.error)
+        && typeof value.error.code === "string" && errorCodes[response.status]?.includes(value.error.code)
+        && typeof value.error.message === "string" && value.error.message.length <= 2_000) {
+        throw new RoomChatRequestError(response.status, value.error.code, roomRetryAfterMs(response.headers.get("Retry-After")));
+      }
+      // A proxy/status without the typed application contract cannot prove
+      // that a send was rejected before persistence. Retain its original UUID.
+      throw new RoomChatRequestError(503);
     }
     return value;
   };
   return {
+    async reconcile(query, signal) {
+      const value = await request("/reconcile", signal, query);
+      const result = value.result;
+      if (!record(result) || !page(result.page) || typeof result.reset !== "boolean" || !Array.isArray(result.allowedIds)
+        || result.allowedIds.length > 200 || new Set(result.allowedIds).size !== result.allowedIds.length
+        || !result.allowedIds.every(id => typeof id === "string" && query.ids.includes(id))) throw new RoomChatRequestError(503);
+      return result as RoomMessageReconciliation;
+    },
     async read(query, signal) {
       const params = new URLSearchParams(query);
       const value = await request(params.size ? "?" + params.toString() : "", signal);
@@ -48,7 +69,7 @@ export function createRoomChatTransport(roomId: string, context: string): ChatTr
     async authority(ids, signal): Promise<RoomMessageVisibility> {
       const value = await request("/authority", signal, { ids });
       const result = value.result;
-      if (!record(result) || !room(result.room) || typeof result.visibilityKey !== "string" || !Array.isArray(result.allowedIds) || result.allowedIds.length > 200 || !result.allowedIds.every(id => typeof id === "string")) throw new RoomChatRequestError(503);
+      if (!record(result) || !room(result.room) || typeof result.visibilityKey !== "string" || !Array.isArray(result.allowedIds) || result.allowedIds.length > 200 || !result.allowedIds.every(id => typeof id === "string" && ids.includes(id))) throw new RoomChatRequestError(503);
       return result as RoomMessageVisibility;
     },
     async send(attempt, signal): Promise<RoomMessageSendResult> {

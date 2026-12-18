@@ -20,3 +20,5 @@ export type RoomMessageSendResult = Readonly<{ message: RoomChatMessage; idempot
 export type RoomMessageVisibility = Readonly<{ allowedIds: readonly string[]; visibilityKey: string; room: RoomChatRoom }>;
 export type RoomMessageRateAction = "message-read" | "message-send";
 export type RoomMessageReadInput = Readonly<{ roomId: string; context: string; before?: string; after?: string; limit?: number }>;
+export type RoomMessageReconcileInput = RoomMessageReadInput & Readonly<{ ids: readonly string[]; visibilityKey?: string }>;
+export type RoomMessageReconciliation = Readonly<{ page: RoomMessagePage; allowedIds: readonly string[]; reset: boolean }>;

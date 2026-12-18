@@ -119,7 +119,8 @@ export function createSocketServer<Events extends EventContract<Events> = Server
       const onDisconnect = (reason: string) => { presenceExplicitDisconnect = reason === "server namespace disconnect"; logger.debug("client_disconnected"); };
       const onError = () => logger.warn("socket_error");
       const unregisterTyping = typing.register({ ...activeSocket.data, socketId: activeSocket.id, isCurrent: () => connections.isReady(activeSocket) });
-      const unregisterRoom = rooms.register({ ...activeSocket.data, socketId: activeSocket.id, isCurrent: () => connections.isReady(activeSocket) });
+      const roomIdentity = { ...activeSocket.data, socketId: activeSocket.id, isCurrent: () => connections.isReady(activeSocket) };
+      const unregisterRoom = rooms.register(roomIdentity);
       let presenceDisposed = false;
       let unregisterPresence: (grace?: boolean) => void = () => undefined;
       // activate installs handlers before marking the existing registration
@@ -133,7 +134,7 @@ export function createSocketServer<Events extends EventContract<Events> = Server
       const onPresenceSubscribe = (payload: unknown) => { presence.subscribe(activeSocket.id, payload); };
       const onPresenceActivity = (payload: unknown) => { presence.activity(activeSocket.id, payload); };
       const onPresenceVisibility = (payload: unknown) => { presence.visibility(activeSocket.id, payload); };
-      const onRoomSubscribe = (payload: unknown, acknowledge: unknown) => rooms.subscribe(activeSocket.id, payload, acknowledge);
+      const onRoomSubscribe = (payload: unknown, acknowledge: unknown) => rooms.subscribe(activeSocket.id, payload, acknowledge, roomIdentity);
       const onRoomUnsubscribe = (payload: unknown) => rooms.unsubscribe(activeSocket.id, payload);
       activeSocket.on("system:ping", onPing);
       activeSocket.on("conversation:typing-start", onTypingStart);
