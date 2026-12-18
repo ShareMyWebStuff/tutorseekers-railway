@@ -1,0 +1,170 @@
+import assert from "node:assert/strict";
+import { test, type TestContext } from "node:test";
+import { act, createElement, StrictMode } from "react";
+import { createRoot } from "react-dom/client";
+import { JSDOM } from "jsdom";
+import type { ServerToClientEvents } from "../shared/realtime";
+import type { RoomSubscriptionInput, RoomSubscriptionAcknowledgement } from "../shared/realtime/room-events";
+import { createRoomLiveRefresh, type RoomLiveRefreshClock } from "../src/components/chat-messages/live-refresh";
+import { useRealtimeRoomMessages } from "../src/components/chat-messages/use-realtime-room-messages";
+import { RealtimeControllerProvider, type RealtimeReactController } from "../src/components/realtime/realtime-bindings";
+import { connectionState } from "../src/lib/realtime/connection-state";
+import { createRoomChatController } from "../src/components/chat-messages/controller";
+import type { RoomChatRoom, RoomMessagePage } from "../src/lib/chat-rooms/message-types";
+import { clientFixture, deferred, flushWork } from "./realtime-client-helpers";
+
+const roomId = "00000000-0000-4000-8000-000000000009", otherId = "00000000-0000-4000-8000-000000000010";
+const input = { roomId, subscriptionId: "00000000-0000-4000-8000-000000000011" };
+const room: RoomChatRoom = { id: roomId, name: "Room", description: null, subject: null, educationLevel: null, rules: null, visibility: "public", audience: "adults", status: "active", postingMode: "all_members", expiresAt: null, activeMembers: 3, maxMembers: 30, canSend: true, readOnlyMessage: null, canLeave: true, canManage: false };
+const page = (n: number): RoomMessagePage => ({ room, items: [{ id: `message-${n}`, body: `Body ${n}`, displayName: "Member", isOwnMessage: false, createdAt: "2026-12-18T00:00:00Z" }], direction: "newer", visibilityKey: "one", olderCursor: null, newerCursor: `after-${n}`, rangeBeforeCursor: `before-${n}`, rangeAfterCursor: `after-${n}`, hasMoreNewer: false });
+
+test("a burst uses one fixed timer and one in-flight retrieval while retaining its final dirty follow-up", async () => {
+  const callbacks = new Set<() => void>();
+  const clock: RoomLiveRefreshClock = { setTimeout(callback) { callbacks.add(callback); return callback as unknown as ReturnType<typeof setTimeout>; }, clearTimeout(handle) { callbacks.delete(handle as unknown as () => void); } };
+  const held = deferred<boolean>(); let calls = 0, concurrent = 0, maximum = 0;
+  const refresh = createRoomLiveRefresh(async () => { calls++; concurrent++; maximum = Math.max(maximum, concurrent); try { return calls === 1 ? await held.promise : false; } finally { concurrent--; } }, clock);
+  const tick = async () => { const work = [...callbacks]; callbacks.clear(); for (const callback of work) callback(); await flushWork(); };
+  for (let index = 0; index < 100; index++) refresh.signal(); assert.equal(callbacks.size, 1);
+  await tick(); assert.equal(calls, 1);
+  for (let index = 0; index < 100; index++) refresh.signal(); assert.equal(callbacks.size, 0);
+  held.resolve(false); await flushWork(); assert.equal(callbacks.size, 1);
+  await tick(); assert.equal(calls, 2); assert.equal(maximum, 1); assert.equal(callbacks.size, 0);
+  refresh.signal(); refresh.stop(); assert.equal(callbacks.size, 0); refresh.signal(); assert.equal(callbacks.size, 0);
+});
+
+test("the default refresh clock invokes browser timers with their required global receiver", async () => {
+  const originalSet = Object.getOwnPropertyDescriptor(globalThis, "setTimeout")!;
+  const originalClear = Object.getOwnPropertyDescriptor(globalThis, "clearTimeout")!;
+  const handle = 123 as unknown as ReturnType<typeof setTimeout>;
+  let scheduled: (() => void) | undefined, calls = 0, cleared = 0;
+  try {
+    Object.defineProperty(globalThis, "setTimeout", { configurable: true, writable: true, value: function(this: unknown, callback: () => void) {
+      assert.equal(this, globalThis, "Browser setTimeout requires the Window/global receiver."); scheduled = callback; return handle;
+    } });
+    Object.defineProperty(globalThis, "clearTimeout", { configurable: true, writable: true, value: function(this: unknown, timer: ReturnType<typeof setTimeout>) {
+      assert.equal(this, globalThis, "Browser clearTimeout requires the Window/global receiver."); assert.equal(timer, handle); cleared++;
+    } });
+    const refresh = createRoomLiveRefresh(async () => { calls++; return false; });
+    refresh.signal(); assert(scheduled); scheduled(); await flushWork(); assert.equal(calls, 1);
+    refresh.signal(); refresh.stop(); assert.equal(cleared, 1);
+  } finally {
+    Object.defineProperty(globalThis, "setTimeout", originalSet);
+    Object.defineProperty(globalThis, "clearTimeout", originalClear);
+  }
+});
+
+test("existing authenticated controller rejects delayed room acknowledgements after an account switch", async t => {
+  const view = clientFixture(t), socket = await view.connect();
+  const held = deferred<RoomSubscriptionAcknowledgement>(); const requests: RoomSubscriptionInput[] = [];
+  Object.assign(socket, { subscribeRoom(value: RoomSubscriptionInput) { requests.push(value); return held.promise; }, unsubscribeRoom() { return true; } });
+  const pending = view.controller.subscribeRoom!(input); assert.deepEqual(requests, [input]);
+  view.authenticate({ userId: "other-account", sessionId: "other-session" });
+  held.resolve({ ok: true, ...input }); assert.equal(await pending, null);
+  assert.equal(view.controller.unsubscribeRoom!(input), false);
+});
+
+class RoomController implements RealtimeReactController<ServerToClientEvents> {
+  private state = connectionState("connected", { connectedAt: 1 });
+  private scope = 1;
+  readonly listeners = new Set<() => void>();
+  readonly scopes = new Set<() => void>();
+  readonly events = new Map<string, Set<(value: unknown) => void>>();
+  readonly requests: RoomSubscriptionInput[] = [];
+  readonly removed: RoomSubscriptionInput[] = [];
+  acknowledge: (value: RoomSubscriptionInput) => Promise<RoomSubscriptionAcknowledgement | null> = async value => ({ ok: true, ...value });
+  start() {} stop() {} setAuthentication() {}
+  getSnapshot = () => this.state;
+  getServerSnapshot = () => this.state;
+  getScope = () => this.scope;
+  subscribe = (listener: () => void) => { this.listeners.add(listener); return () => { this.listeners.delete(listener); }; };
+  subscribeScope = (listener: () => void) => { this.scopes.add(listener); return () => { this.scopes.delete(listener); }; };
+  subscribeEvent<Event extends keyof ServerToClientEvents & string>(name: Event, listener: (...args: Parameters<ServerToClientEvents[Event]>) => void) {
+    const callback = (value: unknown) => listener(...[value] as Parameters<ServerToClientEvents[Event]>);
+    const set = this.events.get(name) ?? new Set(); set.add(callback); this.events.set(name, set);
+    return () => { set.delete(callback); };
+  }
+  subscribeRoom(value: RoomSubscriptionInput) { this.requests.push(value); return this.acknowledge(value); }
+  unsubscribeRoom(value: RoomSubscriptionInput) { this.removed.push(value); return true; }
+  reconnect() {} suspendForSignOut() {} async recoverAfterSignOutFailure() {}
+  emit(name: string, value: unknown) { for (const listener of this.events.get(name) ?? []) listener(value); }
+  connection(connected: boolean) { this.state = connectionState(connected ? "connected" : "reconnecting", { connectedAt: connected ? (this.state.connectedAt ?? 1) + 1 : null }); for (const listener of this.listeners) listener(); }
+  get eventCount() { return [...this.events.values()].reduce((total, set) => total + set.size, 0); }
+}
+
+async function fixture(t: TestContext) {
+  const dom = new JSDOM("<!doctype html><html><body><div id='root'></div></body></html>");
+  const globals = { window: dom.window, document: dom.window.document, navigator: dom.window.navigator, HTMLElement: dom.window.HTMLElement, Node: dom.window.Node, Event: dom.window.Event, IS_REACT_ACT_ENVIRONMENT: true };
+  const previous = new Map(Object.keys(globals).map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
+  for (const [key, value] of Object.entries(globals)) Object.defineProperty(globalThis, key, { configurable: true, writable: true, value });
+  const realtime = new RoomController(), reads: unknown[] = []; let currentPage = page(101);
+  const controller = createRoomChatController({ context: "original", departure: null, room, page: { ...page(100), direction: "initial" } }, {
+    async read(query) { reads.push(query); return currentPage; }, async authority(ids) { return { allowedIds: ids, room, visibilityKey: "one" }; }, async send() { throw Error("not used"); },
+  });
+  await controller.verify();
+  const root = createRoot(dom.window.document.getElementById("root")!);
+  let selected = roomId;
+  function Probe() {
+    const value = useRealtimeRoomMessages({ roomId: selected, controller, enabled: true, ready: true, canRefresh: () => controller.getSnapshot().access === "ready", beforeUpdate: () => false, accessChanged() { controller.conceal(); void controller.verify(); }, unavailable(confirmed) { if (confirmed) controller.deny(); } });
+    return createElement("p", null, value);
+  }
+  const render = async () => act(async () => { root.render(createElement(StrictMode, null, createElement(RealtimeControllerProvider, { controller: realtime, authentication: { status: "authenticated", userId: "one", sessionId: "one", expiresAt: Date.now() + 60_000 } }, createElement(Probe)))); await flushWork(); });
+  const settle = async () => act(async () => { await new Promise(resolve => setTimeout(resolve, 130)); await flushWork(); });
+  t.after(async () => { await act(async () => root.unmount()); controller.stop(); dom.window.close(); for (const [key, value] of previous) { if (value) Object.defineProperty(globalThis, key, value); else Reflect.deleteProperty(globalThis, key); } });
+  return { realtime, controller, reads, render, settle, root, dom, page(value: RoomMessagePage) { currentPage = value; }, async room(value: string) { selected = value; await render(); } };
+}
+
+test("StrictMode subscribes with three bounded listeners, catches up after ACK and cleans obsolete rooms", async t => {
+  const view = await fixture(t); const ack = deferred<RoomSubscriptionAcknowledgement>(); view.realtime.acknowledge = () => ack.promise;
+  await view.render(); assert.equal(view.realtime.eventCount, 3);
+  const current = view.realtime.requests.at(-1)!; ack.resolve({ ok: true, ...current }); await view.settle();
+  assert.deepEqual(view.reads, [{ after: "after-100" }]); assert(view.dom.window.document.body.textContent?.includes("Live updates connected"));
+  await view.room(otherId); assert.equal(view.realtime.eventCount, 3); assert(view.realtime.removed.some(value => value.subscriptionId === current.subscriptionId));
+  view.reads.length = 0;
+  await act(async () => { view.realtime.emit("chat:room:changed", { version: 1, ...current }); await flushWork(); }); await view.settle();
+  assert.equal(view.reads.length, 0);
+  await act(async () => view.root.unmount()); assert.equal(view.realtime.eventCount, 0);
+});
+
+test("duplicate/out-of-order room hints coalesce; reconnect catches up without another message", async t => {
+  const view = await fixture(t); await view.render(); await view.settle(); view.reads.length = 0;
+  const current = view.realtime.requests.at(-1)!; view.controller.setDraft("Draft stays in this conversation"); view.page(page(103));
+  await act(async () => { for (let index = 0; index < 30; index++) view.realtime.emit("chat:room:changed", { version: 1, ...current }); await flushWork(); });
+  await view.settle(); assert.equal(view.reads.length, 1); assert.equal(view.controller.getSnapshot().draft, "Draft stays in this conversation");
+  assert.equal(view.controller.getSnapshot().messages.at(-1)?.id, "message-103");
+  await act(async () => view.realtime.connection(false)); view.page(page(104));
+  await act(async () => view.realtime.connection(true)); await view.settle();
+  assert.equal(view.controller.getSnapshot().messages.at(-1)?.id, "message-104"); assert.equal(view.realtime.eventCount, 3);
+});
+
+for (const failure of ["null", "rejection"] as const) {
+  test(`an original subscription ACK ${failure} cannot downgrade a newer authorised signal and successful catch-up`, async t => {
+    const view = await fixture(t), ack = deferred<RoomSubscriptionAcknowledgement | null>();
+    view.realtime.acknowledge = () => ack.promise;
+    await view.render(); const current = view.realtime.requests.at(-1)!;
+    await act(async () => view.realtime.emit("chat:room:changed", { version: 1, ...current }));
+    await view.settle();
+    assert.equal(view.reads.length, 1);
+    assert(view.dom.window.document.body.textContent?.includes("Live updates connected"));
+    await act(async () => { if (failure === "null") ack.resolve(null); else ack.reject(new Error("Original acknowledgement timed out")); await flushWork(); });
+    assert(view.dom.window.document.body.textContent?.includes("Live updates connected"));
+    assert.equal(view.controller.getSnapshot().access, "ready");
+  });
+}
+
+test("an explicit current subscription access denial remains terminal after an earlier authorised signal", async t => {
+  const view = await fixture(t), ack = deferred<RoomSubscriptionAcknowledgement | null>();
+  view.realtime.acknowledge = () => ack.promise;
+  await view.render(); const current = view.realtime.requests.at(-1)!;
+  await act(async () => view.realtime.emit("chat:room:changed", { version: 1, ...current })); await view.settle();
+  view.controller.setDraft("Protected draft");
+  await act(async () => { ack.resolve({ ok: false, code: "NOT_AVAILABLE" }); await flushWork(); });
+  assert.equal(view.controller.getSnapshot().access, "denied");
+  assert.equal(view.controller.getSnapshot().draft, ""); assert.equal(view.controller.getSnapshot().messages.length, 0);
+});
+
+test("confirmed live access loss clears messages and draft and ignores a stale success acknowledgement", async t => {
+  const view = await fixture(t); await view.render(); await view.settle(); view.controller.setDraft("Private draft");
+  const current = view.realtime.requests.at(-1)!;
+  await act(async () => view.realtime.emit("chat:room:unavailable", { version: 1, ...current, reason: "access" }));
+  assert.equal(view.controller.getSnapshot().access, "denied"); assert.equal(view.controller.getSnapshot().draft, ""); assert.equal(view.controller.getSnapshot().messages.length, 0);
+});

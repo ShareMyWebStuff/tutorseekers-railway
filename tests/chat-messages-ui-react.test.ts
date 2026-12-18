@@ -5,6 +5,10 @@ import { act, createElement, StrictMode } from "react";
 import { renderToString } from "react-dom/server";
 import { JSDOM } from "jsdom";
 import type { RoomMessagePage, RoomChatRoom } from "../src/lib/chat-rooms/message-types";
+import { RealtimeControllerProvider, type RealtimeReactController } from "../src/components/realtime/realtime-bindings";
+import { createRealtimeController } from "../src/lib/realtime/connection-controller";
+import type { RealtimeSocketPort } from "../src/lib/realtime/client";
+import type { ServerToClientEvents } from "../shared/realtime";
 
 const room: RoomChatRoom = { id: "11111111-1111-4111-8111-111111111111", name: "Private approved study", description: "Protected description", subject: "Maths", educationLevel: "GCSE", rules: "Be kind", visibility: "private", audience: "adults", status: "active", postingMode: "all_members", expiresAt: null, activeMembers: 3, maxMembers: 30, canSend: true, readOnlyMessage: null, canLeave: false, canManage: false };
 const item = { id: "22222222-2222-4222-8222-222222222222", body: "Protected <script>plain</script> history", displayName: "Approved sender", createdAt: "2026-12-17T10:00:00.000Z", isOwnMessage: false };
@@ -14,7 +18,7 @@ const scope = createHash("sha256").update(JSON.stringify(["chat-directory-v1", u
 const shell = { context: "opaque-original-room-context", departure: null };
 const flush = async () => { for (let count = 0; count < 30; count++) await Promise.resolve(); await new Promise(resolve => setTimeout(resolve, 10)); };
 
-async function fixture(t: TestContext) {
+async function fixture(t: TestContext, realtime?: RealtimeReactController<ServerToClientEvents>) {
   const dom = new JSDOM("<!doctype html><html><body><div id='root'></div></body></html>", { url: "http://localhost:3000/chat-rooms/room/chat" });
   const globals = { window: dom.window, self: dom.window, document: dom.window.document, navigator: dom.window.navigator, HTMLElement: dom.window.HTMLElement, HTMLTextAreaElement: dom.window.HTMLTextAreaElement, Node: dom.window.Node, Event: dom.window.Event, IS_REACT_ACT_ENVIRONMENT: true };
   const previous = new Map(Object.keys(globals).map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
@@ -38,7 +42,10 @@ async function fixture(t: TestContext) {
   const { RoomChatWorkspace } = await import("../src/components/chat-messages/workspace");
   const { createRoot } = await import("react-dom/client");
   const root = createRoot(dom.window.document.getElementById("root")!);
-  const component = () => createElement(StrictMode, null, createElement(RoomChatWorkspace, { roomId: room.id, shell, scope, query: { tab: "my-rooms", q: "Maths" } }));
+  const component = () => {
+    const workspace = createElement(RoomChatWorkspace, { roomId: room.id, shell, scope, query: { tab: "my-rooms", q: "Maths" } });
+    return createElement(StrictMode, null, realtime ? createElement(RealtimeControllerProvider, { controller: realtime, authentication: { status: "authenticated", userId, sessionId, expiresAt: authData.session.expiresAt.getTime() } }, workspace) : workspace);
+  };
   const initialMarkup = renderToString(component());
   assert(!initialMarkup.includes(room.name)); assert(!initialMarkup.includes(item.body)); assert(!initialMarkup.includes(room.description!));
   await act(async () => { root.render(component()); await flush(); });
@@ -92,4 +99,29 @@ test("manual history refresh updates relative dates after browser-local midnight
   view.page(async () => Response.json({ ok: true, page: { ...page, direction: "newer", items: [] } }));
   await act(async () => { view.button("Refresh messages").click(); await flush(); });
   assert(view.dom.window.document.body.textContent?.includes("Yesterday"));
+});
+
+test("actual workspace stays mounted across the real shared controller's authenticated connection and room catch-up", async t => {
+  let connected = false, subscriptions = 0;
+  const connectedListeners = new Set<() => void>();
+  const port: RealtimeSocketPort = {
+    get connected() { return connected; },
+    connect() { connected = true; queueMicrotask(() => { for (const listener of connectedListeners) listener(); }); },
+    clearAuth() {}, close() { connected = false; connectedListeners.clear(); },
+    onConnect(callback) { connectedListeners.add(callback); return () => { connectedListeners.delete(callback); }; },
+    onConnectError() { return () => undefined; }, onDisconnect() { return () => undefined; }, onEvent() { return () => undefined; },
+    async ping() { return { success: true, timestamp: Date.now() }; },
+    async subscribeRoom(value) { subscriptions++; return { ok: true, ...value }; }, unsubscribeRoom() { return true; },
+  };
+  const controller = createRealtimeController({ configuration: { url: "http://localhost:3001", errorCode: null }, createSocket: () => port,
+    environment: { isOnline: () => true, subscribe: () => () => undefined },
+    async requestTicket() { return { ticket: "test-only-in-memory-ticket", expiresAt: Date.now() + 60000 }; },
+    async revalidateSession() { return { status: "authenticated", userId, sessionId, expiresAt: Date.now() + 3600000 }; },
+  });
+  t.after(async () => { await act(async () => controller.dispose()); });
+  const view = await fixture(t, controller);
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 140)); await flush(); });
+  assert.equal(controller.getSnapshot().isConnected, true); assert.equal(subscriptions, 1);
+  assert.equal(view.dom.window.document.querySelector("h1")?.textContent, room.name);
+  assert(view.dom.window.document.body.textContent?.includes("Live updates connected"));
 });

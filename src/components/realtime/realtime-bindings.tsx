@@ -7,6 +7,8 @@ import type { RealtimeConnectionState } from "../../lib/realtime/connection-stat
 import type { RealtimeEventMap, RealtimeEventName } from "../../lib/realtime/client";
 import type { PresencePublication } from "../../lib/realtime/client";
 import type { AuthInvalidationAction } from "./auth-invalidation";
+import type { RoomSubscriptionInput, RoomSubscriptionAcknowledgement } from "../../../shared/realtime/room-events";
+import { connectionState } from "../../lib/realtime/connection-state";
 
 export type RealtimeProviderAuthentication = RealtimeAuthentication;
 export type RealtimeProviderSnapshot = RealtimeConnectionState;
@@ -20,7 +22,12 @@ type RealtimeFacade<Events extends RealtimeEventMap<Events>> = Pick<RealtimeReac
   notifyAuthenticationChanged(): void;
   publishTyping(conversationId: string, isTyping: boolean): boolean;
   publishPresence(value: PresencePublication): boolean;
+  subscribeRoom(value: RoomSubscriptionInput): Promise<RoomSubscriptionAcknowledgement | null>;
+  unsubscribeRoom(value: RoomSubscriptionInput): boolean;
 };
+const unavailableRoomState = connectionState("disabled");
+const noSubscription = () => () => undefined;
+const noScope = () => 0;
 
 export function createRealtimeBindings<Events extends RealtimeEventMap<Events>>() {
   const Context = createContext<RealtimeFacade<Events> | null>(null);
@@ -45,6 +52,8 @@ export function createRealtimeBindings<Events extends RealtimeEventMap<Events>>(
       notifyAuthenticationChanged: () => onAuthInvalidation?.("revalidate"),
       publishTyping: (conversationId, isTyping) => controller.publishTyping?.(conversationId, isTyping) === true,
       publishPresence: (value) => controller.publishPresence?.(value) === true,
+      subscribeRoom: (value) => controller.subscribeRoom?.(value) ?? Promise.resolve(null),
+      unsubscribeRoom: (value) => controller.unsubscribeRoom?.(value) === true,
     }), [controller, onAuthInvalidation]);
 
     useEffect(() => {
@@ -106,7 +115,23 @@ export function createRealtimeBindings<Events extends RealtimeEventMap<Events>>(
     return useMemo(() => (publication: PresencePublication) => value.getScope() === scope && value.publishPresence(publication), [value, scope]);
   }
 
-  return { Provider, useRealtime, useRealtimeStatus, useRealtimeEvent, useRealtimeAuthLifecycle, useTypingPublisher, usePresencePublisher };
+  /** Optional so the HTTP workspace remains usable when realtime is disabled.
+   * The facade exposes neither the socket nor authenticated identity/tickets. */
+  function useRoomRealtime() {
+    const value = useContext(Context);
+    const state = useSyncExternalStore(value?.subscribe ?? noSubscription, value?.getSnapshot ?? (() => unavailableRoomState), value?.getServerSnapshot ?? (() => unavailableRoomState));
+    const scope = useSyncExternalStore(value?.subscribeScope ?? noSubscription, value?.getScope ?? noScope, noScope);
+    const bridge = useMemo(() => ({
+      subscribeRoom: (input: RoomSubscriptionInput) => value && value.getScope() === scope ? value.subscribeRoom(input) : Promise.resolve(null),
+      unsubscribeRoom: (input: RoomSubscriptionInput) => !!value && value.getScope() === scope && value.unsubscribeRoom(input),
+      subscribeEvent<Event extends RealtimeEventName<Events>>(event: Event, listener: (...args: Parameters<Events[Event]>) => void) {
+        return value && value.getScope() === scope ? value.subscribeEvent(event, listener) : () => undefined;
+      },
+    }), [value, scope]);
+    return { ...bridge, state, scope };
+  }
+
+  return { Provider, useRealtime, useRealtimeStatus, useRealtimeEvent, useRealtimeAuthLifecycle, useTypingPublisher, usePresencePublisher, useRoomRealtime };
 }
 
 const bindings = createRealtimeBindings<ServerToClientEvents>();
@@ -117,3 +142,4 @@ export const useRealtimeEvent = bindings.useRealtimeEvent;
 export const useRealtimeAuthLifecycle = bindings.useRealtimeAuthLifecycle;
 export const useTypingPublisher = bindings.useTypingPublisher;
 export const usePresencePublisher = bindings.usePresencePublisher;
+export const useRoomRealtime = bindings.useRoomRealtime;

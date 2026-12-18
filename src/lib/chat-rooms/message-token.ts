@@ -3,7 +3,7 @@ import { getMessagingActorIdentity, type TrustedMessagingActor } from "../messag
 import { ChatRoomError } from "./types";
 import { validateMembershipGeneration, validateRoomSequence } from "./validation";
 
-export type RoomMessageFence = Readonly<{ generation: string; history: string; revision: string }>;
+export type RoomMessageFence = Readonly<{ generation: string; history: string; revision: string; admission?: string }>;
 type Token = RoomMessageFence & Readonly<{ position?: string }>;
 const domain = "tutorseekers/room-message-workspace/v1";
 const conflict = (): never => { throw new ChatRoomError("CONFLICT"); };
@@ -25,9 +25,12 @@ export function createRoomMessageTokenCodec(secret: string) {
         const value: unknown = JSON.parse(Buffer.concat([decipher.update(bytes.subarray(28)), decipher.final()]).toString("utf8"));
         if (!value || typeof value !== "object" || Array.isArray(value)) return conflict();
         const data = value as Record<string, unknown>;
-        if (Object.keys(data).sort().join(",") !== (kind === "context" ? "generation,history,revision" : "generation,history,position,revision")) return conflict();
+        const fields = ["generation", "history", "revision", ...(kind === "context" ? [] : ["position"]), ...(Object.hasOwn(data, "admission") ? ["admission"] : [])].sort().join(",");
+        if (Object.keys(data).sort().join(",") !== fields) return conflict();
+        if (Object.hasOwn(data, "admission") && (typeof data.admission !== "string" || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$/.test(data.admission) || !Number.isFinite(Date.parse(data.admission)))) return conflict();
         return { generation: validateMembershipGeneration(data.generation), history: validateRoomSequence(data.history, false), revision: validateMembershipGeneration(data.revision),
-          ...(kind === "context" ? {} : { position: validateRoomSequence(data.position, kind === "after") }) };
+          ...(kind === "context" ? {} : { position: validateRoomSequence(data.position, kind === "after") }),
+          ...(typeof data.admission === "string" ? { admission: data.admission } : {}) };
       } catch { return conflict(); }
     },
   });

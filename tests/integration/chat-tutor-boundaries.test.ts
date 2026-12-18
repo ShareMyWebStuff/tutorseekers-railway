@@ -30,7 +30,7 @@ test("a restricted tutor statement principal can manage owned rooms without acco
       GRANT UPDATE(name,description,subject,"educationLevel",visibility,audience,status,"postingMode","maxMembers",rules,"expiresAt") ON chat_room TO "${role}";
       GRANT SELECT,INSERT ON chat_room_tutor_create_request,chat_room_tutor_rate_limit TO "${role}";
       GRANT UPDATE("windowExpiresAt","requestCount") ON chat_room_tutor_rate_limit TO "${role}";
-      GRANT EXECUTE ON FUNCTION messaging_trim(text),chat_room_plain_text(text),chat_room_audit_metadata_valid(jsonb),chat_room_guard_room(),chat_room_guard_member(),chat_room_check_owner_membership(),chat_room_guard_audit() TO "${role}"`);
+      GRANT EXECUTE ON FUNCTION messaging_trim(text),chat_room_plain_text(text),chat_room_audit_metadata_valid(jsonb),chat_room_guard_room(),chat_room_guard_member(),chat_room_check_owner_membership(),chat_room_guard_audit(),chat_room_publish_live_change(text,uuid,uuid,text),chat_room_live_configuration_changed(),chat_room_live_membership_changed() TO "${role}"`);
     const scoped = new URL(fixture.connectionString);
     scoped.searchParams.set("options", `-c search_path=${fixture.schema} -c role=${role}`);
     restricted = new Pool({ connectionString: scoped.toString(), max: 2, connectionTimeoutMillis: 2_000, statement_timeout: 10_000 });

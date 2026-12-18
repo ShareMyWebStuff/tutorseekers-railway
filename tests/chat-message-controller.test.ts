@@ -47,6 +47,30 @@ test("whole-block clipping rewinds the newest frontier and keeps evicted history
   assert.equal(view.controller.getSnapshot().olderCursor, "before-101");
 });
 
+test("live retrieval leaves the composer ready and keeps drafts typed during an incoming fetch", async () => {
+  const view = fixture(); await view.controller.verify(); view.controller.setDraft("Typing before live update");
+  const incoming = deferred<RoomMessagePage>(); view.read(() => incoming.promise);
+  const operation = view.controller.reconcileLive(); await Promise.resolve();
+  assert.equal(view.controller.getSnapshot().access, "ready"); assert.equal(view.controller.getSnapshot().historyLoading, false);
+  view.controller.setDraft("Typing continues while incoming history loads");
+  incoming.resolve(page(101, 103, "newer")); await operation;
+  assert.equal(view.controller.getSnapshot().draft, "Typing continues while incoming history loads");
+  assert.deepEqual(view.controller.getSnapshot().messages.slice(-3).map(item => item.id), ["message-101", "message-102", "message-103"]);
+});
+
+test("live bursts preserve a reader's full bounded window until Jump to latest is deliberate", async () => {
+  const view = fixture(page(1, 200)); await view.controller.verify();
+  view.read(async query => { assert.equal(query.after, "after-200"); return page(201, 250, "newer"); });
+  await view.controller.reconcileLive(true);
+  assert.equal(view.controller.getSnapshot().messages[0].id, "message-1");
+  assert.equal(view.controller.getSnapshot().messages.at(-1)?.id, "message-200");
+  assert.equal(view.controller.getSnapshot().newerCursor, "after-200"); assert.equal(view.controller.getSnapshot().livePending, true);
+  await view.controller.reconcileLive(true); assert.equal(view.reads.length, 1);
+  view.read(async query => { assert.deepEqual(query, {}); return page(251, 300); });
+  await view.controller.latest(); assert.equal(view.controller.getSnapshot().livePending, false);
+  assert.equal(view.controller.getSnapshot().messages.at(-1)?.id, "message-300");
+});
+
 test("lost successful response retries the same logical UUID and preserves newly typed text", async () => {
   const view = fixture(); await view.controller.verify(); view.controller.setDraft("Original");
   view.send(async () => { throw new TypeError("lost response"); }); await view.controller.send();

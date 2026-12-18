@@ -82,7 +82,7 @@ npm run setup:local
 npm run dev:all
 ```
 
-Setup creates `.env` only when missing, preserves existing values, starts local PostgreSQL and applies pending migrations without resetting data. Existing installations need all pending migrations, currently through 016 for the full web application: `npm run db:up` followed by `npm run db:migrate`, plus the narrow messaging, recovery-maintenance and privacy/receipt grants for restricted realtime principals. Optional push and email remain disabled until explicitly configured and use their separate [push](browser-push-notifications.md#migration-roles-and-deployment) and [email](message-email-notifications.md) processor grants. Never replace a working `.env` or reset an existing database to install a notification channel.
+Setup creates `.env` only when missing, preserves existing values, starts local PostgreSQL and applies pending migrations without resetting data. Existing installations need `npm run db:up` followed by `npm run db:migrate`, plus the narrow messaging, recovery-maintenance and privacy/receipt grants for restricted realtime principals. Live group conversations require migration 025 and the [precise room grants below](#live-group-conversations-ts-chat-009). Optional push and email remain disabled until explicitly configured and use their separate [push](browser-push-notifications.md#migration-roles-and-deployment) and [email](message-email-notifications.md) processor grants. Never replace a working `.env` or reset an existing database to install a notification channel.
 
 | Command | Behavior |
 | --- | --- |
@@ -139,6 +139,42 @@ Keep secrets out of `NEXT_PUBLIC_*`: Next.js exposes those variables in browser 
 Optional push uses `WEB_PUSH_ENABLED=false` by default. Its public VAPID key is safe to expose; its storage-encryption key, private VAPID key and database credentials are secrets. The website needs `WEB_PUSH_ENABLED`, `NEXT_PUBLIC_WEB_PUSH_VAPID_PUBLIC_KEY` and private `WEB_PUSH_SUBSCRIPTION_ENCRYPTION_KEY` at runtime. Configure the public key consistently for the web build/deployment; the current push client obtains it from the authenticated runtime status API. Only the processor needs `WEB_PUSH_VAPID_PRIVATE_KEY` and `WEB_PUSH_VAPID_SUBJECT`, plus the same public/storage keys. Optional `WEB_PUSH_DATABASE_URL` selects a separately restricted processor principal against the same application database; otherwise the isolated push pool reuses `DATABASE_URL`. No Better Auth secret, OAuth credential or cookie is added to realtime. See the [complete variable table and bounded settings](browser-push-notifications.md#configuration).
 
 The browser reads the literal `process.env.NEXT_PUBLIC_REALTIME_URL` reference so Next.js can replace it at build time. Changing the deployed URL requires a new web build. It must point to the public realtime origin, never a Railway private hostname, database URL or credential-bearing URL. Missing/invalid production configuration disables realtime with a sanitized diagnostic while the website continues to work; it does not fall back to localhost or fail the build. Plain HTTP is allowed for explicit loopback development/test origins. The exact web-origin allowlist is configured independently on realtime.
+
+## Live group conversations (TS-CHAT-009)
+
+The existing provider/socket also supports the protected room workspace. The browser sends `chat:room:subscribe` / `chat:room:unsubscribe` with exactly `{roomId,subscriptionId}` (UUIDs). Subscribe acknowledges success with the same identifiers, or a safe rejection code. Server events `chat:room:changed` and `chat:room:access-changed` carry only `{version:1,roomId,subscriptionId}`; `chat:room:unavailable` adds `reason:'access'|'temporary'`. Clients never select internal Socket.IO room names or send identities/roles. Private message contracts remain unchanged.
+
+Migration `025_chat_room_live_notifications.sql` publishes `chat.room.message_created` (`roomId,messageId`), `chat.room.access_changed` (`roomId`) and `chat.room.account_changed` (`userId`) in the existing strict database envelope on `tutorseekers_realtime`. One successful insert emits one transactional hint independent of durable membership size; rollback/idempotent replay emits none. Existing account/session/profile notifications are reused. The same listener and authentication pool process current local subscriptions, including owner-related invalidations; no body or message preview enters PostgreSQL notifications or Socket.IO payloads.
+
+Subscription registration and message delivery use current SELECT-only snapshots and the canonical chat read/send functions. Current session, audience, account/tutor eligibility, active membership, owner blocks, lifecycle and expiry all apply. The service compares an internal exact-admission/history/restriction fence and filtered bigint watermark, so blocked-only activity is suppressed without excluding unrelated readers. A single indexed expiry scheduler/shared permission lease, bounded queues, same-session lookup deduplication and four concurrent operations cap work without per-member timers/connections. A listener outage temporarily invalidates live verification; resubscription/reconciliation catches missed commits without another send.
+
+The browser subscribes after attaching listeners and retrieves missing messages after every accepted subscription/reconnection. Minimal signals trigger bounded HTTP incremental retrieval through TS-CHAT-008. A fixed 100ms coalescer, one in-flight request and a dirty bit retain the final burst update. Ordinary messages retain composer focus/drafts and scroll anchors. Confirmed denial clears all protected state; temporary transport failure preserves safe HTTP functionality. There is no additional Socket.IO instance or continuous browser polling.
+
+Apply migration 025 using the existing migration principal before enabling this version of realtime. Extend an existing restricted realtime role with only these columns (substitute its actual name/schema):
+
+```sql
+GRANT SELECT (id,"ownershipType","ownerIdentityId","createdByIdentityId",visibility,audience,status,
+  "postingMode","maxMembers","nextMessageSequence",version,"expiresAt")
+  ON TABLE public.chat_room TO realtime_service;
+GRANT SELECT ("roomId","identityId","membershipRole","membershipStatus","leftAt","joinedAt",
+  "membershipGeneration","restrictionRevision","historyStartSequence")
+  ON TABLE public.chat_room_member TO realtime_service;
+GRANT SELECT (id,"roomId","senderIdentityId","messageSequence")
+  ON TABLE public.chat_room_message TO realtime_service;
+```
+
+Existing session/user/profile/identity/block column grants below are reused. No room message body, name, description, rules, member read position, write permission or new EXECUTE grant is needed by realtime. Readiness verifies the installed triggers and exact metadata columns when chat tables exist, while private-only legacy test schemas retain their earlier readiness requirements. Room subscriptions fail safely when group migrations/grants are missing.
+
+For an already restricted **web writer**, retain its existing business permissions and grant execution of the new invoker-only trigger/publisher functions; PUBLIC execution remains revoked:
+
+```sql
+GRANT EXECUTE ON FUNCTION public.chat_room_publish_live_change(text,uuid,uuid,text),
+  public.chat_room_live_message_changed(),public.chat_room_live_configuration_changed(),
+  public.chat_room_live_membership_changed(),public.chat_room_live_account_changed()
+  TO web_service;
+```
+
+No new environment variable is required for production: retain the existing exact web origin, public realtime build URL, same database and direct listener connection. For isolated browser verification, `npm run chat:test:live` requires `CHAT_TEST_DATABASE_URL` (named disposable loopback database), `CHAT_LIVE_BROWSER_WEB_URL` and `CHAT_LIVE_BROWSER_REALTIME_URL`; optionally set `CHAT_LIVE_BROWSER_SCREENSHOTS`. Build the web client with that same realtime URL first. The fixture uses fictional Better Auth accounts, a disposable restricted realtime principal, production web, real Socket.IO/PostgreSQL and guarded cleanup. See [the handover](ts-chat-009-handover.md) for actual results and three-account manual steps.
 
 ## Ticket endpoint and rate limiting
 

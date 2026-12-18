@@ -12,6 +12,7 @@ import type { EventContract, RealtimeSocketServer } from "./connections/types";
 import { createTypingManager } from "./messaging/typing-manager";
 import { isConversationTypingInput, type ConversationTypingChanged } from "../../shared/realtime";
 import { createPresenceManager, type PresenceClock } from "./presence/presence-manager";
+import { createRoomSubscriptionManager, roomSocketName } from "./messaging/room-manager";
 
 export type { RealtimeSocketServer } from "./connections/types";
 
@@ -64,6 +65,20 @@ export function createSocketServer<Events extends EventContract<Events> = Server
       emit(socketId, event, payload);
     },
   });
+  const rooms = createRoomSubscriptionManager({
+    lookup: (roomId, userId, sessionId) => store.rooms?.lookup(roomId, userId, sessionId) ?? Promise.resolve(null),
+    isHealthy: () => !isShuttingDown() && typingHealthy(),
+    async join(socketId, roomId) {
+      const socket = io.sockets.sockets.get(socketId);
+      if (!socket || !connections.isReady(socket)) throw new Error("Room connection unavailable.");
+      await socket.join(roomSocketName(roomId));
+    },
+    async leave(socketId, roomId) { await io.sockets.sockets.get(socketId)?.leave(roomSocketName(roomId)); },
+    emit(socketId, event, payload) {
+      const emit = connections.emitToSocket as unknown as Parameters<typeof createRoomSubscriptionManager>[0]["emit"];
+      emit(socketId, event, payload);
+    },
+  });
 
   io.engine.on("connection", (connection) => {
     // Engine.IO otherwise buffers a non-writable polling transport's close for
@@ -104,6 +119,7 @@ export function createSocketServer<Events extends EventContract<Events> = Server
       const onDisconnect = (reason: string) => { presenceExplicitDisconnect = reason === "server namespace disconnect"; logger.debug("client_disconnected"); };
       const onError = () => logger.warn("socket_error");
       const unregisterTyping = typing.register({ ...activeSocket.data, socketId: activeSocket.id, isCurrent: () => connections.isReady(activeSocket) });
+      const unregisterRoom = rooms.register({ ...activeSocket.data, socketId: activeSocket.id, isCurrent: () => connections.isReady(activeSocket) });
       let presenceDisposed = false;
       let unregisterPresence: (grace?: boolean) => void = () => undefined;
       // activate installs handlers before marking the existing registration
@@ -117,17 +133,22 @@ export function createSocketServer<Events extends EventContract<Events> = Server
       const onPresenceSubscribe = (payload: unknown) => { presence.subscribe(activeSocket.id, payload); };
       const onPresenceActivity = (payload: unknown) => { presence.activity(activeSocket.id, payload); };
       const onPresenceVisibility = (payload: unknown) => { presence.visibility(activeSocket.id, payload); };
+      const onRoomSubscribe = (payload: unknown, acknowledge: unknown) => rooms.subscribe(activeSocket.id, payload, acknowledge);
+      const onRoomUnsubscribe = (payload: unknown) => rooms.unsubscribe(activeSocket.id, payload);
       activeSocket.on("system:ping", onPing);
       activeSocket.on("conversation:typing-start", onTypingStart);
       activeSocket.on("conversation:typing-stop", onTypingStop);
       activeSocket.on("presence:subscribe", onPresenceSubscribe);
       activeSocket.on("presence:activity", onPresenceActivity);
       activeSocket.on("presence:visibility", onPresenceVisibility);
+      activeSocket.on("chat:room:subscribe", onRoomSubscribe);
+      activeSocket.on("chat:room:unsubscribe", onRoomUnsubscribe);
       activeSocket.on("disconnect", onDisconnect);
       activeSocket.on("error", onError);
       logger.debug("client_connected");
       return () => {
         unregisterTyping();
+        unregisterRoom();
         // Lifecycle.remove runs before an explicit server disconnect, and after
         // connected=false for a transport loss. Confirmed revocations also
         // synchronously mark the manager contribution as ineligible for grace.
@@ -137,6 +158,8 @@ export function createSocketServer<Events extends EventContract<Events> = Server
         activeSocket.off("presence:subscribe", onPresenceSubscribe);
         activeSocket.off("presence:activity", onPresenceActivity);
         activeSocket.off("presence:visibility", onPresenceVisibility);
+        activeSocket.off("chat:room:subscribe", onRoomSubscribe);
+        activeSocket.off("chat:room:unsubscribe", onRoomUnsubscribe);
         activeSocket.off("system:ping", onPing);
         activeSocket.off("disconnect", onDisconnect);
         activeSocket.off("error", onError);
@@ -144,5 +167,5 @@ export function createSocketServer<Events extends EventContract<Events> = Server
     });
   });
 
-  return { io, connections, typing, presence };
+  return { io, connections, typing, presence, rooms };
 }

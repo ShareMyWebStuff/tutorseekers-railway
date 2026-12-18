@@ -52,6 +52,7 @@
     "chat:test:membership": "node --import tsx --test --test-reporter=tap tests/browser/chat-membership-browser.test.ts",
     "chat:test:invitations": "node --import tsx --test --test-reporter=tap tests/browser/chat-invitations-browser.test.ts",
     "chat:test:messages": "node --import tsx --test --test-reporter=tap tests/browser/chat-messages-browser.test.ts",
+    "chat:test:live": "node --import tsx --test --test-reporter=tap tests/browser/chat-live-browser.test.ts",
     "chat:seed:local": "node --env-file-if-exists=.env --import tsx scripts/seed-local-chat-rooms.ts",
     "chat:benchmark": "node --import tsx benchmarks/chat-rooms.ts",
     "chat:benchmark:contention": "node --import tsx benchmarks/chat-room-contention.ts",

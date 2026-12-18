@@ -11,32 +11,47 @@ import { cleanupBrowserFixture, withBrowserCleanup } from "./browser-test-cleanu
 import { holdMessagingAuthority } from "./messaging-authority-gate.js";
 import { observeRecoveryRequests, prepareWorkspaceSnapshot, recoveryReady } from "./messaging-recovery-observer.js";
 
-import { until, fixture, displayHistory, messagesLink, badge, count, historyList, historyRegion, conversationRow, workspace, choose, orderedHistory, draftSelection, visibleAnchor, bottom, frames, bounded, holdResponses, absentConversation, enterDraft, retainDraftState, draftAccessResponse, authoritativeDraftAccess, authorizedDraft, draftAbsent, observeDraftResponses } from "./messaging-browser-fixture.js";
+import { until, fixture, displayHistory, messagesLink, openAccountMenu, badge, count, historyList, historyRegion, conversationRow, workspace, choose, orderedHistory, draftSelection, visibleAnchor, bottom, frames, bounded, holdResponses, absentConversation, enterDraft, retainDraftState, draftAccessResponse, authoritativeDraftAccess, authorizedDraft, draftAbsent, observeDraftResponses } from "./messaging-browser-fixture.js";
 
 const root = resolve(__dirname, "../..");
 const screenshots = resolve(root, "dist/messaging-live-browser/screenshots");
 const navbarGeometry = new Map<number, { x: number; y: number; width: number; height: number }[]>();
 
 async function captureNavbar(page: Page, state: string, expected: string) {
-  for (const width of [360, 390, 768, 1024, 1440]) {
-    await page.setViewportSize({ width, height: width < 768 ? 844 : 1000 }); await badge(page, expected);
-    assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
-    const bounds = [];
-    for (const name of [/^Messages/, /^Lessons$/, /^Sign Out$/]) {
-      const element = page.locator("header").getByRole(name.source.includes("Sign Out") ? "button" : "link", { name });
-      const box = await element.boundingBox(); assert(box && box.x >= -1 && box.x + box.width <= width + 1); bounds.push(box);
+  const viewport = page.viewportSize() ?? { width: 1440, height: 1000 };
+  const priorFocus = await page.evaluateHandle(() => document.activeElement);
+  try {
+    for (const width of [360, 390, 768, 1024, 1440]) {
+      await page.setViewportSize({ width, height: width < 768 ? 844 : 1000 }); await badge(page, expected);
+      const opened = await openAccountMenu(page);
+      try {
+        assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
+        const menu = page.getByRole("menu"), mobile = await menu.isVisible();
+        const bounds = [];
+        for (const name of [/^Messages/, /^Lessons$/, /^Sign Out$/]) {
+          const element = mobile ? menu.getByRole("menuitem", { name }) : page.locator("header").getByRole(name.source.includes("Sign Out") ? "button" : "link", { name });
+          const box = await element.boundingBox(); assert(box && box.x >= -1 && box.x + box.width <= width + 1); bounds.push(box);
+        }
+        for (let first = 0; first < bounds.length; first++) for (let second = first + 1; second < bounds.length; second++) {
+          const a = bounds[first]; const b = bounds[second];
+          assert(a.x + a.width <= b.x + 1 || b.x + b.width <= a.x + 1 || a.y + a.height <= b.y + 1 || b.y + b.height <= a.y + 1, "Navigation controls overlap.");
+        }
+        const initial = navbarGeometry.get(width);
+        if (initial) for (let index = 0; index < bounds.length; index++) for (const key of ["x", "y", "width", "height"] as const) assert(Math.abs(bounds[index][key] - initial[index][key]) <= 1, "An unread count change shifted the navigation layout.");
+        else navbarGeometry.set(width, bounds);
+        await messagesLink(page).focus(); assert(await messagesLink(page).evaluate((node) => node === document.activeElement));
+        const path = resolve(screenshots, `navbar-${state}-${width}.png`);
+        if (mobile) {
+          const box = await menu.boundingBox(); assert(box);
+          await page.screenshot({ path, clip: { x: 0, y: 0, width, height: Math.ceil(box.y + box.height + 8) } });
+        } else await page.locator("header").first().screenshot({ path });
+      } finally { if (opened && await page.getByRole("menu").isVisible()) await page.keyboard.press("Escape"); }
     }
-    for (let first = 0; first < bounds.length; first++) for (let second = first + 1; second < bounds.length; second++) {
-      const a = bounds[first]; const b = bounds[second];
-      assert(a.x + a.width <= b.x + 1 || b.x + b.width <= a.x + 1 || a.y + a.height <= b.y + 1 || b.y + b.height <= a.y + 1, "Navigation controls overlap.");
-    }
-    const initial = navbarGeometry.get(width);
-    if (initial) for (let index = 0; index < bounds.length; index++) for (const key of ["x", "y", "width", "height"] as const) assert(Math.abs(bounds[index][key] - initial[index][key]) <= 1, "An unread count change shifted the navigation layout.");
-    else navbarGeometry.set(width, bounds);
-    await messagesLink(page).focus(); assert(await messagesLink(page).evaluate((node) => node === document.activeElement));
-    await page.locator("header").first().screenshot({ path: resolve(screenshots, `navbar-${state}-${width}.png`) });
+  } finally {
+    await page.setViewportSize(viewport);
+    await priorFocus.evaluate(node => { if (node instanceof HTMLElement && node.isConnected) node.focus({ preventScroll: true }); });
+    await priorFocus.dispose();
   }
-  await page.setViewportSize({ width: 1440, height: 1000 });
 }
 
 function observePermissionScheduling(environment: Awaited<ReturnType<typeof fixture>>, page: Page, conversationId: string, userId: string) {

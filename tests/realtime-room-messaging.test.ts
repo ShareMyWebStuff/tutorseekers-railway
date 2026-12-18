@@ -1,0 +1,223 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { test, type TestContext } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
+import { createRoomSubscriptionManager, roomSocketName } from "../realtime/src/messaging/room-manager";
+import type { RoomPermissionState } from "../realtime/src/notifications/room-store";
+import type { RoomSubscriptionAcknowledgement } from "../shared/realtime";
+import { isRoomChangedEvent, isRoomSubscriptionInput, isRoomSubscriptionAcknowledgement, isRoomUnavailableEvent } from "../shared/realtime";
+import { createDatabaseRealtimeEvent } from "../shared/server/realtime-event-publisher";
+import { parseDatabaseRealtimeNotification, realtimeNotificationChannel } from "../shared/realtime/database-events";
+import { TestAuthenticationStore, connect, createClient, startHarness } from "./realtime-helpers";
+
+const roomId = randomUUID(), otherRoom = randomUUID();
+const input = (room = roomId) => ({ roomId: room, subscriptionId: randomUUID() });
+const state = (overrides: Partial<RoomPermissionState> = {}): RoomPermissionState => ({ role: "tutor", fence: "1:1:1", sessionExpiresAt: Date.now() + 60_000, expiresAt: null, visibilityKey: "current-blocks", visibleSequence: "0", canSend: true, relatedUserIds: ["owner"], ...overrides });
+async function until(check: () => boolean, message = "Room work did not settle.") { const deadline = Date.now() + 2_000; while (!check()) { assert(Date.now() < deadline, message); await delay(5); } }
+function harness(t: TestContext, options: { lookup?: (roomId: string, userId: string, sessionId: string) => Promise<RoomPermissionState | null>; lease?: number } = {}) {
+  let healthy = true;
+  const states = new Map<string, RoomPermissionState | null>();
+  const events: { socketId: string; name: string; payload: unknown }[] = [], joins: string[] = [], leaves: string[] = [];
+  const manager = createRoomSubscriptionManager({ lookup: options.lookup ?? (async (_room, userId) => states.get(userId) ?? null), isHealthy: () => healthy,
+    emit(socketId, name, payload) { events.push({ socketId, name, payload }); }, async join(socketId, room) { joins.push(`${socketId}:${room}`); }, async leave(socketId, room) { leaves.push(`${socketId}:${room}`); }, permissionLeaseMs: options.lease });
+  t.after(() => manager.stop());
+  const register = (socketId: string, userId = socketId, sessionId = userId) => { states.set(userId, state()); return manager.register({ socketId, userId, sessionId, role: "tutor", isCurrent: () => true }); };
+  const subscribe = (socketId: string, value = input()) => new Promise<RoomSubscriptionAcknowledgement>(resolve => manager.subscribe(socketId, value, resolve));
+  return { manager, states, events, joins, leaves, register, subscribe, healthy(value: boolean) { healthy = value; } };
+}
+
+test("room contracts reject identity, role, channel, context, oversized, inherited and unknown fields", () => {
+  const request = input(); assert(isRoomSubscriptionInput(request));
+  for (const value of [null, [], {}, { ...request, role: "admin" }, { ...request, userId: "other" }, { ...request, context: "x" }, { ...request, channel: "free-room" }, { ...request, roomId: "x".repeat(100_000) }, Object.create(request), { ...request, [Symbol("x")]: 1 }]) assert(!isRoomSubscriptionInput(value));
+  assert(isRoomSubscriptionAcknowledgement({ ok: true, ...request }));
+  assert(!isRoomSubscriptionAcknowledgement({ ok: true, ...request, generation: "1" }));
+  assert(isRoomSubscriptionAcknowledgement({ ok: false, code: "NOT_AVAILABLE" }));
+  const changed = { version: 1, ...request }; assert(isRoomChangedEvent(changed)); assert(!isRoomChangedEvent({ ...changed, body: "secret" }));
+  assert(isRoomUnavailableEvent({ ...changed, reason: "access" })); assert(!isRoomUnavailableEvent({ ...changed, reason: "restricted", userId: "secret" }));
+  for (const event of [{ type: "chat.room.message_created" as const, roomId, messageId: randomUUID() }, { type: "chat.room.access_changed" as const, roomId }, { type: "chat.room.account_changed" as const, userId: "account" }]) {
+    const valid = createDatabaseRealtimeEvent(event);
+    assert.deepEqual(parseDatabaseRealtimeNotification(realtimeNotificationChannel, JSON.stringify(valid)), { ok: true, event: valid });
+    assert(!parseDatabaseRealtimeNotification(realtimeNotificationChannel, JSON.stringify({ ...valid, body: "secret" })).ok);
+  }
+});
+
+test("only currently authenticated canonical read grants become server-selected subscriptions", async t => {
+  const h = harness(t); h.register("member"); h.register("former"); h.states.set("former", null);
+  assert.equal((await h.subscribe("member")).ok, true);
+  assert.deepEqual(await h.subscribe("former"), { ok: false, code: "NOT_AVAILABLE" });
+  assert.deepEqual(await h.subscribe("unauthenticated"), { ok: false, code: "NOT_AVAILABLE" });
+  assert.equal(h.manager.getDiagnostics().subscriptions, 1); assert.equal(h.joins.length, 1);
+  assert(roomSocketName(roomId).startsWith("chat-room:")); assert(!roomSocketName(roomId).includes(roomId));
+  for (const event of h.events) assert(isRoomChangedEvent(event.payload) || isRoomUnavailableEvent(event.payload));
+});
+
+test("a successful initial view emits a catch-up hint even when its late acknowledgement is discarded", async t => {
+  let release: ((value: RoomPermissionState) => void) | undefined;
+  const h = harness(t, { lookup: () => new Promise<RoomPermissionState>(resolve => { release = resolve; }) });
+  h.register("member"); const request = input();
+  // The browser has retrieved100 and no longer accepts this late ACK. The
+  // server's first snapshot already includes101, so no later watermark change
+  // or new message may be required to trigger its independent catch-up hint.
+  h.manager.subscribe("member", request, () => undefined); await until(() => !!release);
+  release!(state({ visibleSequence: "101" }));
+  await until(() => h.events.some(event => event.name === "chat:room:changed"));
+  assert.deepEqual(h.events, [{ socketId: "member", name: "chat:room:changed", payload: { version: 1, ...request } }]);
+});
+
+test("an owner invalidation during the first lookup cannot grant its stale repeatable-read snapshot", async t => {
+  let calls = 0, release: ((value: RoomPermissionState) => void) | undefined;
+  const h = harness(t, { lookup: async () => ++calls === 1 ? new Promise<RoomPermissionState>(resolve => { release = resolve; }) : null });
+  h.register("student"); const request = input(), answers: RoomSubscriptionAcknowledgement[] = [];
+  h.manager.subscribe("student", request, (value: RoomSubscriptionAcknowledgement) => answers.push(value)); await until(() => !!release);
+  // The initial snapshot has not yet disclosed its owner to the local index.
+  h.manager.invalidateUser("owner"); release!(state({ relatedUserIds: ["owner"] }));
+  await until(() => answers.length > 0);
+  assert.deepEqual(answers, [{ ok: false, code: "NOT_AVAILABLE" }]); assert.equal(calls, 2);
+  assert.equal(h.joins.length, 0); assert(!h.events.some(event => event.name === "chat:room:changed"));
+  assert.equal(h.manager.getDiagnostics().subscriptions, 0); assert.equal(h.manager.getDiagnostics().pendingSources, 0);
+});
+
+test("an owner invalidation during initial adapter join also rechecks before acknowledging or emitting", async t => {
+  let calls = 0, release: (() => void) | undefined;
+  const answers: RoomSubscriptionAcknowledgement[] = [], events: string[] = [];
+  const manager = createRoomSubscriptionManager({ lookup: async () => ++calls === 1 ? state() : null, isHealthy: () => true,
+    emit(_socket, event) { events.push(event); }, join: () => new Promise<void>(resolve => { release = resolve; }), async leave() {} });
+  t.after(() => manager.stop()); manager.register({ socketId: "student", userId: "student", sessionId: "session", role: "tutor", isCurrent: () => true });
+  manager.subscribe("student", input(), (value: RoomSubscriptionAcknowledgement) => answers.push(value)); await until(() => !!release);
+  manager.invalidateUser("owner"); release!(); await until(() => answers.length > 0);
+  assert.deepEqual(answers, [{ ok: false, code: "NOT_AVAILABLE" }]); assert.equal(calls, 2);
+  assert(!events.includes("chat:room:changed")); assert.equal(manager.getDiagnostics().subscriptions, 0);
+});
+
+test("socket churn removes obsolete pending sources while another authority lookup is held", async t => {
+  let release: ((value: RoomPermissionState) => void) | undefined;
+  const h = harness(t, { lookup: async (_room, userId) => userId === "held" ? new Promise<RoomPermissionState>(resolve => { release = resolve; }) : state() });
+  h.register("held"); h.manager.subscribe("held", input(), () => undefined); await until(() => !!release);
+  for (let index = 0; index < 200; index++) {
+    const socketId = `ephemeral-${index}`, dispose = h.register(socketId, "same-account", "same-session");
+    h.manager.subscribe(socketId, input(), () => undefined); dispose();
+    assert.equal(h.manager.getDiagnostics().pendingSources, 0);
+  }
+  assert.equal(h.manager.getDiagnostics().sources, 1); assert.equal(h.manager.getDiagnostics().pending, 0);
+  release!(state()); await until(() => h.manager.getDiagnostics().active === 0);
+  assert.equal(h.manager.getDiagnostics().queries, 1); assert.equal(h.joins.length, 1);
+});
+
+test("three members and same-session tabs share bounded lookups and coalesce notification bursts", async t => {
+  const h = harness(t); h.register("one"); h.register("two"); h.register("three"); h.register("same-account-tab", "one", "one");
+  await Promise.all(["one", "two", "three", "same-account-tab"].map(socket => h.subscribe(socket)));
+  h.events.length = 0;
+  const before = h.manager.getDiagnostics().queries;
+  for (const user of ["one", "two", "three"]) h.states.set(user, state({ visibleSequence: "9223372036854775806" }));
+  for (let index = 0; index < 100; index++) h.manager.changed(roomId);
+  await until(() => h.events.filter(event => event.name === "chat:room:changed").length === 4);
+  assert.equal(h.manager.getDiagnostics().queries - before, 3, "same-account same-session tabs reuse their current authority lookup");
+  assert.equal(h.manager.getDiagnostics().maximumActive <= 4, true);
+  h.manager.changed(otherRoom); await delay(60); assert.equal(h.events.length, 4);
+});
+
+test("blocked-only activity produces no change hint while unrelated permitted recipients update", async t => {
+  const h = harness(t); h.register("blocked"); h.register("unrelated"); await Promise.all([h.subscribe("blocked"), h.subscribe("unrelated")]);
+  h.events.length = 0;
+  h.states.set("unrelated", state({ visibleSequence: "2" }));
+  h.manager.changed(roomId); await until(() => h.events.length === 1);
+  assert.equal(h.events[0].socketId, "unrelated");
+  h.states.set("blocked", state({ visibilityKey: "blocked-now", visibleSequence: "0" })); h.manager.invalidateUser("blocked");
+  await until(() => h.events.some(event => event.socketId === "blocked" && event.name === "chat:room:access-changed"));
+});
+
+test("membership epochs, owner eligibility and confirmed revocation terminate active views", async t => {
+  const h = harness(t); h.register("epoch"); h.register("owner-dependent");
+  await Promise.all([h.subscribe("epoch"), h.subscribe("owner-dependent")]);
+  h.states.set("epoch", state({ fence: "2:50:1" })); h.manager.invalidateRoom(roomId);
+  await until(() => h.events.some(event => event.socketId === "epoch" && isRoomUnavailableEvent(event.payload) && event.payload.reason === "access"));
+  assert.equal(h.manager.getDiagnostics().subscriptions, 1);
+  h.states.set("owner-dependent", null); h.manager.invalidateUser("owner"); await until(() => h.manager.getDiagnostics().subscriptions === 0);
+  const count = h.events.length; h.manager.changed(roomId); await delay(60); assert.equal(h.events.length, count);
+});
+
+test("room locking and moderator demotion preserve authorized read-only membership", async t => {
+  const h = harness(t); h.register("member"); await h.subscribe("member");
+  h.events.length = 0;
+  h.states.set("member", state({ canSend: false })); h.manager.invalidateRoom(roomId);
+  await until(() => h.events.some(event => event.name === "chat:room:changed"));
+  assert.equal(h.manager.getDiagnostics().subscriptions, 1); assert(!h.events.some(event => event.name === "chat:room:unavailable"));
+  h.states.set("member", state({ canSend: true })); h.manager.invalidateRoom(roomId);
+  await until(() => h.events.filter(event => event.name === "chat:room:changed").length === 2);
+});
+
+test("listener recovery catches missed committed activity without requiring another message", async t => {
+  const h = harness(t); h.register("member"); await h.subscribe("member");
+  h.events.length = 0;
+  h.healthy(false); h.manager.unavailable(); assert.equal(h.manager.getDiagnostics().subscriptions, 1);
+  h.states.set("member", state({ visibleSequence: "12" })); h.manager.changed(roomId); await delay(60);
+  assert(!h.events.some(event => event.name === "chat:room:changed"));
+  h.healthy(true); await h.manager.reconcile();
+  await until(() => h.events.some(event => event.name === "chat:room:changed"));
+  assert(h.events.some(event => isRoomUnavailableEvent(event.payload) && event.payload.reason === "temporary"));
+});
+
+test("one shared expiry schedule removes time-expired room authority without a new message", async t => {
+  const expiry = Date.now() + 130;
+  const h = harness(t, { lookup: async () => Date.now() < expiry ? state({ expiresAt: expiry }) : null, lease: 30 });
+  h.register("member"); assert.equal((await h.subscribe("member")).ok, true);
+  await until(() => h.manager.getDiagnostics().subscriptions === 0);
+  assert.equal(h.manager.getDiagnostics().expiryEntries, 0);
+  assert(h.events.some(event => isRoomUnavailableEvent(event.payload) && event.payload.reason === "access"));
+});
+
+test("expiry during an asynchronous adapter join cannot produce a success acknowledgement or activity hint", async t => {
+  let release: (() => void) | undefined;
+  const events: string[] = [], acknowledgements: RoomSubscriptionAcknowledgement[] = [];
+  const expiry = Date.now() + 90;
+  const manager = createRoomSubscriptionManager({ lookup: async () => state({ expiresAt: expiry }), isHealthy: () => true,
+    emit(_socket, event) { events.push(event); }, join: () => new Promise<void>(resolve => { release = resolve; }), async leave() {} });
+  t.after(() => manager.stop()); manager.register({ socketId: "member", userId: "member", sessionId: "session", role: "tutor", isCurrent: () => true });
+  manager.subscribe("member", input(), (value: RoomSubscriptionAcknowledgement) => acknowledgements.push(value)); await until(() => !!release);
+  await delay(Math.max(0, expiry - Date.now()) + 5); release!(); await until(() => acknowledgements.length > 0);
+  assert.deepEqual(acknowledgements, [{ ok: false, code: "NOT_AVAILABLE" }]); assert(!events.includes("chat:room:changed")); assert.equal(manager.getDiagnostics().subscriptions, 0);
+});
+
+test("room switching fences a delayed subscription and stale unsubscribe cannot remove a newer view", async t => {
+  let release: ((value: RoomPermissionState) => void) | undefined;
+  const h = harness(t, { lookup: async room => room === roomId ? new Promise<RoomPermissionState>(resolve => { release = resolve; }) : state() });
+  const dispose = h.register("member"), first = input(), second = input(otherRoom), acknowledgements: RoomSubscriptionAcknowledgement[] = [];
+  h.manager.subscribe("member", first, (value: RoomSubscriptionAcknowledgement) => acknowledgements.push(value)); await until(() => !!release);
+  assert.equal((await h.subscribe("member", second)).ok, true); release!(state()); await delay(60);
+  assert(!acknowledgements.some(value => value.ok)); h.manager.unsubscribe("member", first);
+  assert.equal(h.manager.getDiagnostics().subscriptions, 1); assert.deepEqual(h.joins, [`member:${otherRoom}`]);
+  dispose(); assert.equal(h.manager.getDiagnostics().subscriptions, 0); assert.equal(h.manager.getDiagnostics().sources, 0); assert.equal(h.manager.getDiagnostics().expiryEntries, 0);
+});
+
+test("a burst arriving during an in-flight check retains the final pending lookup", async t => {
+  let calls = 0, release: ((value: RoomPermissionState) => void) | undefined;
+  const h = harness(t, { lookup: async () => { calls++; return calls === 2 ? new Promise<RoomPermissionState>(resolve => { release = resolve; }) : state({ visibleSequence: calls === 1 ? "0" : "2" }); } });
+  h.register("member"); await h.subscribe("member"); h.events.length = 0; h.manager.changed(roomId); await until(() => !!release);
+  for (let index = 0; index < 50; index++) h.manager.changed(roomId);
+  release!(state({ visibleSequence: "1" }));
+  await until(() => h.manager.getDiagnostics().active === 0 && h.manager.getDiagnostics().pending === 0);
+  assert.equal(calls, 3); assert.equal(h.events.filter(event => event.name === "chat:room:changed").length, 2);
+});
+
+test("subscription floods are independently bounded without removing a valid original view", async t => {
+  const h = harness(t); h.register("member"); const request = input(); assert.equal((await h.subscribe("member", request)).ok, true);
+  const answers: RoomSubscriptionAcknowledgement[] = [];
+  for (let index = 0; index < 50; index++) h.manager.subscribe("member", request, (value: RoomSubscriptionAcknowledgement) => answers.push(value));
+  assert(answers.some(value => !value.ok && value.code === "RATE_LIMITED"));
+  assert.equal(h.manager.getDiagnostics().subscriptions, 1);
+});
+
+test("real authenticated Socket.IO packets use server-controlled room names and current session cleanup", async t => {
+  class Store extends TestAuthenticationStore { rooms = { lookup: async () => state() }; }
+  const store = new Store(), { service, url } = await startHarness(t, { store });
+  const client = createClient(t, url); await connect(client);
+  const request = input();
+  const ack = await client.timeout(2_000).emitWithAck("chat:room:subscribe", request); assert.deepEqual(ack, { ok: true, ...request });
+  const socket = [...service.io.sockets.sockets.values()][0]; assert(socket.rooms.has(roomSocketName(roomId)));
+  const invalid = await client.timeout(2_000).emitWithAck("chat:room:subscribe", { ...request, role: "admin" } as typeof request); assert.deepEqual(invalid, { ok: false, code: "INVALID_INPUT" });
+  client.emit("chat:room:unsubscribe", request); await until(() => service.rooms.getDiagnostics().subscriptions === 0);
+  assert(!socket.rooms.has(roomSocketName(roomId)));
+  await client.timeout(2_000).emitWithAck("chat:room:subscribe", input()); store.sessions.delete("trusted-session");
+  await service.connections.revalidateSession("trusted-session"); await until(() => !client.connected);
+  assert.equal(service.rooms.getDiagnostics().sources, 0); assert.equal(service.rooms.getDiagnostics().subscriptions, 0);
+});

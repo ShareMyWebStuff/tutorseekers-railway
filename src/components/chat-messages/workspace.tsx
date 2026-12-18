@@ -14,6 +14,7 @@ import { Button } from "@/components/ui/button";
 import { createRoomChatController } from "./controller";
 import { createRoomChatTransport } from "./transport";
 import { RoomMessageHistory, type ChatClock } from "./message-history";
+import { useRealtimeRoomMessages } from "./use-realtime-room-messages";
 
 async function sessionScope(userId: string, sessionId: string) {
   const bytes = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(["chat-directory-v1", userId, sessionId])));
@@ -40,13 +41,16 @@ export function RoomChatWorkspace({ roomId, shell, scope, query }: { roomId: str
   const firstParams = directoryQueryParams({ ...query, cursor: undefined }).toString();
   const departureHref = `/chat-rooms${firstParams ? `?${firstParams}` : ""}`;
 
-  const capture = (kind: ScrollPosition["kind"]) => {
+  const capture = (kind: ScrollPosition["kind"], background = false) => {
     const element = history.current;
-    if (!element || element.offsetHeight === 0) return;
+    if (!element || element.offsetHeight === 0) return false;
     const bounds = element.getBoundingClientRect();
     const anchor = [...element.querySelectorAll<HTMLElement>("article[data-message-id]")].find(item => item.getBoundingClientRect().bottom > bounds.top + 3);
     scroll.current = { id: anchor?.dataset.messageId ?? null, top: anchor?.getBoundingClientRect().top ?? 0, scrollTop: element.scrollTop, nearBottom: element.scrollHeight - element.scrollTop - element.clientHeight < 90, kind };
-    focusedComposer.current = document.activeElement === textarea.current;
+    // Incoming work never restores focus: the mounted editor already retains
+    // it, and the reader may deliberately focus another control during fetch.
+    focusedComposer.current = !background && document.activeElement === textarea.current;
+    return !scroll.current.nearBottom;
   };
   const conceal = () => {
     capture("verify");
@@ -77,6 +81,22 @@ export function RoomChatWorkspace({ roomId, shell, scope, query }: { roomId: str
     } catch { if (epoch === authEpoch.current) controller.temporary(); }
     finally { checkingSession.current = false; }
   };
+  const liveStatus = useRealtimeRoomMessages({
+    roomId, controller, enabled: state.access !== "denied", ready: state.access === "ready",
+    canRefresh: () => !suspended.current && document.visibilityState !== "hidden" && controller.getSnapshot().access === "ready",
+    beforeUpdate: () => capture("newer", true),
+    accessChanged: () => {
+      const visible = !suspended.current && document.visibilityState !== "hidden";
+      flushSync(conceal);
+      if (visible) void controller.refresh();
+    },
+    unavailable: confirmed => {
+      if (confirmed) { flushSync(deny); return; }
+      const visible = !suspended.current && document.visibilityState !== "hidden";
+      flushSync(conceal);
+      if (visible) void controller.verify();
+    },
+  });
 
   useLayoutEffect(() => {
     let stopped = false;
@@ -171,13 +191,13 @@ export function RoomChatWorkspace({ roomId, shell, scope, query }: { roomId: str
             <RoomMessageHistory messages={state.messages} clock={clock} /><RoomMessageHistory messages={state.ownMessages} clock={clock} provisional />
             {state.hasMoreNewer && <div className="text-center"><Button type="button" variant="outline" className="min-h-11" disabled={state.sending || state.historyLoading} onClick={() => run("newer", controller.refresh)}>Load newer messages</Button></div>}
           </div>
-          {(jump || state.hasMoreNewer) && <Button type="button" variant="secondary" className="absolute right-4 bottom-3 min-h-11 shadow-md" disabled={state.sending || state.historyLoading} onClick={() => { if (state.hasMoreNewer) run("initial", controller.latest); else if (history.current) { history.current.scrollTop = history.current.scrollHeight; setJump(false); } }}><ArrowDown className="size-4" aria-hidden="true" />Jump to latest</Button>}
+          {(jump || state.hasMoreNewer || state.livePending) && <Button type="button" variant="secondary" className="absolute right-4 bottom-3 min-h-11 shadow-md" disabled={state.sending || state.historyLoading} onClick={() => { if (state.hasMoreNewer || state.livePending) run("initial", controller.latest); else if (history.current) { history.current.scrollTop = history.current.scrollHeight; setJump(false); } }}><ArrowDown className="size-4" aria-hidden="true" />Jump to latest</Button>}
         </div>
         <div className="shrink-0 space-y-2 rounded-2xl border border-border bg-card p-3 sm:p-4">
           <div role="status" aria-live="polite" className="text-xs text-muted-foreground">{state.error || state.notice}</div>
           {state.failed.length > 0 && <div aria-label="Unconfirmed messages" className="max-h-28 space-y-2 overflow-y-auto">{state.failed.map(attempt => <div key={attempt.id} className="flex min-w-0 items-center gap-2 rounded-lg border border-border p-2"><p className="min-w-0 flex-1 truncate text-xs">{attempt.body}</p><Button type="button" variant="outline" className="min-h-11 shrink-0" disabled={state.sending || state.historyLoading || !room.canSend} onClick={() => run("sent", () => controller.retry(attempt.id))}>Retry message</Button></div>)}</div>}
           {room.canSend ? <form onSubmit={event => { event.preventDefault(); send(); }}><label htmlFor="room-message" className="mb-1.5 block text-sm font-semibold">Message</label><div className="flex items-end gap-2"><textarea id="room-message" ref={textarea} rows={2} maxLength={20000} value={state.draft} onChange={event => controller.setDraft(event.target.value)} onCompositionStart={() => { composing.current = true; }} onCompositionEnd={() => { composing.current = false; }} onKeyDown={event => { if (event.key === "Enter" && !event.shiftKey && !composing.current && !event.nativeEvent.isComposing && event.keyCode !== 229) { event.preventDefault(); send(); } }} placeholder="Write a message…" className="min-h-12 min-w-0 flex-1 resize-none rounded-xl border border-input bg-background px-3 py-2.5 text-base leading-relaxed focus-visible:outline-2 focus-visible:outline-offset-2" aria-describedby="room-message-help" /><Button type="submit" aria-label={state.sending ? "Sending…" : "Send message"} aria-busy={state.sending} className="min-h-12 min-w-12 shrink-0 px-3 sm:px-5" disabled={state.sending || state.historyLoading || !state.draft.trim() || count > 10000}><Send className="size-4" aria-hidden="true" /><span className="hidden min-[375px]:inline">{state.sending ? "Sending…" : "Send message"}</span></Button></div><p id="room-message-help" className="mt-2 flex flex-wrap justify-between gap-1 text-[11px] text-muted-foreground"><span>Enter to send · Shift + Enter for a new line</span><span>{count.toLocaleString("en-GB")}/10,000</span></p></form> : <p role="status" className="rounded-xl bg-secondary p-3 text-sm leading-relaxed">{room.readOnlyMessage || "This room is read only."}</p>}
-          <p className="text-[10px] text-muted-foreground">Messages update when you send, refresh or load history. Up to 200 messages stay open at once; use the history controls to move through older and newer messages.</p>
+          <p role="status" aria-live="polite" className="text-[10px] text-muted-foreground">{liveStatus}</p>
         </div>
       </section>}
     </div>
