@@ -37,7 +37,9 @@ export function useRealtimeRoomMessages(options: Options) {
       if (stopped) return false;
       const snapshot = owner.controller.getSnapshot();
       if (snapshot.access === "ready") setSubscription("connected");
-      return snapshot.access === "ready" && snapshot.hasMoreNewer && !snapshot.livePending;
+      // The controller owns continuation after the actual response, including
+      // work deferred by pacing. This coordinator only coalesces new signals.
+      return false;
     });
     const retry = () => {
       if (stopped || subscribed || retryTimer || retries >= 5) return;
