@@ -21,6 +21,11 @@ export function directoryHref(query: DirectoryQuery = {}): string {
   return "/chat-rooms?" + params.toString();
 }
 
+export function roomChatHref(roomId: string, query: DirectoryQuery): string {
+  const params = directoryQueryParams(query).toString();
+  return `/chat-rooms/${roomId}/chat${params ? `?${params}` : ""}`;
+}
+
 export function DirectoryPage({ children }: { children: ReactNode }) {
   return <div className="mx-auto w-full min-w-0 max-w-6xl space-y-7 px-4 py-8 sm:px-8 sm:py-12"><DirectoryMembershipNotice />{children}</div>;
 }
@@ -76,7 +81,8 @@ export function RoomCard({ room, query, actions, requestActions }: { room: Direc
     <p className="mt-4 break-words text-xs leading-relaxed text-muted-foreground [overflow-wrap:anywhere]">{room.ownershipType === "platform" ? "TutorSeekers Community" : `Hosted by ${room.hostName}`}</p>
     <div className="mt-auto space-y-4 pt-5"><p className="flex items-center gap-2 text-sm"><Users className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" /><span>{room.activeMembers.toLocaleString("en-GB")} of {room.maxMembers.toLocaleString("en-GB")} members</span></p><RoomBadges room={room} />
       <RoomMembershipInformation room={room} />
-      {query.tab !== "my-rooms" && actions?.joinToken && <JoinRoomButton key={actions.joinToken} roomId={room.id} roomName={room.name} token={actions.joinToken} />}
+      {room.joined && <Button asChild className="min-h-11 w-full"><a href={roomChatHref(room.id, query)}>Open chat</a></Button>}
+      {query.tab !== "my-rooms" && actions?.joinToken && <JoinRoomButton key={actions.joinToken} roomId={room.id} roomName={room.name} token={actions.joinToken} chatHref={roomChatHref(room.id, query)} />}
       {requestActions && <RoomRequestControls roomId={room.id} actions={requestActions} />}
       {actions?.owner && <Button asChild variant="outline" className="min-h-11 w-full"><a href={`/tutor/chat-rooms/${room.id}`}>Manage room</a></Button>}
       <Button asChild variant="outline" className="min-h-11 w-full justify-between"><a href={`/chat-rooms/${room.id}?${params.toString()}`} aria-label={`View ${room.name} room`}>View room<ArrowRight className="size-4" aria-hidden="true" /></a></Button>
@@ -101,7 +107,7 @@ export function DirectoryResults({ page, query, actions = {}, requestActions = {
       {query.cursor && <Button asChild variant="outline" className="min-h-11"><a href={directoryHref({ ...query, cursor: undefined })}><ArrowLeft className="size-4" aria-hidden="true" />First page</a></Button>}
       {page.nextCursor && <Button asChild variant="outline" className="ml-auto min-h-11"><a href={directoryHref({ ...query, cursor: page.nextCursor })}>Next page<ArrowRight className="size-4" aria-hidden="true" /></a></Button>}
     </nav>}
-    <p className="text-xs leading-relaxed text-muted-foreground">Membership counts show active memberships, including the tutor host where applicable. Eligible members can join public rooms or request approval where permitted. Invitations require your acceptance. Group messaging is coming in a later update.</p>
+    <p className="text-xs leading-relaxed text-muted-foreground">Membership counts show active memberships, including the tutor host where applicable. Eligible members can join public rooms or request approval where permitted. Invitations require your acceptance. Joined members can open the room chat.</p>
   </section>;
 }
 
@@ -128,7 +134,7 @@ export function RoomDetails({ room, query, actions, requestActions, invitationCo
     <DirectorySections tab={query.tab ?? "my-rooms"} query={query} invitationCount={invitationCount} />
     <div className="flex min-w-0 flex-col justify-between gap-5 sm:flex-row sm:items-start"><div className="min-w-0 space-y-3"><p className="break-words text-sm font-medium text-muted-foreground [overflow-wrap:anywhere]">{room.ownershipType === "platform" ? "TutorSeekers Community" : `Hosted by ${room.hostName}`}</p><h1 className="break-words text-3xl leading-tight font-semibold tracking-tight [overflow-wrap:anywhere] sm:text-4xl">{room.name}</h1><RoomBadges room={room} /></div>{room.canManage && <Button asChild variant="outline" className="min-h-11 shrink-0 self-start"><a href={`/tutor/chat-rooms/${room.id}`}>Manage room</a></Button>}</div>
     {room.description && <p className="max-w-3xl break-words text-base leading-relaxed whitespace-pre-wrap text-muted-foreground [overflow-wrap:anywhere]">{room.description}</p>}
-    <div className="max-w-sm space-y-4"><RoomMembershipInformation room={room} />{actions?.joinToken && <JoinRoomButton key={actions.joinToken} roomId={room.id} roomName={room.name} token={actions.joinToken} />}{requestActions && <RoomRequestControls roomId={room.id} actions={requestActions} />}{actions?.leaveToken && !actions.owner && <LeaveRoomButton key={actions.leaveToken} roomId={room.id} roomName={room.name} token={actions.leaveToken} moderator={actions.moderator} requiresInvitation={actions.requiresInvitation} returnHref={directoryHref({ ...query, cursor: undefined })} />}</div>
+    <div className="max-w-sm space-y-4"><RoomMembershipInformation room={room} />{room.joined && <Button asChild className="min-h-11 w-full"><a href={roomChatHref(room.id, query)}>Open chat</a></Button>}{actions?.joinToken && <JoinRoomButton key={actions.joinToken} roomId={room.id} roomName={room.name} token={actions.joinToken} chatHref={roomChatHref(room.id, query)} />}{requestActions && <RoomRequestControls roomId={room.id} actions={requestActions} />}{actions?.leaveToken && !actions.owner && <LeaveRoomButton key={actions.leaveToken} roomId={room.id} roomName={room.name} token={actions.leaveToken} moderator={actions.moderator} requiresInvitation={actions.requiresInvitation} returnHref={directoryHref({ ...query, cursor: undefined })} />}</div>
     <section className="rounded-2xl border border-border bg-card p-5 sm:p-7" aria-labelledby="room-information-heading"><h2 id="room-information-heading" className="mb-6 text-xl font-semibold">About this room</h2><dl className="grid gap-x-8 gap-y-6 sm:grid-cols-2 lg:grid-cols-3">
       <DetailField label="Subject">{room.subject || "General discussion"}</DetailField><DetailField label="Education level">{room.educationLevel || "All levels"}</DetailField><DetailField label="Audience">{audienceLabels[room.audience]}</DetailField>
       <DetailField label="Visibility">{visibilityLabels[room.visibility]}</DetailField><DetailField label="Availability">{availability}</DetailField><DetailField label="Your membership">{room.joined ? "Joined" : "Not a member"}</DetailField>
@@ -136,7 +142,7 @@ export function RoomDetails({ room, query, actions, requestActions, invitationCo
       <DetailField label="Expiry">{room.expiresAt ? <time dateTime={room.expiresAt}>{new Intl.DateTimeFormat("en-GB", { day: "numeric", month: "long", year: "numeric", hour: "2-digit", minute: "2-digit", timeZone: "Europe/London", timeZoneName: "short" }).format(new Date(room.expiresAt))}</time> : "No expiry"}</DetailField>
     </dl></section>
     <section className="space-y-4 rounded-2xl border border-border bg-secondary/35 p-5 sm:p-7" aria-labelledby="room-rules-heading"><h2 id="room-rules-heading" className="text-xl font-semibold">Room rules</h2><p className="break-words text-sm leading-relaxed whitespace-pre-wrap [overflow-wrap:anywhere]">{room.rules || "No additional room rules have been provided."}</p></section>
-    <p className="text-sm leading-relaxed text-muted-foreground">This page provides room information and authorised membership actions. Invitations and requests are available through Chat Rooms. The group messaging workspace is coming in a later update.</p>
+    <p className="text-sm leading-relaxed text-muted-foreground">This page provides room information and authorised membership actions. Joined members can use Open chat to read and send messages according to their current room permissions.</p>
   </DirectoryPage>;
 }
 

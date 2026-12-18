@@ -1,0 +1,22 @@
+import type { RoomDepartureAction } from "./membership-types";
+import type { RoomAudience, RoomPostingMode, RoomVisibility } from "./types";
+
+export type RoomChatMessage = Readonly<{ id: string; body: string; createdAt: string; displayName: string; isOwnMessage: boolean }>;
+export type RoomChatRoom = Readonly<{
+  id: string; name: string; description: string | null; subject: string | null; educationLevel: string | null;
+  rules: string | null; visibility: RoomVisibility; audience: RoomAudience; status: "active" | "locked" | "archived";
+  postingMode: RoomPostingMode; expiresAt: string | null; activeMembers: number; maxMembers: number;
+  canSend: boolean; readOnlyMessage: string | null; canLeave: boolean; canManage: boolean;
+}>;
+export type RoomMessagePage = Readonly<{
+  direction: "initial" | "older" | "newer"; items: readonly RoomChatMessage[];
+  olderCursor: string | null; newerCursor: string | null; hasMoreNewer: boolean;
+  rangeBeforeCursor: string | null; rangeAfterCursor: string | null;
+  visibilityKey: string; room: RoomChatRoom;
+}>;
+export type RoomChatBootstrap = Readonly<{ room: RoomChatRoom; context: string; page: RoomMessagePage; departure: RoomDepartureAction | null }>;
+export type RoomChatShell = Readonly<{ context: string; departure: RoomDepartureAction | null }>;
+export type RoomMessageSendResult = Readonly<{ message: RoomChatMessage; idempotent: boolean }>;
+export type RoomMessageVisibility = Readonly<{ allowedIds: readonly string[]; visibilityKey: string; room: RoomChatRoom }>;
+export type RoomMessageRateAction = "message-read" | "message-send";
+export type RoomMessageReadInput = Readonly<{ roomId: string; context: string; before?: string; after?: string; limit?: number }>;

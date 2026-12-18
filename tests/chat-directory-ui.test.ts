@@ -22,12 +22,15 @@ test("room cards identify each View room action and show joined, private and ful
   const heading = doc.querySelector("h3")!;
   assert.equal(article.getAttribute("aria-labelledby"), heading.id);
   assert.equal(heading.textContent, room.name);
-  const view = doc.querySelector("a")!;
+  const view = doc.querySelector<HTMLAnchorElement>('a[aria-label^="View "]')!;
   assert.equal(view.getAttribute("aria-label"), `View ${room.name} room`);
   const url = new URL(view.href, "https://example.test");
   assert.equal(url.pathname, `/chat-rooms/${room.id}`);
   assert.equal(url.searchParams.get("tab"), "my-rooms");
   assert.equal(url.searchParams.get("cursor"), cursor);
+  const chat = [...doc.querySelectorAll("a")].find(link => link.textContent === "Open chat")!;
+  assert.equal(new URL(chat.href, "https://example.test").pathname, `/chat-rooms/${room.id}/chat`);
+  assert.equal(new URL(chat.href, "https://example.test").searchParams.get("cursor"), cursor);
   for (const label of ["Joined", "Private", "Full", "30 of 30 members", "Hosted by Jane Smith"]) assert(doc.body.textContent?.includes(label));
   assert.equal(doc.querySelector("script"), null);
   assert.equal(doc.querySelectorAll("button").length, 0);
