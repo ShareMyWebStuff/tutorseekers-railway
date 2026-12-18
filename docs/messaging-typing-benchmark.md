@@ -2,6 +2,8 @@
 
 TS-RT-009 measures two separate workloads: the actual in-memory production typing manager with controlled permission responses/time, and the actual metadata authorisation query against an isolated local PostgreSQL/PostGIS fixture. Neither is an end-to-end production capacity test. The [handover](ts-rt-009-handover.md) records real Socket.IO/browser correctness and safeguarding evidence separately.
 
+Room typing has a separate [production-manager benchmark](chat-room-typing-benchmark.md), invoked with `npm run perf:chat-typing`. Its TS-CHAT-011A before-and-after results cover shared room projections, bilateral exclusions, event-loop scheduling, expiry and cleanup. The private-conversation measurements below retain their original date and scope.
+
 ## Reproduce
 
 Use Node.js 24, locked dependencies and an explicitly disposable loopback database named `tutorseekers_messaging_test`. Set `MESSAGING_TEST_DATABASE_URL` privately using the existing [guarded fixture setup](messaging.md#local-verification-and-deployment), then run:

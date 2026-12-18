@@ -61,6 +61,7 @@
     "chat:benchmark": "node --import tsx benchmarks/chat-rooms.ts",
     "chat:benchmark:contention": "node --import tsx benchmarks/chat-room-contention.ts",
     "perf:typecheck": "tsc -p tsconfig.performance.json",
+    "perf:chat-typing": "node --expose-gc --import tsx benchmarks/chat-room-typing.ts",
     "perf:test": "node --import tsx --test tests/performance-*.test.ts",
     "perf:seed:small": "node --import tsx benchmarks/performance/cli.ts seed --profile small",
     "perf:seed:medium": "node --import tsx benchmarks/performance/cli.ts seed --profile medium --high-load",

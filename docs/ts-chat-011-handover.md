@@ -2,6 +2,8 @@
 
 Baseline: `2206510f5fad3988e795aa0008c59c2c2e57c051`. Branch: `feature/ts-chat-011-live-group-typing-indicators`. The implementation is delivered through a pull request against main; merging is explicitly outside this ticket. Final commit, PR URL and terminal GitHub Actions status are recorded in the delivery report/PR rather than a self-referencing commit hash in this file.
 
+The [TS-CHAT-011A corrective handover](ts-chat-011a-handover.md) supersedes this ticket's original projection algorithm, combined-participant expiry calculation and private-browser verification limitation. The measurements below remain historical evidence for TS-CHAT-011; fresh corrective measurements and complete-suite results are recorded separately.
+
 ## Purpose and user experience
 
 Eligible room readers can see authorised composing activity immediately above the existing composer. One/two/three participants use grammatical name lists; four or more use two names and the authorised remainder. At most three approved labels appear, ordered stably. Duplicate labels remain distinct accounts without exposing identifiers; long/Unicode/contact-like/unusable labels follow the existing bounded room projection and `Room member` fallback. An account never sees itself, including its other devices.

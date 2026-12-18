@@ -31,6 +31,7 @@ export function createRoomTypingController(initialPort: Port, clock: TypingClock
   let confirmingWhileChecking = false, permissionEpoch = 0;
   let pendingPermission: { canPublish: boolean; validUntil: number; epoch: number } | null = null;
   let expiry: ReturnType<TypingClock["setTimeout"]> | undefined, announcement: ReturnType<TypingClock["setTimeout"]> | undefined;
+  let announcementAt: number | undefined;
   const listeners = new Set<() => void>();
   const publish = (patch: Partial<RoomTypingState>) => {
     const next = { ...state, ...patch };
@@ -45,18 +46,19 @@ export function createRoomTypingController(initialPort: Port, clock: TypingClock
   }, clock);
   const apply = () => activity.setEnabled(!disposed && enabled && posting && state.canPublish);
   const cancelExpiry = () => { if (expiry !== undefined) clock.clearTimeout(expiry); expiry = undefined; };
-  const cancelAnnouncement = () => { if (announcement !== undefined) clock.clearTimeout(announcement); announcement = undefined; };
+  const cancelAnnouncement = () => { if (announcement !== undefined) clock.clearTimeout(announcement); announcement = undefined; announcementAt = undefined; };
   const clear = (permission = true) => {
     cancelExpiry(); cancelAnnouncement();
     publish({ wording: "", announcement: "", ...(permission ? { canPublish: false } : {}) });
     apply();
   };
-  const announce = () => {
+  const announce = (pendingAt?: number) => {
     if (announcement !== undefined || !state.wording || state.wording === state.announcement) return;
+    announcementAt = Math.max(clock.now(), pendingAt ?? clock.now() + 250, lastAnnounced + 1_000);
     announcement = clock.setTimeout(() => {
-      announcement = undefined;
+      announcement = undefined; announcementAt = undefined;
       if (!disposed && enabled && state.wording) { lastAnnounced = clock.now(); publish({ announcement: state.wording }); }
-    }, Math.max(250, lastAnnounced + 1_000 - clock.now()));
+    }, announcementAt - clock.now());
   };
   const forgetPermission = () => { pendingPermission = null; permissionEpoch++; };
   const deactivate = () => { activity.setEnabled(false); enabled = false; posting = false; confirmingWhileChecking = false; forgetPermission(); clear(); };
@@ -105,11 +107,16 @@ export function createRoomTypingController(initialPort: Port, clock: TypingClock
       pendingPermission = null;
       cancelExpiry();
       const wording = roomTypingWording(value.displayNames, value.additionalCount);
-      publish({ wording, canPublish: value.canPublish });
+      const changed = wording !== state.wording, pendingAt = announcementAt;
+      if (changed) cancelAnnouncement();
+      // A healthy correction can precede the old browser expiry callback.
+      // Clear obsolete aria text atomically with its visual replacement; the
+      // replacement keeps the existing coalescing deadline and pacing limit.
+      publish({ wording, canPublish: value.canPublish, ...(changed ? { announcement: "" } : {}) });
       apply();
       if (!wording) { cancelAnnouncement(); publish({ announcement: "" }); }
       else {
-        announce();
+        announce(pendingAt);
         // The server deadline can shorten, never extend, the independent
         // ten-second safety limit. Identical revision replays cannot renew it.
         expiry = clock.setTimeout(() => { expiry = undefined; clear(false); }, Math.max(1, Math.min(typingTiming.clientExpiryMs, value.validUntil - clock.now())));

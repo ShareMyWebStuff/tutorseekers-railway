@@ -180,6 +180,9 @@ export function createRoomSubscriptionManager(options: {
         unavailable(source, view, "access"); continue;
       }
       unrelate(source, view); view.state = state; view.unavailable = false;
+      // Fence any yielded typing calculation before replacement policy
+      // metadata (including a shorter session bound) can become observable.
+      if (old) roomTyping.changed(view.roomId);
       view.noGrace = false;
       for (const userId of state.relatedUserIds ?? []) index(byUser, userId, source);
       schedule(source);

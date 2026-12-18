@@ -202,7 +202,7 @@ test("rapid meaningful changes share one announcement deadline and announcements
   f.advance(100); f.controller.receive(f.summary({ revision: "2", displayNames: ["Sarah", "James"] }));
   f.advance(150); assert.equal(f.controller.getSnapshot().announcement, "Sarah and James are typing…");
   f.controller.receive(f.summary({ revision: "3", displayNames: ["Claire"] })); f.advance(999);
-  assert.equal(f.controller.getSnapshot().announcement, "Sarah and James are typing…");
+  assert.equal(f.controller.getSnapshot().announcement, "", "obsolete names clear immediately while the replacement remains paced");
   f.advance(1); assert.equal(f.controller.getSnapshot().announcement, "Claire is typing…"); f.controller.dispose();
 });
 

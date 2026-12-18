@@ -71,7 +71,7 @@ export async function verifyTypingWorkloads({ fixture: f, pages, open, reads, pr
   }, "A security control did not finish current browser authority confirmation.");
   const settle = () => untilTutor(() => {
     const typing = f.service().rooms.getTypingDiagnostics(), occupancy = f.service().rooms.getOccupancyDiagnostics(), authority = f.service().rooms.getDiagnostics();
-    return typing.pending === 0 && occupancy.pending === 0 && occupancy.active === 0 && authority.pending === 0 && authority.active === 0 && pages.every(page => reads.get(page)!.active.size === 0);
+    return typing.pending === 0 && typing.active === 0 && occupancy.pending === 0 && occupancy.active === 0 && authority.pending === 0 && authority.active === 0 && pages.every(page => reads.get(page)!.active.size === 0);
   }, "Controlled group typing did not finish its owned work.");
   try {
     for (const page of pages) await open(page, room.id);

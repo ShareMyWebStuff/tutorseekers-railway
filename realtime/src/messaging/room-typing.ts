@@ -3,6 +3,7 @@ import type { RoomOccupancySnapshot } from "../notifications/room-store";
 import type { RoomOccupancyClock } from "./room-occupancy";
 import { isRoomTypingInput, roomTypingLimits, roomTypingTiming, type RoomTypingAcknowledgement, type RoomTypingChanged } from "../../../shared/realtime/room-typing-events";
 import { roomPresenceDisplayName } from "../../../shared/room-occupancy";
+import { compareTypingAccounts, typingPresentation, TypingPopulationIndex, type TypingAccount, type TypingPresentation } from "./room-typing-population";
 
 export type RoomTypingStamp = { revision: bigint; fingerprint?: string; idleUntil?: number; floor?: number; acceptedAt?: number; visible?: boolean; canPublish?: boolean;
   projection?: string; visibleUntil?: number; tokens?: number; tokenAt?: number };
@@ -13,8 +14,14 @@ export type RoomTypingSource = Readonly<{
 }>;
 export type RoomTypingPayloads = { "chat:room:typing-changed": RoomTypingChanged };
 type Cache = { snapshot: RoomOccupancySnapshot; until: number; grants: Map<string, RoomOccupancySnapshot["grants"][number]>;
-  members: Map<string, RoomOccupancySnapshot["members"][number]>; blocks: Map<string, Set<string>> };
+  members: Map<string, RoomOccupancySnapshot["members"][number]>; blocks: Map<string, Set<string>>; ready: boolean; indexing?: Generator<void>;
+  deniedUsers: Set<string>; deniedSessions: Set<string> };
 type Activity = { source: RoomTypingSource; until: number; order: number };
+type RoomWork = { roomId: string; generation: number; cache?: Cache; deadline: number; run?: Generator<void> };
+export type RoomTypingClock = RoomOccupancyClock & Readonly<{
+  setImmediate?(callback: () => void): ReturnType<typeof setImmediate> | number;
+  clearImmediate?(handle: ReturnType<typeof setImmediate> | number): void;
+}>;
 const key = (value: Pick<RoomTypingSource, "userId" | "sessionId" | "fence">) => JSON.stringify([value.userId, value.sessionId, value.fence]);
 
 /** No SQL or durable signals. The existing occupancy authority owner supplies
@@ -24,24 +31,29 @@ export function createRoomTypingManager(options: {
   sources(roomId: string): readonly RoomTypingSource[];
   emit<Event extends keyof RoomTypingPayloads>(socketId: string, event: Event, value: RoomTypingPayloads[Event]): void;
   isHealthy(): boolean;
-  clock?: RoomOccupancyClock;
+  clock?: RoomTypingClock;
   maxSources?: number;
 }) {
-  const clock: RoomOccupancyClock = options.clock ?? { now: Date.now, setTimeout: (callback, delay) => setTimeout(callback, delay), clearTimeout: timer => clearTimeout(timer) };
+  const clock: RoomTypingClock = options.clock ?? { now: Date.now, setTimeout: (callback, delay) => setTimeout(callback, delay), clearTimeout: timer => clearTimeout(timer) };
+  if (!!clock.setImmediate !== !!clock.clearImmediate) throw new Error("Room typing immediate hooks must be paired.");
   const maxSources = options.maxSources ?? roomTypingLimits.maximumSources;
   if (!Number.isSafeInteger(maxSources) || maxSources <= 0 || maxSources > roomTypingLimits.maximumSources) throw new Error("Invalid room typing limits.");
   const caches = new Map<string, Cache>(), activities = new Map<RoomTypingStamp, Activity>(), byRoom = new Map<string, Set<Activity>>();
+  const roomAccounts = new Map<string, Map<string, number>>();
   const views = new Map<RoomTypingStamp, string>(), accounts = new Map<string, { views: Set<RoomTypingStamp>; tokens: number; at: number }>();
-  const pending = new Set<string>(), expiries = new ExpiryQueue<Activity>();
+  const pending = new Set<string>(), ready = new Set<string>(), work = new Map<string, RoomWork>(), running = new Map<string, RoomWork>(), turns: RoomWork[] = [], expiries = new ExpiryQueue<Activity>();
   let stopped = false, order = 0, timer: ReturnType<RoomOccupancyClock["setTimeout"]> | undefined, coalesce: ReturnType<RoomOccupancyClock["setTimeout"]> | undefined;
-  const counts = { incoming: 0, accepted: 0, rejected: 0, outgoing: 0, coalesced: 0, expired: 0, databaseOperations: 0 };
+  let immediate: ReturnType<typeof setImmediate> | number | ReturnType<RoomOccupancyClock["setTimeout"]> | undefined, pumping = false;
+  const counts = { incoming: 0, accepted: 0, rejected: 0, outgoing: 0, coalesced: 0, expired: 0, databaseOperations: 0,
+    processingTurns: 0, maximumSynchronousMs: 0, yielded: 0, maximumPending: 0, maximumActive: 0,
+    sourceValidations: 0, accountNormalizations: 0, populationSorts: 0, viewerCalculations: 0 };
   const now = () => clock.now();
   const accountFor = (source: RoomTypingSource) => {
     let account = accounts.get(source.userId);
     if (!account) { account = { views: new Set(), tokens: 12, at: now() }; accounts.set(source.userId, account); }
     account.views.add(source.stamp); views.set(source.stamp, source.userId); return account;
   };
-  const cacheFor = (roomId: string) => { const cache = caches.get(roomId); return cache && cache.until > now() && (cache.snapshot.expiresAt === null || cache.snapshot.expiresAt > now()) ? cache : undefined; };
+  const cacheFor = (roomId: string) => { const cache = caches.get(roomId); return cache?.ready && cache.until > now() && (cache.snapshot.expiresAt === null || cache.snapshot.expiresAt > now()) ? cache : undefined; };
   const authority = (source: RoomTypingSource, cache: Cache) => {
     const grant = cache.grants.get(key(source));
     return source.current() && source.sessionExpiresAt > now() && (source.expiresAt === null || source.expiresAt > now())
@@ -69,96 +81,212 @@ export function createRoomTypingManager(options: {
     if (activities.get(activity.source.stamp) !== activity) return;
     activities.delete(activity.source.stamp); expiries.delete(activity);
     const room = byRoom.get(activity.source.roomId); room?.delete(activity); if (!room?.size) byRoom.delete(activity.source.roomId);
+    const indexed = roomAccounts.get(activity.source.roomId), remaining = (indexed?.get(activity.source.userId) ?? 1) - 1;
+    if (remaining) indexed!.set(activity.source.userId, remaining); else indexed?.delete(activity.source.userId);
+    if (!indexed?.size) roomAccounts.delete(activity.source.roomId);
   };
   function arm() {
     if (timer !== undefined) clock.clearTimeout(timer); timer = undefined;
     if (stopped || !expiries.peek()) return;
     timer = clock.setTimeout(() => {
       timer = undefined;
+      const dirty = new Set<string>();
       for (let count = 0; count < 500; count++) {
         const next = expiries.peek(); if (!next || next.deadline > now()) break;
-        expiries.delete(next.key); const roomId = next.key.source.roomId; remove(next.key); counts.expired++; schedule(roomId);
+        expiries.delete(next.key); const roomId = next.key.source.roomId; remove(next.key); counts.expired++; dirty.add(roomId);
       }
+      // A combined frame expires at its first account deadline. Supply its
+      // authorised replacement promptly rather than adding the dirty delay.
+      for (const roomId of dirty) queue(roomId, true, false);
+      if (dirty.size) pump();
       arm();
     }, Math.max(0, expiries.peek()!.deadline - now()));
     if (typeof timer !== "number") timer.unref?.();
   }
-  function publish(roomId: string) {
+  function* indexCache(cache: Cache): Generator<void> {
+    for (const member of cache.snapshot.members) { cache.members.set(member.userId, member); yield; }
+    for (const grant of cache.snapshot.grants) {
+      if (!cache.deniedUsers.has(grant.userId) && !cache.deniedSessions.has(grant.sessionId)) cache.grants.set(key(grant), grant);
+      yield;
+    }
+    for (const [first, second] of cache.snapshot.blockedPairs) {
+      const a = cache.blocks.get(first) ?? new Set<string>(), b = cache.blocks.get(second) ?? new Set<string>();
+      a.add(second); b.add(first); cache.blocks.set(first, a); cache.blocks.set(second, b); yield;
+    }
+    cache.ready = true; cache.indexing = undefined;
+  }
+  const currentWork = (entry: RoomWork) => !stopped && work.get(entry.roomId) === entry && caches.get(entry.roomId) === entry.cache;
+  function publish(source: RoomTypingSource, cache: Cache | undefined, presentation: TypingPresentation) {
+    if (!source.current()) return;
+    const grant = cache && authority(source, cache), own = !!cache && options.isHealthy() && canPublish(source, cache);
+    const { displayNames, additionalCount } = grant && options.isHealthy() ? presentation : { displayNames: [], additionalCount: 0 };
+    const visible = displayNames.length > 0;
+    if (source.stamp.idleUntil === undefined || source.stamp.visible === true && !visible || source.stamp.canPublish !== own) {
+      source.stamp.idleUntil = Math.floor(grant && options.isHealthy()
+        ? Math.min(now() + roomTypingTiming.clientExpiryMs, source.sessionExpiresAt, grant.sessionExpiresAt, source.expiresAt ?? Infinity, cache!.until, cache!.snapshot.expiresAt ?? Infinity)
+        : now() + roomTypingTiming.clientExpiryMs);
+    }
+    // Exact, bounded presentation state, including only the earliest permitted
+    // account deadline. A hidden transition cannot renew an unchanged view
+    // after an unrelated viewer-policy extension. No population digest needed.
+    const projection = JSON.stringify([displayNames, additionalCount, visible ? presentation.until : null]);
+    const desired = visible ? Math.floor(Math.min(presentation.until, source.sessionExpiresAt, grant!.sessionExpiresAt, source.expiresAt ?? Infinity, cache!.until, cache!.snapshot.expiresAt ?? Infinity)) : undefined;
+    if (desired !== undefined) source.stamp.visibleUntil = source.stamp.projection !== projection || source.stamp.fingerprint === undefined || source.stamp.visibleUntil === undefined
+      ? desired : Math.min(source.stamp.visibleUntil, desired);
+    source.stamp.projection = projection;
+    const validUntil = visible ? source.stamp.visibleUntil! : source.stamp.idleUntil;
+    const fingerprint = JSON.stringify([displayNames, additionalCount, own, validUntil]);
+    source.stamp.visible = visible; source.stamp.canPublish = own; accountFor(source);
+    if (source.stamp.fingerprint === fingerprint) { counts.coalesced++; return; }
+    source.stamp.fingerprint = fingerprint;
+    const value: RoomTypingChanged = { version: 1, roomId: source.roomId, subscriptionId: source.subscriptionId, revision: String(++source.stamp.revision), displayNames, additionalCount, canPublish: own, validUntil: Math.max(1, validUntil) };
+    try { options.emit(source.socketId, "chat:room:typing-changed", value); counts.outgoing++; } catch { /* Optional activity cannot interrupt chat. */ }
+  }
+  function* calculate(entry: RoomWork): Generator<void> {
+    const { roomId } = entry;
+    const indexing = entry.cache?.indexing;
+    if (indexing) while (!indexing.next().done) yield;
     const cache = cacheFor(roomId), live = options.sources(roomId);
-    for (const activity of [...byRoom.get(roomId) ?? []]) if (!cache || !options.isHealthy() || activity.until <= now() || !currentActivity(activity, cache)) remove(activity);
-    const active = [...byRoom.get(roomId) ?? []];
-    for (const source of live) {
-      if (!source.current()) continue;
-      const grant = cache && authority(source, cache), own = !!cache && options.isHealthy() && canPublish(source, cache);
-      // An unauthorised exact view gets no protected peer projection. Existing
-      // room lifecycle hints clear client state; this empty frame also closes
-      // an own-consent race without disclosing another participant's activity.
-      const allowed = new Map<string, { name: string; until: number }>();
-      if (grant && options.isHealthy()) for (const activity of active) {
-        const actor = activity.source;
-        if (actor.userId === source.userId || cache!.blocks.get(source.userId)?.has(actor.userId) || activity.order < (source.stamp.floor ?? 0)) continue;
-        const member = cache!.members.get(actor.userId)!;
-        const prior = allowed.get(actor.userId), until = Math.max(prior?.until ?? 0, activity.until);
-        allowed.set(actor.userId, { name: roomPresenceDisplayName(member.displayName), until });
+    if (cache) entry.deadline = Math.min(cache.until, cache.snapshot.expiresAt ?? Infinity);
+    const population = new Map<string, TypingAccount>(), active: Activity[] = [];
+    let minimumOrder = Infinity;
+    for (const activity of byRoom.get(roomId) ?? []) {
+      counts.sourceValidations++;
+      if (!cache || !options.isHealthy() || activity.until <= now() || !currentActivity(activity, cache)) remove(activity);
+      else {
+        active.push(activity); minimumOrder = Math.min(minimumOrder, activity.order); entry.deadline = Math.min(entry.deadline, activity.until);
+        const userId = activity.source.userId, previous = population.get(userId);
+        if (!previous) {
+          counts.accountNormalizations++;
+          population.set(userId, { userId, name: roomPresenceDisplayName(cache.members.get(userId)!.displayName), until: activity.until });
+        } else if (activity.until > previous.until) population.set(userId, { ...previous, until: activity.until });
       }
-      const entries = [...allowed].sort((a, b) => a[1].name.localeCompare(b[1].name, "en", { sensitivity: "base" }) || a[0].localeCompare(b[0]));
-      const displayNames = entries.slice(0, entries.length >= 4 ? 2 : 3).map(([, value]) => value.name), additionalCount = entries.length >= 4 ? entries.length - 2 : 0;
-      // Only visible source deadlines participate in this viewer's expiry.
-      // In particular, hidden refreshes cannot advance an empty lease.
-      if (source.stamp.idleUntil === undefined || source.stamp.visible === true && entries.length === 0 || source.stamp.canPublish !== own) {
-        source.stamp.idleUntil = Math.floor(grant && options.isHealthy()
-          ? Math.min(now() + roomTypingTiming.clientExpiryMs, source.sessionExpiresAt, grant.sessionExpiresAt, source.expiresAt ?? Infinity, cache!.until, cache!.snapshot.expiresAt ?? Infinity)
-          : now() + roomTypingTiming.clientExpiryMs);
+      yield;
+    }
+    const named = [...population.values()].sort(compareTypingAccounts); counts.populationSorts++;
+    let hasRecoveryExclusion = false;
+    for (const source of live) { if ((source.stamp.floor ?? 0) > minimumOrder) hasRecoveryExclusion = true; yield; }
+    const empty: TypingPresentation = { displayNames: [], additionalCount: 0, until: Infinity };
+    if (!hasRecoveryExclusion) {
+      const deadlines = [...named].sort((a, b) => a.until - b.until); counts.populationSorts++;
+      for (const source of live) {
+        counts.viewerCalculations++;
+        publish(source, cache, cache ? typingPresentation(named, deadlines, population, source.userId, cache.blocks.get(source.userId)) : empty);
+        yield;
       }
-      const projection = JSON.stringify(entries);
-      const desired = entries.length ? Math.floor(Math.min(Math.max(...entries.map(([, value]) => value.until)), source.sessionExpiresAt, grant!.sessionExpiresAt, source.expiresAt ?? Infinity, cache!.until, cache!.snapshot.expiresAt ?? Infinity)) : undefined;
-      if (desired !== undefined) {
-        // A hidden transition cannot opportunistically extend an unchanged
-        // permitted projection after the viewer's policy lease was refreshed.
-        source.stamp.visibleUntil = source.stamp.projection !== projection || source.stamp.fingerprint === undefined || source.stamp.visibleUntil === undefined
-          ? desired : Math.min(source.stamp.visibleUntil, desired);
+    } else {
+      // A recovery floor excludes pre-invalidation edits, including older
+      // devices of an otherwise active account. Sweep sources/floors once;
+      // indexed count/min/name queries replace per-viewer population scans.
+      const index = new TypingPopulationIndex(named), ordered = [...active].sort((a, b) => b.order - a.order);
+      const viewers = [...live].sort((a, b) => (b.stamp.floor ?? 0) - (a.stamp.floor ?? 0));
+      let position = 0;
+      for (const source of viewers) {
+        const floor = source.stamp.floor ?? 0;
+        while (position < ordered.length && ordered[position].order >= floor) {
+          const activity = ordered[position++]; index.admit(activity.source.userId, activity.until); yield;
+        }
+        counts.viewerCalculations++;
+        publish(source, cache, cache ? index.presentation(source.userId, cache.blocks.get(source.userId)) : empty);
+        yield;
       }
-      source.stamp.projection = projection;
-      const validUntil = entries.length ? source.stamp.visibleUntil! : source.stamp.idleUntil;
-      const fingerprint = JSON.stringify([displayNames, additionalCount, own, validUntil]);
-      source.stamp.visible = entries.length > 0; source.stamp.canPublish = own;
-      accountFor(source);
-      if (source.stamp.fingerprint === fingerprint) { counts.coalesced++; continue; }
-      source.stamp.fingerprint = fingerprint;
-      const value: RoomTypingChanged = { version: 1, roomId, subscriptionId: source.subscriptionId, revision: String(++source.stamp.revision), displayNames, additionalCount, canPublish: own, validUntil: Math.max(1, validUntil) };
-      try { options.emit(source.socketId, "chat:room:typing-changed", value); counts.outgoing++; } catch { /* Optional activity cannot interrupt chat. */ }
     }
     arm();
   }
-  function schedule(roomId: string) {
-    if (stopped) return;
-    if (pending.has(roomId)) counts.coalesced++;
-    pending.add(roomId);
-    if (coalesce !== undefined) return;
-    coalesce = clock.setTimeout(() => {
-      coalesce = undefined;
-      for (const id of [...pending]) { pending.delete(id); publish(id); }
-    }, roomTypingTiming.coalesceMs);
-    if (typeof coalesce !== "number") coalesce.unref?.();
+  function requestTurn() {
+    if (stopped || immediate !== undefined || !turns.length && !ready.size) return;
+    const callback = () => { immediate = undefined; pump(); };
+    // Production yields through the event loop, not a microtask chain. Legacy
+    // deterministic clocks can model that same ownership with a zero timer.
+    immediate = clock.setImmediate ? clock.setImmediate(callback) : options.clock ? clock.setTimeout(callback, 0) : setImmediate(callback);
   }
+  function pump() {
+    if (stopped || pumping) return;
+    pumping = true; const started = performance.now(); counts.processingTurns++;
+    try {
+      for (const roomId of ready) {
+        if (running.size >= 4) break;
+        if (running.has(roomId)) continue;
+        ready.delete(roomId); const entry = work.get(roomId); if (!entry) continue;
+        entry.run = calculate(entry); running.set(roomId, entry); turns.push(entry);
+      }
+      counts.maximumActive = Math.max(counts.maximumActive, running.size);
+      const entry = turns.shift();
+      if (entry) {
+        let done = false;
+        for (let unit = 0; unit < 512; unit++) {
+          if (!currentWork(entry)) { done = true; break; }
+          if (entry.deadline <= now()) { queue(entry.roomId, true); done = true; break; }
+          if (entry.run!.next().done) { done = true; break; }
+          if ((unit & 31) === 31 && performance.now() - started >= 8) break;
+        }
+        if (done) {
+          running.delete(entry.roomId);
+          if (work.get(entry.roomId) === entry && !pending.has(entry.roomId) && !ready.has(entry.roomId)) work.delete(entry.roomId);
+        } else { turns.push(entry); counts.yielded++; }
+      }
+    } finally {
+      pumping = false; counts.maximumSynchronousMs = Math.max(counts.maximumSynchronousMs, performance.now() - started);
+      requestTurn();
+    }
+  }
+  function queue(roomId: string, prompt = false, startNow = true) {
+    if (stopped) return;
+    if (pending.has(roomId) || ready.has(roomId)) counts.coalesced++;
+    const previous = work.get(roomId);
+    work.set(roomId, { roomId, generation: (previous?.generation ?? 0) + 1, cache: caches.get(roomId), deadline: Infinity });
+    if (prompt) {
+      pending.delete(roomId); ready.add(roomId);
+      if (!pending.size && coalesce !== undefined) { clock.clearTimeout(coalesce); coalesce = undefined; }
+      if (!pumping && startNow) pump();
+    } else {
+      pending.add(roomId);
+      if (coalesce === undefined) {
+        coalesce = clock.setTimeout(() => {
+          coalesce = undefined;
+          for (const id of pending) ready.add(id);
+          pending.clear(); pump();
+        }, roomTypingTiming.coalesceMs);
+        if (typeof coalesce !== "number") coalesce.unref?.();
+      }
+    }
+    counts.maximumPending = Math.max(counts.maximumPending, pending.size + ready.size);
+  }
+  const schedule = (roomId: string) => queue(roomId);
+  const cancelImmediate = () => {
+    if (immediate === undefined) return;
+    if (clock.clearImmediate) clock.clearImmediate(immediate as ReturnType<typeof setImmediate> | number);
+    else if (options.clock) clock.clearTimeout(immediate as ReturnType<RoomOccupancyClock["setTimeout"]>);
+    else clearImmediate(immediate as ReturnType<typeof setImmediate>);
+    immediate = undefined;
+  };
+  const cancelWork = (roomId: string) => {
+    pending.delete(roomId); ready.delete(roomId); work.delete(roomId); running.delete(roomId);
+    for (let i = turns.length - 1; i >= 0; i--) if (turns[i].roomId === roomId) turns.splice(i, 1);
+    if (!pending.size && coalesce !== undefined) { clock.clearTimeout(coalesce); coalesce = undefined; }
+    if (!ready.size && !turns.length) cancelImmediate();
+  };
   const invalidateView = (source: RoomTypingSource) => {
     const activity = activities.get(source.stamp); if (activity) remove(activity);
     source.stamp.fingerprint = undefined; source.stamp.idleUntil = undefined; source.stamp.floor = order + 1;
+    source.stamp.projection = undefined; source.stamp.visibleUntil = undefined; source.stamp.visible = false;
   };
   const reply = (callback: unknown, value: RoomTypingAcknowledgement) => { if (typeof callback === "function") { try { callback(value); } catch { /* Untrusted ack cannot disrupt chat. */ } } };
   return Object.freeze({
     updateRoom(roomId: string, snapshot: RoomOccupancySnapshot | null, observedAt: number) {
       if (stopped) return;
+      const started = performance.now();
       if (!snapshot) { caches.delete(roomId); for (const source of options.sources(roomId)) invalidateView(source); }
       else {
-        const blocks = new Map<string, Set<string>>();
-        for (const [first, second] of snapshot.blockedPairs) { const a = blocks.get(first) ?? new Set<string>(), b = blocks.get(second) ?? new Set<string>(); a.add(second); b.add(first); blocks.set(first, a); blocks.set(second, b); }
-        caches.set(roomId, { snapshot, until: observedAt + 45_000, blocks, members: new Map(snapshot.members.map(m => [m.userId, m])), grants: new Map(snapshot.grants.map(g => [key(g), g])) });
+        const cache: Cache = { snapshot, until: observedAt + 45_000, blocks: new Map(), members: new Map(), grants: new Map(), ready: false, deniedUsers: new Set(), deniedSessions: new Set() };
+        cache.indexing = indexCache(cache); caches.set(roomId, cache);
       }
-      // Snapshot work is already coalesced and bounded by its authority owner.
-      // Publish its initial/recovery confirmation in that same delivery turn.
-      publish(roomId);
+      // Small initial/recovery confirmations retain same-turn delivery. Large
+      // snapshot indexes and projections share the bounded room work owner.
+      queue(roomId, true);
+      counts.maximumSynchronousMs = Math.max(counts.maximumSynchronousMs, performance.now() - started);
     },
+    changed(roomId: string) { schedule(roomId); },
     resynchronize(source: RoomTypingSource) { if (stopped) return; source.stamp.fingerprint = undefined; source.stamp.idleUntil = undefined; schedule(source.roomId); },
     start(socketId: string, input: unknown, callback?: unknown) {
       counts.incoming++;
@@ -172,6 +300,8 @@ export function createRoomTypingManager(options: {
         reject({ ok: false, code: "RATE_LIMITED", retryAfterMs: Math.max(1, Math.ceil(roomTypingTiming.minAcceptedRefreshMs - (now() - source.stamp.acceptedAt))) }); return;
       }
       if (!activity && activities.size >= maxSources) { reject({ ok: false, code: "UNAVAILABLE" }); return; }
+      const indexed = roomAccounts.get(source.roomId);
+      if (!activity && !indexed?.has(source.userId) && (indexed?.size ?? 0) >= roomTypingLimits.maximumAccounts) { reject({ ok: false, code: "UNAVAILABLE" }); return; }
       source.stamp.tokens = Math.min(4, (source.stamp.tokens ?? 4) + Math.max(0, now() - (source.stamp.tokenAt ?? now())) / roomTypingTiming.minAcceptedRefreshMs); source.stamp.tokenAt = now();
       const account = accountFor(source); account.tokens = Math.min(12, account.tokens + Math.max(0, now() - account.at) / 500); account.at = now();
       if (source.stamp.tokens < 1 || account.tokens < 1) { reject({ ok: false, code: "RATE_LIMITED", retryAfterMs: Math.max(1, Math.ceil(Math.max((1 - source.stamp.tokens) * roomTypingTiming.minAcceptedRefreshMs, (1 - account.tokens) * 500))) }); return; }
@@ -182,7 +312,11 @@ export function createRoomTypingManager(options: {
       // deadline would expire at the instant its ordinary lookup is queued.
       const grant = authority(source, cache)!;
       const until = Math.min(now() + roomTypingTiming.serverExpiryMs, source.sessionExpiresAt, source.expiresAt ?? Infinity, cache.until, grant.sessionExpiresAt, cache.snapshot.expiresAt ?? Infinity);
-      if (!activity) { activity = { source, until, order: ++order }; activities.set(source.stamp, activity); const room = byRoom.get(source.roomId) ?? new Set<Activity>(); room.add(activity); byRoom.set(source.roomId, room); }
+      if (!activity) {
+        activity = { source, until, order: ++order }; activities.set(source.stamp, activity);
+        const room = byRoom.get(source.roomId) ?? new Set<Activity>(); room.add(activity); byRoom.set(source.roomId, room);
+        const indexed = roomAccounts.get(source.roomId) ?? new Map<string, number>(); indexed.set(source.userId, (indexed.get(source.userId) ?? 0) + 1); roomAccounts.set(source.roomId, indexed);
+      }
       else { activity.source = source; activity.until = until; activity.order = ++order; }
       expiries.set(activity, until); counts.accepted++; schedule(source.roomId); arm(); reply(callback, { ok: true });
     },
@@ -200,7 +334,7 @@ export function createRoomTypingManager(options: {
       if (stopped) return; invalidateView(source);
       const userId = views.get(source.stamp), account = userId === undefined ? undefined : accounts.get(userId);
       views.delete(source.stamp); account?.views.delete(source.stamp); if (account?.views.size === 0) accounts.delete(userId!);
-      if (!options.sources(source.roomId).some(s => s.stamp !== source.stamp)) { caches.delete(source.roomId); pending.delete(source.roomId); }
+      if (!options.sources(source.roomId).some(s => s.stamp !== source.stamp)) { caches.delete(source.roomId); cancelWork(source.roomId); }
       else schedule(source.roomId);
       arm();
     },
@@ -208,6 +342,7 @@ export function createRoomTypingManager(options: {
       if (stopped) return;
       for (const roomId of roomIds) {
         const cache = caches.get(roomId);
+        cache?.deniedUsers.add(userId);
         for (const [id, grant] of cache?.grants ?? []) if (grant.userId === userId) cache!.grants.delete(id);
         for (const source of options.sources(roomId)) if (source.userId === userId) invalidateView(source);
         schedule(roomId);
@@ -218,6 +353,7 @@ export function createRoomTypingManager(options: {
       if (stopped) return;
       for (const roomId of roomIds) {
         const cache = caches.get(roomId);
+        cache?.deniedSessions.add(sessionId);
         for (const [id, grant] of cache?.grants ?? []) if (grant.sessionId === sessionId) cache!.grants.delete(id);
         for (const source of options.sources(roomId)) if (source.sessionId === sessionId) invalidateView(source);
         schedule(roomId);
@@ -226,7 +362,15 @@ export function createRoomTypingManager(options: {
     },
     invalidateRoom(roomId: string) { if (stopped) return; caches.delete(roomId); for (const source of options.sources(roomId)) invalidateView(source); schedule(roomId); arm(); },
     invalidateAll() { if (stopped) return; for (const roomId of new Set([...caches.keys(), ...byRoom.keys()])) { caches.delete(roomId); for (const source of options.sources(roomId)) invalidateView(source); schedule(roomId); } arm(); },
-    getDiagnostics: () => Object.freeze({ ...counts, sources: activities.size, accountViews: views.size, accounts: accounts.size, rooms: caches.size, expiryEntries: expiries.size, timerCount: Number(timer !== undefined) + Number(coalesce !== undefined), pending: pending.size, active: 0 }),
-    stop() { if (stopped) return; stopped = true; if (timer !== undefined) clock.clearTimeout(timer); if (coalesce !== undefined) clock.clearTimeout(coalesce); timer = coalesce = undefined; caches.clear(); activities.clear(); byRoom.clear(); views.clear(); accounts.clear(); pending.clear(); expiries.clear(); },
+    getDiagnostics: () => Object.freeze({ ...counts, sources: activities.size, accountViews: views.size, accounts: accounts.size, rooms: caches.size, expiryEntries: expiries.size,
+      projectionCharacters: [...views.keys()].reduce((total, stamp) => total + (stamp.projection?.length ?? 0) + (stamp.fingerprint?.length ?? 0), 0),
+      timerCount: Number(timer !== undefined) + Number(coalesce !== undefined), immediateCount: Number(immediate !== undefined), pending: pending.size + ready.size, active: running.size,
+      accountIndexes: roomAccounts.size, roomWorkIndexes: work.size }),
+    stop() {
+      if (stopped) return; stopped = true;
+      if (timer !== undefined) clock.clearTimeout(timer); if (coalesce !== undefined) clock.clearTimeout(coalesce); cancelImmediate(); timer = coalesce = undefined;
+      for (const stamp of views.keys()) { stamp.projection = stamp.fingerprint = undefined; stamp.visibleUntil = stamp.idleUntil = undefined; stamp.visible = false; stamp.canPublish = false; }
+      caches.clear(); activities.clear(); byRoom.clear(); roomAccounts.clear(); views.clear(); accounts.clear(); pending.clear(); ready.clear(); work.clear(); running.clear(); turns.length = 0; expiries.clear();
+    },
   });
 }

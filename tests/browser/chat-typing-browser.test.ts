@@ -49,7 +49,7 @@ test("TS-CHAT-011 real room typing: explicit consent, viewer privacy, source lif
   pages.forEach(observe);
   const settle = () => untilTutor(() => {
     const typing = f.service().rooms.getTypingDiagnostics(), occupancy = f.service().rooms.getOccupancyDiagnostics();
-    return typing.pending === 0 && occupancy.active === 0 && occupancy.pending === 0 && pages.every(page => reads.get(page)!.active.size === 0);
+    return typing.pending === 0 && typing.active === 0 && occupancy.active === 0 && occupancy.pending === 0 && pages.every(page => reads.get(page)!.active.size === 0);
   }, "Owned typing/authority/history work did not settle.");
   const shown = async (page: Page, text: string) => untilTutor(async () => (await indicator(page).textContent() ?? "").includes(text), "The authorised browser typing label did not appear.");
   const empty = async (page: Page) => untilTutor(async () => (await indicator(page).textContent() ?? "").trim() === "", "Stale browser typing information was retained.");
@@ -275,7 +275,9 @@ test("TS-CHAT-011 real room typing: explicit consent, viewer privacy, source lif
     await untilTutor(() => f.service().rooms.getDiagnostics().subscriptions === 0 && f.service().rooms.getTypingDiagnostics().sources === 0, "Leaving rooms retained typing sources or subscriptions.");
     await f.stopRealtime();
     const typing = f.service().rooms.getTypingDiagnostics();
-    assert.equal(typing.sources, 0); assert.equal(typing.expiryEntries, 0); assert.equal(typing.timerCount, 0); assert.equal(typing.pending, 0);
+    for (const key of ["sources", "accountViews", "accounts", "rooms", "accountIndexes", "roomWorkIndexes", "expiryEntries", "timerCount", "immediateCount", "pending", "active"] as const) {
+      assert.equal(typing[key], 0, `Shutdown retained typing ${key}.`);
+    }
     const last = f.shutdownMeasurements.at(-1); assert(last?.completed); assert.equal(last.after.sockets, 0); assert.equal(last.after.transports, 0);
     // Account creation and deliberate block/unblock controls legitimately add
     // private recovery hints. Healthy typing-only windows compare the full

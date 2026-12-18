@@ -132,7 +132,9 @@ test("held recovery does not block independent selected-access requests", async 
 
 test("401 clears ownership and confirms once; forbidden recovery preserves independent access validation", async () => {
   const time = clock(); let status = 401; let confirmations = 0; let access = 0; let resume!: () => void;
-  const controller = createMessagingRecoveryController({ clock: time.value, load: async (cursor) => { if (status !== 200) throw new MessagingClientError(status); return cursor === undefined ? head() : empty("current"); }, counts: noop, onAuthenticationRequired(next) { confirmations++; resume = next; } }); controller.registerWorkspace({ apply: noop, checkAccess() { access++; } }); controller.start(); await time.tick(60_000); assert.equal(confirmations, 1); assert.equal(controller.getSnapshot().boundaryReady, false); status = 200; resume(); await time.tick(150); assert.equal(controller.getSnapshot().status, "idle"); status = 404; controller.invalidate(); await time.tick(1000); assert(access >= 2); assert.equal(confirmations, 1); controller.stop();
+  // Keep the independent integrity deadline outside this authentication-only
+  // assertion, as in the other tests with exact fake-clock timing.
+  const controller = createMessagingRecoveryController({ clock: time.value, random: () => 0.5, load: async (cursor) => { if (status !== 200) throw new MessagingClientError(status); return cursor === undefined ? head() : empty("current"); }, counts: noop, onAuthenticationRequired(next) { confirmations++; resume = next; } }); controller.registerWorkspace({ apply: noop, checkAccess() { access++; } }); controller.start(); await time.tick(60_000); assert.equal(confirmations, 1); assert.equal(controller.getSnapshot().boundaryReady, false); status = 200; resume(); await time.tick(150); assert.equal(controller.getSnapshot().status, "idle"); status = 404; controller.invalidate(); await time.tick(1000); assert(access >= 2); assert.equal(confirmations, 1); controller.stop();
 });
 
 test("account disposal cancels boundary waiters and rejects late ignored-abort responses", async () => {
