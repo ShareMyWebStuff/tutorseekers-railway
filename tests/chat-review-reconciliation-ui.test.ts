@@ -12,11 +12,27 @@ import type { ServerToClientEvents } from "../shared/realtime";
 const room: RoomChatRoom = { id: "11111111-1111-4111-8111-111111111111", name: "Authorised review room", description: "Protected room metadata", subject: "Maths", educationLevel: "GCSE", rules: "Be kind", visibility: "private", audience: "adults", status: "active", postingMode: "all_members", expiresAt: null, activeMembers: 3, maxMembers: 30, canSend: true, readOnlyMessage: null, canLeave: false, canManage: false };
 const userId = "review-user", sessionId = "review-session";
 const scope = createHash("sha256").update(JSON.stringify(["chat-directory-v1", userId, sessionId])).digest("base64url");
-const flush = async () => { for (let count = 0; count < 35; count++) await Promise.resolve(); await new Promise<void>(resolve => setImmediate(resolve)); };
+const flushMicrotasks = async () => { for (let count = 0; count < 35; count++) await Promise.resolve(); await new Promise<void>(resolve => setImmediate(resolve)); };
+function trackDigestCompletion(t: TestContext, digest = crypto.subtle.digest.bind(crypto.subtle)) {
+  const pending = new Set<Promise<ArrayBuffer>>();
+  t.mock.method(crypto.subtle, "digest", (...args: Parameters<SubtleCrypto["digest"]>) => {
+    const work = digest(...args); pending.add(work);
+    void work.then(() => pending.delete(work), () => pending.delete(work));
+    return work;
+  });
+  // Native WebCrypto completion is independent of how many JavaScript turns
+  // have run. Await the real work; production still receives its original
+  // promise, actual digest bytes and any rejection without alteration.
+  return async () => {
+    await flushMicrotasks();
+    while (pending.size) { await Promise.allSettled([...pending]); await flushMicrotasks(); }
+  };
+}
 let authFetch: () => Promise<Response>;
 type Query = Omit<RoomMessageReconcileInput, "roomId" | "context">;
 
 class Clock {
+  constructor(private readonly flush: () => Promise<void>) {}
   time = Date.now(); serial = 0;
   readonly timers = new Map<ReturnType<typeof setTimeout>, { at: number; run: () => void }>();
   install(t: TestContext) {
@@ -31,9 +47,9 @@ class Clock {
     const until = this.time + milliseconds;
     for (let count = 0; count < 500; count++) {
       const next = [...this.timers].filter(([, timer]) => timer.at <= until).sort((left, right) => left[1].at - right[1].at)[0];
-      if (!next) { this.time = until; await act(flush); return; }
+      if (!next) { this.time = until; await act(this.flush); return; }
       this.time = next[1].at; this.timers.delete(next[0]);
-      await act(async () => { next[1].run(); await flush(); });
+      await act(async () => { next[1].run(); await this.flush(); });
     }
     throw new Error("Automatic reconciliation must not spin through unbounded timers.");
   }
@@ -65,12 +81,13 @@ class Realtime implements RealtimeReactController<ServerToClientEvents> {
 }
 
 async function fixture(t: TestContext, initialRows = 0) {
+  const flush = trackDigestCompletion(t);
   const dom = new JSDOM("<!doctype html><html><body><div id='root'></div></body></html>", { url: "http://localhost:3000/chat-rooms/review/chat" });
   const globals = { window: dom.window, self: dom.window, document: dom.window.document, navigator: dom.window.navigator, HTMLElement: dom.window.HTMLElement, HTMLTextAreaElement: dom.window.HTMLTextAreaElement, Node: dom.window.Node, Event: dom.window.Event, IS_REACT_ACT_ENVIRONMENT: true };
   const previous = new Map(Object.keys(globals).map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
   for (const [key, value] of Object.entries(globals)) Object.defineProperty(globalThis, key, { configurable: true, writable: true, value });
   Object.defineProperty(dom.window.document, "visibilityState", { configurable: true, value: "visible" });
-  const clock = new Clock(); clock.install(t);
+  const clock = new Clock(flush); clock.install(t);
   const authData = { user: { id: userId, name: "Review member", email: "fictional@example.test", emailVerified: true, createdAt: new Date(), updatedAt: new Date() }, session: { id: sessionId, userId, token: "fictional-public-session", expiresAt: new Date(clock.time + 3_600_000), createdAt: new Date(), updatedAt: new Date() } };
   authFetch = async () => Response.json(authData);
   const realtime = new Realtime(), rows: RoomChatMessage[] = [], queries: { at: number; query: Query; signal: AbortSignal | null | undefined }[] = [];
@@ -114,7 +131,7 @@ async function fixture(t: TestContext, initialRows = 0) {
   const unmount = async () => { if (!unmounted) { unmounted = true; await act(async () => { root.unmount(); await flush(); }); } };
   t.after(async () => { await unmount(); dom.window.close(); for (const [key, value] of previous) { if (value) Object.defineProperty(globalThis, key, value); else Reflect.deleteProperty(globalThis, key); } });
   await act(async () => { root.render(createElement(StrictMode, null, createElement(RealtimeControllerProvider, { controller: realtime, authentication: { status: "authenticated", userId, sessionId, expiresAt: authData.session.expiresAt.getTime() } }, createElement(RoomChatWorkspace, { roomId: room.id, shell: { context: "original-opaque-context", departure: null }, scope, query: { tab: "my-rooms" } })))); await flush(); });
-  for (let turn = 0; turn < 30 && !dom.window.document.querySelector("textarea"); turn++) await act(flush);
+  await act(flush);
   assert(dom.window.document.querySelector("textarea"), "The actual authorised workspace must finish initial verification.");
   const editor = () => dom.window.document.querySelector<HTMLTextAreaElement>("textarea")!;
   const type = async (text: string) => act(async () => { Object.getOwnPropertyDescriptor(dom.window.HTMLTextAreaElement.prototype, "value")!.set!.call(editor(), text); editor().dispatchEvent(new dom.window.Event("input", { bubbles: true })); await flush(); });
@@ -134,12 +151,32 @@ async function fixture(t: TestContext, initialRows = 0) {
     element.scrollTop = 0;
     return element;
   };
-  return { dom, clock, realtime, rows, queries, add, response, type, click, visibleIds, unmount, readingPosition, position: (value: string | undefined) => value === undefined ? undefined : cursors.get(value), get active() { return active; }, get maximum() { return maximum; }, reconcile: (value: typeof reconcile) => { reconcile = value; }, switchAccount: async () => act(async () => { atom.set({ ...atom.get(), data: { ...authData, user: { ...authData.user, id: "replacement-account" } } }); await flush(); }) };
+  return { dom, clock, realtime, rows, queries, add, response, type, click, visibleIds, unmount, readingPosition, flush, position: (value: string | undefined) => value === undefined ? undefined : cursors.get(value), get active() { return active; }, get maximum() { return maximum; }, reconcile: (value: typeof reconcile) => { reconcile = value; }, switchAccount: async () => act(async () => { atom.set({ ...atom.get(), data: { ...authData, user: { ...authData.user, id: "replacement-account" } } }); await flush(); }) };
 }
+
+test("fixture completion waits for actual SHA256 work even after JavaScript turns have settled", async t => {
+  const digest = crypto.subtle.digest.bind(crypto.subtle);
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const flush = trackDigestCompletion(t, (...args: Parameters<SubtleCrypto["digest"]>) => {
+    const work = digest(...args);
+    return Promise.all([work, gate]).then(([bytes]) => bytes);
+  });
+  const actual = crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(["chat-directory-v1", userId, sessionId])));
+  let completed = false;
+  const waiting = flush().then(() => { completed = true; });
+  try {
+    await flushMicrotasks();
+    assert.equal(completed, false, "A pending native digest must hold the fixture completion barrier.");
+  } finally { release(); }
+  await waiting;
+  assert.equal(completed, true);
+  assert.equal(Buffer.from(await actual).toString("base64url"), scope, "The completion barrier must preserve the real session-scope digest.");
+});
 
 test("R11 queued Load older survives a live signal during a genuine five-second cooldown and displays all151 rows", async t => {
   const view = await fixture(t, 150), element = view.readingPosition();
-  await act(async () => { element.scrollTop = 200; element.dispatchEvent(new view.dom.window.Event("scroll", { bubbles: true })); await flush(); });
+  await act(async () => { element.scrollTop = 200; element.dispatchEvent(new view.dom.window.Event("scroll", { bubbles: true })); await view.flush(); });
   const anchorId = view.visibleIds()[10], anchor = () => view.dom.window.document.querySelector<HTMLElement>(`article[data-message-id="${anchorId}"]`)!;
   const originalTop = anchor().getBoundingClientRect().top;
   let limited = false;
@@ -147,10 +184,10 @@ test("R11 queued Load older survives a live signal during a genuine five-second 
     if (!limited) { limited = true; return Response.json({ ok: false, error: { code: "RATE_LIMITED", message: "Please wait before reading again." } }, { status: 429, headers: { "Retry-After": "5" } }); }
     return view.response(query);
   });
-  await act(async () => { view.realtime.acknowledge(); await flush(); }); await view.clock.advance(100); assert(limited);
+  await act(async () => { view.realtime.acknowledge(); await view.flush(); }); await view.clock.advance(100); assert(limited);
   const limitedAt = view.queries.at(-1)!.at, beforeRecovery = view.queries.length;
   await view.click("Load older messages"); view.add(1);
-  await act(async () => { view.realtime.emit("chat:room:changed"); await flush(); });
+  await act(async () => { view.realtime.emit("chat:room:changed"); await view.flush(); });
   await view.clock.advance(4_999); assert.equal(view.queries.length, beforeRecovery, "The live signal must not bypass Retry-After.");
   await view.clock.advance(10_000);
   const recovered = view.queries.slice(beforeRecovery);
@@ -166,7 +203,7 @@ test("R11 queued Load older survives a live signal during a genuine five-second 
 async function queuedOlderCooldown(t: TestContext, seed = 150, priorOlderPages = 0) {
   const view = await fixture(t, seed), element = view.readingPosition();
   for (let index = 0; index < priorOlderPages; index++) await view.click("Load older messages");
-  await act(async () => { element.scrollTop = 200; element.dispatchEvent(new view.dom.window.Event("scroll", { bubbles: true })); await flush(); });
+  await act(async () => { element.scrollTop = 200; element.dispatchEvent(new view.dom.window.Event("scroll", { bubbles: true })); await view.flush(); });
   const anchorId = view.visibleIds()[10], anchor = () => view.dom.window.document.querySelector<HTMLElement>(`article[data-message-id="${anchorId}"]`)!;
   const originalTop = anchor().getBoundingClientRect().top;
   let limited = false;
@@ -174,7 +211,7 @@ async function queuedOlderCooldown(t: TestContext, seed = 150, priorOlderPages =
     if (!limited) { limited = true; return Response.json({ ok: false, error: { code: "RATE_LIMITED", message: "Please wait before reading again." } }, { status: 429, headers: { "Retry-After": "5" } }); }
     return view.response(query);
   });
-  await act(async () => { view.realtime.acknowledge(); await flush(); }); await view.clock.advance(100); assert(limited);
+  await act(async () => { view.realtime.acknowledge(); await view.flush(); }); await view.clock.advance(100); assert(limited);
   const limitedAt = view.queries.at(-1)!.at, beforeRecovery = view.queries.length;
   await view.click("Load older messages");
   return Object.assign(view, { element, anchorId, anchor, originalTop, limitedAt, beforeRecovery });
@@ -183,7 +220,7 @@ async function queuedOlderCooldown(t: TestContext, seed = 150, priorOlderPages =
 for (const signals of [0, 40]) {
   test(`R11 ${signals} incoming signals preserve queued older navigation and bounded automatic recovery`, async t => {
     const view = await queuedOlderCooldown(t); view.add(1); const queuedTimers = view.clock.timers.size;
-    await act(async () => { for (let index = 0; index < signals; index++) view.realtime.emit("chat:room:changed"); await flush(); });
+    await act(async () => { for (let index = 0; index < signals; index++) view.realtime.emit("chat:room:changed"); await view.flush(); });
     assert(view.clock.timers.size <= queuedTimers + (signals ? 1 : 0), "Signals must share the existing cooldown/coalescer timers.");
     await view.clock.advance(4_999); assert.equal(view.queries.length, view.beforeRecovery);
     await view.clock.advance(15_000);
@@ -201,7 +238,7 @@ for (const signals of [0, 40]) {
 test("R11 explicit Jump to latest supersedes queued older navigation despite further cooldown signals", async t => {
   const view = await queuedOlderCooldown(t); view.add(1);
   await view.click("Jump to latest");
-  await act(async () => { for (let index = 0; index < 40; index++) view.realtime.emit("chat:room:changed"); await flush(); });
+  await act(async () => { for (let index = 0; index < 40; index++) view.realtime.emit("chat:room:changed"); await view.flush(); });
   await view.clock.advance(4_999); assert.equal(view.queries.length, view.beforeRecovery); await view.clock.advance(15_000);
   const recovered = view.queries.slice(view.beforeRecovery); assert(recovered.length > 0);
   assert(recovered.every(request => request.query.before === undefined), "Obsolete older navigation must not execute after a newer explicit Jump decision.");
@@ -211,9 +248,9 @@ test("R11 explicit Jump to latest supersedes queued older navigation despite fur
 
 test("R11 confirmed revocation clears queued older and live activity before the cooldown expires", async t => {
   const view = await queuedOlderCooldown(t); await view.type("Protected draft during R11 cooldown"); view.add(1);
-  await act(async () => { view.realtime.emit("chat:room:changed"); await flush(); });
+  await act(async () => { view.realtime.emit("chat:room:changed"); await view.flush(); });
   await view.clock.advance(1_000);
-  await act(async () => { view.realtime.emit("chat:room:unavailable", { reason: "access" }); await flush(); });
+  await act(async () => { view.realtime.emit("chat:room:unavailable", { reason: "access" }); await view.flush(); });
   await view.clock.advance(60_000);
   assert.equal(view.queries.length, view.beforeRecovery); assert.equal(view.visibleIds().length, 0);
   assert(!view.dom.serialize().includes("Protected draft during R11 cooldown")); assert(!view.dom.serialize().includes("Authorised explanation"));
@@ -223,7 +260,7 @@ test("R11 confirmed revocation clears queued older and live activity before the 
 
 test("R11 a full200-row reading window keeps its available anchor when queued older recovery and live backlog exceed retention", async t => {
   const view = await queuedOlderCooldown(t, 350, 2); assert.equal(view.visibleIds().length, 200); view.add(120);
-  await act(async () => { for (let index = 0; index < 40; index++) view.realtime.emit("chat:room:changed"); await flush(); });
+  await act(async () => { for (let index = 0; index < 40; index++) view.realtime.emit("chat:room:changed"); await view.flush(); });
   await view.clock.advance(20_000);
   const recovered = view.queries.slice(view.beforeRecovery); assert.equal(view.position(recovered[0]?.query.before), 101);
   assert.equal(view.visibleIds().length, 200); assert(view.visibleIds().includes(view.anchorId));
@@ -241,7 +278,7 @@ test("deferred final subscription ACK completes 120 rows after send-driven recon
   await view.type("A successful submitted explanation"); await view.click("Send message");
   const sentId = view.rows[0].id; assert.deepEqual(view.visibleIds(), [sentId]);
   const backlog = view.add(120);
-  await act(async () => { view.realtime.acknowledge(); await flush(); });
+  await act(async () => { view.realtime.acknowledge(); await view.flush(); });
   await view.clock.advance(20_000);
   assert.deepEqual(view.visibleIds(), [sentId, ...backlog.map(row => row.id)], "The sole subscription ACK must drain every deferred page, including the final20 rows.");
   assert.equal(view.maximum, 1); assert.equal(view.active, 0);
@@ -252,12 +289,12 @@ for (const [count, signal] of [[100, "ack"], [101, "change"], [120, "change"], [
   test(`actual workspace completes ${count} deferred rows after the final ${signal} and becomes idle`, async t => {
     const view = await fixture(t);
     if (signal === "change") {
-      await act(async () => { view.realtime.acknowledge(); await flush(); });
+      await act(async () => { view.realtime.acknowledge(); await view.flush(); });
       await view.clock.advance(2_200);
     }
     await view.type("A confirmed submission before deferred catch-up"); await view.click("Send message");
     view.add(count);
-    await act(async () => { if (signal === "ack") view.realtime.acknowledge(); else view.realtime.emit("chat:room:changed"); await flush(); });
+    await act(async () => { if (signal === "ack") view.realtime.acknowledge(); else view.realtime.emit("chat:room:changed"); await view.flush(); });
     await view.clock.advance(30_000);
     const actual = view.visibleIds();
     assert(actual.length > 0 && actual.length <= 200);
@@ -277,7 +314,7 @@ test("a real typed429 during integrated deferred catch-up resumes the canonical 
     if (!limited && view.visibleIds().length >= 101) { limited = true; return Response.json({ ok: false, error: { code: "RATE_LIMITED", message: "Please wait before reading again." } }, { status: 429, headers: { "Retry-After": "5" } }); }
     return view.response(query);
   });
-  await act(async () => { view.realtime.acknowledge(); await flush(); });
+  await act(async () => { view.realtime.acknowledge(); await view.flush(); });
   await view.clock.advance(30_000);
   assert(limited);
   const actual = view.visibleIds(); assert(actual.length <= 200);
@@ -291,7 +328,7 @@ test("an actual older-history reader keeps its anchor and deliberately jumps to 
   const retained = view.visibleIds(), top = element.scrollTop;
   assert.equal(retained.length, 150);
   view.add(350);
-  await act(async () => { view.realtime.acknowledge(); await flush(); });
+  await act(async () => { view.realtime.acknowledge(); await view.flush(); });
   await view.clock.advance(30_000);
   assert.deepEqual(view.visibleIds(), retained, "Incoming catch-up must not evict an explicitly older reading window.");
   assert.equal(element.scrollTop, top);
@@ -304,17 +341,17 @@ test("an actual older-history reader keeps its anchor and deliberately jumps to 
 
 test("an older-history reader who scrolls back to the bottom drains a final350-row hint without another signal", async t => {
   const view = await fixture(t, 150), element = view.readingPosition();
-  await act(async () => { view.realtime.acknowledge(); await flush(); }); await view.clock.advance(100);
+  await act(async () => { view.realtime.acknowledge(); await view.flush(); }); await view.clock.advance(100);
   await view.click("Load older messages"); assert.equal(view.visibleIds().length, 150);
   // Real current DOM geometry supplies the hook's beforeApply decision. The
   // previous explicit older action must not permanently pin a bottom reader.
   await act(async () => {
     element.scrollTop = element.scrollHeight - element.clientHeight;
-    element.dispatchEvent(new view.dom.window.Event("scroll", { bubbles: true })); await flush();
+    element.dispatchEvent(new view.dom.window.Event("scroll", { bubbles: true })); await view.flush();
   });
   assert.equal(element.scrollHeight - element.clientHeight - element.scrollTop, 0);
   view.add(350);
-  await act(async () => { view.realtime.emit("chat:room:changed"); await flush(); }); await view.clock.advance(30_000);
+  await act(async () => { view.realtime.emit("chat:room:changed"); await view.flush(); }); await view.clock.advance(30_000);
   const actual = view.visibleIds(); assert(actual.length > 0 && actual.length <= 200);
   assert.deepEqual(actual, view.rows.slice(-actual.length).map(row => row.id), "A reader back at the bottom must reach the final authorised message instead of remaining pinned to old history.");
   assert.equal(view.maximum, 1); assert.equal(view.active, 0); assert.equal(view.clock.timers.size, 0);
@@ -323,16 +360,16 @@ test("an older-history reader who scrolls back to the bottom drains a final350-r
 test("a scroll-only reader preserves its full200-row anchor across blur,120 incoming rows and verified focus recovery", async t => {
   const view = await fixture(t);
   await view.type("A submitted explanation before reading history"); await view.click("Send message"); view.add(199);
-  await act(async () => { view.realtime.acknowledge(); await flush(); }); await view.clock.advance(20_000);
+  await act(async () => { view.realtime.acknowledge(); await view.flush(); }); await view.clock.advance(20_000);
   const retained = view.visibleIds(); assert.equal(retained.length, 200);
   const element = view.readingPosition();
-  await act(async () => { element.scrollTop = 400; element.dispatchEvent(new view.dom.window.Event("scroll", { bubbles: true })); await flush(); });
+  await act(async () => { element.scrollTop = 400; element.dispatchEvent(new view.dom.window.Event("scroll", { bubbles: true })); await view.flush(); });
   const anchorId = retained[20], anchor = () => view.dom.window.document.querySelector<HTMLElement>(`article[data-message-id="${anchorId}"]`)!;
   const before = { top: anchor().getBoundingClientRect().top, scrollTop: element.scrollTop };
-  await act(async () => { view.dom.window.dispatchEvent(new view.dom.window.Event("blur")); await flush(); });
+  await act(async () => { view.dom.window.dispatchEvent(new view.dom.window.Event("blur")); await view.flush(); });
   assert.equal(element.offsetHeight, 0, "Hidden protected content must not supply fresh reading geometry.");
   view.add(120);
-  await act(async () => { view.dom.window.dispatchEvent(new view.dom.window.Event("focus")); await flush(); }); await view.clock.advance(30_000);
+  await act(async () => { view.dom.window.dispatchEvent(new view.dom.window.Event("focus")); await view.flush(); }); await view.clock.advance(30_000);
   assert.equal(view.dom.window.document.querySelector("textarea")?.closest("[hidden]"), null, "Verified focus must restore the authorised workspace.");
   assert.deepEqual(view.visibleIds(), retained, "A session verification must retain an older scroll-only reading window instead of evicting its anchor.");
   assert.equal(element.scrollTop, before.scrollTop); assert.equal(anchor().getBoundingClientRect().top, before.top);
@@ -347,11 +384,11 @@ for (const ending of ["revocation", "account switch", "unmount"] as const) {
     const view = await fixture(t);
     await view.type("Protected draft during multi-page work"); await view.click("Send message");
     view.add(350);
-    await act(async () => { view.realtime.acknowledge(); await flush(); });
+    await act(async () => { view.realtime.acknowledge(); await view.flush(); });
     await view.clock.advance(2_100);
     assert(view.clock.timers.size > 0, "The cancellation must interrupt genuinely pending continuation.");
     const reads = view.queries.length;
-    if (ending === "revocation") await act(async () => { view.realtime.emit("chat:room:unavailable", { reason: "access" }); await flush(); });
+    if (ending === "revocation") await act(async () => { view.realtime.emit("chat:room:unavailable", { reason: "access" }); await view.flush(); });
     else if (ending === "account switch") await view.switchAccount();
     else await view.unmount();
     await view.clock.advance(60_000);
@@ -370,11 +407,11 @@ test("signals received while the actual deferred request is held coalesce withou
     held = true; const snapshot = view.response(query);
     return new Promise(resolve => { release = () => resolve(snapshot); });
   });
-  await act(async () => { view.realtime.acknowledge(); await flush(); });
+  await act(async () => { view.realtime.acknowledge(); await view.flush(); });
   await view.clock.advance(2_100); assert.equal(view.active, 1);
-  await act(async () => { for (let index = 0; index < 40; index++) view.realtime.emit("chat:room:changed"); await flush(); });
+  await act(async () => { for (let index = 0; index < 40; index++) view.realtime.emit("chat:room:changed"); await view.flush(); });
   await view.clock.advance(1_000); assert.equal(view.active, 1); assert.equal(view.maximum, 1);
-  await act(async () => { release(); await flush(); }); await view.clock.advance(30_000);
+  await act(async () => { release(); await view.flush(); }); await view.clock.advance(30_000);
   const actual = view.visibleIds(); assert(actual.length <= 200);
   assert.deepEqual(actual, view.rows.slice(-actual.length).map(row => row.id));
   assert(view.queries.length <= 8, "The forty signals must not create one request per hint.");
@@ -391,7 +428,7 @@ for (const malformed of ["missing checkpoint", "fresh opaque token without canon
         ...(malformed === "missing checkpoint" ? { newerCursor: null } : { items: [view.rows[0]], newerCursor: `fresh-opaque-${crypto.randomUUID()}` }) };
       return Response.json(value);
     });
-    await act(async () => { view.realtime.acknowledge(); await flush(); }); await view.clock.advance(30_000);
+    await act(async () => { view.realtime.acknowledge(); await view.flush(); }); await view.clock.advance(30_000);
     const reads = view.queries.length; assert.equal(view.active, 0); assert.equal(view.clock.timers.size, 0);
     assert(view.dom.window.document.body.textContent?.includes("couldn't check room access"));
     await view.clock.advance(60_000); assert.equal(view.queries.length, reads, "Malformed progress must not start a permanent retry loop.");

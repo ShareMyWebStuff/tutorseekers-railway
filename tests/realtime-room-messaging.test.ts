@@ -162,6 +162,11 @@ test("blocked-only activity produces no change hint while unrelated permitted re
   assert.equal(h.events[0].socketId, "unrelated");
   h.states.set("blocked", state({ visibilityKey: "blocked-now", visibleSequence: "0" })); h.manager.invalidateUser("blocked");
   await until(() => h.events.some(event => event.socketId === "blocked" && event.name === "chat:room:access-changed"));
+  await until(() => h.events.some(event => event.socketId === "blocked" && event.name === "chat:room:changed"));
+  const hidden = h.events.filter(event => event.socketId === "blocked" && event.name === "chat:room:changed").length;
+  h.states.set("unrelated", state({ visibleSequence: "3" })); h.manager.changed(roomId);
+  await until(() => h.events.filter(event => event.socketId === "unrelated" && event.name === "chat:room:changed").length === 2);
+  assert.equal(h.events.filter(event => event.socketId === "blocked" && event.name === "chat:room:changed").length, hidden);
 });
 
 test("membership epochs, owner eligibility and confirmed revocation terminate active views", async t => {

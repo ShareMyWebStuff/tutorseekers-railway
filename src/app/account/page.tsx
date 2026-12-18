@@ -35,7 +35,7 @@ async function Account({ searchParams }: { searchParams: AccountSearchParams }) 
         <div><dt className="text-sm">Account type</dt><dd>{roleLabels[session.user.role as keyof typeof roleLabels]}</dd></div>
         <div><dt className="text-sm">Account ID</dt><dd className="break-all font-mono text-sm">{session.user.id}</dd></div>
       </dl>
-      <PrivacySettings key={session.user.id} accountUserId={session.user.id} />
+      <PrivacySettings key={session.user.id} accountUserId={session.user.id} accountDisplayName={session.user.name} />
       <NotificationSettings key={`notifications:${session.user.id}`} accountUserId={session.user.id} accountSessionId={session.session.id} />
       <AccountActions key={`${session.user.id}:${errorCode ?? ""}`} googleEnabled={googleEnabled}
         googleConnected={accounts.some((account) => account.providerId === "google")} errorCode={errorCode} />

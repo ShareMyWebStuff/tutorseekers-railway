@@ -47,6 +47,36 @@ test("account Privacy has an accessible default-off saved state and one authorit
   assert.match(f.dom.window.document.body.textContent!, /Presence sharing is disabled/);
 });
 
+test("room presence consent previews the approved label and changes only its own saved flag", async t => {
+  const f = await fixture(t);
+  let saved = { eligible: true, shareOnlinePresence: true, sendReadReceipts: true, shareRoomPresence: false, version: "2" };
+  const writes: unknown[] = [];
+  t.mock.method(globalThis, "fetch", async (_url: unknown, init: RequestInit) => {
+    assert.equal(new Headers(init.headers).get("X-Account-Privacy-Version"), "3");
+    if (init.method === "PATCH") { const input = JSON.parse(String(init.body)); writes.push(input); saved = { ...saved, ...input, version: "3" }; }
+    return Response.json(saved);
+  });
+  await f.render(createElement(f.PrivacySettings, { accountUserId: "me", accountDisplayName: "  E\u0301lodie   Tutor  " }));
+  const controls = [...f.dom.window.document.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')];
+  assert.equal(controls.length, 3); assert.equal(controls[2].checked, false); assert.equal(controls[2].disabled, false);
+  assert.match(controls[2].closest("label")!.textContent!, /Show when I’m online in chat rooms/);
+  assert.equal(controls[2].getAttribute("aria-describedby"), "room-presence-help room-presence-name room-presence-state");
+  assert.match(f.dom.window.document.getElementById("room-presence-name")!.textContent!, /chat display name “Élodie Tutor” and room role/);
+  assert(f.dom.window.document.getElementById("privacy-settings"));
+  await f.click(controls[2]);
+  assert.deepEqual(writes, [{ shareRoomPresence: true, version: "2" }]);
+  assert.equal(controls[0].checked, true); assert.equal(controls[1].checked, true); assert.equal(controls[2].checked, true);
+  assert.match(f.dom.window.document.body.textContent!, /Room presence sharing is enabled/);
+});
+
+test("room consent never previews a contact-bearing account name as a participant label", async t => {
+  const f = await fixture(t);
+  t.mock.method(globalThis, "fetch", async () => Response.json({ eligible: true, shareOnlinePresence: false, sendReadReceipts: false, shareRoomPresence: false, version: "0" }));
+  await f.render(createElement(f.PrivacySettings, { accountUserId: "me", accountDisplayName: "private@example.test" }));
+  const preview = f.dom.window.document.getElementById("room-presence-name")!.textContent!;
+  assert.match(preview, /chat display name “Room member”/); assert(!preview.includes("private@example.test"));
+});
+
 test("ineligible accounts get a disabled control with an adult eligibility explanation", async (t) => {
   const f = await fixture(t); let calls = 0;
   t.mock.method(globalThis, "fetch", async () => { calls++; return Response.json({ eligible: false, shareOnlinePresence: false, version: "0" }); });

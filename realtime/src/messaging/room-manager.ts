@@ -3,14 +3,17 @@ import type { AccountRole, RoomChangedEvent, RoomSubscriptionAcknowledgement, Ro
 import { isRoomSubscriptionInput, roomRealtimeTiming } from "../../../shared/realtime";
 import type { RoomPermissionState } from "../notifications/room-store";
 import { ExpiryQueue } from "../auth/expiry-queue";
+import { createRoomOccupancyManager, type RoomOccupancyClock, type RoomOccupancyPayloads, type RoomOccupancySource, type RoomOccupancyStamp } from "./room-occupancy";
+import type { RoomOccupancyCandidate, RoomOccupancySnapshot } from "../notifications/room-store";
+import { isRoomOccupancyVisibility, isRoomParticipantsInput, type RoomParticipantsAcknowledgement, type RoomVisibilityAcknowledgement } from "../../../shared/realtime/room-occupancy-events";
 
 type Identity = Readonly<{ socketId: string; userId: string; sessionId: string; role: AccountRole; isCurrent(): boolean }>;
 type Acknowledge = (value: RoomSubscriptionAcknowledgement) => void;
-type View = { roomId: string; subscriptionId: string; revision: number; state?: RoomPermissionState; joined: boolean; unavailable: boolean };
-type Source = { identity: Identity; view?: View; tokens: number; tokenAt: number };
+type View = { roomId: string; subscriptionId: string; revision: number; state?: RoomPermissionState; joined: boolean; unavailable: boolean; visible: boolean; noGrace: boolean; occupancy: RoomOccupancyStamp };
+type Source = { identity: Identity; view?: View; tokens: number; tokenAt: number; visibilityTokens: number; visibilityTokenAt: number };
 type Entry = { view: View; revision: number; force: boolean; acknowledgements: Acknowledge[] };
 type Work = { key: string; roomId: string; userId: string; sessionId: string; entries: Map<Source, Entry> };
-type Payloads = { "chat:room:changed": RoomChangedEvent; "chat:room:access-changed": RoomChangedEvent; "chat:room:unavailable": RoomUnavailableEvent };
+type Payloads = { "chat:room:changed": RoomChangedEvent; "chat:room:access-changed": RoomChangedEvent; "chat:room:unavailable": RoomUnavailableEvent } & RoomOccupancyPayloads;
 
 /** Only active local views are indexed. One shared queue, indexed expiry heap
  * and timer serve every socket; no persistent-member fan-out or body lookup. */
@@ -25,6 +28,8 @@ export function createRoomSubscriptionManager(options: {
   queueMax?: number;
   maxSources?: number;
   permissionLeaseMs?: number;
+  occupancyLookup?(roomId: string, candidates: readonly RoomOccupancyCandidate[]): Promise<RoomOccupancySnapshot | null>;
+  occupancyClock?: RoomOccupancyClock;
 }) {
   const now = options.now ?? Date.now, concurrency = options.concurrency ?? 4, queueMax = options.queueMax ?? 1_000;
   const maxSources = options.maxSources ?? 20_000, lease = options.permissionLeaseMs ?? roomRealtimeTiming.permissionLeaseMs;
@@ -33,7 +38,18 @@ export function createRoomSubscriptionManager(options: {
   const pending = new Map<string, Work>(), running = new Set<string>(), expiries = new ExpiryQueue<Source>();
   let stopped = false, active = 0, admissionRevision = 0, timer: ReturnType<typeof setTimeout> | undefined, coalesce: ReturnType<typeof setTimeout> | undefined;
   const counts = { received: 0, rejected: 0, queries: 0, outgoing: 0, maximumActive: 0, maximumPending: 0 };
+  const visibilityCounts = { received: 0, accepted: 0, rateLimited: 0, rejected: 0 };
   const current = (source: Source, view = source.view, revision = view?.revision) => !stopped && !!view && sources.get(source.identity.socketId) === source && source.view === view && view.revision === revision && source.identity.isCurrent();
+  const occupancySource = (source: Source): RoomOccupancySource | undefined => {
+    const view = source.view, state = view?.state;
+    if (!view || !state || !view.joined) return undefined;
+    const revision = view.revision;
+    return { ...source.identity, roomId: view.roomId, subscriptionId: view.subscriptionId, fence: state.fence, visible: view.visible, noGrace: view.noGrace,
+      sessionExpiresAt: state.sessionExpiresAt, expiresAt: state.expiresAt, stamp: view.occupancy, current: () => current(source, view, revision) && !view.unavailable };
+  };
+  const occupancy = options.occupancyLookup ? createRoomOccupancyManager({ lookup: options.occupancyLookup, isHealthy: options.isHealthy, clock: options.occupancyClock,
+    sources: roomId => [...byRoom.get(roomId) ?? []].flatMap(source => { const value = occupancySource(source); return value ? [value] : []; }),
+    emit: options.emit }) : undefined;
   const index = (map: Map<string, Set<Source>>, key: string, source: Source) => { const entries = map.get(key) ?? new Set<Source>(); entries.add(source); map.set(key, entries); };
   const unindex = (map: Map<string, Set<Source>>, key: string, source: Source) => { const entries = map.get(key); entries?.delete(source); if (!entries?.size) map.delete(key); };
   const payload = (view: View): RoomChangedEvent => ({ version: 1, roomId: view.roomId, subscriptionId: view.subscriptionId });
@@ -44,12 +60,14 @@ export function createRoomSubscriptionManager(options: {
   };
   const acknowledge = (callback: Acknowledge, response: RoomSubscriptionAcknowledgement) => { try { callback(response); } catch { /* Untrusted acknowledgement handlers cannot break the queue. */ } };
   const unrelate = (source: Source, view: View) => { for (const userId of view.state?.relatedUserIds ?? []) if (userId !== source.identity.userId) unindex(byUser, userId, source); };
-  const leave = (source: Source, view: View) => {
+  const leave = (source: Source, view: View, grace = false) => {
+    const projection = occupancySource(source); if (projection && !grace) occupancy?.hide(projection);
     view.revision++; unrelate(source, view); unindex(byRoom, view.roomId, source); expiries.delete(source);
     const key = JSON.stringify([view.roomId, source.identity.userId, source.identity.sessionId]), waiting = pending.get(key);
     waiting?.entries.delete(source); if (waiting?.entries.size === 0) pending.delete(key);
     if (pending.size === 0 && coalesce) { clearTimeout(coalesce); coalesce = undefined; }
     if (source.view === view) source.view = undefined;
+    occupancy?.refresh(view.roomId);
     void options.leave(source.identity.socketId, view.roomId).catch(() => undefined);
     arm();
   };
@@ -142,8 +160,12 @@ export function createRoomSubscriptionManager(options: {
         unavailable(source, view, "access"); continue;
       }
       unrelate(source, view); view.state = state; view.unavailable = false;
+      view.noGrace = false;
       for (const userId of state.relatedUserIds ?? []) index(byUser, userId, source);
       schedule(source);
+      // Occupancy owns a fixed renewal deadline. Message-triggered permission
+      // checks must neither postpone it nor mint a new viewer lease.
+      occupancy?.refresh(view.roomId, !old || recovered);
       for (const callback of entry.acknowledgements) acknowledge(callback, { ok: true, roomId: view.roomId, subscriptionId: view.subscriptionId });
       if (old && (old.visibilityKey !== state.visibilityKey || old.canSend !== state.canSend) || recovered) emit(source, view, "chat:room:access-changed", payload(view));
       // The independent initial hint also closes the HTTP/subscription gap if
@@ -163,13 +185,13 @@ export function createRoomSubscriptionManager(options: {
   const invalidate = (entries: Iterable<Source>, force: boolean, suspend: boolean) => {
     for (const source of entries) {
       const view = source.view; if (!view || !current(source, view)) continue;
-      if (suspend) { view.revision++; if (view.state) emit(source, view, "chat:room:access-changed", payload(view)); }
+      if (suspend) { view.noGrace = true; view.revision++; if (view.state) emit(source, view, "chat:room:access-changed", payload(view)); }
       enqueue(source, force);
     }
   };
   const admit = (identity: Identity) => {
     if (stopped || sources.size >= maxSources || !identity.isCurrent()) return undefined;
-    const source: Source = { identity, tokens: 12, tokenAt: now() };
+    const source: Source = { identity, tokens: 12, tokenAt: now(), visibilityTokens: 4, visibilityTokenAt: now() };
     sources.set(identity.socketId, source); index(byUser, identity.userId, source); index(bySession, identity.sessionId, source);
     return source;
   };
@@ -178,7 +200,9 @@ export function createRoomSubscriptionManager(options: {
       if (!sources.has(identity.socketId)) admit(identity);
       // The authenticated socket already owns this identity. Keep no rejected
       // socket index: the same cleanup also removes a later lazy admission.
-      return () => { const source = sources.get(identity.socketId); if (source?.identity !== identity) return; if (source.view) leave(source, source.view); sources.delete(identity.socketId); unindex(byUser, identity.userId, source); unindex(bySession, identity.sessionId, source); };
+      return (unexpectedDisconnect = false) => { const source = sources.get(identity.socketId); if (source?.identity !== identity) return;
+        const projection = occupancySource(source); if (projection) occupancy?.disconnect(projection, unexpectedDisconnect);
+        if (source.view) leave(source, source.view, unexpectedDisconnect); sources.delete(identity.socketId); unindex(byUser, identity.userId, source); unindex(bySession, identity.sessionId, source); };
     },
     subscribe(socketId: string, input: unknown, callback: unknown, identity?: Identity) {
       counts.received++;
@@ -198,19 +222,68 @@ export function createRoomSubscriptionManager(options: {
       if (source.tokens < 1) { counts.rejected++; acknowledge(ack, { ok: false, code: "RATE_LIMITED" }); return; } source.tokens--;
       if (!source.view || source.view.roomId !== input.roomId || source.view.subscriptionId !== input.subscriptionId) {
         if (source.view) leave(source, source.view);
-        source.view = { ...input, revision: 0, joined: false, unavailable: false }; index(byRoom, input.roomId, source);
+        source.view = { ...input, revision: 0, joined: false, unavailable: false, visible: false, noGrace: false, occupancy: { revision: BigInt(0), fingerprint: "" } }; index(byRoom, input.roomId, source);
       }
       enqueue(source, false, ack);
     },
     unsubscribe(socketId: string, input: unknown) { const source = sources.get(socketId); if (source?.view && isRoomSubscriptionInput(input) && source.view.roomId === input.roomId && source.view.subscriptionId === input.subscriptionId) leave(source, source.view); },
+    visibility(socketId: string, input: unknown, callback?: unknown) {
+      visibilityCounts.received++;
+      const reply = (value: RoomVisibilityAcknowledgement) => { if (typeof callback === "function") { try { callback(value); } catch { /* Isolate untrusted acknowledgements. */ } } };
+      const source = sources.get(socketId), view = source?.view;
+      if (!isRoomOccupancyVisibility(input)) { counts.rejected++; visibilityCounts.rejected++; reply({ ok: false, code: "INVALID_INPUT" }); return; }
+      if (!source || !view || !current(source, view) || view.roomId !== input.roomId || view.subscriptionId !== input.subscriptionId) { counts.rejected++; visibilityCounts.rejected++; reply({ ok: false, code: "NOT_AVAILABLE" }); return; }
+      if (input.visible) {
+        if (!options.isHealthy() || !occupancy) { reply({ ok: false, code: "UNAVAILABLE" }); return; }
+        // Page/subscription demand cannot consume visibility recovery capacity.
+        // Only four positive changes burst; hides always bypass admission.
+        source.visibilityTokens = Math.min(4, source.visibilityTokens + Math.max(0, now() - source.visibilityTokenAt) / 2_000); source.visibilityTokenAt = now();
+        if (source.visibilityTokens < 1) { counts.rejected++; visibilityCounts.rateLimited++; reply({ ok: false, code: "RATE_LIMITED", retryAfterMs: Math.max(1, Math.ceil((1 - source.visibilityTokens) * 2_000)) }); return; }
+        source.visibilityTokens--;
+      }
+      view.visible = input.visible;
+      if (input.visible) {
+        // A rate-approved, viewer-owned resynchronisation must outrank an old
+        // client floor even when the cached population and lease are unchanged.
+        view.occupancy.revision++; view.occupancy.available = false; view.occupancy.resynchronize = true;
+      }
+      const projection = occupancySource(source);
+      if (!input.visible && projection) occupancy?.hide(projection); else occupancy?.refresh(view.roomId);
+      visibilityCounts.accepted++; reply({ ok: true, ...input });
+    },
+    participants(socketId: string, input: unknown, callback: unknown) {
+      const reply = (value: RoomParticipantsAcknowledgement) => { if (typeof callback === "function") { try { callback(value); } catch { /* Untrusted acknowledgements are isolated. */ } } };
+      if (typeof callback !== "function" || !isRoomParticipantsInput(input)) { counts.rejected++; reply({ ok: false, code: "INVALID_INPUT" }); return; }
+      const source = sources.get(socketId), view = source?.view;
+      if (!source || !view || !current(source, view) || view.roomId !== input.roomId || view.subscriptionId !== input.subscriptionId) { counts.rejected++; reply({ ok: false, code: "NOT_AVAILABLE" }); return; }
+      source.tokens = Math.min(12, source.tokens + Math.max(0, now() - source.tokenAt) / 2_000); source.tokenAt = now();
+      if (source.tokens < 1) { counts.rejected++; reply({ ok: false, code: "RATE_LIMITED" }); return; } source.tokens--;
+      const projection = occupancySource(source); reply(projection && occupancy ? occupancy.participants(projection, input) : { ok: false, code: "UNAVAILABLE" });
+    },
     changed(roomId: string) { invalidate(byRoom.get(roomId) ?? [], false, false); },
-    invalidateRoom(roomId: string) { admissionRevision++; invalidate(byRoom.get(roomId) ?? [], true, true); },
-    invalidateUser(userId: string) { admissionRevision++; invalidate(byUser.get(userId) ?? [], true, true); },
-    invalidateSession(sessionId: string) { admissionRevision++; invalidate(bySession.get(sessionId) ?? [], true, true); },
-    async reconcile() { let index = 0; for (const source of sources.values()) { invalidate([source], true, true); if (++index % 100 === 0) await setImmediate(); } },
-    unavailable() { for (const source of sources.values()) if (source.view && current(source)) { source.view.revision++; unavailable(source, source.view, "temporary"); schedule(source); } },
+    invalidateRoom(roomId: string) { admissionRevision++; occupancy?.invalidateRoom(roomId); invalidate(byRoom.get(roomId) ?? [], true, true); },
+    invalidateUser(userId: string) {
+      admissionRevision++;
+      const entries = [...byUser.get(userId) ?? []], ownerRooms = new Set(entries.flatMap(source => source.view && source.identity.userId !== userId ? [source.view.roomId] : []));
+      for (const roomId of ownerRooms) occupancy?.invalidateRoom(roomId);
+      occupancy?.invalidateUser(userId, [...new Set(entries.flatMap(source => source.view && !ownerRooms.has(source.view.roomId) ? [source.view.roomId] : []))]);
+      invalidate(entries, true, true);
+    },
+    invalidateOccupancyUser(userId: string) {
+      occupancy?.invalidateUser(userId, [...new Set([...byUser.get(userId) ?? []].flatMap(source => source.view && source.identity.userId === userId ? [source.view.roomId] : []))]);
+    },
+    invalidateSession(sessionId: string) {
+      admissionRevision++;
+      const entries = [...bySession.get(sessionId) ?? []];
+      occupancy?.invalidateSession(sessionId, [...new Set(entries.flatMap(source => source.view ? [source.view.roomId] : []))]);
+      invalidate(entries, true, true);
+    },
+    async reconcile() { occupancy?.invalidateAll(); let index = 0; for (const source of sources.values()) { invalidate([source], true, true); if (++index % 100 === 0) await setImmediate(); } },
+    unavailable() { occupancy?.invalidateAll(); for (const source of sources.values()) if (source.view && current(source)) { source.view.noGrace = true; source.view.revision++; unavailable(source, source.view, "temporary"); schedule(source); } },
+    getVisibilityDiagnostics: () => Object.freeze({ ...visibilityCounts }),
     getDiagnostics: () => Object.freeze({ ...counts, sources: sources.size, subscriptions: [...sources.values()].filter(source => source.view).length, pending: pending.size, pendingSources: [...pending.values()].reduce((count, work) => count + work.entries.size, 0), active, timerCount: Number(!!timer) + Number(!!coalesce), expiryEntries: expiries.size }),
-    stop() { if (stopped) return; for (const source of sources.values()) if (source.view) leave(source, source.view); stopped = true; if (timer) clearTimeout(timer); if (coalesce) clearTimeout(coalesce); timer = coalesce = undefined; sources.clear(); byRoom.clear(); byUser.clear(); bySession.clear(); pending.clear(); expiries.clear(); },
+    getOccupancyDiagnostics: () => occupancy?.getDiagnostics() ?? { rooms: 0, pending: 0, active: 0, graces: 0, subscriptions: 0, timerCount: 0, expiryEntries: 0, queries: 0, outgoing: 0, rejected: 0, maximumActive: 0, maximumPending: 0 },
+    stop() { if (stopped) return; occupancy?.stop(); for (const source of sources.values()) if (source.view) leave(source, source.view); stopped = true; if (timer) clearTimeout(timer); if (coalesce) clearTimeout(coalesce); timer = coalesce = undefined; sources.clear(); byRoom.clear(); byUser.clear(); bySession.clear(); pending.clear(); expiries.clear(); },
   };
 }
 

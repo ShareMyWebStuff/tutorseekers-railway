@@ -3,12 +3,17 @@ import type { Pool } from "pg";
 import { isAccountRole, type AccountRole } from "../../../shared/account-roles";
 import { canReadRoomMessages, canSendRoomMessage } from "../../../src/lib/chat-rooms/permissions";
 import type { ChatRoom, ChatRoomAccount, ChatRoomMember, RoomPolicyContext } from "../../../src/lib/chat-rooms/types";
+import { roomPresenceDisplayName } from "../../../shared/room-occupancy";
 
 export type RoomPermissionState = Readonly<{
   role: AccountRole; fence: string; sessionExpiresAt: number; expiresAt: number | null;
   visibilityKey: string; visibleSequence: string; canSend: boolean;
   messageVisible?: boolean; relatedUserIds: readonly string[];
 }>;
+export type RoomOccupancyCandidate = Readonly<{ userId: string; sessionId: string; role: AccountRole; fence: string }>;
+export type RoomOccupancyMember = Readonly<{ userId: string; shareRoomPresence: boolean; displayName: string | null; roomRole: "owner" | "moderator" | "member" }>;
+export type RoomOccupancyGrant = Readonly<{ userId: string; sessionId: string; fence: string; sessionExpiresAt: number }>;
+export type RoomOccupancySnapshot = Readonly<{ members: readonly RoomOccupancyMember[]; grants: readonly RoomOccupancyGrant[]; blockedPairs: readonly (readonly [string, string])[]; expiresAt: number | null }>;
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const identifier = (value: string) => typeof value === "string" && value.length > 0 && value.length <= 512 && !/[\s\p{C}]/u.test(value);
 const utc = (column: string) => `to_char(${column} AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`;
@@ -18,6 +23,71 @@ const utc = (column: string) => `to_char(${column} AT TIME ZONE 'UTC','YYYY-MM-D
  * exposed to callers. The same canonical read/send decisions authorize HTTP. */
 export function createRoomNotificationStore(pool: Pick<Pool, "connect">) {
   return Object.freeze({
+    /** One bounded room snapshot for the accounts actually viewing it. This
+     * never scans durable room membership and does not read message history. */
+    async lookupOccupancy(roomId: string, candidates: readonly RoomOccupancyCandidate[]): Promise<RoomOccupancySnapshot | null> {
+      if (!uuid.test(roomId) || !candidates.length || candidates.length > 2_000
+        || candidates.some(value => !identifier(value.userId) || !identifier(value.sessionId) || !isAccountRole(value.role) || typeof value.fence !== "string" || value.fence.length > 512)) return null;
+      const users = [...new Set(candidates.map(value => value.userId))];
+      if (users.length > 1_000) throw new Error("Room occupancy capacity exceeded.");
+      const client = await pool.connect();
+      try {
+        await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
+        const room = (await client.query<ChatRoom>(`SELECT r.id,r."ownershipType",r."ownerIdentityId",r."createdByIdentityId",
+          r.visibility,r.audience,r.status,r."postingMode",r."maxMembers",r."nextMessageSequence"::text,r.version::text,
+          ${utc('r."expiresAt"')} AS "expiresAt",'' AS name,NULL::text AS description,NULL::text AS subject,NULL::text AS "educationLevel",NULL::text AS rules,
+          '' AS "createdAt",'' AS "updatedAt",NULL::text AS "archivedAt" FROM chat_room r WHERE r.id=$1`, [roomId])).rows[0];
+        if (!room || !["active", "locked"].includes(room.status)) { await client.query("COMMIT"); return null; }
+        const sessions = (await client.query<{ id: string; userId: string; expires: string; now: string }>(`SELECT id,"userId",extract(epoch FROM "expiresAt")::text AS expires,
+          extract(epoch FROM clock_timestamp())::text AS now FROM "session" WHERE id=ANY($1::text[]) AND "userId"=ANY($2::text[]) AND "expiresAt">clock_timestamp()`,
+        [[...new Set(candidates.map(value => value.sessionId))], users])).rows;
+        type Account = ChatRoomAccount & { shareRoomPresence: boolean; displayName: string | null };
+        const accounts = (await client.query<Account>(`SELECT i.id AS "identityId",u.id AS "userId",u.role,
+          (u.banned IS TRUE AND (u."banExpires" IS NULL OR u."banExpires">clock_timestamp())) AS "activeBan",
+          p."ageCategory",p."tutorVerificationStatus",p."messagingStatus",COALESCE(preference."shareRoomPresence",false) AS "shareRoomPresence",
+          CASE WHEN preference."shareRoomPresence" IS TRUE THEN left(u.name,1000) ELSE NULL END AS "displayName"
+          FROM messaging_identity i JOIN "user" u ON u.id=i."userId" LEFT JOIN messaging_profile p ON p."userId"=u.id
+          LEFT JOIN account_presence_preference preference ON preference."userId"=u.id WHERE u.id=ANY($1::text[]) OR i.id=$2::uuid`, [users, room.ownerIdentityId])).rows;
+        const identities = accounts.flatMap(value => value.identityId ? [value.identityId] : []);
+        const members = (await client.query<ChatRoomMember>(`SELECT "roomId","identityId","membershipRole","membershipStatus",
+          ${utc('"leftAt"')} AS "leftAt",${utc('"joinedAt"')} AS "joinedAt","membershipGeneration"::text,"restrictionRevision"::text,"historyStartSequence"::text,
+          '0' AS version,'0' AS "lastReadSequence",NULL::text AS "lastReadAt",'' AS "createdAt",'' AS "updatedAt"
+          FROM chat_room_member WHERE "roomId"=$1 AND "identityId"=ANY($2::uuid[])`, [roomId, identities])).rows;
+        const blocks = (await client.query<{ blocker: string; blocked: string }>(`SELECT "blockerIdentityId"::text AS blocker,"blockedIdentityId"::text AS blocked
+          FROM user_block WHERE "blockerIdentityId"=ANY($1::uuid[]) AND "blockedIdentityId"=ANY($1::uuid[]) LIMIT 20001`, [identities])).rows;
+        if (blocks.length > 20_000) throw new Error("Room occupancy relationship capacity exceeded.");
+        const owner = accounts.find(value => value.identityId === room.ownerIdentityId) ?? null;
+        const sessionMap = new Map(sessions.map(value => [JSON.stringify([value.userId, value.id]), value]));
+        const accountMap = new Map(accounts.map(value => [value.userId, value]));
+        const memberMap = new Map(members.map(value => [value.identityId, value]));
+        const blocked = new Map<string, Set<string>>();
+        for (const edge of blocks) { const first = blocked.get(edge.blocker) ?? new Set<string>(), second = blocked.get(edge.blocked) ?? new Set<string>(); first.add(edge.blocked); second.add(edge.blocker); blocked.set(edge.blocker, first); blocked.set(edge.blocked, second); }
+        const grants: RoomOccupancyGrant[] = [], allowed = new Map<string, RoomOccupancyMember>();
+        for (const candidate of candidates) {
+          const actor = accountMap.get(candidate.userId), session = sessionMap.get(JSON.stringify([candidate.userId, candidate.sessionId]));
+          const member = actor?.identityId ? memberMap.get(actor.identityId) : undefined;
+          if (!actor || !session || !member || actor.role !== candidate.role) continue;
+          const fence = [member.joinedAt, member.historyStartSequence, member.restrictionRevision].join("|");
+          const context: RoomPolicyContext = { actor, room, owner, membership: member,
+            blockConflict: !!room.ownerIdentityId && actor.identityId !== room.ownerIdentityId && !!blocked.get(actor.identityId!)?.has(room.ownerIdentityId), now: Number(session.now) * 1000 };
+          if (fence !== candidate.fence || !canReadRoomMessages(context).allowed) continue;
+          const sessionExpiresAt = Number(session.expires) * 1000;
+          if (sessionExpiresAt <= Date.now()) continue;
+          grants.push({ userId: candidate.userId, sessionId: candidate.sessionId, fence, sessionExpiresAt });
+          allowed.set(candidate.userId, { userId: candidate.userId, shareRoomPresence: actor.shareRoomPresence === true,
+            displayName: actor.shareRoomPresence === true ? roomPresenceDisplayName(actor.displayName) : null,
+            roomRole: actor.identityId === room.ownerIdentityId ? "owner" : member.membershipRole });
+        }
+        const identityUsers = new Map(accounts.flatMap(value => value.identityId && value.userId ? [[value.identityId, value.userId] as const] : []));
+        const blockedPairs: [string, string][] = [];
+        for (const edge of blocks) { const first = identityUsers.get(edge.blocker), second = identityUsers.get(edge.blocked); if (first && second && allowed.has(first) && allowed.has(second)) blockedPairs.push([first, second]); }
+        await client.query("COMMIT");
+        const expiresAt = room.expiresAt === null ? null : Date.parse(room.expiresAt);
+        if (expiresAt !== null && expiresAt <= Date.now()) return null;
+        return { members: [...allowed.values()], grants, blockedPairs, expiresAt };
+      } catch (error) { await client.query("ROLLBACK").catch(() => undefined); throw error; }
+      finally { client.release(); }
+    },
     async lookup(roomId: string, userId: string, sessionId: string, messageId?: string): Promise<RoomPermissionState | null> {
       if (!uuid.test(roomId) || !identifier(userId) || !identifier(sessionId) || (messageId !== undefined && !uuid.test(messageId))) return null;
       const client = await pool.connect();

@@ -156,7 +156,7 @@ Subscription registration and message delivery use current SELECT-only snapshots
 
 The browser subscribes after attaching listeners and retrieves missing messages after every accepted subscription/reconnection. Minimal signals trigger bounded HTTP incremental retrieval through TS-CHAT-008. A fixed 100ms coalescer, one in-flight request and a dirty bit retain the final burst update. Ordinary messages retain composer focus/drafts and scroll anchors. Confirmed denial clears all protected state; temporary transport failure preserves safe HTTP functionality. There is no additional Socket.IO instance or continuous browser polling.
 
-Apply migration 025 using the existing migration principal before enabling this version of realtime. Extend an existing restricted realtime role with only these columns (substitute its actual name/schema):
+Apply migrations through 026 using the existing migration principal before enabling the current room messaging and occupancy version of realtime. Migration 025 provides live message hints; 026 adds separate opt-in room presence. Extend an existing restricted realtime role with these room-policy columns and the narrow occupancy additions below (substitute its actual name/schema):
 
 ```sql
 GRANT SELECT (id,"ownershipType","ownerIdentityId","createdByIdentityId",visibility,audience,status,
@@ -169,7 +169,7 @@ GRANT SELECT (id,"roomId","senderIdentityId","messageSequence")
   ON TABLE public.chat_room_message TO realtime_service;
 ```
 
-Existing session/user/profile/identity/block column grants below are reused. No room message body, name, description, rules, member read position, write permission or new EXECUTE grant is needed by realtime. Readiness verifies the installed triggers and exact metadata columns when chat tables exist, while private-only legacy test schemas retain their earlier readiness requirements. Room subscriptions fail safely when group migrations/grants are missing.
+Existing session/user/profile/identity/block column grants below are reused. No room message body, room name, description, rules, member read position, write permission or new EXECUTE grant is needed by realtime. TS-CHAT-010 separately requires the bounded, explicitly consented account-name projection and room privacy flag described next. Readiness verifies the installed triggers and exact metadata columns when chat tables exist, while private-only legacy test schemas retain their earlier readiness requirements. Room subscriptions fail safely when group migrations/grants are missing.
 
 For an already restricted **web writer**, retain its existing business permissions and grant execution of the new invoker-only trigger/publisher functions; PUBLIC execution remains revoked:
 
@@ -181,6 +181,29 @@ GRANT EXECUTE ON FUNCTION public.chat_room_publish_live_change(text,uuid,uuid,te
 ```
 
 No new environment variable is required for production: retain the existing exact web origin, public realtime build URL, same database and direct listener connection. For isolated browser verification, `npm run chat:test:live` requires `CHAT_TEST_DATABASE_URL` (named disposable loopback database), `CHAT_LIVE_BROWSER_WEB_URL` and `CHAT_LIVE_BROWSER_REALTIME_URL`; optionally set `CHAT_LIVE_BROWSER_SCREENSHOTS`. Build the web client with that same realtime URL first. The fixture uses fictional Better Auth accounts, a disposable restricted realtime principal, production web, real Socket.IO/PostgreSQL and guarded cleanup. See [the handover](ts-chat-009-handover.md) for actual results and three-account manual steps.
+
+## Room occupancy and participant lists (TS-CHAT-010)
+
+The existing room view and `subscriptionId` also carry supplementary occupancy. The browser sends strict `chat:room:occupancy-visibility` packets `{roomId,subscriptionId,visible}` and bounded `chat:room:participants` requests `{roomId,subscriptionId,revision,cursor?,limit?}`. The latter acknowledges one authorised page of at most 50 records. Server `chat:room:occupancy` carries `{version:1,roomId,subscriptionId,revision,onlineCount,sharing,validUntil}`; `chat:room:occupancy-unavailable` carries only `{version:1,roomId,subscriptionId}`. `sharing` describes the requesting account's own room preference. No second connection/subscription, HTTP roster service, generic emit or browser-selected identity is introduced.
+
+PostgreSQL validates only current local source candidates in one bounded read-only room snapshot. Canonical read authority plus active/locked lifecycle, original admission fences and opt-in consent control publication. Bilateral blocks filter each viewer's complete population before count and pagination. Distinct accounts are deduplicated across tabs/devices. Participant records contain only room-scoped opaque ID, approved display label, room role and self marker. Cursors use authenticated encryption scoped to room/viewer/session/subscription/admission/revision. Per-view decimal revisions change for that viewer's permitted projection, own sharing choice or explicit rate-approved visible resynchronisation. This own-view recovery can advance above the client's stale-response floor without extending the cached lease or notifying other viewers; blocked/unconsented activity does not generate unchanged activity summaries. Names require explicit previewed group-disclosure consent, not merely existence in Better Auth.
+
+One shared coalescer and indexed expiry queue bound work. Unexpected transport close/error or ping timeout may receive up to 7.5 seconds of server-controlled grace; explicit hidden/navigation/sign-out, consent withdrawal and authoritative invalidation do not. TS-CHAT-010A separates exact-view authority leases from shared cache refresh and last publication: renewal runs on fixed wall-clock 30-second boundaries, independent of first arrival or messages, with maximum 45-second leases capped by current authority. Unrelated blocked/non-sharing activity cannot move a viewer's acknowledgement expiry, invalidate its authorised cursor or cause an early availability transition. New and replacement views require their own captured authority binding; an old identity/session cache grant cannot establish consent. Opportunistic admission failure retains unaffected valid authority only until its existing expiry. Security invalidation still fences protected data immediately. Occupancy changes do not retrieve history or consume its HTTP rate budget.
+
+Visibility packets support an optional typed acknowledgement confirming the exact room, subscription and visibility, or rejecting with `INVALID_INPUT`, `NOT_AVAILABLE`, `UNAVAILABLE` or `RATE_LIMITED` (bounded `retryAfterMs` of 1–2,000 ms). Positive visibility has a dedicated four-action burst and one token per two seconds; subscription/participant pages retain their existing 12-action bucket. Hides are immediate even when admission is exhausted. The client coalesces the latest intent behind one in-flight operation and one retry timer, with six attempts and a five-second acknowledgement timeout. Only a matching current-operation typed acknowledgement completes visibility recovery; independently validated summaries cannot cancel its retries, and emit success alone cannot confirm acceptance. Lifecycle changes fence delayed acknowledgements and cancel obsolete positive work. Participant acknowledgements retain the existing outbound byte-admission safeguard.
+
+Migration `026_chat_room_presence_privacy.sql` must be installed before these binaries. It adds default-false `account_presence_preference."shareRoomPresence"`, preserves independent private-presence/receipt preferences and reuses `presence.preference_changed`. Extend the current restricted realtime role only with:
+
+```sql
+GRANT SELECT (name) ON TABLE public."user" TO realtime_service;
+GRANT SELECT ("shareRoomPresence") ON TABLE public.account_presence_preference TO realtime_service;
+```
+
+Retain existing user/session/profile/identity/block and room-policy grants. A web writer with column-specific preference privileges also requires SELECT/INSERT/UPDATE on the new column; an existing table-wide preference grant already covers it. Realtime receives no preference write permission or message-body/read-cursor access. Current chat readiness verifies the new SELECT columns and existing enabled privacy triggers.
+
+Run a **single realtime service replica**. Local occupancy maps and process-keyed cursors/IDs are ephemeral and cannot provide a correct global count across independent replicas. PostgreSQL LISTEN/NOTIFY distributes authoritative invalidations, not live socket membership. A future distributed implementation requires a separate service-boundary change. Restarting realtime loses occupancy only and reconnecting clients obtain fresh authority; durable membership, messages and privacy preferences remain.
+
+The [TS-CHAT-010 handover](ts-chat-010-handover.md) retains original resource, consent and validation evidence. The [TS-CHAT-010A corrective handover](ts-chat-010a-handover.md) supersedes its lease, visibility-admission and recovery descriptions and records current validation. Deploy updated realtime before the updated web client; older clients may omit the acknowledgement, while a newer client against an old server conceals unconfirmed occupancy after bounded retries. No new migration or dependency is required by 010A. `npm run chat:test:occupancy` uses the existing disposable live-room browser fixture and compatible production build, with the established `CHAT_TEST_DATABASE_URL`, `CHAT_LIVE_BROWSER_WEB_URL`, `CHAT_LIVE_BROWSER_REALTIME_URL` and optional screenshot directory conventions. Design bounds and historical tests are not production capacity measurements.
 
 ## Ticket endpoint and rate limiting
 
@@ -519,6 +542,10 @@ GRANT SELECT ("blockerIdentityId", "blockedIdentityId")
 -- Migrations 013/014: preference metadata only; presence activity is never written.
 GRANT SELECT ("userId", "shareOnlinePresence", "sendReadReceipts", version)
   ON TABLE public.account_presence_preference TO realtime_service;
+-- Migration 026 / TS-CHAT-010: explicitly consented room projection only.
+GRANT SELECT (name) ON TABLE public."user" TO realtime_service;
+GRANT SELECT ("shareRoomPresence")
+  ON TABLE public.account_presence_preference TO realtime_service;
 -- Migration 014: delivery evidence needed for current recipient validation.
 GRANT SELECT ("conversationId", "identityId", "policyGeneration", "deliveredRanges")
   ON TABLE public.conversation_receipt TO realtime_service;
@@ -532,7 +559,7 @@ GRANT EXECUTE ON FUNCTION public.messaging_cleanup_sync_changes(text, integer)
   TO realtime_service;
 ```
 
-No message body, conversation subject, member name/email, session token, full account access or business messaging writes are needed by realtime. Only the listed eligibility enums, protected membership/ownership columns, preference flags/version and current delivery coverage are selected. Receipt routing does not need `readRanges`, `readReceiptGeneration` or `receiptRevision`. Realtime does not insert or update preferences, receipts or activity. Recovery cleanup can delete journal metadata and advance its retention floor; it cannot change the version counter or insert journal records. Authentication ticket deletion remains separate from messaging reads. Readiness probes all required columns without returning records or modifying data; apply these grants to an existing restricted realtime principal before deployment. Review inherited/public privileges as well as explicit grants, and never use the database owner as the restricted service. Real PostgreSQL tests verify narrow grants and deny sensitive reads/writes. See [PostgreSQL GRANT](https://www.postgresql.org/docs/17/sql-grant.html) for column privileges.
+No message body, conversation subject, email, session token, full account access or business messaging writes are needed by realtime. Only the listed eligibility enums, protected membership/ownership columns, preference flags/version and current delivery coverage are selected; room occupancy additionally uses the explicitly consented bounded name projection and new room-preference SELECT grants above. Receipt routing does not need `readRanges`, `readReceiptGeneration` or `receiptRevision`. Realtime does not insert or update preferences, receipts or activity. Recovery cleanup can delete journal metadata and advance its retention floor; it cannot change the version counter or insert journal records. Authentication ticket deletion remains separate from messaging reads. Readiness probes all required columns without returning records or modifying data; apply these grants to an existing restricted realtime principal before deployment. Review inherited/public privileges as well as explicit grants, and never use the database owner as the restricted service. Real PostgreSQL tests verify narrow grants and deny sensitive reads/writes. See [PostgreSQL GRANT](https://www.postgresql.org/docs/17/sql-grant.html) for column privileges.
 
 For migrations 013/014, a separately restricted **web writer** needs SELECT, INSERT and UPDATE on `public.account_presence_preference`; DELETE is unnecessary. Its existing user/session/profile and API-rate-limit grants remain required. Migration 014 additionally needs the following rights, alongside existing conversation writes and recovery grants. Substitute your existing web role:
 
