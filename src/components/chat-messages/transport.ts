@@ -21,6 +21,7 @@ function room(value: unknown): value is RoomChatRoom {
   return record(value) && typeof value.id === "string" && typeof value.name === "string"
     && typeof value.canSend === "boolean" && typeof value.canLeave === "boolean" && typeof value.canManage === "boolean"
     && (value.canModerateMessages === undefined || typeof value.canModerateMessages === "boolean")
+    && (value.canManageMembers === undefined || typeof value.canManageMembers === "boolean")
     && typeof value.activeMembers === "number" && typeof value.maxMembers === "number"
     && ["active", "locked", "archived"].includes(String(value.status))
     && (value.readOnlyMessage === null || typeof value.readOnlyMessage === "string");

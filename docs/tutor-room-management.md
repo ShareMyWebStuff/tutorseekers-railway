@@ -1,5 +1,9 @@
 # Tutor teaching rooms
 
+## Member management dashboard (TS-CHAT-015A)
+
+Eligible owners can choose **Manage members** on their room management page to open `/tutor/chat-rooms/[roomId]/members`. Current room moderators have the shared `/chat-rooms/[roomId]/members/manage` entry through the conversation. Search, filtered counts, pagination and details include only permitted membership metadata; blocked or protected targets remain concealed. The dashboard is read-only and preserves the existing ownership and authority rules. See the [015A handover](ts-chat-015a-handover.md) for access and validation details.
+
 ## Message report review (TS-CHAT-014)
 
 Eligible owners can open **Review message reports** from an available teaching-room management page; authorised conversation investigators have the same entry in the workspace. The room-scoped routes are `/chat-rooms/[roomId]/moderation` and `/chat-rooms/[roomId]/moderation/[caseId]`. Filters, bounded results and outstanding case counts are separate from message unread counts. Another tutor's room is not accessible through these routes.

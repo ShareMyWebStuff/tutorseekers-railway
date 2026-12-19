@@ -6,7 +6,7 @@ export type RoomChatRoom = Readonly<{
   id: string; name: string; description: string | null; subject: string | null; educationLevel: string | null;
   rules: string | null; visibility: RoomVisibility; audience: RoomAudience; status: "active" | "locked" | "archived";
   postingMode: RoomPostingMode; expiresAt: string | null; activeMembers: number; maxMembers: number;
-  canSend: boolean; readOnlyMessage: string | null; canLeave: boolean; canManage: boolean; canModerateMessages?: boolean;
+  canSend: boolean; readOnlyMessage: string | null; canLeave: boolean; canManage: boolean; canModerateMessages?: boolean; canManageMembers?: boolean;
 }>;
 export type RoomMessagePage = Readonly<{
   direction: "initial" | "older" | "newer"; items: readonly RoomChatMessage[];

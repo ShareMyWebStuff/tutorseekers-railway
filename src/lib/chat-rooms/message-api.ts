@@ -53,7 +53,8 @@ function projectRoom(room: RoomChatRoom): RoomChatRoom {
     rules: room.rules, visibility: room.visibility, audience: room.audience, status: room.status, postingMode: room.postingMode,
     expiresAt: room.expiresAt, activeMembers: room.activeMembers, maxMembers: room.maxMembers, canSend: room.canSend,
     readOnlyMessage: room.readOnlyMessage, canLeave: room.canLeave, canManage: room.canManage,
-    ...(room.canModerateMessages === undefined ? {} : { canModerateMessages: room.canModerateMessages }) };
+    ...(room.canModerateMessages === undefined ? {} : { canModerateMessages: room.canModerateMessages }),
+    ...(room.canManageMembers === undefined ? {} : { canManageMembers: room.canManageMembers }) };
 }
 function projectMessage(message: RoomChatMessage): RoomChatMessage {
   return { id: message.id, body: message.body, createdAt: message.createdAt, displayName: message.displayName, isOwnMessage: message.isOwnMessage,

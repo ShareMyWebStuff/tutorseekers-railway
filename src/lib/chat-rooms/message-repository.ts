@@ -65,6 +65,7 @@ async function roomProjection(tx: ChatRoomTransaction): Promise<RoomChatRoom> {
       : room.status === "archived" ? "This room is archived. You can still read permitted history."
         : room.postingMode === "owner_only" ? "Only the room tutor can post messages." : "Only the room tutor and moderators can post messages.",
     canLeave: canLeaveRoom(tx.context).allowed, canManage: canManageRoom(tx.context).allowed,
+    canManageMembers: canModerateRoom(tx.context).allowed,
     canModerateMessages: process.env.CHAT_ROOM_MODERATION_ENABLED === "true" && canModerateRoom(tx.context).allowed };
 }
 
