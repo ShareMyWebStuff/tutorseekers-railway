@@ -70,7 +70,12 @@ test("shutdown force-closes a stalled HTTP response within its time limit", { ti
   assert(address && typeof address !== "string");
   // Simulate a future HTTP handler that never finishes its response. Normal
   // health responses end immediately and cannot exercise the shutdown bound.
-  service.httpServer.removeAllListeners("request");
+  // Preserve the production routing/lifecycle observers. Hold only this real
+  // completed HTTP request's response, rather than removing those observers
+  // and making an admitted request look like an idle browser preconnect.
+  service.httpServer.prependListener("request", (request, response) => {
+    if (request.url === "/stalled") t.mock.method(response, "end", () => response);
+  });
   const requestStarted = once(service.httpServer, "request", { signal: AbortSignal.timeout(2_000) });
   const port = address.port;
   const socket = connectTCP({ host: "127.0.0.1", port });

@@ -114,6 +114,7 @@ async function fixture(t: TestContext, initialRows = 0) {
   t.mock.method(globalThis, "fetch", async (input: RequestInfo | URL, options?: RequestInit) => {
     const url = String(input);
     if (url.includes("get-session")) return authFetch();
+    if (url.endsWith("/unread")) return Response.json({ ok: true, unread: { roomId: room.id, count: "0", firstUnreadMessageId: null, firstUnreadCursor: null, readToken: null } });
     if (url.endsWith("/reconcile")) {
       const query = JSON.parse(String(options?.body)) as Query; queries.push({ at: clock.time, query, signal: options?.signal }); active++; maximum = Math.max(maximum, active);
       try { return await reconcile(query); } finally { active--; }

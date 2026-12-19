@@ -90,7 +90,10 @@ test("TS-CHAT-004/005 directory and discovery workflows use real Next.js, Better
     assert.deepEqual(links.map(link => link.href), ["/dashboard", "/messages", root, "/lessons"]);
     await untilTutor(async () => (await navigation.locator('a[href="/messages"]').getAttribute("aria-label")) === "Messages, 1 unread message", "The existing unread badge lost its authoritative accessible label.");
     assert.equal(await navigation.locator('a[href="/chat-rooms"]').getAttribute("aria-current"), "page");
-    assert.equal(await navigation.locator('a[href="/chat-rooms"]').locator('[aria-live]').count(), 0, "A room unread indicator was introduced prematurely.");
+    const unreadResponse = await student.context.request.get(`${fixture.web.origin}/api/chat-rooms/unread`, { headers: { Origin: fixture.web.origin } }); assert.equal(unreadResponse.status(), 200);
+    const unread = (await unreadResponse.json()).summary;
+    await untilTutor(async () => await navigation.locator('a[href="/chat-rooms"]').getAttribute("data-chat-unread-count") === unread.total, "The room unread badge did not show its independent authoritative total.");
+    assert.equal(await navigation.locator('a[href="/chat-rooms"]').getAttribute("aria-label"), `Chat Rooms, ${unread.total} unread group messages`);
     await navigation.getByRole("link", { name: "Dashboard", exact: true }).click();
     await student.page.getByRole("heading", { name: "Dashboard", exact: true }).waitFor();
     await student.page.getByRole("navigation", { name: "Account", exact: true }).getByRole("link", { name: "Lessons", exact: true }).click();
@@ -259,10 +262,11 @@ test("TS-CHAT-004/005 directory and discovery workflows use real Next.js, Better
         try {
           await menu.focus(); await student.page.keyboard.press("Enter");
           const popup = student.page.getByRole("menu");
-          await popup.getByRole("menuitem", { name: "Chat Rooms", exact: true }).waitFor();
+          const roomMenuItem = popup.getByRole("menuitem", { name: /^Chat Rooms, (?:[0-9]+ unread group messages|checking unread messages)$/ });
+          await roomMenuItem.waitFor();
           assert.deepEqual(await popup.locator("a").evaluateAll(nodes => nodes.map(node => node.getAttribute("href"))), ["/dashboard", "/messages", root, "/lessons"]);
           assert(await popup.getByRole("menuitem", { name: "Sign Out", exact: true }).isVisible());
-          assert.equal(await popup.getByRole("menuitem", { name: "Chat Rooms", exact: true }).getAttribute("aria-current"), "page");
+          assert.equal(await roomMenuItem.getAttribute("aria-current"), "page");
           // The modal popup correctly conceals its trigger from the accessibility
           // tree while open; retain the real element to inspect its state.
           assert.equal(await trigger.getAttribute("aria-expanded"), "true");

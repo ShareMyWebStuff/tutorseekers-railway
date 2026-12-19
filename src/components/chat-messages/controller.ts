@@ -51,6 +51,10 @@ export function createRoomChatController(initial: RoomChatSeed, transport: ChatT
   let blocks: Block[] = initial.page?.items.length ? [blockFor(initial.page)] : [];
   let visibilityKey = initial.page?.visibilityKey ?? "";
   let requiresInitialRead = false;
+  // Only deliberate unread navigation supplies this protected server cursor.
+  // The retained history remains contiguous and uses its ordinary checkpoints
+  // after the first page; provisional outgoing acknowledgements never enter it.
+  let unreadAfter: string | null = null, readingUnread = false;
   let stopped = false, generation = 0, sending = false, readingOlder = false, automaticPages = 0;
   let activeAttempt: ChatAttempt | null = null;
   let activeHistory: Promise<void> | null = null;
@@ -111,7 +115,7 @@ export function createRoomChatController(initial: RoomChatSeed, transport: ChatT
   };
   const deny = () => {
     generation++; for (const request of requests) request.abort(); requests.clear(); blocks = [];
-    sending = false; activeAttempt = null; activeHistory = null; pendingHistory = null; deferredNewer = null; readCooldownUntil = 0; recoveringRead = false; clearTimers();
+    sending = false; activeAttempt = null; activeHistory = null; pendingHistory = null; deferredNewer = null; readCooldownUntil = 0; recoveringRead = false; unreadAfter = null; readingUnread = false; clearTimers();
     publish({ access: "denied", room: null, messages: [], ownMessages: [], draft: "", failed: [], rejected: [], sending: false, historyLoading: false, livePending: false, olderCursor: null, newerCursor: null, hasMoreNewer: false, error: "", notice: "", sendFailure: "access-lost", sendCooldownUntil: null, revision: state.revision + 1 });
   };
   const conceal = () => {
@@ -142,9 +146,14 @@ export function createRoomChatController(initial: RoomChatSeed, transport: ChatT
   };
   const replace = (page: RoomMessagePage, own: readonly RoomChatMessage[] = []) => {
     blocks = page.items.length ? [blockFor(page)] : []; visibilityKey = page.visibilityKey;
+    // An unread opening uses an ordinary forward page in a fresh window. Its
+    // authenticated first-item checkpoint must also keep older history
+    // reachable, even though incremental forward responses omit olderCursor.
+    const olderCursor = page.olderCursor ?? (unreadAfter ? page.rangeBeforeCursor : null);
+    unreadAfter = null;
     requiresInitialRead = false;
     const canonical = new Set(page.items.map(message => message.id));
-    publish({ room: page.room, messages: unique(page.items), ownMessages: own.filter(message => !canonical.has(message.id)), olderCursor: page.olderCursor, newerCursor: page.newerCursor, hasMoreNewer: page.hasMoreNewer, livePending: false, movement: "initial", revision: state.revision + 1 });
+    publish({ room: page.room, messages: unique(page.items), ownMessages: own.filter(message => !canonical.has(message.id)), olderCursor, newerCursor: page.newerCursor, hasMoreNewer: page.hasMoreNewer, livePending: false, movement: "initial", revision: state.revision + 1 });
     trim("oldest");
   };
   const apply = (page: RoomMessagePage, direction: "older" | "newer") => {
@@ -172,7 +181,7 @@ export function createRoomChatController(initial: RoomChatSeed, transport: ChatT
       deferredNewer ??= { ...intent, direction: "newer", silent: true };
       recoveringRead = false; return;
     }
-    if ((intent.silent || recoveringRead) && page.direction === "newer" && page.hasMoreNewer && !state.livePending && !readingOlder) {
+    if ((intent.silent || recoveringRead) && page.direction === "newer" && page.hasMoreNewer && !state.livePending && !readingOlder && !readingUnread) {
       if (pendingHistory?.direction === "older" || pendingHistory?.direction === "initial") { recoveringRead = false; return; }
       if (automaticPages >= maximumAutomaticPages) {
         pendingHistory = null; deferredNewer = null; recoveringRead = false;
@@ -194,7 +203,7 @@ export function createRoomChatController(initial: RoomChatSeed, transport: ChatT
         if (transport.reconcile) {
           const initialRead = !state.room || requiresInitialRead || direction === "initial";
           const cursor = direction === "older" ? state.olderCursor : state.newerCursor;
-          const query = initialRead || !cursor ? {} : direction === "older" ? { before: cursor } : { after: cursor };
+          const query = initialRead ? unreadAfter ? { after: unreadAfter } : {} : !cursor ? {} : direction === "older" ? { before: cursor } : { after: cursor };
           const requested = new Set(allIds()), known = new Set(state.messages.map(message => message.id));
           const result = await transport.reconcile({ ids: [...requested], ...query, limit: initialRead ? 50 : 100,
             ...(initialRead ? {} : { visibilityKey }) }, controller.signal);
@@ -213,7 +222,7 @@ export function createRoomChatController(initial: RoomChatSeed, transport: ChatT
             requiresInitialRead = true; blocks = []; publish({ messages: [], ownMessages: [] });
             throw new RoomChatRequestError(503);
           } else if (!(silent && preserveWindow && state.livePending)) {
-            if (result.page.direction === "newer" && (silent || direction === "verify") && (readingOlder || preserveWindow) && (state.messages.length + state.ownMessages.length
+            if (result.page.direction === "newer" && (silent || direction === "verify") && (readingOlder || readingUnread || preserveWindow) && (state.messages.length + state.ownMessages.length
               + result.page.items.filter(item => !state.messages.some(existing => existing.id === item.id)).length > maximum)) {
               publish({ livePending: true });
             } else apply(result.page, result.page.direction);
@@ -226,7 +235,7 @@ export function createRoomChatController(initial: RoomChatSeed, transport: ChatT
         // Its first protected GET validates the original context and supplies
         // the latest page once; subsequent checks reconcile retained content.
         if (!state.room || requiresInitialRead) {
-          const page = await transport.read({}, controller.signal);
+          const page = await transport.read(unreadAfter ? { after: unreadAfter } : {}, controller.signal);
           if (!current(epoch) || controller.signal.aborted) return;
           replace(page);
           publish({ access: "ready", historyLoading: false, error: "", notice: "Messages loaded." });
@@ -245,7 +254,7 @@ export function createRoomChatController(initial: RoomChatSeed, transport: ChatT
         if (authority.visibilityKey !== visibilityKey || direction === "initial") {
           requiresInitialRead = true;
           blocks = []; publish({ messages: [], ownMessages: lateOwn() });
-          const page = await transport.read({}, controller.signal);
+          const page = await transport.read(unreadAfter ? { after: unreadAfter } : {}, controller.signal);
           if (!current(epoch) || controller.signal.aborted) return;
           replace(page, sameVisibility && page.visibilityKey === visibilityKey ? lateOwn() : []);
         } else if (direction !== "verify" && !(silent && preserveWindow && state.livePending)) {
@@ -262,7 +271,7 @@ export function createRoomChatController(initial: RoomChatSeed, transport: ChatT
               page = await transport.read({}, controller.signal);
               if (!current(epoch) || controller.signal.aborted) return;
               replace(page);
-            } else if (direction === "newer" && silent && (readingOlder || preserveWindow) && state.messages.length + state.ownMessages.length + page.items.filter(item => !state.messages.some(existing => existing.id === item.id)).length > maximum) {
+            } else if (direction === "newer" && silent && (readingOlder || readingUnread || preserveWindow) && state.messages.length + state.ownMessages.length + page.items.filter(item => !state.messages.some(existing => existing.id === item.id)).length > maximum) {
               // Retain the reader's bounded history/anchor rather than evicting
               // it during a burst. The original cursor remains reachable;
               // Jump to latest performs a deliberate latest-page replacement.
@@ -392,10 +401,11 @@ export function createRoomChatController(initial: RoomChatSeed, transport: ChatT
     getSnapshot: () => state,
     getServerSnapshot: () => state,
     verify: (preserveWindow = false) => verifyHistory("verify", false, preserveWindow),
-    refresh: () => { readingOlder = false; return verifyHistory("newer"); },
+    refresh: () => { readingOlder = false; readingUnread = false; return verifyHistory("newer"); },
     reconcileLive: (preserveWindow = false, beforeApply?: () => boolean) => verifyHistory("newer", true, preserveWindow, beforeApply),
     older: () => { readingOlder = true; recoveringRead = false; return verifyHistory("older"); },
-    latest: () => { readingOlder = false; recoveringRead = false; return verifyHistory("initial"); },
+    latest: () => { unreadAfter = null; readingUnread = false; readingOlder = false; recoveringRead = false; return verifyHistory("initial"); },
+    unread: (after: string | null) => { unreadAfter = after; readingUnread = after !== null; readingOlder = after !== null; recoveringRead = false; return verifyHistory("initial"); },
     conceal,
     announce(message: string) { if (state.access === "ready") publish({ notice: message, error: "" }); },
     temporary,

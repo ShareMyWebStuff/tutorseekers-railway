@@ -18,7 +18,6 @@ test("TS-CHAT-008 persistent group messages use real Next.js, Better Auth and Po
   const rooms = fixture.messageRooms;
   const accounts = new Map<Page, "student" | "guardian" | "tutor">([[student.page, "student"], [guardian.page, "guardian"], [tutor.page, "tutor"]]);
   let privateBefore = await fixture.privateState();
-  const readBefore = await fixture.sharedReadState();
   const scenario = (name: string, operation: () => Promise<void>) => t.test(name, async () => {
     try { await operation(); }
     catch (error) { await fixture.diagnose(`messages-${name.split(" ", 1)[0]}`).catch(() => t.diagnostic("Sanitised message diagnostics were unavailable.")); throw error; }
@@ -132,7 +131,16 @@ test("TS-CHAT-008 persistent group messages use real Next.js, Better Auth and Po
     await send(student.page, "shared", reply); await refresh(tutor.page, "shared"); await visible(tutor.page, reply);
     const stored = await fixture.messages(rooms.shared.id); assert.equal(stored.length, 2);
     for (const page of [student.page, tutor.page]) {
-      await open(page, "shared"); await assertSharedHistory(page, stored.map(message => message.id));
+      await open(page, "shared"); await visible(page, reply);
+      // A first-unread anchor can place the earlier own message on the older
+      // side. Traverse the actual history control before asserting that the
+      // entire persisted exchange survives reload in canonical order.
+      const older = page.getByRole("button", { name: "Load older messages", exact: true });
+      if (await older.isVisible()) {
+        const response = await request(page, rooms.shared.id, "read", () => older.click());
+        assert.equal(response.status(), 200); await privateResponse(response);
+      }
+      await assertSharedHistory(page, stored.map(message => message.id));
       assert.equal(await bubbles(page).filter({ hasText: page === student.page ? reply : question }).getAttribute("data-own"), "true");
       assert.equal(await bubbles(page).filter({ hasText: page === student.page ? question : reply }).getAttribute("data-own"), "false");
       assert.equal(await history(page).locator("time[dateTime]").count(), 2);
@@ -148,8 +156,15 @@ test("TS-CHAT-008 persistent group messages use real Next.js, Better Auth and Po
 
   await scenario("B three real members share chronological history and sends do not skip intervening sequence 101", async () => {
     // Reach exactly sequence 100 through canonical persistence. Browsers then
-    // open the same latest-50 snapshot before the 101/102 race.
+    // explicitly resume previously read history. TS-CHAT-012 opens an unread
+    // backlog at its first unread item; that separate behavior is covered by
+    // chat-unread-browser.test.ts rather than changing this latest-page race.
     for (let index = (await fixture.messages(rooms.shared.id)).length + 1; index <= 100; index++) await fixture.send(rooms.shared.id, `Shared preparation ${String(index).padStart(3, "0")}.`);
+    for (const key of ["student", "tutor", "guardian"] as const) {
+      const member = await fixture.member(rooms.shared.id, key); assert(member);
+      await fixture.repository.advanceRead(fixture.members[key].actor, { roomId: rooms.shared.id, expectedGeneration: member.membershipGeneration, sequence: "100" });
+    }
+    const readBefore = await fixture.sharedReadState();
     for (const page of [student.page, tutor.page, guardian.page]) await open(page, "shared");
     const first = "Tutor sequence 101: an intervening explanation.";
     const second = "Student sequence 102: my answer follows that explanation.";
@@ -166,12 +181,21 @@ test("TS-CHAT-008 persistent group messages use real Next.js, Better Auth and Po
       for (const body of [first, second, third]) await visible(page, body);
     }
     assert.deepEqual(await fixture.privateState(), privateBefore);
-    assert.deepEqual(await fixture.sharedReadState(), readBefore, "Group reads introduced private room read-position mutations.");
+    const readAfter = await fixture.sharedReadState(), maximum = BigInt(stored.at(-1)!.messageSequence);
+    assert.deepEqual(readAfter.map(member => member.identityId), readBefore.map(member => member.identityId));
+    for (const member of readAfter) {
+      const prior = readBefore.find(value => value.identityId === member.identityId); assert(prior);
+      assert(BigInt(member.lastReadSequence) >= BigInt(prior.lastReadSequence), "A persisted room cursor moved backwards.");
+      assert(BigInt(member.lastReadSequence) <= maximum, "A room cursor advanced beyond committed messages.");
+      assert(member.lastReadAt !== null, "The explicit existing read position lost its persisted timestamp.");
+    }
   });
 
   await scenario("C older pages preserve a visible anchor and blocking removes already displayed author content", async () => {
-    await open(student.page, "history");
     const stored = await fixture.messages(rooms.history.id);
+    const member = await fixture.member(rooms.history.id); assert(member);
+    await fixture.repository.advanceRead(fixture.members.student.actor, { roomId: rooms.history.id, expectedGeneration: member.membershipGeneration, sequence: stored.at(-1)!.messageSequence });
+    await open(student.page, "history");
     await assertSharedHistory(student.page, stored.slice(-50).map(message => message.id));
     assert(await history(student.page).evaluate(node => node.scrollHeight - node.clientHeight - node.scrollTop < 5), "Opening history did not position the latest message.");
     await history(student.page).evaluate(node => { node.scrollTop = node.scrollHeight * 0.35; });

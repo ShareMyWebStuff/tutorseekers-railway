@@ -4,6 +4,8 @@ import { isAccountRole, type AccountRole } from "../../../shared/account-roles";
 import { canReadRoomMessages, canSendRoomMessage } from "../../../src/lib/chat-rooms/permissions";
 import type { ChatRoom, ChatRoomAccount, ChatRoomMember, RoomPolicyContext } from "../../../src/lib/chat-rooms/types";
 import { roomPresenceDisplayName } from "../../../shared/room-occupancy";
+import { roomReadAccessSql, unblockedRoomIdentitySql } from "../../../shared/server/room-read-access-sql";
+import type { RoomUnreadBatch, RoomUnreadTargets } from "./room-unread";
 
 export type RoomPermissionState = Readonly<{
   role: AccountRole; fence: string; sessionExpiresAt: number; expiresAt: number | null;
@@ -23,6 +25,37 @@ const utc = (column: string) => `to_char(${column} AT TIME ZONE 'UTC','YYYY-MM-D
  * exposed to callers. The same canonical read/send decisions authorize HTTP. */
 export function createRoomNotificationStore(pool: Pick<Pool, "connect">) {
   return Object.freeze({
+    /** One metadata-only statement per bounded change/connected-account batch.
+     * No message bodies, durable read cursors or per-recipient writes. */
+    async unreadRecipients(batch: RoomUnreadBatch, connectedUsers: readonly string[]): Promise<readonly RoomUnreadTargets[]> {
+      if (!connectedUsers.length) return [];
+      if (connectedUsers.length > 1_000 || batch.messages.length + batch.rooms.length + batch.users.length > 512) throw new Error("Unread invalidation batch exceeded.");
+      const client = await pool.connect();
+      try {
+        return (await client.query<RoomUnreadTargets>(`WITH targets AS (
+          SELECT me.id AS "userId",true AS reset FROM "user" me WHERE me.id=ANY($1::text[])
+            AND (me.id=ANY($4::text[]) OR EXISTS (SELECT 1 FROM unnest($4::text[]) retired("userId")
+              WHERE NOT EXISTS (SELECT 1 FROM "user" current_account WHERE current_account.id=retired."userId")))
+          UNION ALL
+          SELECT me.id,true FROM "user" me JOIN messaging_identity viewer ON viewer."userId"=me.id
+          JOIN chat_room_member mine ON mine."identityId"=viewer.id JOIN chat_room r ON r.id=mine."roomId"
+          LEFT JOIN messaging_identity oi ON oi.id=r."ownerIdentityId"
+          WHERE me.id=ANY($1::text[]) AND (r.id=ANY($3::uuid[]) OR oi."userId"=ANY($4::text[]))
+          UNION ALL
+          SELECT me.id,false FROM chat_room_message message
+          JOIN chat_room r ON r.id=message."roomId" JOIN chat_room_member mine ON mine."roomId"=r.id
+          JOIN messaging_identity viewer ON viewer.id=mine."identityId" JOIN "user" me ON me.id=viewer."userId"
+          JOIN messaging_profile mp ON mp."userId"=me.id
+          LEFT JOIN messaging_identity oi ON oi.id=r."ownerIdentityId" LEFT JOIN "user" owner ON owner.id=oi."userId"
+          LEFT JOIN messaging_profile op ON op."userId"=owner.id
+          WHERE message.id=ANY($2::uuid[]) AND me.id=ANY($1::text[])
+            AND message."messageSequence">=mine."historyStartSequence" AND message."senderIdentityId"<>mine."identityId"
+            AND ${unblockedRoomIdentitySql('message."senderIdentityId"', 'mine."identityId"')}
+            AND ${roomReadAccessSql({ room: "r", member: "mine", user: "me", profile: "mp", owner: "owner", ownerProfile: "op", identity: 'mine."identityId"' })}
+        ) SELECT "userId",bool_or(reset) AS reset FROM targets GROUP BY "userId"`,
+        [connectedUsers, batch.messages, batch.rooms, batch.users])).rows;
+      } finally { client.release(); }
+    },
     /** One bounded room snapshot for the accounts actually viewing it. This
      * never scans durable room membership and does not read message history. */
     async lookupOccupancy(roomId: string, candidates: readonly RoomOccupancyCandidate[]): Promise<RoomOccupancySnapshot | null> {

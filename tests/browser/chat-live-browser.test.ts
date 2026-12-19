@@ -206,6 +206,13 @@ test("TS-CHAT-009 live rooms use the existing authenticated connection and autho
     await visible(student.page, hidden); for (const page of pages) await assertOrder(page, rooms.shared.id);
   });
   await scenario("G incoming messages preserve an older scroll anchor and Jump to latest works", async () => {
+    // Exercise older pagination from an explicitly previously read latest
+    // page; first-unread backlog navigation has its dedicated unread suite.
+    const stored = await fixture.messages(rooms.history.id);
+    for (const key of ["student", "tutor"] as const) {
+      const member = await fixture.member(rooms.history.id, key); assert(member);
+      await fixture.repository.advanceRead(fixture.members[key].actor, { roomId: rooms.history.id, expectedGeneration: member.membershipGeneration, sequence: stored.at(-1)!.messageSequence });
+    }
     await open(student.page, "history"); await open(tutor.page, "history");
     await student.page.bringToFront(); await connected(student.page);
     await student.page.getByRole("button", { name: "Load older messages", exact: true }).click();
@@ -247,7 +254,15 @@ test("TS-CHAT-009 live rooms use the existing authenticated connection and autho
     const bodies = ["Committed while the persistent listener is stopped: one.", "Committed while the persistent listener is stopped: two."];
     for (const body of bodies) await fixture.send(rooms.shared.id, body);
     service.notifications.listener.start(); await untilTutor(() => service.notifications.listener.isListening(), "The persistent listener did not recover.");
-    for (const page of pages) { for (const body of bodies) await visible(page, body); await assertOrder(page, rooms.shared.id); }
+    for (const page of pages) {
+      // Confirm the missed messages arrived automatically before traversing
+      // any older history. A first-unread anchor can legitimately place an
+      // earlier own message on the other side of the existing older control.
+      for (const body of bodies) await visible(page, body);
+      const older = page.getByRole("button", { name: "Load older messages", exact: true });
+      if (await older.isVisible()) { await readHeadroom(page); await older.click(); }
+      await assertOrder(page, rooms.shared.id);
+    }
     assert.equal(service.io.sockets.sockets.size, sockets, "Listener recovery replaced the authenticated browser connections.");
   });
   await scenario("K controlled 3/10/25/50 connections record delivery, coalescing and cleanup", async () => {

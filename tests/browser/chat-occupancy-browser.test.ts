@@ -163,6 +163,16 @@ test("TS-CHAT-010 room occupancy uses explicit consent, viewer-filtered lists an
     // Finish the preceding block/unblock authority recovery in a fresh view.
     // Its deliberately paced catch-up requests belong to that security change.
     const page = student.page; await open(page); await count(page, 3); await settle();
+    // Resume the whole previously read conversation before measuring panel
+    // transitions. First-unread navigation can place its already-read prefix
+    // behind the real older-history control.
+    const initial = await f.messages(room.id);
+    await history(page).getByText(initial.at(-1)!.body, { exact: true }).waitFor();
+    const older = page.getByRole("button", { name: "Load older messages", exact: true });
+    if (await older.isVisible()) await older.click();
+    await untilTutor(async () => await history(page).locator("article[data-message-id]").count() === initial.length, "The full pre-panel history did not load.");
+    assert.deepEqual(await history(page).locator("article[data-message-id]").evaluateAll(nodes => nodes.map(node => node.getAttribute("data-message-id"))), initial.map(message => message.id));
+    await settle();
     await composer(page).fill("A draft kept across participant panels.");
     await history(page).evaluate(node => { node.scrollTop = 120; });
     for (const width of [320, 375, 390, 768, 1024, 1440]) {
