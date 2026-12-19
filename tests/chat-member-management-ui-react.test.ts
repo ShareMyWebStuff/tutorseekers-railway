@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
 import { act, createElement, StrictMode } from "react";
 import { JSDOM } from "jsdom";
-import type { ManagedMemberDetail, ManagedMemberPage } from "../shared/chat-room-member-management";
+import type { ManagedMemberActionResult, ManagedMemberActionReview, ManagedMemberDetail, ManagedMemberPage } from "../shared/chat-room-member-management";
 import type { ServerToClientEvents } from "../shared/realtime";
 import { DirectorySessionActionsContext } from "../src/components/chat-directory/membership-context";
 import { RealtimeControllerProvider, type RealtimeReactController } from "../src/components/realtime/realtime-bindings";
@@ -16,13 +16,13 @@ const deferred = <T>() => { let resolve!: (value: T) => void; const promise = ne
 
 async function fixture(t: TestContext) {
   const dom = new JSDOM("<html><body><div id='root'></div></body></html>", { url: `http://localhost:3000/chat-rooms/${roomId}/members/manage`, pretendToBeVisual: true });
-  const globals = { window: dom.window, self: dom.window, document: dom.window.document, navigator: dom.window.navigator, HTMLElement: dom.window.HTMLElement, HTMLInputElement: dom.window.HTMLInputElement, HTMLButtonElement: dom.window.HTMLButtonElement, HTMLSelectElement: dom.window.HTMLSelectElement, Element: dom.window.Element, DocumentFragment: dom.window.DocumentFragment, Node: dom.window.Node, NodeFilter: dom.window.NodeFilter, Event: dom.window.Event, CustomEvent: dom.window.CustomEvent, MutationObserver: dom.window.MutationObserver, getComputedStyle: dom.window.getComputedStyle, IS_REACT_ACT_ENVIRONMENT: true };
+  const globals = { window: dom.window, self: dom.window, document: dom.window.document, navigator: dom.window.navigator, HTMLElement: dom.window.HTMLElement, HTMLInputElement: dom.window.HTMLInputElement, HTMLTextAreaElement: dom.window.HTMLTextAreaElement, HTMLButtonElement: dom.window.HTMLButtonElement, HTMLSelectElement: dom.window.HTMLSelectElement, Element: dom.window.Element, DocumentFragment: dom.window.DocumentFragment, Node: dom.window.Node, NodeFilter: dom.window.NodeFilter, Event: dom.window.Event, CustomEvent: dom.window.CustomEvent, MutationObserver: dom.window.MutationObserver, getComputedStyle: dom.window.getComputedStyle, IS_REACT_ACT_ENVIRONMENT: true };
   const previous = new Map(Object.keys(globals).map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
   for (const [key, value] of Object.entries(globals)) Object.defineProperty(globalThis, key, { configurable: true, writable: true, value });
   Object.defineProperty(dom.window.document, "visibilityState", { configurable: true, value: "visible" }); Object.defineProperty(dom.window.document, "hasFocus", { configurable: true, value: () => true });
   const requests: { path: string; init?: RequestInit }[] = [];
-  let respond = async (path: string): Promise<Response> => Response.json(path.includes(`/manage/${encodeURIComponent(ref)}`) ? { ok: true, detail } : { ok: true, page });
-  t.mock.method(globalThis, "fetch", async (input: RequestInfo | URL, init?: RequestInit) => { const path = String(input); requests.push({ path, init }); return respond(path); });
+  let respond: (path: string, init?: RequestInit) => Promise<Response> = async path => Response.json(path.endsWith("/actions") ? { ok: true, review: { detail, actions: [], reasonCodes: [] } } : path.includes(`/manage/${encodeURIComponent(ref)}`) ? { ok: true, detail } : { ok: true, page });
+  t.mock.method(globalThis, "fetch", async (input: RequestInfo | URL, init?: RequestInit) => { const path = String(input); requests.push({ path, init }); return respond(path, init); });
   const events = new Map<string, Set<(value: unknown) => void>>(), listeners = new Set<() => void>(), noop = () => undefined;
   let connection = connectionState("connected", { connectedAt: 1 }), allowed = true, scope = "original-scope";
   const realtime: RealtimeReactController<ServerToClientEvents> = { start: noop, stop: noop, setAuthentication: noop, reconnect: noop, suspendForSignOut: noop, recoverAfterSignOutFailure: async () => undefined, getSnapshot: () => connection, getServerSnapshot: () => connection, subscribe: listener => { listeners.add(listener); return () => { listeners.delete(listener); }; }, getScope: () => 0, subscribeScope: () => noop, subscribeEvent(name, listener) { const set = events.get(name) ?? new Set(); events.set(name, set); const receive = listener as (value: unknown) => void; set.add(receive); return () => { set.delete(receive); }; } };
@@ -34,9 +34,9 @@ async function fixture(t: TestContext) {
   t.after(async () => { await unmount(); dom.window.close(); for (const [key, descriptor] of previous) if (descriptor) Object.defineProperty(globalThis, key, descriptor); else Reflect.deleteProperty(globalThis, key); });
   const document = dom.window.document;
   const button = (label: string) => [...document.querySelectorAll("button")].find(element => element.textContent?.startsWith(label))!;
-  const field = (label: string) => document.querySelector<HTMLInputElement | HTMLSelectElement>(`[aria-label="${label}"]`)!;
+  const field = (label: string) => document.querySelector<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>(`[aria-label="${label}"]`)!;
   const click = async (element: HTMLElement) => { assert(element); await act(async () => { element.click(); await flush(); }); };
-  const type = async (element: HTMLInputElement | HTMLSelectElement, value: string) => { await act(async () => { const prototype = element instanceof dom.window.HTMLSelectElement ? dom.window.HTMLSelectElement.prototype : dom.window.HTMLInputElement.prototype; Object.getOwnPropertyDescriptor(prototype, "value")!.set!.call(element, value); element.dispatchEvent(new dom.window.Event(element instanceof dom.window.HTMLSelectElement ? "change" : "input", { bubbles: true })); await flush(); }); };
+  const type = async (element: HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement, value: string) => { await act(async () => { const prototype = element instanceof dom.window.HTMLSelectElement ? dom.window.HTMLSelectElement.prototype : element instanceof dom.window.HTMLTextAreaElement ? dom.window.HTMLTextAreaElement.prototype : dom.window.HTMLInputElement.prototype; Object.getOwnPropertyDescriptor(prototype, "value")!.set!.call(element, value); element.dispatchEvent(new dom.window.Event(element instanceof dom.window.HTMLSelectElement ? "change" : "input", { bubbles: true })); await flush(); }); };
   return { dom, document, requests, events, listeners, button, field, click, type, unmount,
     response: (next: typeof respond) => { respond = next; },
     auth: async (next: boolean, nextScope = scope) => { allowed = next; scope = nextScope; await act(async () => { render(); await flush(); }); },
@@ -73,4 +73,49 @@ test("an account-bound scope replacement never reuses the previous account page"
   await f.auth(true, "different-account-scope"); assert.equal(f.document.querySelector("[data-member-ref]"), null);
   assert.equal(new Headers(f.requests.at(-1)!.init?.headers).get("X-Chat-Member-Management-Scope"), "different-account-scope");
   await act(async () => { held.resolve(Response.json({ ok: true, page: { ...page, items: [] } })); await flush(); }); assert(!f.document.body.textContent!.includes(detail.displayName));
+});
+
+const removal = { action: "remove" as const, token: `v1.${"c".repeat(100)}`, restoresMembership: false, remainingRestrictions: true };
+const actionReview: ManagedMemberActionReview = { detail, actions: [removal], reasonCodes: ["harassment", "other"] };
+async function openRemoval(f: Awaited<ReturnType<typeof fixture>>) {
+  await f.click(f.button("View details")); await f.click(f.button("Remove member"));
+  assert(f.document.querySelector('[role="dialog"]')?.textContent?.includes("Remove member?"));
+}
+async function fillRemoval(f: Awaited<ReturnType<typeof fixture>>, notes = "Protected explanation") {
+  await f.type(f.field("Moderation reason"), "other"); await f.type(f.field("Additional information"), notes);
+  await f.click(f.document.querySelector<HTMLInputElement>('input[type="checkbox"]')!);
+}
+test("membership confirmation requires a reason, Other information and explicit confirmation; cancellation sends no mutation", async t => {
+  const f = await fixture(t); f.response(async path => Response.json(path.endsWith("/actions") ? { ok: true, review: actionReview } : { ok: true, page }));
+  await openRemoval(f); assert.equal(f.button("Remove member").disabled, true);
+  await f.type(f.field("Moderation reason"), "other"); await f.click(f.document.querySelector<HTMLInputElement>('input[type="checkbox"]')!);
+  assert.equal(f.button("Remove member").disabled, true);
+  await f.type(f.field("Additional information"), "Required protected explanation"); assert.equal(f.button("Remove member").disabled, false);
+  await f.click(f.button("Cancel moderation")); assert.equal(f.document.querySelector('[aria-label="Additional information"]'), null);
+  assert(f.document.activeElement === f.button("Remove member")); assert.equal(f.requests.filter(request => request.init?.method === "POST").length, 0);
+});
+test("temporary action failure retains the form and operation reference while successful explicit retry refreshes details", async t => {
+  const f = await fixture(t); let writes = 0;
+  const updated = { ...detail, memberRef: `v1.${"b".repeat(100)}`, membershipStatus: "removed" as const, effectiveRestrictionStatus: "removed" as const };
+  const result: ManagedMemberActionResult = { detail: updated, review: { ...actionReview, detail: updated, actions: [] }, idempotent: true, outcome: "removed", remainingRestrictions: true };
+  f.response(async (path, init) => {
+    if (init?.method === "POST") { writes++; return writes === 1 ? Response.json({}, { status: 503 }) : Response.json({ ok: true, result }); }
+    return Response.json(path.endsWith("/actions") ? { ok: true, review: actionReview } : { ok: true, page });
+  });
+  await openRemoval(f); await fillRemoval(f); await f.click(f.button("Remove member"));
+  assert.equal(f.field("Additional information").value, "Protected explanation"); assert(f.document.querySelector('[role="alert"]')?.textContent?.includes("retained"));
+  await f.click(f.button("Remove member")); assert.equal(writes, 2);
+  const payloads = f.requests.filter(request => request.init?.method === "POST").map(request => JSON.parse(String(request.init?.body)));
+  assert.equal(payloads[0].clientActionId, payloads[1].clientActionId); assert.equal(f.document.querySelector('[aria-label="Additional information"]'), null);
+  assert(f.document.querySelector('[role="dialog"]')?.textContent?.includes("Removed")); assert(!f.document.body.textContent?.includes("Protected explanation"));
+});
+test("security reset clears protected action notes and an already pending confirmation result cannot restore them", async t => {
+  const f = await fixture(t), held = deferred<Response>(); let withdrawn = false;
+  f.response(async (path, init) => init?.method === "POST" ? held.promise : withdrawn ? Response.json({}, { status: 403 }) : Response.json(path.endsWith("/actions") ? { ok: true, review: actionReview } : { ok: true, page }));
+  await openRemoval(f); await fillRemoval(f, "Private moderation note"); await f.click(f.button("Remove member"));
+  assert.equal(f.button("Cancel moderation").disabled, true); withdrawn = true;
+  await f.emit("chat:unread-changed", { version: 1, reset: true }); assert.equal(f.document.querySelector('[role="dialog"]'), null);
+  const pending = f.requests.find(request => request.init?.method === "POST"); assert.equal(pending?.init?.signal?.aborted, true);
+  await act(async () => { held.resolve(Response.json({ ok: true, result: { detail, review: actionReview, idempotent: false, outcome: "removed", remainingRestrictions: true } })); await flush(); });
+  assert.equal(f.document.querySelector('[role="dialog"]'), null); assert(!f.document.body.textContent?.includes("Private moderation note"));
 });

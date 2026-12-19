@@ -174,8 +174,17 @@ const memberSummary = (member: ChatRoomMember): ChatMemberSummary => ({
   version: member.version,
 });
 
-async function audit(client: PoolClient, roomId: string, actor: ChatRoomAccount, eventType: AuditType, target: string | null = null, metadata: Readonly<Record<string, string>> = {}) {
-  await client.query('INSERT INTO chat_room_audit_event ("roomId","actorIdentityId","eventType","targetIdentityId",metadata) VALUES ($1,$2,$3,$4,$5::jsonb)', [roomId, actor.identityId, eventType, target, JSON.stringify(metadata)]);
+async function audit(tx: ChatRoomTransaction & Readonly<{ auditIds?: string[] }>, roomId: string, actor: ChatRoomAccount, eventType: AuditType, target: string | null = null, metadata: Readonly<Record<string, string>> = {}) {
+  const statement = 'INSERT INTO chat_room_audit_event ("roomId","actorIdentityId","eventType","targetIdentityId",metadata) VALUES ($1,$2,$3,$4,$5::jsonb)';
+  const values = [roomId, actor.identityId, eventType, target, JSON.stringify(metadata)];
+  if (!tx.auditIds) {
+    // Existing room writers may deliberately have INSERT without SELECT.
+    // Only the new protected-operation collector requests returned audit IDs.
+    await tx.client.query(statement, values);
+    return;
+  }
+  const result = await tx.client.query<{ id: string }>(`${statement} RETURNING id`, values);
+  tx.auditIds.push(result.rows[0].id);
 }
 
 async function capacity(client: PoolClient, item: ChatRoom) {
@@ -197,6 +206,14 @@ async function targetContext(tx: ChatRoomTransaction, target: ChatRoomAccount): 
     expectedGeneration: undefined,
     blockConflict: await hasOwnerBlockConflict(tx.client, requiredIdentity(target), item.ownerIdentityId),
   };
+}
+
+/** Shared final-admission checks. Read-only capability discovery and canonical
+ * restoration use the same current eligibility/capacity policy. */
+export async function assertMembershipRestorationInTransaction(tx: ChatRoomTransaction, target: ChatRoomAccount): Promise<void> {
+  allow(canInviteMember(tx.context));
+  allow(canParticipateInRoom(await targetContext(tx, target)));
+  await capacity(tx.client, room(tx.context));
 }
 
 function memberVersion(member: ChatRoomMember, expectedGeneration: string, expectedVersion: string) {
@@ -221,14 +238,14 @@ async function auditMembershipRoleChange(tx: ChatRoomTransaction, previous: Chat
     role: updated.membershipRole,
   };
   if (previous) {
-    await audit(tx.client, updated.roomId, tx.actor, "member_role_changed", updated.identityId, metadata);
+    await audit(tx, updated.roomId, tx.actor, "member_role_changed", updated.identityId, metadata);
   }
-  await audit(tx.client, updated.roomId, tx.actor, updated.membershipRole === "moderator" ? "moderator_assigned" : "moderator_removed", updated.identityId, metadata);
+  await audit(tx, updated.roomId, tx.actor, updated.membershipRole === "moderator" ? "moderator_assigned" : "moderator_removed", updated.identityId, metadata);
 }
 
 async function auditMembershipTransition(tx: ChatRoomTransaction, previous: ChatRoomMember, updated: ChatRoomMember) {
   if (previous.membershipStatus !== updated.membershipStatus) {
-    await audit(tx.client, previous.roomId, tx.actor, "member_status_changed", previous.identityId, {
+    await audit(tx, previous.roomId, tx.actor, "member_status_changed", previous.identityId, {
       previousStatus: previous.membershipStatus,
       status: updated.membershipStatus,
     });
@@ -265,7 +282,7 @@ async function imposeRestriction(tx: ChatRoomTransaction, previous: ChatRoomMemb
   const previousAuthority = highestRestrictionAuthority(restrictions);
   const next = await loadRestrictions(tx.client, previous.roomId, previous.identityId);
   const newAuthority = highestRestrictionAuthority(next);
-  await audit(tx.client, previous.roomId, tx.actor, previousLayer?.active ? "restriction_strengthened" : "restriction_imposed", previous.identityId, {
+  await audit(tx, previous.roomId, tx.actor, previousLayer?.active ? "restriction_strengthened" : "restriction_imposed", previous.identityId, {
     previousStatus: previous.membershipStatus,
     status: updated.membershipStatus,
     authority,
@@ -278,7 +295,7 @@ async function imposeRestriction(tx: ChatRoomTransaction, previous: ChatRoomMemb
   await auditMembershipTransition(tx, previous, updated);
 
   if (status === "removed") {
-    await audit(tx.client, previous.roomId, tx.actor, "membership_removed", previous.identityId, { authority, previousStatus: previous.membershipStatus, status: updated.membershipStatus });
+    await audit(tx, previous.roomId, tx.actor, "membership_removed", previous.identityId, { authority, previousStatus: previous.membershipStatus, status: updated.membershipStatus });
   }
 
   return updated;
@@ -299,9 +316,7 @@ async function clearRestriction(tx: ChatRoomTransaction, target: ChatRoomAccount
   const remaining = restrictions.filter(item => item.active && item.authority !== authority);
 
   if (remaining.length === 0) {
-    allow(canInviteMember(tx.context));
-    allow(canParticipateInRoom(await targetContext(tx, target)));
-    await capacity(tx.client, room(tx.context));
+    await assertMembershipRestorationInTransaction(tx, target);
   }
 
   await tx.client.query(`UPDATE chat_room_restriction SET active=false,"clearedByIdentityId"=$4
@@ -309,7 +324,7 @@ async function clearRestriction(tx: ChatRoomTransaction, target: ChatRoomAccount
   const updated = await loadMember(tx.client, previous.roomId, previous.identityId) ?? fail();
   const previousAuthority = highestRestrictionAuthority(restrictions);
   const newAuthority = highestRestrictionAuthority(remaining);
-  await audit(tx.client, previous.roomId, tx.actor, "restriction_cleared", previous.identityId, {
+  await audit(tx, previous.roomId, tx.actor, "restriction_cleared", previous.identityId, {
     previousStatus: previous.membershipStatus,
     status: updated.membershipStatus,
     authority,
@@ -321,10 +336,103 @@ async function clearRestriction(tx: ChatRoomTransaction, target: ChatRoomAccount
   await auditMembershipTransition(tx, previous, updated);
 
   if (updated.membershipStatus === "active") {
-    await audit(tx.client, previous.roomId, tx.actor, "membership_restored", previous.identityId, { authority, previousStatus: previous.membershipStatus, status: "active" });
+    await audit(tx, previous.roomId, tx.actor, "membership_restored", previous.identityId, { authority, previousStatus: previous.membershipStatus, status: "active" });
   }
 
   return updated;
+}
+
+export async function changeMembershipInTransaction(tx: ChatRoomTransaction, input: MemberUpdate) {
+  fields(input, ["roomId", "userId", "expectedGeneration", "expectedVersion", "membershipRole", "membershipStatus"]);
+  const roomId = validateRoomUuid(input.roomId);
+  const targetUserId = userId(input.userId);
+  const generation = validateMembershipGeneration(input.expectedGeneration);
+  const version = validateRoomVersion(input.expectedVersion);
+  const change = validateMembershipChange({ ...(input.membershipRole !== undefined ? { membershipRole: input.membershipRole } : {}), ...(input.membershipStatus !== undefined ? { membershipStatus: input.membershipStatus } : {}) });
+  if (tx.context.room?.id !== roomId) fail();
+
+  const target = tx.account(targetUserId);
+
+  if (!target) {
+    fail();
+  }
+
+  const previous = await loadMember(tx.client, roomId, requiredIdentity(target));
+
+  if (!previous) {
+    fail();
+  }
+
+  const restrictions = await loadRestrictions(tx.client, roomId, requiredIdentity(target));
+  allow(canChangeMembership({ ...tx.context, expectedGeneration: undefined }, previous, change, restrictions));
+  memberVersion(previous, generation, version);
+  let updated = previous;
+
+  if (change.membershipStatus === "active" && previous.membershipStatus !== "active") {
+    const activeLayers = restrictions.filter(layer => layer.active);
+
+    if (activeLayers.length === 1) {
+      const layer = activeLayers[0];
+      updated = await clearRestriction(tx, target, previous, restrictions, layer.authority, layer.version);
+    } else {
+      // Ambiguous overlapping restrictions require an explicit layer
+      // clear. A voluntary former member has no restriction layer.
+      if (activeLayers.length > 0) {
+        fail();
+      }
+
+      await assertMembershipRestorationInTransaction(tx, target);
+      await tx.client.query('UPDATE chat_room_member SET "membershipStatus"=\'active\' WHERE "roomId"=$1 AND "identityId"=$2', [roomId, target.identityId]);
+      updated = await loadMember(tx.client, roomId, requiredIdentity(target)) ?? fail();
+      await auditMembershipTransition(tx, previous, updated);
+      await audit(tx, roomId, tx.actor, "membership_restored", target.identityId, { previousStatus: previous.membershipStatus, status: "active" });
+    }
+  } else if (change.membershipStatus !== undefined && change.membershipStatus !== "active") {
+    updated = await imposeRestriction(tx, previous, restrictions, change.membershipStatus);
+  }
+
+  if (change.membershipRole !== undefined && change.membershipRole !== updated.membershipRole) {
+    const beforeRoleChange = updated;
+    await tx.client.query('UPDATE chat_room_member SET "membershipRole"=$3 WHERE "roomId"=$1 AND "identityId"=$2', [roomId, target.identityId, change.membershipRole]);
+    updated = await loadMember(tx.client, roomId, requiredIdentity(target)) ?? fail();
+    await auditMembershipRoleChange(tx, beforeRoleChange, updated);
+  }
+
+  return target.identityId === tx.actor.identityId ? updated : memberSummary(updated);
+}
+
+export async function clearMembershipRestrictionInTransaction(tx: ChatRoomTransaction, input: MemberTarget & Readonly<{
+  authority: RoomRestrictionAuthority; expectedRestrictionVersion: string; expectedGeneration: string; expectedVersion: string;
+}>) {
+  fields(input, ["roomId", "userId", "authority", "expectedRestrictionVersion", "expectedGeneration", "expectedVersion"]);
+  const roomId = validateRoomUuid(input.roomId), targetUserId = userId(input.userId);
+  const authority = validateRestrictionAuthority(input.authority), restrictionVersion = validateRoomVersion(input.expectedRestrictionVersion);
+  const generation = validateMembershipGeneration(input.expectedGeneration), version = validateRoomVersion(input.expectedVersion);
+  if (tx.context.room?.id !== roomId) fail();
+  const target = tx.account(targetUserId) ?? fail();
+  const previous = await loadMember(tx.client, roomId, requiredIdentity(target)) ?? fail();
+  const restrictions = await loadRestrictions(tx.client, roomId, requiredIdentity(target));
+  allow(canClearMembershipRestriction(tx.context, previous, restrictions, authority));
+  memberVersion(previous, generation, version);
+  const updated = await clearRestriction(tx, target, previous, restrictions, authority, restrictionVersion);
+  return target.identityId === tx.actor.identityId ? updated : memberSummary(updated);
+}
+
+export async function removeDeletedMemberInTransaction(tx: ChatRoomTransaction, input: RoomScope & Readonly<{
+  identityId: string; expectedGeneration: string; expectedVersion: string;
+}>) {
+  fields(input, ["roomId", "identityId", "expectedGeneration", "expectedVersion"]);
+  const roomId = validateRoomUuid(input.roomId), identityId = validateRoomUuid(input.identityId);
+  const generation = validateMembershipGeneration(input.expectedGeneration), version = validateRoomVersion(input.expectedVersion);
+  if (tx.context.room?.id !== roomId) fail();
+  allow(canModerateRoom(tx.context));
+  const previous = await loadMember(tx.client, roomId, identityId) ?? fail();
+  const restrictions = await loadRestrictions(tx.client, roomId, identityId);
+  allow(canChangeMembership(tx.context, previous, { membershipStatus: "removed" }, restrictions));
+  const detached = (await tx.client.query<{ detached: boolean }>('SELECT "userId" IS NULL AS detached FROM messaging_identity WHERE id=$1', [identityId])).rows[0];
+  if (!detached?.detached) fail();
+  memberVersion(previous, generation, version);
+  return memberSummary(await imposeRestriction(tx, previous, restrictions, "removed"));
 }
 
 /** Internal server domain only. Public HTTP/actions and realtime subscriptions
@@ -341,10 +449,10 @@ export async function createRoomInTransaction(tx: ChatRoomTransaction, input: Cr
 
   if (ownershipType === "tutor") {
     await tx.client.query('INSERT INTO chat_room_member ("roomId","identityId") VALUES ($1,$2)', [id, tx.actor.identityId]);
-    await audit(tx.client, id, tx.actor, "member_added", tx.actor.identityId);
+    await audit(tx, id, tx.actor, "member_added", tx.actor.identityId);
   }
 
-  await audit(tx.client, id, tx.actor, "room_created", null, { status: value.status });
+  await audit(tx, id, tx.actor, "room_created", null, { status: value.status });
   return (await loadRoom(tx.client, id)) ?? fail();
 }
 
@@ -377,7 +485,7 @@ export async function updateRoomInTransaction(tx: ChatRoomTransaction, input: Ve
   }
   const assignments = entries.map(([key], index) => `"${key}"=$${index + 2}`).join(",");
   await tx.client.query(`UPDATE chat_room SET ${assignments} WHERE id=$1`, [roomId, ...entries.map(([, value]) => value)]);
-  await audit(tx.client, roomId, tx.actor, "room_updated");
+  await audit(tx, roomId, tx.actor, "room_updated");
   return (await loadRoom(tx.client, roomId)) ?? fail();
 }
 
@@ -394,7 +502,7 @@ export async function changeRoomStatusInTransaction(tx: ChatRoomTransaction, inp
   const previousStatus = room(tx.context).status;
   if (status !== previousStatus) {
     await tx.client.query('UPDATE chat_room SET status=$2 WHERE id=$1', [roomId, status]);
-    await audit(tx.client, roomId, tx.actor, "room_status_changed", null, { previousStatus, status });
+    await audit(tx, roomId, tx.actor, "room_status_changed", null, { previousStatus, status });
   }
   return (await loadRoom(tx.client, roomId)) ?? fail();
 }
@@ -415,7 +523,7 @@ export async function joinRoomInTransaction(tx: ChatRoomTransaction, input: Read
     await tx.client.query('INSERT INTO chat_room_member ("roomId","identityId") VALUES ($1,$2)', [input.roomId, tx.actor.identityId]);
   }
   const updated = await loadMember(tx.client, input.roomId, requiredIdentity(tx.actor)) ?? fail();
-  await audit(tx.client, input.roomId, tx.actor, "member_added", tx.actor.identityId, { role: updated.membershipRole });
+  await audit(tx, input.roomId, tx.actor, "member_added", tx.actor.identityId, { role: updated.membershipRole });
   await auditMembershipRoleChange(tx, previous, updated);
   await resolvePendingAdmissionWorkflows(tx, input.roomId, updated.identityId);
   return updated;
@@ -429,7 +537,7 @@ export async function resolvePendingAdmissionWorkflows(tx: ChatRoomTransaction, 
   if (!installed) return;
   for (const [table, personColumn] of [["chat_room_membership_request", "applicantIdentityId"], ["chat_room_invitation", "recipientIdentityId"]] as const) {
     const result = await tx.client.query(`UPDATE ${table} SET status='resolved',"decidedByIdentityId"=$3 WHERE "roomId"=$1 AND "${personColumn}"=$2 AND status='pending' RETURNING id`, [roomId, identityId, tx.actor.identityId]);
-    if (result.rowCount) await audit(tx.client, roomId, tx.actor, "membership_workflow_resolved", identityId);
+    if (result.rowCount) await audit(tx, roomId, tx.actor, "membership_workflow_resolved", identityId);
   }
 }
 
@@ -443,7 +551,7 @@ export async function leaveRoomInTransaction(tx: ChatRoomTransaction, input: Rea
   allow(canLeaveRoom(tx.context));
   memberVersion(previous, input.expectedGeneration, input.expectedVersion);
   await tx.client.query('UPDATE chat_room_member SET "membershipStatus"=\'left\' WHERE "roomId"=$1 AND "identityId"=$2', [input.roomId, tx.actor.identityId]);
-  await audit(tx.client, input.roomId, tx.actor, "voluntary_departure", tx.actor.identityId, { previousStatus: "active", status: "left" });
+  await audit(tx, input.roomId, tx.actor, "voluntary_departure", tx.actor.identityId, { previousStatus: "active", status: "left" });
   return (await loadMember(tx.client, input.roomId, requiredIdentity(tx.actor))) ?? fail();
 }
 
@@ -469,7 +577,7 @@ export async function admitApprovedMemberInTransaction(
   if (previous) await tx.client.query('UPDATE chat_room_member SET "membershipStatus"=\'active\',"membershipRole"=\'member\' WHERE "roomId"=$1 AND "identityId"=$2', [room(tx.context).id, target.identityId]);
   else await tx.client.query('INSERT INTO chat_room_member ("roomId","identityId") VALUES ($1,$2)', [room(tx.context).id, target.identityId]);
   const updated = await loadMember(tx.client, room(tx.context).id, requiredIdentity(target)) ?? fail();
-  await audit(tx.client, updated.roomId, tx.actor, "member_added", updated.identityId, { role: "member" });
+  await audit(tx, updated.roomId, tx.actor, "member_added", updated.identityId, { role: "member" });
   await auditMembershipRoleChange(tx, previous, updated);
   return updated;
 }
@@ -640,7 +748,7 @@ export function createChatRoomRepository(pool: Pick<Pool, "connect">) {
         await capacity(tx.client, room(tx.context));
         await tx.client.query('INSERT INTO chat_room_member ("roomId","identityId","membershipRole") VALUES ($1,$2,$3)', [roomId, target.identityId, change.membershipRole]);
         const added = await loadMember(tx.client, roomId, requiredIdentity(target)) ?? fail();
-        await audit(tx.client, roomId, tx.actor, "member_added", target.identityId, { role: added.membershipRole });
+        await audit(tx, roomId, tx.actor, "member_added", target.identityId, { role: added.membershipRole });
         await auditMembershipRoleChange(tx, null, added);
         return memberSummary(added);
       });
@@ -650,60 +758,10 @@ export function createChatRoomRepository(pool: Pick<Pool, "connect">) {
       fields(input, ["roomId", "userId", "expectedGeneration", "expectedVersion", "membershipRole", "membershipStatus"]);
       const roomId = validateRoomUuid(input.roomId);
       const targetUserId = userId(input.userId);
-      const generation = validateMembershipGeneration(input.expectedGeneration);
-      const version = validateRoomVersion(input.expectedVersion);
-      const change = validateMembershipChange({ ...(input.membershipRole !== undefined ? { membershipRole: input.membershipRole } : {}), ...(input.membershipStatus !== undefined ? { membershipStatus: input.membershipStatus } : {}) });
-      return withChatRoomTransaction(pool, actor, { roomId, write: true, targetUserIds: [targetUserId] }, async (tx) => {
-        const target = tx.account(targetUserId);
-
-        if (!target) {
-          fail();
-        }
-
-        const previous = await loadMember(tx.client, roomId, requiredIdentity(target));
-
-        if (!previous) {
-          fail();
-        }
-
-        const restrictions = await loadRestrictions(tx.client, roomId, requiredIdentity(target));
-        allow(canChangeMembership({ ...tx.context, expectedGeneration: undefined }, previous, change, restrictions));
-        memberVersion(previous, generation, version);
-        let updated = previous;
-
-        if (change.membershipStatus === "active" && previous.membershipStatus !== "active") {
-          const activeLayers = restrictions.filter(layer => layer.active);
-
-          if (activeLayers.length === 1) {
-            const layer = activeLayers[0];
-            updated = await clearRestriction(tx, target, previous, restrictions, layer.authority, layer.version);
-          } else {
-            // Ambiguous overlapping restrictions require an explicit layer
-            // clear. A voluntary former member has no restriction layer.
-            if (activeLayers.length > 0) {
-              fail();
-            }
-
-            allow(canParticipateInRoom(await targetContext(tx, target)));
-            await capacity(tx.client, room(tx.context));
-            await tx.client.query('UPDATE chat_room_member SET "membershipStatus"=\'active\' WHERE "roomId"=$1 AND "identityId"=$2', [roomId, target.identityId]);
-            updated = await loadMember(tx.client, roomId, requiredIdentity(target)) ?? fail();
-            await auditMembershipTransition(tx, previous, updated);
-            await audit(tx.client, roomId, tx.actor, "membership_restored", target.identityId, { previousStatus: previous.membershipStatus, status: "active" });
-          }
-        } else if (change.membershipStatus !== undefined && change.membershipStatus !== "active") {
-          updated = await imposeRestriction(tx, previous, restrictions, change.membershipStatus);
-        }
-
-        if (change.membershipRole !== undefined && change.membershipRole !== updated.membershipRole) {
-          const beforeRoleChange = updated;
-          await tx.client.query('UPDATE chat_room_member SET "membershipRole"=$3 WHERE "roomId"=$1 AND "identityId"=$2', [roomId, target.identityId, change.membershipRole]);
-          updated = await loadMember(tx.client, roomId, requiredIdentity(target)) ?? fail();
-          await auditMembershipRoleChange(tx, beforeRoleChange, updated);
-        }
-
-        return target.identityId === tx.actor.identityId ? updated : memberSummary(updated);
-      });
+      validateMembershipGeneration(input.expectedGeneration);
+      validateRoomVersion(input.expectedVersion);
+      validateMembershipChange({ ...(input.membershipRole !== undefined ? { membershipRole: input.membershipRole } : {}), ...(input.membershipStatus !== undefined ? { membershipStatus: input.membershipStatus } : {}) });
+      return withChatRoomTransaction(pool, actor, { roomId, write: true, targetUserIds: [targetUserId] }, tx => changeMembershipInTransaction(tx, input));
     },
 
     async getMembershipForDeparture(
@@ -790,30 +848,11 @@ export function createChatRoomRepository(pool: Pick<Pool, "connect">) {
       fields(input, ["roomId", "userId", "authority", "expectedRestrictionVersion", "expectedGeneration", "expectedVersion"]);
       const roomId = validateRoomUuid(input.roomId);
       const targetUserId = userId(input.userId);
-      const authority = validateRestrictionAuthority(input.authority);
-      const restrictionVersion = validateRoomVersion(input.expectedRestrictionVersion);
-      const generation = validateMembershipGeneration(input.expectedGeneration);
-      const version = validateRoomVersion(input.expectedVersion);
-      return withChatRoomTransaction(pool, actor, { roomId, write: true, targetUserIds: [targetUserId] }, async (tx) => {
-        const target = tx.account(targetUserId);
-
-        if (!target) {
-          fail();
-        }
-
-        const previous = await loadMember(tx.client, roomId, requiredIdentity(target));
-
-        if (!previous) {
-          fail();
-        }
-
-        const restrictions = await loadRestrictions(tx.client, roomId, requiredIdentity(target));
-        // Conceal private or higher-authority state before comparing any CAS.
-        allow(canClearMembershipRestriction(tx.context, previous, restrictions, authority));
-        memberVersion(previous, generation, version);
-        const updated = await clearRestriction(tx, target, previous, restrictions, authority, restrictionVersion);
-        return target.identityId === tx.actor.identityId ? updated : memberSummary(updated);
-      });
+      validateRestrictionAuthority(input.authority);
+      validateRoomVersion(input.expectedRestrictionVersion);
+      validateMembershipGeneration(input.expectedGeneration);
+      validateRoomVersion(input.expectedVersion);
+      return withChatRoomTransaction(pool, actor, { roomId, write: true, targetUserIds: [targetUserId] }, tx => clearMembershipRestrictionInTransaction(tx, input));
     },
 
     leaveRoom(actor: TrustedMessagingActor, input: MemberScope & Readonly<{
@@ -833,30 +872,10 @@ export function createChatRoomRepository(pool: Pick<Pool, "connect">) {
     }>) {
       fields(input, ["roomId", "identityId", "expectedGeneration", "expectedVersion"]);
       const roomId = validateRoomUuid(input.roomId);
-      const identityId = validateRoomUuid(input.identityId);
-      const generation = validateMembershipGeneration(input.expectedGeneration);
-      const version = validateRoomVersion(input.expectedVersion);
-      return withChatRoomTransaction(pool, actor, { roomId, write: true }, async (tx) => {
-        allow(canModerateRoom(tx.context));
-        const previous = await loadMember(tx.client, roomId, identityId);
-
-        if (!previous) {
-          fail();
-        }
-
-        const restrictions = await loadRestrictions(tx.client, roomId, identityId);
-        allow(canChangeMembership(tx.context, previous, { membershipStatus: "removed" }, restrictions));
-        const detached = (await tx.client.query<{
-          detached: boolean;
-        }>('SELECT "userId" IS NULL AS detached FROM messaging_identity WHERE id=$1', [identityId])).rows[0];
-
-        if (!detached?.detached) {
-          fail();
-        }
-
-        memberVersion(previous, generation, version);
-        return memberSummary(await imposeRestriction(tx, previous, restrictions, "removed"));
-      });
+      validateRoomUuid(input.identityId);
+      validateMembershipGeneration(input.expectedGeneration);
+      validateRoomVersion(input.expectedVersion);
+      return withChatRoomTransaction(pool, actor, { roomId, write: true }, tx => removeDeletedMemberInTransaction(tx, input));
     },
 
     getMembership(actor: TrustedMessagingActor, input: RoomScope & Readonly<{

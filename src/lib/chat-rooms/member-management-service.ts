@@ -20,7 +20,7 @@ export async function getMemberManagementService(requestHeaders: Headers) {
   // Match the existing directory boundary without extra raw identity/session
   // identifiers in server-rendered page props.
   const scope = createHash("sha256").update(JSON.stringify(["chat-directory-v1", userId, sessionId])).digest("base64url");
-  return { actor, repository, scope, rateLimit: () => workflowRepository.rateLimit(actor, { action: "workflow-read" }) };
+  return { actor, repository, scope, rateLimit: (write = false) => workflowRepository.rateLimit(actor, { action: write ? "workflow-write" : "workflow-read" }) };
 }
 export function getMemberManagementApi() {
   return createMemberManagementApi({ getService: getMemberManagementService,

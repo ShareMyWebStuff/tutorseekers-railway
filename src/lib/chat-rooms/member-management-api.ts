@@ -1,10 +1,10 @@
-import type { ManagedMemberDetail, ManagedMemberPage, ManagedMemberSummary } from "../../../shared/chat-room-member-management";
+import type { ManagedMemberActionResult, ManagedMemberActionReview, ManagedMemberDetail, ManagedMemberPage, ManagedMemberSummary } from "../../../shared/chat-room-member-management";
 import type { TrustedMessagingActor } from "../messaging/actor";
 import { MessagingError } from "../messaging/types";
-import { assertManagementRequestOrigin, ManagementRequestError, managementResponseHeaders, managementSearchParameters } from "./management-http";
+import { assertManagementRequestOrigin, ManagementRequestError, managementResponseHeaders, managementSearchParameters, readManagementJson } from "./management-http";
 import { matchesRoomManagementScope } from "./management-scope";
 import type { createMemberManagementRepository } from "./member-management-repository";
-import { parseManagedMemberSearchParams, validateManagedMemberTarget } from "./member-management-validation";
+import { parseManagedMemberSearchParams, validateManagedMemberActionInput, validateManagedMemberTarget } from "./member-management-validation";
 import { ChatRoomError } from "./types";
 import { validateRoomUuid } from "./validation";
 
@@ -12,8 +12,9 @@ export const memberManagementScopeHeader = "X-Chat-Member-Management-Scope";
 export type MemberManagementApiService = Readonly<{
   actor: TrustedMessagingActor;
   scope: string;
-  repository: Pick<ReturnType<typeof createMemberManagementRepository>, "listManagedMembers" | "getManagedMember">;
-  rateLimit(): Promise<Readonly<{ allowed: boolean; retryAfter: number }>>;
+  repository: Pick<ReturnType<typeof createMemberManagementRepository>, "listManagedMembers" | "getManagedMember">
+    & Partial<Pick<ReturnType<typeof createMemberManagementRepository>, "reviewManagedMember" | "actManagedMember">>;
+  rateLimit(write?: boolean): Promise<Readonly<{ allowed: boolean; retryAfter: number }>>;
 }>;
 const messages = {
   AUTHENTICATION_REQUIRED: "Please sign in again to manage room members.",
@@ -22,6 +23,8 @@ const messages = {
   INVALID_INPUT: "Check the member search and filters and try again.",
   RATE_LIMITED: "Please wait before trying again.",
   UNAVAILABLE: "Member management is temporarily unavailable. Please try again.",
+  CONFLICT: "This membership has changed since you opened it. Please review the latest information before continuing.",
+  CAPACITY_EXCEEDED: "This room is full. Membership cannot be reinstated until capacity is available.",
 } as const;
 type ErrorCode = keyof typeof messages;
 class MemberManagementHttpError extends Error {
@@ -34,6 +37,8 @@ function mapError(error: unknown): MemberManagementHttpError {
   if ((error instanceof ChatRoomError || error instanceof MessagingError) && error.code === "AUTHENTICATION_REQUIRED") return new MemberManagementHttpError(401, "AUTHENTICATION_REQUIRED");
   if (error instanceof ChatRoomError) {
     if (error.code === "INVALID_INPUT") return new MemberManagementHttpError(400, "INVALID_INPUT");
+    if (error.code === "CONFLICT" || error.code === "IDEMPOTENCY_CONFLICT") return new MemberManagementHttpError(409, "CONFLICT");
+    if (error.code === "CAPACITY_EXCEEDED") return new MemberManagementHttpError(409, "CAPACITY_EXCEEDED");
     if (error.code === "NOT_AUTHORIZED" || error.reason !== undefined) return new MemberManagementHttpError(404, "NOT_AVAILABLE");
   }
   return new MemberManagementHttpError(503, "UNAVAILABLE");
@@ -62,22 +67,40 @@ function projectDetail(value: ManagedMemberDetail): ManagedMemberDetail {
     restrictions: value.restrictions.map(layer => ({ authority: layer.authority, restrictionStatus: layer.restrictionStatus, imposedAt: layer.imposedAt })) };
 }
 
-/** Read-only transport. Every repository operation independently resolves
+function projectReview(value: ManagedMemberActionReview): ManagedMemberActionReview {
+  if (!Array.isArray(value.actions) || value.actions.length > 8 || !Array.isArray(value.reasonCodes) || value.reasonCodes.length > 9) throw new MemberManagementHttpError(503, "UNAVAILABLE");
+  return { detail: projectDetail(value.detail), actions: value.actions.map(capability => ({
+    action: capability.action, token: capability.token,
+    ...(capability.restrictionAuthority === undefined ? {} : { restrictionAuthority: capability.restrictionAuthority }),
+    ...(capability.restrictionStatus === undefined ? {} : { restrictionStatus: capability.restrictionStatus }),
+    restoresMembership: capability.restoresMembership, remainingRestrictions: capability.remainingRestrictions,
+  })), reasonCodes: [...value.reasonCodes] };
+}
+function projectResult(value: ManagedMemberActionResult): ManagedMemberActionResult {
+  return { detail: value.detail === null ? null : projectDetail(value.detail),
+    review: value.review === null ? null : projectReview(value.review), idempotent: value.idempotent,
+    outcome: value.outcome, remainingRestrictions: value.remainingRestrictions };
+}
+function memberTarget(roomId: string, memberRef: string) {
+  try { return validateManagedMemberTarget({ roomId: roomTarget(roomId), memberRef }); }
+  catch { throw new MemberManagementHttpError(404, "NOT_AVAILABLE"); }
+}
+/** Every repository operation independently resolves
  * current authority; the existing session scope also fences account changes. */
 export function createMemberManagementApi(dependencies: Readonly<{
   getService(headers: Headers): Promise<MemberManagementApiService>;
   trustedOrigins(): readonly string[];
 }>) {
-  const execute = async (request: Request, operation: (service: MemberManagementApiService) => Promise<Response>) => {
+  const execute = async (request: Request, operation: (service: MemberManagementApiService) => Promise<Response>, method: "GET" | "POST" = "GET") => {
     try {
-      if (request.method !== "GET") {
+      if (request.method !== method) {
         const response = json({ ok: false, error: { code: "FORBIDDEN", message: messages.FORBIDDEN } }, 405);
-        response.headers.set("Allow", "GET"); return response;
+        response.headers.set("Allow", method); return response;
       }
-      assertManagementRequestOrigin(request, "GET", dependencies.trustedOrigins());
+      assertManagementRequestOrigin(request, method, dependencies.trustedOrigins());
       const service = await dependencies.getService(request.headers);
       if (!matchesRoomManagementScope(service.scope, request.headers.get(memberManagementScopeHeader))) throw new MemberManagementHttpError(401, "AUTHENTICATION_REQUIRED");
-      const rate = await service.rateLimit();
+      const rate = await service.rateLimit(method === "POST");
       if (!rate.allowed) {
         if (!Number.isFinite(rate.retryAfter) || rate.retryAfter < 0) throw new MemberManagementHttpError(503, "UNAVAILABLE");
         throw new MemberManagementHttpError(429, "RATE_LIMITED", Math.max(1, Math.ceil(rate.retryAfter)));
@@ -98,10 +121,21 @@ export function createMemberManagementApi(dependencies: Readonly<{
     }),
     detail: (request: Request, roomId: string, memberRef: string) => execute(request, async service => {
       managementSearchParameters(request, []);
-      let target: Readonly<{ roomId: string; memberRef: string }>;
-      try { target = validateManagedMemberTarget({ roomId: roomTarget(roomId), memberRef }); }
-      catch { throw new MemberManagementHttpError(404, "NOT_AVAILABLE"); }
+      const target = memberTarget(roomId, memberRef);
       return json({ ok: true, detail: projectDetail(await service.repository.getManagedMember(service.actor, target)) });
     }),
+    review: (request: Request, roomId: string, memberRef: string) => execute(request, async service => {
+      managementSearchParameters(request, []);
+      const target = memberTarget(roomId, memberRef);
+      if (!service.repository.reviewManagedMember) throw new MemberManagementHttpError(503, "UNAVAILABLE");
+      return json({ ok: true, review: projectReview(await service.repository.reviewManagedMember(service.actor, target)) });
+    }),
+    act: (request: Request, roomId: string, memberRef: string) => execute(request, async service => {
+      managementSearchParameters(request, []);
+      const target = memberTarget(roomId, memberRef);
+      const input = validateManagedMemberActionInput(await readManagementJson(request));
+      if (!service.repository.actManagedMember) throw new MemberManagementHttpError(503, "UNAVAILABLE");
+      return json({ ok: true, result: projectResult(await service.repository.actManagedMember(service.actor, { ...target, input })) });
+    }, "POST"),
   });
 }

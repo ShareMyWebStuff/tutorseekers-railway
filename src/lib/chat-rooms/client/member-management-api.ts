@@ -1,4 +1,4 @@
-import type { ManagedMemberDetail, ManagedMemberPage, ManagedMemberQuery, ManagedMemberSummary } from "../../../../shared/chat-room-member-management";
+import { managedMemberReasonCodes, type ManagedMemberActionInput, type ManagedMemberActionResult, type ManagedMemberActionReview, type ManagedMemberDetail, type ManagedMemberPage, type ManagedMemberQuery, type ManagedMemberSummary } from "../../../../shared/chat-room-member-management";
 import { MessagingClientError } from "../../messaging/client/errors";
 import { parseRetryAfterMs } from "../../realtime/retry";
 
@@ -10,6 +10,9 @@ const statuses = ["active", "left", "restricted", "removed", "banned"];
 const authorities = ["room_moderator", "room_owner", "platform_admin"];
 const integer = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 const reference = (value: unknown): value is string => text(value, 4096) && value.length > 0;
+export class MemberManagementClientError extends MessagingClientError {
+  constructor(status: number, readonly code: "CONFLICT" | "CAPACITY_EXCEEDED") { super(status); }
+}
 function member(value: unknown): value is ManagedMemberSummary {
   return object(value) && reference(value.memberRef) && text(value.displayName, 200) && ["owner", "moderator", "member"].includes(String(value.roomRole))
     && statuses.includes(String(value.membershipStatus)) && date(value.joinedAt);
@@ -30,18 +33,47 @@ export function isManagedMemberDetail(value: unknown): value is ManagedMemberDet
       && ["restricted", "removed", "banned"].includes(String(row.restrictionStatus)) && date(row.imposedAt)) && member(value);
 }
 
+export function isManagedMemberActionReview(value: unknown): value is ManagedMemberActionReview {
+  if (!object(value) || !fields(value, ["detail", "actions", "reasonCodes"]) || !isManagedMemberDetail(value.detail)
+    || !Array.isArray(value.actions) || value.actions.length > 7 || !Array.isArray(value.reasonCodes) || value.reasonCodes.length > managedMemberReasonCodes.length
+    || !value.reasonCodes.every(code => managedMemberReasonCodes.includes(code)) || new Set(value.reasonCodes).size !== value.reasonCodes.length) return false;
+  return value.actions.every(action => object(action)
+    && fields(action, ["action", "token", "restoresMembership", "remainingRestrictions", ...(action.restrictionAuthority === undefined ? [] : ["restrictionAuthority"]), ...(action.restrictionStatus === undefined ? [] : ["restrictionStatus"])])
+    && ["remove", "restrict", "ban", "clear", "reinstate"].includes(String(action.action)) && reference(action.token)
+    && typeof action.restoresMembership === "boolean" && typeof action.remainingRestrictions === "boolean"
+    && (action.restrictionAuthority === undefined || authorities.includes(String(action.restrictionAuthority)))
+    && (action.restrictionStatus === undefined || ["restricted", "removed", "banned"].includes(String(action.restrictionStatus))))
+    && new Set(value.actions.map(action => action.token)).size === value.actions.length;
+}
+export function isManagedMemberActionResult(value: unknown): value is ManagedMemberActionResult {
+  return object(value) && fields(value, ["detail", "review", "idempotent", "outcome", "remainingRestrictions"])
+    && (value.detail === null || isManagedMemberDetail(value.detail)) && (value.review === null || isManagedMemberActionReview(value.review))
+    && typeof value.idempotent === "boolean" && typeof value.remainingRestrictions === "boolean"
+    && ["removed", "restricted", "banned", "cleared", "reinstated"].includes(String(value.outcome))
+    && (value.review === null || value.detail !== null && value.review.detail.memberRef === value.detail.memberRef);
+}
+
 export function createMemberManagementApi(options: { roomId: string; scope: string }, fetcher: typeof fetch = fetch) {
   const base = `/api/chat-rooms/${encodeURIComponent(options.roomId)}/members/manage`;
-  async function request(path: string, signal: AbortSignal) {
+  async function request(path: string, signal: AbortSignal, body?: ManagedMemberActionInput) {
     if (signal.aborted) throw new DOMException("Request cancelled", "AbortError");
     const abort = new AbortController(); let rejectCancelled: (error: Error) => void = () => undefined;
     const cancellation = new Promise<never>((_resolve, reject) => { rejectCancelled = reject; });
     const cancel = () => { abort.abort(); rejectCancelled(signal.aborted ? new DOMException("Request cancelled", "AbortError") : new MessagingClientError(503)); };
     signal.addEventListener("abort", cancel, { once: true }); const deadline = globalThis.setTimeout(cancel, 12000);
     const receive = async () => {
-      const response = await fetcher(path, { method: "GET", credentials: "same-origin", cache: "no-store", signal: abort.signal, headers: { "X-Chat-Member-Management-Scope": options.scope } });
+      const response = await fetcher(path, { method: body ? "POST" : "GET", credentials: "same-origin", cache: "no-store", signal: abort.signal,
+        headers: { "X-Chat-Member-Management-Scope": options.scope, ...(body ? { "Content-Type": "application/json" } : {}) }, ...(body ? { body: JSON.stringify(body) } : {}) });
       if (abort.signal.aborted) throw new DOMException("Request cancelled", "AbortError");
-      if (!response.ok) { try { await response.body?.cancel(); } catch {} throw new MessagingClientError(response.status, response.status === 429 ? parseRetryAfterMs(response.headers.get("Retry-After")) : 0); }
+      if (!response.ok) {
+        if (response.status === 409) {
+          const failure: unknown = await response.json().catch(() => null);
+          const code = object(failure) && object(failure.error) && failure.error.code === "CAPACITY_EXCEEDED" ? "CAPACITY_EXCEEDED" : "CONFLICT";
+          throw new MemberManagementClientError(409, code);
+        }
+        try { await response.body?.cancel(); } catch {}
+        throw new MessagingClientError(response.status, response.status === 429 ? parseRetryAfterMs(response.headers.get("Retry-After")) : 0);
+      }
       const value: unknown = await response.json(); if (abort.signal.aborted) throw new DOMException("Request cancelled", "AbortError");
       if (!object(value) || value.ok !== true) throw new MessagingClientError(503); return value;
     };
@@ -61,6 +93,16 @@ export function createMemberManagementApi(options: { roomId: string; scope: stri
       const value = (await request(`${base}/${encodeURIComponent(memberRef)}`, signal)).detail;
       if (!isManagedMemberDetail(value) || value.memberRef !== memberRef) throw new MessagingClientError(503); return value;
     },
+    async review(memberRef: string, signal: AbortSignal) {
+      if (!reference(memberRef)) throw new MessagingClientError(400);
+      const value = (await request(`${base}/${encodeURIComponent(memberRef)}/actions`, signal)).review;
+      if (!isManagedMemberActionReview(value) || value.detail.memberRef !== memberRef) throw new MessagingClientError(503); return value;
+    },
+    async act(memberRef: string, input: ManagedMemberActionInput, signal: AbortSignal) {
+      if (!reference(memberRef)) throw new MessagingClientError(400);
+      const value = (await request(`${base}/${encodeURIComponent(memberRef)}/actions`, signal, input)).result;
+      if (!isManagedMemberActionResult(value)) throw new MessagingClientError(503); return value;
+    },
   });
 }
-export type MemberManagementApi = ReturnType<typeof createMemberManagementApi>;
+export type MemberManagementApi = Pick<ReturnType<typeof createMemberManagementApi>, "list" | "detail"> & Partial<Pick<ReturnType<typeof createMemberManagementApi>, "review" | "act">>;

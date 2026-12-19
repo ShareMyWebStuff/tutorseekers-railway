@@ -154,6 +154,117 @@ test("TS-CHAT-015A focused real-browser member management", { timeout: 300_000 }
       assert((await rows(page).textContent())?.includes("Page Member 29")); assert.equal(await page.getByText("Page Member 00", { exact: true }).count(), 0);
     } finally { release(); await page.unroute(target, handler); }
   });
+  const actionApi = `/api/chat-rooms/${f.actionRoom.id}/members/manage`;
+  const actionTarget = "Avery Active Member";
+  const actionMembership = async () => (await f.pool.query<{ membershipStatus: string; membershipRole: string; generation: string }>(`SELECT "membershipStatus","membershipRole","membershipGeneration"::text AS generation FROM chat_room_member WHERE "roomId"=$1 AND "identityId"=$2`, [f.actionRoom.id, f.members.member.identityId])).rows[0];
+  const openActions = async (key: "owner" | "admin" | "moderator") => {
+    const page = signed[key].page;
+    const path = key === "admin" ? `/admin/chat-rooms/${f.actionRoom.id}/members` : key === "owner" ? `/tutor/chat-rooms/${f.actionRoom.id}/members` : `/chat-rooms/${f.actionRoom.id}/members/manage`;
+    await page.bringToFront(); await page.goto(f.web.origin + path);
+    await page.getByRole("heading", { name: f.actionRoom.name, exact: true }).waitFor();
+    await page.getByRole("button", { name: `View details for ${actionTarget}`, exact: true }).click();
+    const dialog = page.getByRole("dialog", { name: "Member details", exact: true }); await dialog.getByText(actionTarget, { exact: true }).waitFor();
+    return page;
+  };
+  const confirmAction = async (page: Page, label: "Remove member" | "Restrict member" | "Ban member" | "Clear restriction" | "Reinstate member", reason = "administrative_correction") => {
+    await page.getByRole("button", { name: new RegExp(`^${label}(?:$| )`) }).click();
+    await page.getByRole("dialog", { name: `${label}?`, exact: true }).waitFor();
+    await page.getByRole("combobox", { name: "Moderation reason", exact: true }).selectOption(reason);
+    await page.getByRole("textbox", { name: "Additional information", exact: true }).fill("Fictional protected membership moderation reason.");
+    await page.getByRole("checkbox", { name: "I confirm this membership action", exact: true }).check();
+    const saved = page.waitForResponse(value => new URL(value.url()).pathname.startsWith(actionApi + "/") && new URL(value.url()).pathname.endsWith("/actions") && value.request().method() === "POST" && value.status() === 200);
+    await page.getByRole("button", { name: label, exact: true }).click();
+    const response = await saved; assert.equal(await response.finished(), null);
+    const payload = await response.json(); assert.equal(payload.ok, true); assert.equal(payload.result.idempotent, false);
+    assert(!JSON.stringify(payload).includes("Fictional protected membership moderation reason"));
+    await page.getByRole("dialog", { name: "Member details", exact: true }).waitFor();
+    return payload.result;
+  };
+  await scenario("J membership confirmation cancellation and invalid Other reasons preserve current membership", async () => {
+    const page = await openActions("owner"), before = await actionMembership();
+    await page.getByRole("button", { name: "Remove member", exact: true }).click();
+    await page.getByRole("dialog", { name: "Remove member?", exact: true }).waitFor();
+    await page.getByRole("combobox", { name: "Moderation reason", exact: true }).selectOption("other");
+    await page.getByRole("checkbox", { name: "I confirm this membership action", exact: true }).check();
+    let submissions = 0;
+    const submitted = (request: import("playwright-core").Request) => { if (request.method() === "POST" && new URL(request.url()).pathname.startsWith(actionApi + "/")) submissions++; };
+    page.on("request", submitted);
+    try {
+      const save = page.getByRole("button", { name: "Remove member", exact: true });
+      if (await save.isEnabled()) await save.click();
+      assert.equal(submissions, 0, "Invalid Other reason must never reach a mutation request.");
+      assert.deepEqual(await actionMembership(), before);
+      await page.getByRole("button", { name: "Cancel moderation", exact: true }).click();
+      await page.getByRole("dialog", { name: "Member details", exact: true }).waitFor();
+      assert.deepEqual(await actionMembership(), before);
+    } finally { page.off("request", submitted); }
+  });
+  await scenario("K tutor removal updates persisted state and access, then authorized reinstatement creates a fresh admission", async () => {
+    const page = signed.owner.page, before = await actionMembership(), context = await f.messageContext("member", f.actionRoom.id);
+    const removed = await confirmAction(page, "Remove member"); assert.equal(removed.outcome, "removed");
+    assert.equal((await actionMembership()).membershipStatus, "removed");
+    assert(BigInt((await actionMembership()).generation) > BigInt(before.generation));
+    await page.getByRole("dialog").getByText("Removed", { exact: true }).first().waitFor();
+    const denied = await f.request(signed.member.context, `/api/chat-rooms/${f.actionRoom.id}/messages`, { "X-Chat-Context": context }); assert([403, 404].includes(denied.status()));
+    const restored = await confirmAction(page, "Reinstate member"); assert.equal(restored.outcome, "reinstated");
+    assert.equal((await actionMembership()).membershipStatus, "active"); assert.equal((await actionMembership()).membershipRole, "member");
+    const original = (await f.pool.query<{ body: string }>('SELECT body FROM chat_room_message WHERE id=$1', [f.retainedActionMessage.message.id])).rows[0];
+    assert.equal(original.body, "Fictional immutable message preserved through membership moderation.");
+    const summary = await f.request(signed.owner.context, actionApi); assert.equal(summary.status(), 200);
+    const body = await summary.json(); assert.equal(body.page.summary.active, 3); assert.equal(body.page.summary.removed, 0);
+  });
+  await scenario("L canonical membership restriction denies access and administrator reinstatement preserves ordinary membership", async () => {
+    const context = await f.messageContext("member", f.actionRoom.id), owner = await openActions("owner"), restricted = await confirmAction(owner, "Restrict member");
+    assert.equal(restricted.outcome, "restricted"); assert.equal((await actionMembership()).membershipStatus, "restricted");
+    assert([403, 404].includes((await f.request(signed.member.context, `/api/chat-rooms/${f.actionRoom.id}/messages`, { "X-Chat-Context": context })).status()));
+    const admin = await openActions("admin"), restored = await confirmAction(admin, "Reinstate member");
+    assert.equal(restored.outcome, "reinstated"); assert.equal((await actionMembership()).membershipStatus, "active");
+  });
+  await scenario("M a room ban preserves unrelated access and lower moderators cannot clear its higher authority", async () => {
+    const owner = await openActions("owner"), banned = await confirmAction(owner, "Ban member");
+    assert.equal(banned.outcome, "banned"); assert.equal((await actionMembership()).membershipStatus, "banned");
+    const lower = await openActions("moderator");
+    await lower.getByRole("button", { name: "Review restrictions", exact: true }).click();
+    await lower.getByText(/higher-authority restriction applies/i).first().waitFor();
+    assert.equal(await lower.getByRole("button", { name: /^(Clear restriction|Reinstate member)/ }).count(), 0);
+    assert.equal(await lower.getByText("Fictional protected membership moderation reason.", { exact: true }).count(), 0);
+    const original = await f.repository.getMembership(f.members.member.actor, { roomId: f.room.id }); assert(original); assert.equal(original.membershipStatus, "active");
+    const admin = await openActions("admin"), restored = await confirmAction(admin, "Reinstate member");
+    assert.equal(restored.outcome, "reinstated"); assert.equal((await actionMembership()).membershipStatus, "active");
+  });
+  await scenario("N stale confirmation conflicts without repeating an action or overwriting the newer restriction", async () => {
+    const page = await openActions("owner");
+    await page.getByRole("button", { name: "Remove member", exact: true }).click();
+    await page.getByRole("dialog", { name: "Remove member?", exact: true }).waitFor();
+    await page.getByRole("combobox", { name: "Moderation reason", exact: true }).selectOption("administrative_correction");
+    await page.getByRole("checkbox", { name: "I confirm this membership action", exact: true }).check();
+    const current = await f.repository.getMembershipForManagement(f.members.admin.actor, { roomId: f.actionRoom.id, userId: f.members.member.userId });
+    await f.repository.changeMembership(f.members.admin.actor, { roomId: f.actionRoom.id, userId: f.members.member.userId, expectedGeneration: current.membershipGeneration, expectedVersion: current.version, membershipStatus: "restricted" });
+    let submissions = 0;
+    const observed = (request: import("playwright-core").Request) => { if (request.method() === "POST" && new URL(request.url()).pathname.startsWith(actionApi + "/")) submissions++; };
+    page.on("request", observed);
+    try {
+      const changed = page.waitForResponse(value => new URL(value.url()).pathname.startsWith(actionApi + "/") && value.request().method() === "POST" && value.status() === 409);
+      await page.getByRole("button", { name: "Remove member", exact: true }).click(); await changed;
+      await page.getByText(/This membership has changed since you opened it/).waitFor();
+      assert.equal(submissions, 1); assert.equal((await actionMembership()).membershipStatus, "restricted");
+    } finally { page.off("request", observed); }
+    const admin = await openActions("admin"); await confirmAction(admin, "Reinstate member");
+  });
+  await scenario("O mobile membership confirmations preserve keyboard focus and explicit destructive confirmation", async () => {
+    const page = signed.owner.page; await page.bringToFront(); await page.setViewportSize({ width: 375, height: 812 }); await openActions("owner");
+    await page.getByRole("button", { name: "Ban member", exact: true }).click();
+    const dialog = page.getByRole("dialog", { name: "Ban member?", exact: true }); await dialog.waitFor();
+    assert(await dialog.evaluate(node => node.getBoundingClientRect().left >= -1 && node.getBoundingClientRect().right <= innerWidth + 1));
+    for (let index = 0; index < 4; index++) { await page.keyboard.press("Tab"); assert(await dialog.evaluate(node => node.contains(document.activeElement))); }
+    await page.getByRole("button", { name: "Cancel moderation", exact: true }).click();
+    await page.getByRole("dialog", { name: "Member details", exact: true }).waitFor();
+    assert.equal((await actionMembership()).membershipStatus, "active");
+    assert(await page.getByRole("button", { name: "Ban member", exact: true }).evaluate(node => node === document.activeElement));
+    await confirmAction(page, "Ban member"); assert.equal((await actionMembership()).membershipStatus, "banned");
+    const admin = await openActions("admin"); await confirmAction(admin, "Reinstate member");
+    await page.setViewportSize({ width: 1440, height: 1000 });
+  });
   await scenario("H loss of moderator authority clears retained member details through existing security delivery", async () => {
     const page = signed.moderator.page; await open(page, `/chat-rooms/${f.room.id}/members/manage`);
     const trigger = page.getByRole("button", { name: "View details for Avery Active Member", exact: true }); await trigger.click();
@@ -183,6 +294,6 @@ test("TS-CHAT-015A focused real-browser member management", { timeout: 300_000 }
   });
   assert.equal(f.diagnostics.browserErrors, 0);
   await writeFile(resolve(f.evidence, "results.json"), JSON.stringify({ status: "PASS", scenarios: results,
-    realAuthenticatedPersonas: Object.keys(signed), privacyAssertions: true, readOnlyOperations: true, browserErrors: f.diagnostics.browserErrors,
+    realAuthenticatedPersonas: Object.keys(signed), privacyAssertions: true, initialReadOnlyRegression: true, membershipModerationActions: true, browserErrors: f.diagnostics.browserErrors,
     resourceCleanup: "Recorded after actual browser/web/realtime/schema shutdown in cleanup.json" }, null, 2) + "\n");
 });

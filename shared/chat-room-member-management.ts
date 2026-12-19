@@ -45,3 +45,36 @@ export type ManagedMemberDetail = ManagedMemberSummary & Readonly<{
   higherAuthorityRestriction: boolean;
   restrictions: readonly ManagedMemberRestriction[];
 }>;
+
+export const managedMemberReasonCodes = ["harassment", "abusive_behaviour", "inappropriate_content", "spam", "disruptive_behaviour", "repeated_rule_violations", "safeguarding_concern", "administrative_correction", "other"] as const;
+export type ManagedMemberReasonCode = typeof managedMemberReasonCodes[number];
+export type ManagedMemberAction = "remove" | "restrict" | "ban" | "clear" | "reinstate";
+export type ManagedMemberActionCapability = Readonly<{
+  action: ManagedMemberAction;
+  token: string;
+  restrictionAuthority?: RoomRestrictionAuthority;
+  restrictionStatus?: RoomRestrictionStatus;
+  restoresMembership: boolean;
+  remainingRestrictions: boolean;
+}>;
+/** Separate deliberate action discovery keeps the existing read-only detail
+ * projection unchanged. No protected reason or note is returned by a GET. */
+export type ManagedMemberActionReview = Readonly<{
+  detail: ManagedMemberDetail;
+  actions: readonly ManagedMemberActionCapability[];
+  reasonCodes: readonly ManagedMemberReasonCode[];
+}>;
+export type ManagedMemberActionInput = Readonly<{
+  token: string;
+  clientActionId: string;
+  reasonCode: ManagedMemberReasonCode;
+  notes?: string;
+  confirmed: true;
+}>;
+export type ManagedMemberActionResult = Readonly<{
+  detail: ManagedMemberDetail | null;
+  review: ManagedMemberActionReview | null;
+  idempotent: boolean;
+  outcome: "removed" | "restricted" | "banned" | "cleared" | "reinstated";
+  remainingRestrictions: boolean;
+}>;

@@ -15,6 +15,7 @@ import { messagingExpectedSessionHeader, messagingExpectedUserHeader } from "../
 import { createAuthOptions } from "../../src/lib/auth-options";
 import { createMessagingActorResolver, type TrustedMessagingActor } from "../../src/lib/messaging/actor";
 import { createChatRoomRepository } from "../../src/lib/chat-rooms/repository";
+import { createRoomMessageRepository } from "../../src/lib/chat-rooms/message-repository";
 import { chatActorFor, chatFixture, ownChatMembership, seedChatMember } from "../chat-test-helpers";
 import { cleanupBrowserFixture } from "./browser-test-cleanup";
 import { waitForManagementAccountReady } from "./chat-management-recovery";
@@ -52,7 +53,7 @@ export async function memberManagementBrowserFixture(t: TestContext) {
   await mkdir(evidence, { recursive: true });
   const database = await chatFixture(undefined, { maxConnections: 8 });
   const resources: { browser?: Browser; web?: ChildProcess; realtime?: ReturnType<typeof createRealtimeServer> } = {};
-  const diagnostics = { browserErrors: 0, webErrorChunks: 0, cleanupComplete: false };
+  const diagnostics = { browserErrors: 0, webErrorChunks: 0, sessionQuotaRetries: 0, maximumSessionRetryAfterSeconds: 0, cleanupComplete: false };
   t.after(async () => {
     await cleanupBrowserFixture([
       { name: "member-management-browser", run: () => resources.browser?.close() },
@@ -105,6 +106,12 @@ export async function memberManagementBrowserFixture(t: TestContext) {
     if (status === "left") await repository.leaveRoom(actor, { roomId: room.id, expectedGeneration: membership.membershipGeneration, expectedVersion: membership.version });
     else await repository.changeMembership(members.admin.actor, { roomId: room.id, userId: target.userId, expectedGeneration: membership.membershipGeneration, expectedVersion: membership.version, membershipStatus: status as "removed" | "restricted" | "banned" });
   }
+  // Independent action-room admissions preserve every exact 015A page/count.
+  const actionRoom = await repository.createTutorRoom(members.owner.actor, { name: "Membership action journeys", visibility: "public", status: "active", maxMembers: 10 });
+  await repository.addMember(members.owner.actor, { roomId: actionRoom.id, userId: members.moderator.userId, membershipRole: "moderator" });
+  await repository.joinRoom(members.member.actor, { roomId: actionRoom.id });
+  const actionMember = ownChatMembership(await repository.getMembership(members.member.actor, { roomId: actionRoom.id }));
+  const retainedActionMessage = await repository.persistMessage(members.member.actor, { roomId: actionRoom.id, expectedGeneration: actionMember.membershipGeneration, body: "Fictional immutable message preserved through membership moderation." });
   const realtime = new URL(process.env.CHAT_MEMBER_MANAGEMENT_BROWSER_REALTIME_URL ?? process.env.CHAT_LIVE_BROWSER_REALTIME_URL ?? "");
   assert(realtime.protocol === "http:" && ["localhost", "127.0.0.1"].includes(realtime.hostname) && realtime.port);
   assert.notEqual(realtime.hostname, web.hostname, "Separate loopback hostnames keep browser cookies off realtime.");
@@ -152,7 +159,17 @@ export async function memberManagementBrowserFixture(t: TestContext) {
     await authenticate(page, key); const result = { context, page }; signed.set(key, result); return result;
   };
   const request = async (context: BrowserContext, path: string, headers: Record<string, string> = {}) => {
-    const session = await context.request.get(web.origin + "/api/auth/get-session"); assert.equal(session.status(), 200);
+    let session = await context.request.get(web.origin + "/api/auth/get-session");
+    // The actual accounts share this loopback endpoint's existing allowance.
+    // Only observed 429s permit a bounded retry after the supplied deadline.
+    // No old account/session identity is cached across these requests.
+    for (let attempt = 0; attempt < 2 && session.status() === 429; attempt++) {
+      const retryAfter = Number(session.headers()["retry-after"] ?? session.headers()["x-retry-after"]);
+      await honourTutorRetryAfter(session);
+      diagnostics.sessionQuotaRetries++; diagnostics.maximumSessionRetryAfterSeconds = Math.max(diagnostics.maximumSessionRetryAfterSeconds, retryAfter);
+      session = await context.request.get(web.origin + "/api/auth/get-session");
+    }
+    assert.equal(session.status(), 200, "The bounded current-session rate-limit recovery budget was exhausted or session access failed.");
     const identity = await session.json() as { user: { id: string }; session: { id: string } };
     const scope = createHash("sha256").update(JSON.stringify(["chat-directory-v1", identity.user.id, identity.session.id])).digest("base64url");
     return context.request.get(web.origin + path, { headers: { Origin: web.origin, [messagingExpectedUserHeader]: identity.user.id, [messagingExpectedSessionHeader]: identity.session.id, "X-Chat-Member-Management-Scope": scope, ...headers } });
@@ -162,5 +179,6 @@ export async function memberManagementBrowserFixture(t: TestContext) {
     await writeFile(resolve(evidence, `${name}-diagnostics.json`), JSON.stringify(diagnostics, null, 2) + "\n");
   };
   console.log("Member management browser runtime:", JSON.stringify({ browser: browser.version(), accounts: Object.keys(personas), isolatedSchema: true, existingRealtimeService: true }));
-  return { ...database, web, browser, repository, members, room, unrelatedRoom, fixtureMembers, signIn, authenticate, request, diagnose, evidence, diagnostics };
+  const messageContext = async (key: MemberManagementPersona, roomId: string) => (await createRoomMessageRepository(database.pool, { secret }).openShell(members[key].actor, { roomId })).context;
+  return { ...database, web, browser, repository, members, room, unrelatedRoom, actionRoom, retainedActionMessage, fixtureMembers, signIn, authenticate, request, messageContext, diagnose, evidence, diagnostics };
 }

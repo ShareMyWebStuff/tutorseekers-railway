@@ -1,12 +1,15 @@
+import { createHash } from "node:crypto";
 import type { Pool } from "pg";
-import type { ManagedMemberDetail, ManagedMemberPage, ManagedMemberQuery, ManagedMemberSummary, MemberManagementAuthority, MemberManagementRoom } from "../../../shared/chat-room-member-management";
+import { managedMemberReasonCodes, type ManagedMemberAction, type ManagedMemberActionCapability, type ManagedMemberActionInput, type ManagedMemberActionResult, type ManagedMemberActionReview, type ManagedMemberDetail, type ManagedMemberPage, type ManagedMemberQuery, type ManagedMemberSummary, type MemberManagementAuthority, type MemberManagementRoom } from "../../../shared/chat-room-member-management";
 import { roomPresenceDisplayName } from "../../../shared/room-occupancy";
 import type { TrustedMessagingActor } from "../messaging/actor";
 import { createRoomWorkflowTokenCodec } from "./invitation-token";
 import { requireMemberManagementAuthority, projectManagedMemberRestrictions } from "./member-management-policy";
-import { managedMemberQueryFingerprint, validateManagedMemberQuery, validateManagedMemberTarget } from "./member-management-validation";
-import { loadRestrictions, unblockedIdentityPredicate, withChatRoomTransaction, type ChatRoomTransaction } from "./transactions";
-import { ChatRoomError, type ChatRoomMember } from "./types";
+import { managedMemberQueryFingerprint, validateManagedMemberActionInput, validateManagedMemberQuery, validateManagedMemberTarget } from "./member-management-validation";
+import { loadMember, loadRestrictions, unblockedIdentityPredicate, withChatRoomTransaction, type ChatRoomTransaction } from "./transactions";
+import { canChangeMembership, canClearMembershipRestriction } from "./permissions";
+import { assertMembershipRestorationInTransaction, changeMembershipInTransaction, clearMembershipRestrictionInTransaction, removeDeletedMemberInTransaction } from "./repository";
+import { ChatRoomError, type ChatRoomMember, type ChatRoomRestriction } from "./types";
 import { validateRoomFields, validateRoomUuid } from "./validation";
 
 const invalid = (): never => { throw new ChatRoomError("INVALID_INPUT"); };
@@ -63,7 +66,156 @@ export function createMemberManagementRepository(pool: Pick<Pool, "connect">, op
     memberRef: reference ?? memberReference(actor, scope, row), displayName: row.displayName === "Former member" ? "Former member" : roomPresenceDisplayName(row.displayName),
     roomRole: row.roomRole, membershipStatus: row.membershipStatus, joinedAt: row.joinedAt,
   });
+  const decodeReference = (actor: TrustedMessagingActor, scope: string, reference: string) => {
+    const value = codec().decode(actor, scope, "managed-member-reference", reference);
+    if (Object.keys(value).sort().join(",") !== "admission,generation,identityId,restriction,version" || !value.identityId) return unavailable();
+    validateRoomUuid(value.identityId); return value;
+  };
+  const sameReference = (row: MemberRow, value: ReturnType<typeof decodeReference>) => row.identityId === value.identityId
+    && row.membershipGeneration === value.generation && row.joinedAt === value.admission && row.restrictionRevision === value.restriction && row.version === value.version;
+  const visibleTarget = async (tx: ChatRoomTransaction, authority: MemberManagementAuthority, identityId: string) =>
+    (await tx.client.query<MemberRow>(`${memberManagementVisibleSql} AND m."identityId"=$5::uuid`,
+      [tx.context.room!.id, tx.actor.identityId, authority === "platform_admin", authority, identityId])).rows[0] ?? unavailable();
+  const detailProjection = (actor: TrustedMessagingActor, scope: string, authority: MemberManagementAuthority, row: MemberRow, layers: readonly ChatRoomRestriction[], reference?: string): ManagedMemberDetail =>
+    ({ ...memberProjection(actor, scope, row, reference), leftAt: row.leftAt, ...projectManagedMemberRestrictions(authority, layers) });
+  // Action authorization is always recalculated from the canonical complete
+  // member/layer snapshot. Tokens contain fences, never permission decisions.
+  const reviewProjection = async (actor: TrustedMessagingActor, tx: ChatRoomTransaction, authority: MemberManagementAuthority, row: MemberRow,
+    member: ChatRoomMember, layers: readonly ChatRoomRestriction[], targetUserId: string | null, reference?: string): Promise<ManagedMemberActionReview> => {
+    const scope = authorityScope(tx, authority), actions: ManagedMemberActionCapability[] = [];
+    const active = layers.filter(layer => layer.active), self = row.identityId === tx.actor.identityId;
+    const token = (action: ManagedMemberAction, layer?: ChatRoomRestriction) => codec().encode(actor, tx.context.room!.id, "managed-member-operation", {
+      identityId: row.identityId, generation: row.membershipGeneration, admission: row.joinedAt, restriction: row.restrictionRevision, version: row.version,
+      managerScope: scope, action, layerAuthority: layer?.authority ?? null, layerVersion: layer?.version ?? null,
+    });
+    let restorationAllowed = false;
+    if (!self && targetUserId !== null && member.membershipStatus !== "active") {
+      const target = tx.account(targetUserId) ?? unavailable();
+      try { await assertMembershipRestorationInTransaction(tx, target); restorationAllowed = true; }
+      catch (error) { if (!(error instanceof ChatRoomError)) throw error; }
+    }
+    if (!self) {
+      for (const [action, status] of [["remove", "removed"], ["restrict", "restricted"], ["ban", "banned"]] as const) {
+        const own = active.find(layer => layer.authority === authority);
+        if ((targetUserId !== null || action === "remove") && !(own?.restrictionStatus === status)
+          && canChangeMembership(tx.context, member, { membershipStatus: status }, layers).allowed) {
+          actions.push({ action, token: token(action), restoresMembership: false, remainingRestrictions: false });
+        }
+      }
+      if (targetUserId !== null) {
+        for (const layer of active) {
+          if ((active.length > 1 || restorationAllowed) && canClearMembershipRestriction(tx.context, member, layers, layer.authority).allowed) {
+            const restoresMembership = active.length === 1;
+            actions.push({ action: restoresMembership ? "reinstate" : "clear", token: token(restoresMembership ? "reinstate" : "clear", layer),
+              restrictionAuthority: layer.authority, restrictionStatus: layer.restrictionStatus, restoresMembership, remainingRestrictions: !restoresMembership });
+          }
+        }
+        if (restorationAllowed && member.membershipStatus === "left" && !active.length && canChangeMembership(tx.context, member, { membershipStatus: "active" }, layers).allowed)
+          actions.push({ action: "reinstate", token: token("reinstate"), restoresMembership: true, remainingRestrictions: false });
+      }
+    }
+    return { detail: detailProjection(actor, scope, authority, row, layers, reference), actions,
+      reasonCodes: managedMemberReasonCodes.filter(reason => authority === "platform_admin" || reason !== "safeguarding_concern") };
+  };
+  const targetUser = async (identityId: string): Promise<string | null> => {
+    const client = await pool.connect();
+    try {
+      const row = (await client.query<{ userId: string | null }>('SELECT "userId" FROM messaging_identity WHERE id=$1', [identityId])).rows[0];
+      return row ? row.userId : unavailable();
+    } finally { client.release(); }
+  };
+  const currentTargetUser = async (tx: ChatRoomTransaction, identityId: string, expectedUserId: string | null) => {
+    const row = (await tx.client.query<{ userId: string | null }>('SELECT "userId" FROM messaging_identity WHERE id=$1 FOR SHARE', [identityId])).rows[0];
+    if (!row || row.userId !== expectedUserId || expectedUserId !== null && tx.account(expectedUserId)?.identityId !== identityId) throw new ChatRoomError("CONFLICT");
+    return row.userId;
+  };
   return Object.freeze({
+    async actManagedMember(actor: TrustedMessagingActor, input: Readonly<{ roomId: string; memberRef: string; input: ManagedMemberActionInput }>): Promise<ManagedMemberActionResult> {
+      validateRoomFields(input, ["roomId", "memberRef", "input"]);
+      const target = validateManagedMemberTarget({ roomId: input.roomId, memberRef: input.memberRef }), request = validateManagedMemberActionInput(input.input);
+      const operation = codec().decode(actor, target.roomId, "managed-member-operation", request.token);
+      if (Object.keys(operation).sort().join(",") !== "action,admission,generation,identityId,layerAuthority,layerVersion,managerScope,restriction,version"
+        || !operation.identityId || !["remove", "restrict", "ban", "clear", "reinstate"].includes(operation.action ?? "")) throw new ChatRoomError("CONFLICT");
+      const identityId = validateRoomUuid(operation.identityId), action = operation.action as ManagedMemberAction;
+      const targetUserId = await targetUser(identityId);
+      const requestFingerprint = createHash("sha256").update(JSON.stringify([target.memberRef, request.token, request.reasonCode, request.notes ?? ""])).digest("hex");
+      const outcome = (value: ManagedMemberAction): ManagedMemberActionResult["outcome"] => ({ remove: "removed", restrict: "restricted", ban: "banned", clear: "cleared", reinstate: "reinstated" } as const)[value];
+      return withChatRoomTransaction(pool, actor, { roomId: target.roomId, write: true, ...(targetUserId ? { targetUserIds: [targetUserId] } : {}) }, async tx => {
+        const authority = requireMemberManagementAuthority(tx.context), scope = authorityScope(tx, authority);
+        if (scope !== operation.managerScope) throw new ChatRoomError("CONFLICT");
+        const reference = decodeReference(actor, scope, target.memberRef);
+        for (const field of ["identityId", "generation", "admission", "restriction", "version"] as const)
+          if (reference[field] !== operation[field]) throw new ChatRoomError("CONFLICT");
+        if (identityId === tx.actor.identityId || request.reasonCode === "safeguarding_concern" && authority !== "platform_admin") return unavailable();
+        await currentTargetUser(tx, identityId, targetUserId);
+        const row = await visibleTarget(tx, authority, identityId), member = await loadMember(tx.client, target.roomId, identityId) ?? unavailable();
+        const layers = await loadRestrictions(tx.client, target.roomId, identityId);
+        const receipt = (await tx.client.query<{
+          requestFingerprint: string; resultingGeneration: string; resultingVersion: string; resultingRestrictionRevision: string; resultingAdmission: string;
+        }>(`SELECT "requestFingerprint","resultingGeneration"::text,"resultingVersion"::text,"resultingRestrictionRevision"::text,
+          ${utc('"resultingAdmission"')} AS "resultingAdmission" FROM chat_room_member_moderation_operation
+          WHERE "actorIdentityId"=$1 AND "clientActionId"=$2`, [tx.actor.identityId, request.clientActionId])).rows[0];
+        if (receipt) {
+          if (receipt.requestFingerprint !== requestFingerprint || row.membershipGeneration !== receipt.resultingGeneration || row.version !== receipt.resultingVersion
+            || row.restrictionRevision !== receipt.resultingRestrictionRevision || row.joinedAt !== receipt.resultingAdmission) throw new ChatRoomError("CONFLICT");
+          const review = await reviewProjection(actor, tx, authority, row, member, layers, targetUserId);
+          return { detail: review.detail, review, idempotent: true, outcome: outcome(action), remainingRestrictions: layers.some(layer => layer.active) };
+        }
+        if (!sameReference(row, reference)) throw new ChatRoomError("CONFLICT");
+        // An issued reinstatement can lose capacity after its confirmation was
+        // opened. Preserve the canonical capacity/eligibility failure instead
+        // of misclassifying that recoverable race as a missing target.
+        if (action === "reinstate" && targetUserId !== null) await assertMembershipRestorationInTransaction(tx, tx.account(targetUserId) ?? unavailable());
+        const before = await reviewProjection(actor, tx, authority, row, member, layers, targetUserId, target.memberRef);
+        const capability = before.actions.find(value => value.action === action && (value.restrictionAuthority ?? null) === operation.layerAuthority);
+        if (!capability) return unavailable();
+        const layer = operation.layerAuthority === null ? undefined : layers.find(value => value.active && value.authority === operation.layerAuthority);
+        if ((layer?.version ?? null) !== operation.layerVersion) throw new ChatRoomError("CONFLICT");
+        const auditIds: string[] = [], audited = { ...tx, auditIds };
+        const fence = { roomId: target.roomId, expectedGeneration: member.membershipGeneration, expectedVersion: member.version };
+        if (action === "remove" || action === "restrict" || action === "ban") {
+          if (targetUserId === null) await removeDeletedMemberInTransaction(audited, { ...fence, identityId });
+          else await changeMembershipInTransaction(audited, { ...fence, userId: targetUserId, membershipStatus: ({ remove: "removed", restrict: "restricted", ban: "banned" } as const)[action] });
+        } else if (layer && targetUserId !== null) {
+          await clearMembershipRestrictionInTransaction(audited, { ...fence, userId: targetUserId, authority: layer.authority, expectedRestrictionVersion: layer.version });
+        } else if (action === "reinstate" && targetUserId !== null && member.membershipStatus === "left") {
+          await changeMembershipInTransaction(audited, { ...fence, userId: targetUserId, membershipStatus: "active" });
+        } else return unavailable();
+        const updated = await loadMember(tx.client, target.roomId, identityId) ?? unavailable();
+        const afterRow = await visibleTarget(tx, authority, identityId), afterLayers = await loadRestrictions(tx.client, target.roomId, identityId);
+        await tx.client.query(`INSERT INTO chat_room_member_moderation_operation
+          ("roomId","targetIdentityId","actorIdentityId",authority,action,"reasonCode","protectedNotes","clientActionId","requestFingerprint","restrictionAuthority",
+           "previousStatus","resultingStatus","previousGeneration","resultingGeneration","previousVersion","resultingVersion","resultingRestrictionRevision","resultingAdmission","auditIds")
+          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13::bigint,$14::bigint,$15::bigint,$16::bigint,$17::bigint,$18::timestamptz,$19::uuid[])`,
+          [target.roomId, identityId, tx.actor.identityId, authority, action, request.reasonCode, request.notes ?? null, request.clientActionId, requestFingerprint,
+            layer?.authority ?? (action === "reinstate" ? null : authority), member.membershipStatus, updated.membershipStatus, member.membershipGeneration,
+            updated.membershipGeneration, member.version, updated.version, updated.restrictionRevision, updated.joinedAt, auditIds]);
+        const review = await reviewProjection(actor, tx, authority, afterRow, updated, afterLayers, targetUserId);
+        return { detail: review.detail, review, idempotent: false, outcome: outcome(action), remainingRestrictions: afterLayers.some(value => value.active) };
+      });
+    },
+
+    async reviewManagedMember(actor: TrustedMessagingActor, input: Readonly<{ roomId: string; memberRef: string }>): Promise<ManagedMemberActionReview> {
+      const target = validateManagedMemberTarget(input);
+      const identityId = await withChatRoomTransaction(pool, actor, { roomId: target.roomId }, async tx => {
+        const authority = requireMemberManagementAuthority(tx.context), scope = authorityScope(tx, authority);
+        const reference = decodeReference(actor, scope, target.memberRef);
+        const row = await visibleTarget(tx, authority, reference.identityId!);
+        if (!sameReference(row, reference)) throw new ChatRoomError("CONFLICT");
+        return row.identityId;
+      });
+      const targetUserId = await targetUser(identityId);
+      return withChatRoomTransaction(pool, actor, { roomId: target.roomId, ...(targetUserId ? { targetUserIds: [targetUserId] } : {}) }, async tx => {
+        const authority = requireMemberManagementAuthority(tx.context), scope = authorityScope(tx, authority);
+        const reference = decodeReference(actor, scope, target.memberRef), row = await visibleTarget(tx, authority, identityId);
+        if (!sameReference(row, reference)) throw new ChatRoomError("CONFLICT");
+        await currentTargetUser(tx, identityId, targetUserId);
+        const member = await loadMember(tx.client, target.roomId, identityId) ?? unavailable();
+        const layers = await loadRestrictions(tx.client, target.roomId, identityId);
+        return reviewProjection(actor, tx, authority, row, member, layers, targetUserId, target.memberRef);
+      });
+    },
+
     getMemberManagementAccess(actor: TrustedMessagingActor, input: Readonly<{ roomId: string }>): Promise<MemberManagementRoom> {
       validateRoomFields(input, ["roomId"]);
       const roomId = validateRoomUuid(input.roomId);

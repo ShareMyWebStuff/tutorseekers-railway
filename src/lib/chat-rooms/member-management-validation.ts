@@ -1,4 +1,5 @@
-import type { ManagedMemberQuery } from "../../../shared/chat-room-member-management";
+import { managedMemberReasonCodes, type ManagedMemberActionInput, type ManagedMemberQuery } from "../../../shared/chat-room-member-management";
+import { moderationText } from "./moderation-validation";
 import { normalizeDirectoryText } from "./directory-validation";
 import { ChatRoomError, roomMembershipStatuses } from "./types";
 import { validateRoomEnum, validateRoomFields, validateRoomPageLimit, validateRoomUuid } from "./validation";
@@ -47,4 +48,14 @@ export function validateManagedMemberTarget(input: unknown): Readonly<{ roomId: 
   const value = validateRoomFields(input, ["roomId", "memberRef"]);
   if (typeof value.memberRef !== "string" || !/^v1\.[A-Za-z0-9_-]{40,3000}$/.test(value.memberRef)) return invalid();
   return { roomId: validateRoomUuid(value.roomId), memberRef: value.memberRef };
+}
+
+export function validateManagedMemberActionInput(input: unknown): ManagedMemberActionInput {
+  const value = validateRoomFields(input, ["token", "clientActionId", "reasonCode", "notes", "confirmed"]);
+  if (typeof value.token !== "string" || !/^v1\.[A-Za-z0-9_-]{40,3000}$/.test(value.token) || value.confirmed !== true) return invalid();
+  const reasonCode = validateRoomEnum(value.reasonCode, managedMemberReasonCodes);
+  const notes = value.notes === undefined ? "" : moderationText(value.notes, reasonCode === "other");
+  if (reasonCode === "other" && !notes) return invalid();
+  return { token: value.token, clientActionId: validateRoomUuid(value.clientActionId), reasonCode,
+    ...(notes ? { notes } : {}), confirmed: true };
 }
