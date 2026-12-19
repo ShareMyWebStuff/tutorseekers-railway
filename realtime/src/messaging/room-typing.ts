@@ -18,7 +18,8 @@ type Cache = { snapshot: RoomOccupancySnapshot; until: number; grants: Map<strin
   deniedUsers: Set<string>; deniedSessions: Set<string> };
 type Activity = { source: RoomTypingSource; until: number; order: number };
 type ActivityFact = Readonly<Activity>;
-type RoomWork = { roomId: string; generation: number; cache?: Cache; deadline: number; run?: Generator<void>; settled?: boolean };
+type AbandonReason = "authority" | "policy" | "expiry" | "stop" | "view" | "departure" | "user" | "session" | "room" | "service" | "shutdown" | "superseded";
+type RoomWork = { roomId: string; generation: number; cache?: Cache; deadline: number; run?: Generator<void>; settled?: boolean; abandonReason?: AbandonReason };
 export type RoomTypingClock = RoomOccupancyClock & Readonly<{
   setImmediate?(callback: () => void): ReturnType<typeof setImmediate> | number;
   clearImmediate?(handle: ReturnType<typeof setImmediate> | number): void;
@@ -49,6 +50,8 @@ export function createRoomTypingManager(options: {
     processingTurns: 0, maximumSynchronousMs: 0, yielded: 0, maximumPending: 0, maximumActive: 0,
     sourceValidations: 0, accountNormalizations: 0, populationSorts: 0, viewerCalculations: 0,
     startedPublicationPasses: 0, completedPublicationPasses: 0, abandonedPublicationPasses: 0, authorityIndexRejections: 0 };
+  const abandonedPublicationReasons: Record<AbandonReason, number> = { authority: 0, policy: 0, expiry: 0, stop: 0, view: 0, departure: 0,
+    user: 0, session: 0, room: 0, service: 0, shutdown: 0, superseded: 0 };
   const now = () => clock.now();
   const accountFor = (source: RoomTypingSource) => {
     let account = accounts.get(source.userId);
@@ -99,7 +102,7 @@ export function createRoomTypingManager(options: {
       }
       // A combined frame expires at its first account deadline. Supply its
       // authorised replacement promptly rather than adding the dirty delay.
-      for (const roomId of dirty) queue(roomId, true, false);
+      for (const roomId of dirty) queue(roomId, true, false, true, "expiry");
       if (dirty.size) pump();
       arm();
     }, Math.max(0, expiries.peek()!.deadline - now()));
@@ -118,10 +121,11 @@ export function createRoomTypingManager(options: {
     cache.ready = true; cache.indexing = undefined;
   }
   const currentWork = (entry: RoomWork) => !stopped && work.get(entry.roomId) === entry && caches.get(entry.roomId) === entry.cache;
-  const settle = (entry: RoomWork | undefined, completed = false) => {
+  const settle = (entry: RoomWork | undefined, completed = false, reason: AbandonReason = "superseded") => {
     if (!entry?.run || entry.settled) return;
     entry.settled = true;
-    if (completed) counts.completedPublicationPasses++; else counts.abandonedPublicationPasses++;
+    if (completed) counts.completedPublicationPasses++;
+    else { counts.abandonedPublicationPasses++; abandonedPublicationReasons[entry.abandonReason ?? reason]++; }
   };
   function publish(source: RoomTypingSource, cache: Cache | undefined, presentation: TypingPresentation) {
     if (!source.current()) return;
@@ -228,7 +232,7 @@ export function createRoomTypingManager(options: {
         let done = false, completed = false;
         for (let unit = 0; unit < 512; unit++) {
           if (!currentWork(entry)) { done = true; break; }
-          if (entry.deadline <= now()) { queue(entry.roomId, true); done = true; break; }
+          if (entry.deadline <= now()) { queue(entry.roomId, true, true, true, "expiry"); done = true; break; }
           if (entry.run!.next().done) { done = completed = true; break; }
           if ((unit & 31) === 31 && performance.now() - started >= 8) break;
         }
@@ -247,14 +251,20 @@ export function createRoomTypingManager(options: {
     }
   }
   const replacement = (roomId: string, previous?: RoomWork): RoomWork => ({ roomId, generation: (previous?.generation ?? 0) + 1, cache: caches.get(roomId), deadline: Infinity });
-  function queue(roomId: string, prompt = false, startNow = true, supersede = true) {
+  function queue(roomId: string, prompt = false, startNow = true, supersede = true, reason: AbandonReason = "policy") {
     if (stopped) return;
     if (pending.has(roomId) || ready.has(roomId)) counts.coalesced++;
     const previous = work.get(roomId);
     // Positive input cannot make a currently authorised fact less private.
     // Finish its finite pass, then publish one fresh coalesced population.
     // Authority, removal and expiry paths still supersede work immediately.
-    if (supersede || !previous || previous.cache !== caches.get(roomId)) work.set(roomId, replacement(roomId, previous));
+    if (supersede || !previous || previous.cache !== caches.get(roomId)) {
+      const active = running.get(roomId);
+      // Keep only the first invalidation cause for a running pass. Aggregate
+      // fixed-category counters never retain account or room identities.
+      if (active && !active.settled) active.abandonReason ??= reason;
+      work.set(roomId, replacement(roomId, previous));
+    }
     if (prompt) {
       pending.delete(roomId); ready.add(roomId);
       if (!pending.size && coalesce !== undefined) { clock.clearTimeout(coalesce); coalesce = undefined; }
@@ -272,7 +282,7 @@ export function createRoomTypingManager(options: {
     }
     counts.maximumPending = Math.max(counts.maximumPending, pending.size + ready.size);
   }
-  const schedule = (roomId: string) => queue(roomId);
+  const schedule = (roomId: string, reason: AbandonReason = "policy") => queue(roomId, false, true, true, reason);
   const schedulePositive = (roomId: string) => queue(roomId, false, true, false);
   const cancelImmediate = () => {
     if (immediate === undefined) return;
@@ -282,7 +292,7 @@ export function createRoomTypingManager(options: {
     immediate = undefined;
   };
   const cancelWork = (roomId: string) => {
-    settle(running.get(roomId));
+    settle(running.get(roomId), false, "departure");
     pending.delete(roomId); ready.delete(roomId); work.delete(roomId); running.delete(roomId);
     for (let i = turns.length - 1; i >= 0; i--) if (turns[i].roomId === roomId) turns.splice(i, 1);
     if (!pending.size && coalesce !== undefined) { clock.clearTimeout(coalesce); coalesce = undefined; }
@@ -305,11 +315,11 @@ export function createRoomTypingManager(options: {
       }
       // Small initial/recovery confirmations retain same-turn delivery. Large
       // snapshot indexes and projections share the bounded room work owner.
-      queue(roomId, true);
+      queue(roomId, true, true, true, "authority");
       counts.maximumSynchronousMs = Math.max(counts.maximumSynchronousMs, performance.now() - started);
     },
     changed(roomId: string) { schedule(roomId); },
-    resynchronize(source: RoomTypingSource) { if (stopped) return; source.stamp.fingerprint = undefined; source.stamp.idleUntil = undefined; schedule(source.roomId); },
+    resynchronize(source: RoomTypingSource) { if (stopped) return; source.stamp.fingerprint = undefined; source.stamp.idleUntil = undefined; schedule(source.roomId, "view"); },
     start(socketId: string, input: unknown, callback?: unknown) {
       counts.incoming++;
       const reject = (value: RoomTypingAcknowledgement) => { counts.rejected++; reply(callback, value); };
@@ -352,15 +362,15 @@ export function createRoomTypingManager(options: {
       if (!source || source.roomId !== input.roomId || source.subscriptionId !== input.subscriptionId) return;
       const activity = source && activities.get(source.stamp);
       if (!activity) return;
-      remove(activity); counts.accepted++; schedule(source.roomId); arm();
+      remove(activity); counts.accepted++; schedule(source.roomId, "stop"); arm();
     },
-    hide(source: RoomTypingSource) { if (stopped) return; invalidateView(source); schedule(source.roomId); arm(); },
+    hide(source: RoomTypingSource) { if (stopped) return; invalidateView(source); schedule(source.roomId, "view"); arm(); },
     forget(source: RoomTypingSource) {
       if (stopped) return; invalidateView(source);
       const userId = views.get(source.stamp), account = userId === undefined ? undefined : accounts.get(userId);
       views.delete(source.stamp); account?.views.delete(source.stamp); if (account?.views.size === 0) accounts.delete(userId!);
       if (!options.sources(source.roomId).some(s => s.stamp !== source.stamp)) { caches.delete(source.roomId); cancelWork(source.roomId); }
-      else schedule(source.roomId);
+      else schedule(source.roomId, "departure");
       arm();
     },
     invalidateUser(userId: string, roomIds: readonly string[]) {
@@ -370,7 +380,7 @@ export function createRoomTypingManager(options: {
         cache?.deniedUsers.add(userId);
         for (const [id, grant] of cache?.grants ?? []) if (grant.userId === userId) cache!.grants.delete(id);
         for (const source of options.sources(roomId)) if (source.userId === userId) invalidateView(source);
-        schedule(roomId);
+        schedule(roomId, "user");
       }
       arm();
     },
@@ -381,19 +391,20 @@ export function createRoomTypingManager(options: {
         cache?.deniedSessions.add(sessionId);
         for (const [id, grant] of cache?.grants ?? []) if (grant.sessionId === sessionId) cache!.grants.delete(id);
         for (const source of options.sources(roomId)) if (source.sessionId === sessionId) invalidateView(source);
-        schedule(roomId);
+        schedule(roomId, "session");
       }
       arm();
     },
-    invalidateRoom(roomId: string) { if (stopped) return; caches.delete(roomId); for (const source of options.sources(roomId)) invalidateView(source); schedule(roomId); arm(); },
-    invalidateAll() { if (stopped) return; for (const roomId of new Set([...caches.keys(), ...byRoom.keys()])) { caches.delete(roomId); for (const source of options.sources(roomId)) invalidateView(source); schedule(roomId); } arm(); },
+    invalidateRoom(roomId: string) { if (stopped) return; caches.delete(roomId); for (const source of options.sources(roomId)) invalidateView(source); schedule(roomId, "room"); arm(); },
+    invalidateAll() { if (stopped) return; for (const roomId of new Set([...caches.keys(), ...byRoom.keys()])) { caches.delete(roomId); for (const source of options.sources(roomId)) invalidateView(source); schedule(roomId, "service"); } arm(); },
     getDiagnostics: () => Object.freeze({ ...counts, sources: activities.size, accountViews: views.size, accounts: accounts.size, rooms: caches.size, expiryEntries: expiries.size,
+      abandonedPublicationReasons: Object.freeze({ ...abandonedPublicationReasons }),
       projectionCharacters: [...views.keys()].reduce((total, stamp) => total + (stamp.projection?.length ?? 0) + (stamp.fingerprint?.length ?? 0), 0),
       timerCount: Number(timer !== undefined) + Number(coalesce !== undefined), immediateCount: Number(immediate !== undefined), pending: pending.size + ready.size, active: running.size,
       accountIndexes: roomAccounts.size, roomWorkIndexes: work.size }),
     stop() {
       if (stopped) return; stopped = true;
-      for (const entry of running.values()) settle(entry);
+      for (const entry of running.values()) settle(entry, false, "shutdown");
       if (timer !== undefined) clock.clearTimeout(timer); if (coalesce !== undefined) clock.clearTimeout(coalesce); cancelImmediate(); timer = coalesce = undefined;
       for (const stamp of views.keys()) { stamp.projection = stamp.fingerprint = undefined; stamp.visibleUntil = stamp.idleUntil = undefined; stamp.visible = false; stamp.canPublish = false; }
       caches.clear(); activities.clear(); byRoom.clear(); roomAccounts.clear(); views.clear(); accounts.clear(); pending.clear(); ready.clear(); work.clear(); running.clear(); turns.length = 0; expiries.clear();

@@ -1,10 +1,249 @@
 # TS-CHAT-011B - Continuous typing scheduler fairness (CHAT-R19)
 
+## Expanded requirements follow-up
+
+Current correctness, required validation and cleanup are qualified. Two synchronous callbacks missed the 20ms aim (22.457ms and 36.100ms); those measured limitations are retained below. Publication SHA, authenticated remote identity and terminal CI are verified after this document is committed.
+
+Current typing source SHA-256: `4e0a21f8778b5bd10a9f8985cd4335924147e69bc7e1928530ca16de62e3edf0`. Starting baseline remains `d0f03f33ee894735e614b3772c1f23a0843ea428`; the completed implementation `7f3ddf4412387ab34d58806fad6b1a0a341274e1` is preserved as the follow-up parent. The existing feature branch and PR #6 remain the delivery target; no main merge or additional branch/PR is authorised.
+
+### Changes and preservation
+
+CHAT-R19 was caused by ordinary accepted activity repeatedly replacing unfinished publication work. Under sustained staggered input the same early viewers could be revisited while later authorised viewers received no renewed frame. Unchanged ordinary permission responses could cause the same restart. Security-critical invalidation must still discard obsolete facts, so a blanket removal of work/authority checks would not correct the defect safely.
+
+The scheduler correction remains a finite running pass plus one coalesced ordinary follow-up. The follow-up adds a fixed 12-key aggregate `abandonedPublicationReasons` snapshot: authority, policy, expiry, stop, view, departure, user, session, room, service, shutdown and superseded. Each started pass settles once; the first invalidating reason is retained. Aggregate reason counts reconcile with abandoned passes and retain no account, room or session identities. The existing work/cache and source/authority fences remain in force.
+
+Equivalent individual permission responses and longer bounds preserve safe work. A fresh bulk authority snapshot is conservatively fenced while its security-sensitive index is unavailable; equivalence is not assumed from matching participant counts. The source and account limits, one coalesced intent per room, four active jobs and event-loop yielding are retained. Timings remain 3s refresh, 4s inactivity, 8s server expiry, 10s client safety expiry and 2s minimum accepted refresh.
+
+A finite pass captures immutable source/order/deadline facts; a later refresh cannot extend its captured expiry or restore expired/revoked activity. Consent, bilateral blocking, membership/admission, session, read/posting authority, visibility, room lifecycle and shutdown still invalidate unsafe work before disclosure. Hidden names, counts, revisions and deadlines remain filtered before publication. Ordinary unblocked calculation remains O(S + A log A + V), with O(S) shared captured facts and bounded viewer strings. Cached exclusions and recovery-floor work retain the existing 011A qualifications; dense filtering is not claimed constant-time.
+
+### Exact original deterministic comparison
+
+| Observation during 9,000 logical ms and 4,000 accepted inputs | Reviewed d0 | Current replay |
+|---|---:|---:|
+| Fresh / starved eligible viewers | 48 / 952 | 1000 / 0 |
+| Expired latest viewer frames | 952 | 0 |
+| Outgoing live frames | 6864 | 143000 |
+| First / middle / final freshly updated | yes / no / no | yes / yes / yes |
+| Fresh viewers after separate 40ms settlement | 1000 | 1000 |
+
+The adapter extracts the unchanged permanent test’s clock, setup and exact 3×(advance1ms + one continuation) loop for both actual manager factories. Only assertions for diagnostic fields absent from d0 are conditional. Functional observations are recorded before the zero-starvation assertion: the baseline child’s exit 1 is the expected 952≠0 failure, not an environmental blocker. Both fixtures clean all owned resources to zero. `expiredBetweenFrames=0` on the baseline alone is not a pass: its 952 unreplaced latest frames are separately expired. The qualified adapter, source hashes, exact arguments and failed first adapter revision are retained in `dist/ts-chat-011b-followup`.
+
+### Literal original actual-timer comparison
+
+This separate replay preserves the original simultaneous initial start/publication and successive approximately three-millisecond input for 12 actual seconds. The already-confirmed snapshot remains valid for 45 seconds and sessions for 120 seconds, so no renewal/index transition can invalidate this original fixture. The archived actual-manager harness is adapted only for import depth, hashing its executed adapter and measuring quiet settlement after freezing live observations. It is not a substituted projection or fake-clock implementation. Both phases execute identical adapter bytes. This replay does not claim a 30-second authority boundary; the steady 36-second primary supplies that distinct proof.
+
+| Literal live / separate quiet observation | Reviewed d0 | Current core |
+|---|---:|---:|
+| Actual sustained seconds | 12 | 12 |
+| Accepted refreshes (plus 1,000 initial starts) / rejected | 3998 / 0 | 3996 / 0 |
+| Live fresh / starved viewers | 0 / 1000 | 1000 / 0 |
+| Maximum live expired-frame gap ms | 7100.000 | 0.000 |
+| Quiet settlement ms / new frames / fresh viewers | 15.063 / 1000 / 1000 | 16.442 / 1000 / 1000 |
+| Cleanup | PASS | PASS |
+
+Executed adapter SHA-256: `7cc7b1ecf142c475d0e900c438d090fda4f10c5d0d46dfc53b1802126ad967a8`. The baseline's expected exit 1 is its failed live correctness result; both cleanup audits pass. Post-stop frames are excluded from live delivery.
+
+### Additional permanent regression coverage
+
+15 supplemental cases cover recurring bursts and a highly active rate-limited actor; yielded viewer-consent and viewer-session changes; unblock and admission replacement; cross-room navigation; owner-authority loss and degradation; repeated creation/disposal including optional publication failures; and detached fixed-key abandonment accounting. Existing original reproductions, seeded traffic, devices, sparse/dense blocks, non-sharing viewers, renewal, ordinary message checks and expiry suites remain in place.
+
+The selected final full unit command passed 2246/2246, with zero failures/skips/cancellations, exit 0 and 115.543s wall.
+
+The earlier `ext-unit` execution passed 2,237 tests before the nine new independent-oracle contracts became ordinary unit inputs. Its scoped input proof is retained as intermediate evidence; it is not reused for the final complete unit count. The final unfiltered command includes the supplemental progress tests and every oracle contract.
+
+### Repeatable native scenarios and measurement
+
+The existing benchmark entry retains all 14 finite scenarios. Its `--continuous` mode now selects the named staggered, busy-room, five-room, mixed start/stop, equivalent-authority and security-invalidation workloads. `--refresh-ms`, deterministic `--seed`, `--jitter-percent`, transition/authority duration and explicit authority-request interval are recorded with actual input intervals. Fixture construction, index readiness, initial publication, sustained input, quiet settlement and cleanup are separate phases. Consent-disabled producer slots are separately suppressed without removing their authorised reader subscriptions from the denominator. Neither post-input settling nor arbitrary duplicate frames qualify delivery. These large native fixtures use one source per account and no bilateral blocks; devices, sparse/dense blocking and non-sharing cases are separately covered by permanent manager tests and the applicable browser cohorts. The native transition oracle is scoped to its fixture populations.
+
+The six expanded-mode windows use the exact archived v4 harness (`8edf57a38830cef79a083d8bdf36571dd1779f19448a431b7d6de53c056e6bba`); all three source byte hashes are retained under `qualified-v4-harness/provenance.json`. Its production module is the current 4e0a21f8 source, and its entrypoint and transition oracle match the current files. The later positive-harness change applies the existing two-native-cycle setup branch to positive-only workloads and updates matching setup metadata; the expanded scenarios already took that branch. The final guard checks every permitted startup-only text transformation rather than claiming identical whole-harness hashes.
+
+The paired positive/current and reviewed-baseline matrix executed identical v5 native-harness bytes, SHA-256 `a1d7715be8a7bbfb5a6148448af77a216d76766370c5f8043ecb648570e9fcee`, archived with the entrypoint/oracle in `qualified-v5-harness/provenance.json`. After both executions, only the quoted `configuration.sourceCadenceDefinition` description was corrected: the stale text claimed the primary retained simultaneous starts, while the executed setup actually used two real staggered cycles. The artifacts already record `setupNativeCycles=2`, `setupRefreshDelayMs=0` and per-sample `setup.mode=phase-aligned-two-native-cycles`. The corrected published native file is `b33d34820d16c3b95c6c81971bbe66db294c506c53c74a58e8d125032dda5d5e`. This is a prose-only erratum, not a measured algorithm change; raw outputs and their executed hashes were not edited or relabelled. The final guard verifies exact archived bytes, identical v5 before/after execution, the single allowed quoted-literal replacement and equality of the resulting full source to the published file. The v4 guard composes its reviewed startup-only changes with that same descriptive erratum.
+
+Phase-aligned setup performs two real staggered input cycles before measurement, with each actor reaching its normal refresh phase. This avoids aging a simultaneous initial start by an extra three-second delay plus a further three-second source spread. Input remains continuous during the sustained window. The separate literal original real-timer replay retains simultaneous initial publication, a fixed valid snapshot and the original three-millisecond producer, so the original scenario is not replaced by this steady-state setup.
+
+| Current selected scenario | Accounts | Phase | Seconds | Accepted / rejected | Continuously authorised | Requiring / served | Starved | Max required delay ms | Started / completed / abandoned | Superseded | Reasons | Max pending / active | Max sync / loop ms | Retained bytes | Cleanup |
+|---|---:|---|---:|---|---:|---|---:|---:|---|---:|---|---|---|---:|---|
+| mixed-start-stop-refresh | 1000 | measured 1 | 12 | 3962 / 0 | 1000 | 1000 / 1000 | 0 | 133.000 | 251 / 232 / 19 | 0 | stop:19 | 1 / 1 | 9.695 / 26.362 | 103000 | PASS |
+| mixed-start-stop-refresh | 1000 | measured 2 | 12 | 3961 / 0 | 1000 | 1000 / 1000 | 0 | 180.512 | 250 / 236 / 14 | 0 | stop:14 | 1 / 1 | 10.376 / 25.952 | 103000 | PASS |
+| continuous-authority-renewal | 1000 | measured 1 | 12 | 3939 / 62 | 1000 | 1000 / 1000 | 0 | 74.251 | 251 / 250 / 1 | 0 | authority:1 | 1 / 1 | 12.213 / 36.733 | 103000 | PASS |
+| continuous-authority-renewal | 1000 | measured 2 | 12 | 3939 / 60 | 1000 | 1000 / 1000 | 0 | 79.617 | 247 / 245 / 2 | 0 | authority:2 | 1 / 1 | 36.100 / 41.681 | 103000 | PASS |
+| security-invalidation-during-continuous-work | 1000 | measured 1 | 12 | 3980 / 21 | 1000 | 1000 / 1000 | 0 | 114.268 | 252 / 250 / 2 | 0 | authority:2 | 1 / 1 | 15.326 / 31.621 | 103000 | PASS |
+| security-invalidation-during-continuous-work | 1000 | measured 2 | 12 | 3976 / 21 | 1000 | 1000 / 1000 | 0 | 87.792 | 250 / 249 / 1 | 0 | authority:1 | 1 / 1 | 9.553 / 33.374 | 103000 | PASS |
+| staggered-continuous-refresh | 50 | warmup 1 | 9 | 150 / 0 | 50 | 50 / 50 | 0 | 49.161 | 150 / 150 / 0 | 0 | none | 1 / 1 | 1.933 / 17.498 | 5050 | PASS |
+| staggered-continuous-refresh | 50 | measured 1 | 9 | 150 / 0 | 50 | 50 / 50 | 0 | 48.993 | 150 / 150 / 0 | 0 | none | 1 / 1 | 1.948 / 17.613 | 5050 | PASS |
+| staggered-continuous-refresh | 50 | measured 2 | 9 | 150 / 0 | 50 | 50 / 50 | 0 | 49.366 | 150 / 150 / 0 | 0 | none | 1 / 1 | 2.499 / 17.924 | 5050 | PASS |
+| staggered-continuous-refresh | 50 | measured 3 | 9 | 150 / 0 | 50 | 50 / 50 | 0 | 49.277 | 150 / 150 / 0 | 0 | none | 1 / 1 | 2.522 / 18.432 | 5050 | PASS |
+| staggered-continuous-refresh | 100 | warmup 1 | 9 | 300 / 0 | 100 | 100 / 100 | 0 | 56.216 | 150 / 150 / 0 | 0 | none | 1 / 1 | 7.390 / 25.559 | 10100 | PASS |
+| staggered-continuous-refresh | 100 | measured 1 | 9 | 300 / 0 | 100 | 100 / 100 | 0 | 50.082 | 150 / 150 / 0 | 0 | none | 1 / 1 | 2.729 / 18.465 | 10100 | PASS |
+| staggered-continuous-refresh | 100 | measured 2 | 9 | 300 / 0 | 100 | 100 / 100 | 0 | 49.831 | 150 / 150 / 0 | 0 | none | 1 / 1 | 3.014 / 18.235 | 10100 | PASS |
+| staggered-continuous-refresh | 100 | measured 3 | 9 | 300 / 0 | 100 | 100 / 100 | 0 | 51.801 | 150 / 150 / 0 | 0 | none | 1 / 1 | 5.091 / 25.002 | 10100 | PASS |
+| staggered-continuous-refresh | 250 | warmup 1 | 9 | 750 / 0 | 250 | 250 / 250 | 0 | 60.025 | 171 / 171 / 0 | 0 | none | 1 / 1 | 8.557 / 25.936 | 25750 | PASS |
+| staggered-continuous-refresh | 250 | measured 1 | 9 | 750 / 0 | 250 | 250 / 250 | 0 | 58.215 | 171 / 171 / 0 | 0 | none | 1 / 1 | 5.272 / 23.609 | 25750 | PASS |
+| staggered-continuous-refresh | 250 | measured 2 | 9 | 750 / 0 | 250 | 250 / 250 | 0 | 59.253 | 172 / 172 / 0 | 0 | none | 1 / 1 | 4.337 / 19.972 | 25750 | PASS |
+| staggered-continuous-refresh | 250 | measured 3 | 9 | 749 / 0 | 250 | 250 / 250 | 0 | 59.237 | 171 / 170 / 0 | 0 | none | 1 / 1 | 5.496 / 21.070 | 25750 | PASS |
+| staggered-continuous-refresh | 500 | warmup 1 | 9 | 1500 / 0 | 500 | 500 / 500 | 0 | 62.168 | 181 / 181 / 0 | 0 | none | 1 / 1 | 8.056 / 20.218 | 51500 | PASS |
+| staggered-continuous-refresh | 500 | measured 1 | 9 | 1500 / 0 | 500 | 500 / 500 | 0 | 66.622 | 180 / 180 / 0 | 0 | none | 1 / 1 | 11.879 / 27.247 | 51500 | PASS |
+| staggered-continuous-refresh | 500 | measured 2 | 9 | 1498 / 0 | 500 | 500 / 500 | 0 | 84.479 | 183 / 182 / 0 | 0 | none | 1 / 1 | 22.457 / 34.439 | 51500 | PASS |
+| staggered-continuous-refresh | 500 | measured 3 | 9 | 1499 / 0 | 500 | 500 / 500 | 0 | 84.347 | 180 / 180 / 0 | 0 | none | 1 / 1 | 14.487 / 37.618 | 51500 | PASS |
+| sustained-busy-room | 1000 | warmup 1 | 36 | 11994 / 6 | 1000 | 1000 / 1000 | 0 | 87.867 | 762 / 761 / 0 | 0 | none | 1 / 1 | 17.058 / 32.866 | 103000 | PASS |
+| sustained-busy-room | 1000 | measured 1 | 36 | 11994 / 6 | 1000 | 1000 / 1000 | 0 | 76.520 | 767 / 766 / 0 | 0 | none | 1 / 1 | 14.658 / 24.723 | 103000 | PASS |
+| sustained-busy-room | 1000 | measured 2 | 36 | 11994 / 5 | 1000 | 1000 / 1000 | 0 | 69.584 | 767 / 766 / 0 | 0 | none | 1 / 1 | 16.751 / 38.175 | 103000 | PASS |
+| sustained-busy-room | 1000 | measured 3 | 36 | 11993 / 6 | 1000 | 1000 / 1000 | 0 | 75.070 | 765 / 765 / 0 | 0 | none | 1 / 1 | 14.239 / 31.506 | 103000 | PASS |
+| continuous-multiple-rooms | 1000 | measured 1 | 36 | 13489 / 7 | 1125 | 1125 / 1125 | 0 | 71.495 | 809 / 809 / 0 | 0 | none | 3 / 4 | 15.399 / 27.640 | 115605 | PASS |
+
+Across all 27 selected warmup/measured windows, every continuously authorised viewer requiring an update received one during input: zero starved viewers, zero expired-frame gaps and no reader exclusions. Maximum legitimate required-update delay is 180.512ms; the lowest observed remaining valid-frame lifetime is 1834ms. These observed renewal margins retain the original eight-second server expiry.
+
+| Current scenario / accounts | Phase | Delivered median / p95 / p99 ms | Max input-slot spacing ms | First / middle / final served | CPU user+system ms | Outbound frames / second | Heap delta / RSS bytes | Separate settlement ms / fresh |
+|---|---|---|---:|---|---:|---:|---|---|
+| mixed-start-stop-refresh / 1000 | measured 1 | 53.155 / 75.399 / 112.820 | 18.792 | 1000: yes/yes/yes | 7000.000 | 241813 / 20126.637 | 15049576 / 236814336 | 20.631 / 1000 |
+| mixed-start-stop-refresh / 1000 | measured 2 | 54.671 / 77.122 / 108.436 | 19.252 | 1000: yes/yes/yes | 6640.000 | 224085 / 18668.329 | 38788352 / 265367552 | 20.456 / 1000 |
+| continuous-authority-renewal / 1000 | measured 1 | 46.572 / 58.028 / 67.668 | 27.269 | 1000: yes/yes/yes | 3328.000 | 84000 / 6993.983 | 47369992 / 264163328 | 15.075 / 1000 |
+| continuous-authority-renewal / 1000 | measured 2 | 50.963 / 61.016 / 69.855 | 37.195 | 1000: yes/yes/yes | 3405.000 | 82999 / 6914.761 | 8712088 / 262791168 | 14.393 / 1000 |
+| security-invalidation-during-continuous-work / 1000 | measured 1 | 52.782 / 67.151 / 79.879 | 22.147 | 1000: yes/yes/yes | 5063.000 | 128527 / 10698.668 | 35300552 / 264978432 | 21.538 / 1000 |
+| security-invalidation-during-continuous-work / 1000 | measured 2 | 56.936 / 70.766 / 78.859 | 32.806 | 1000: yes/yes/yes | 4594.000 | 125999 / 10498.103 | 8218128 / 263204864 | 21.358 / 1000 |
+| staggered-continuous-refresh / 50 | warmup 1 | 47.317 / 48.349 / 48.768 | 73.275 | 50: yes/yes/yes | 219.000 | 7350 / 816.245 | 2109240 / 106614784 | 0.045 / 50 |
+| staggered-continuous-refresh / 50 | measured 1 | 47.355 / 48.442 / 48.761 | 73.136 | 50: yes/yes/yes | 266.000 | 7350 / 816.211 | 2774696 / 112844800 | 0.048 / 50 |
+| staggered-continuous-refresh / 50 | measured 2 | 47.344 / 48.587 / 49.028 | 74.092 | 50: yes/yes/yes | 110.000 | 7350 / 815.698 | 6516816 / 113950720 | 0.039 / 50 |
+| staggered-continuous-refresh / 50 | measured 3 | 47.461 / 48.569 / 48.998 | 74.996 | 50: yes/yes/yes | 31.000 | 7350 / 815.415 | 6992936 / 115605504 | 0.046 / 50 |
+| staggered-continuous-refresh / 100 | warmup 1 | 47.751 / 49.219 / 52.405 | 43.826 | 100: yes/yes/yes | 172.000 | 15000 / 1663.978 | 750480 / 115638272 | 0.082 / 100 |
+| staggered-continuous-refresh / 100 | measured 1 | 47.682 / 48.969 / 49.593 | 44.609 | 100: yes/yes/yes | 204.000 | 14999 / 1666.566 | 8882960 / 128217088 | 13.391 / 100 |
+| staggered-continuous-refresh / 100 | measured 2 | 47.738 / 48.991 / 49.393 | 43.902 | 100: yes/yes/yes | 219.000 | 15000 / 1666.364 | 11642000 / 130908160 | 0.074 / 100 |
+| staggered-continuous-refresh / 100 | measured 3 | 47.777 / 49.112 / 50.039 | 43.908 | 100: yes/yes/yes | 390.000 | 14999 / 1665.160 | 10257768 / 131923968 | 14.363 / 100 |
+| staggered-continuous-refresh / 250 | warmup 1 | 46.967 / 50.819 / 57.755 | 27.331 | 250: yes/yes/yes | 485.000 | 42750 / 4744.727 | 5797576 / 157491200 | 0.146 / 250 |
+| staggered-continuous-refresh / 250 | measured 1 | 46.629 / 50.333 / 56.223 | 27.325 | 250: yes/yes/yes | 485.000 | 42750 / 4745.253 | 18341360 / 165433344 | 8.161 / 250 |
+| staggered-continuous-refresh / 250 | measured 2 | 46.434 / 51.048 / 58.136 | 27.208 | 250: yes/yes/yes | 687.000 | 43000 / 4777.132 | 16460184 / 171393024 | 0.093 / 250 |
+| staggered-continuous-refresh / 250 | measured 3 | 47.559 / 50.786 / 52.303 | 27.253 | 250: yes/yes/yes | 1141.000 | 42512 / 4721.424 | 16684536 / 171937792 | 2.061 / 250 |
+| staggered-continuous-refresh / 500 | warmup 1 | 46.895 / 59.668 / 61.290 | 19.899 | 500: yes/yes/yes | 1375.000 | 90500 / 10041.662 | 3531312 / 219684864 | 6.059 / 500 |
+| staggered-continuous-refresh / 500 | measured 1 | 47.171 / 60.063 / 61.818 | 18.818 | 500: yes/yes/yes | 500.000 | 90000 / 9988.291 | 3780960 / 234385408 | 6.390 / 500 |
+| staggered-continuous-refresh / 500 | measured 2 | 44.540 / 59.505 / 62.850 | 28.709 | 500: yes/yes/yes | 1453.000 | 91000 / 10106.340 | 6598360 / 244940800 | 4.269 / 500 |
+| staggered-continuous-refresh / 500 | measured 3 | 46.495 / 60.338 / 63.492 | 33.873 | 500: yes/yes/yes | 1547.000 | 90000 / 9990.013 | 3715096 / 246398976 | 6.007 / 500 |
+| sustained-busy-room / 1000 | warmup 1 | 49.156 / 57.777 / 67.010 | 21.895 | 1000: yes/yes/yes | 10827.000 | 698000 / 19387.668 | 11250064 / 254263296 | 9.995 / 1000 |
+| sustained-busy-room / 1000 | measured 1 | 48.133 / 55.533 / 61.021 | 19.622 | 1000: yes/yes/yes | 11000.000 | 703560 / 19543.267 | 63572848 / 305373184 | 17.495 / 1000 |
+| sustained-busy-room / 1000 | measured 2 | 47.983 / 55.553 / 61.733 | 31.079 | 1000: yes/yes/yes | 10391.000 | 703000 / 19519.370 | 38518984 / 303861760 | 14.817 / 1000 |
+| sustained-busy-room / 1000 | measured 3 | 49.193 / 55.947 / 62.981 | 21.416 | 1000: yes/yes/yes | 10953.000 | 702000 / 19494.144 | 32764680 / 312274944 | 13.551 / 1000 |
+| continuous-multiple-rooms / 1000 | measured 1 | 49.215 / 55.941 / 62.192 | 20.358 | 1000: yes/yes/yes; 10: yes/yes/yes; 25: yes/yes/yes; 40: yes/yes/yes; 50: yes/yes/yes | 9329.000 | 627852 / 17437.884 | 9717512 / 308441088 | 0.388 / 1125 |
+
+Percentiles above are nearest-rank over fulfilled coalesced required targets in each individual window, not pooled across repetitions. Maximum required delay also includes an outstanding target’s age at the live cutoff. A young pending target does not imply starvation; all readers must already have made required progress and retained a valid presentation. Input-slot spacing includes OS batching, intentional stop slots and consent-suppressed slots, and is distinct from the accepted-source cadence budget. Heap/RSS includes the independent observer and driver; retained projection bytes count only bounded production viewer strings.
+
+| Expanded scenario | Sample | Stops / fresh starts | Explicit authority requests / security mutations | Consent-suppressed slots | Max continuously-active initial / steady accepted interval ms | Max raw accepted interval ms | Unsafe / duplicate frames |
+|---|---:|---|---|---:|---|---:|---|
+| mixed-start-stop-refresh | 1 | 40 / 40 | 0 / 0 | 0 | 3054.000 / 3017.033 | 6050.000 | 0 / 0 |
+| mixed-start-stop-refresh | 2 | 40 / 40 | 0 / 0 | 0 | 6057.000 / 3017.775 | 6063.000 | 0 / 0 |
+| continuous-authority-renewal | 1 | 0 / 0 | 12 / 0 | 0 | 3052.000 / 6011.066 | 6011.000 | N/A (no transition-frame oracle) |
+| continuous-authority-renewal | 2 | 0 / 0 | 12 / 0 | 0 | 3036.000 / 6007.885 | 6008.000 | N/A (no transition-frame oracle) |
+| security-invalidation-during-continuous-work | 1 | 0 / 1 | 0 / 2 | 1 | 3053.000 / 6011.742 | 6012.000 | 0 / 0 |
+| security-invalidation-during-continuous-work | 2 | 0 / 1 | 0 / 2 | 1 | 3055.000 / 6005.860 | 6006.000 | 0 / 0 |
+
+All selected windows check protocol/subscription scope through `invalidOutboundFrames`. The mixed and security windows additionally run the transition-frame oracle and record unsafe/duplicate counts. Equivalent-authority windows use the fixed-population delivery/expiry oracle and final exact projection checks, so their unrecorded transition-frame counters are N/A rather than invented zeros. Distinct-account correctness is also covered by the permanent multi-device regressions and all controlled browser cohorts. Equivalent-authority stress requests are explicit fixture controls, not new production typing-triggered SQL or renewal timers.
+
+| Reviewed baseline native scenario | Accounts | Seconds | Accepted / rejected | Requiring / served | Starved | Max required delay ms | Pass counters | Sync / loop ms | Retained bytes | Separate quiet settlement ms / fresh | Cleanup |
+|---|---:|---:|---|---|---:|---:|---|---|---:|---|---|
+| sustained-busy-room | 1000 | 36 | 11989 / 7 | 1000 / 0 | 1000 | 33195.418 | N/A / N/A / N/A | 17.583 / 35.258 | 103000 | 14.952 / 1000 | PASS |
+| continuous-multiple-rooms | 1000 | 36 | 13490 / 9 | 1125 / 1125 | 0 | 2746.607 | N/A / N/A / N/A | 25.166 / 53.379 | 115605 | 14.300 / 1125 | PASS |
+
+| Current cross-room accounts | Eligible / fresh / starved | Required deliveries | Fulfilled median / p95 / p99 / maximum ms | Authority snapshots during activity |
+|---:|---|---:|---|---:|
+| 1000 | 1000 / 1000 / 0 | 623999 | 49.251 / 55.950 / 62.224 / 71.495 | 1 |
+| 10 | 10 / 10 / 0 | 171 | 18.620 / 44.676 / 44.781 / 44.793 | 1 |
+| 25 | 25 / 25 / 0 | 652 | 32.120 / 48.160 / 48.318 / 48.387 | 1 |
+| 40 | 40 / 40 / 0 | 1279 | 46.806 / 48.268 / 48.493 / 48.597 | 1 |
+| 50 | 50 / 50 / 0 | 1751 | 47.144 / 48.713 / 49.037 / 49.243 | 1 |
+
+Reviewed baseline native data at 50/100/250/500 accounts is N/A unless explicitly recorded; the paired primary and cross-room rows do not imply a complete baseline matrix at smaller sizes. The historical baseline primary and mixed-room results below remain distinct. Current-source required delivery percentiles, actual cadence, outbound frames, memory/RSS, CPU, every room and before/after settlement are retained in the selected JSON and rendered when the current measurements qualify.
+
+**Missed scheduling targets, retained:** the following measured callbacks exceeded the 20ms aim. Their manager-lifetime pump maxima show that these are not solely external observer timings. No correlated trace establishes their causes; they cannot be assigned to GC, OS scheduling, JIT or observer work without evidence. Neither caused starvation or an expired-frame gap. No repetition removes or replaces an observation, and the 20ms target is not claimed universally met.
+
+| Current scenario / accounts | Phase | Largest callback kind / duration ms | Manager lifetime pump max ms | Input / timer / immediate / observer peaks ms | Event-loop histogram max ms | Max required delay / expiry gap ms |
+|---|---|---|---:|---|---:|---|
+| continuous-authority-renewal / 1000 | measured 2 | typingImmediate / 36.100 | 36.092 | 0.253 / 4.673 / 36.100 / 0.656 | 41.681 | 79.617 / 0 |
+| staggered-continuous-refresh / 500 | measured 2 | timer / 22.457 | 22.403 | 0.248 / 22.457 / 8.479 / 0.481 | 34.439 | 84.479 / 0 |
+
+Recorded selected-window callbacks above 50ms: 0. This count concerns these selected native windows, not the separately retained historical or literal-replay measurements.
+
+Fresh original500 median 2083.610ms → 6.360ms (99.695% reduction); retained projection strings 16686110 → 45500 bytes (99.727% reduction). Both complete 112-record 011A/current matrices passed. These measurements use identical hardware and the same current entrypoint; original runtime remains the preserved TS-CHAT-011 implementation.
+
+| Fully-active accounts | Reviewed 011A median ms | Current median ms | Current retained bytes | Current maximum synchronous ms |
+|---:|---:|---:|---:|---:|
+| 50 | 0.804 | 0.768 | 4450 | 0.439 |
+| 100 | 1.450 | 1.335 | 8900 | 0.750 |
+| 250 | 3.289 | 3.233 | 22750 | 1.386 |
+| 500 | 8.872 | 6.360 | 45500 | 2.897 |
+| 1000 | 13.952 | 13.070 | 91000 | 5.648 |
+
+Both full matrices retain all eight sizes and 14 scenarios, one warmup and three measured samples per record. Current largest measured synchronous section across all 112 scenarios/sizes is 10.816ms. These finite publication/transition timings are distinct from continuous-delivery percentiles and forced authority-renewal callbacks. Three samples support a controlled preservation comparison, not a universal improvement or production tail SLO.
+
+### Retained follow-up development outcomes
+
+| Artifact / scenario / accounts / measured sample | Record result | Starved / invalid scope / unsafe / duplicate frames | Sample problems |
+|---|---|---|---|
+| native-expanded-1000-final.json / mixed-start-stop-refresh / 1000 / 1 | PASS | 0 / 0 / 0 / 0 | none |
+| native-expanded-1000-final.json / continuous-authority-renewal / 1000 / 1 | FAIL | 1000 / 0 / N/A / N/A | 1000 eligible viewers lacked an unexpired nonempty frame during ongoing activity; Input driver let an activity lease lapse |
+| native-expanded-1000-final.json / security-invalidation-during-continuous-work / 1000 / 1 | FAIL | 1000 / 0 / 0 / 0 | 1000 eligible viewers lacked an unexpired nonempty frame during ongoing activity; Input driver let an activity lease lapse |
+| native-expanded-1000-steady-v2.json / mixed-start-stop-refresh / 1000 / 1 | FAIL | 0 / 0 / 999 / 0 | Transition work emitted an unsafe or duplicate frame |
+| native-expanded-1000-steady-v2.json / continuous-authority-renewal / 1000 / 1 | PASS | 0 / 0 / N/A / N/A | none |
+| native-expanded-1000-steady-v2.json / security-invalidation-during-continuous-work / 1000 / 1 | PASS | 0 / 0 / 0 / 0 | none |
+| native-mixed-oracle-diagnostic-v3.json / mixed-start-stop-refresh / 1000 / 1 | PASS | 0 / 0 / 0 / 0 | none |
+| native-positive-after-followup.json / staggered-continuous-refresh / 50 / 1 | PASS | 0 / 0 / N/A / N/A | none |
+| native-positive-after-followup.json / staggered-continuous-refresh / 50 / 2 | PASS | 0 / 0 / N/A / N/A | none |
+| native-positive-after-followup.json / staggered-continuous-refresh / 50 / 3 | PASS | 0 / 0 / N/A / N/A | none |
+| native-positive-after-followup.json / staggered-continuous-refresh / 100 / 1 | PASS | 0 / 0 / N/A / N/A | none |
+| native-positive-after-followup.json / staggered-continuous-refresh / 100 / 2 | PASS | 0 / 0 / N/A / N/A | none |
+| native-positive-after-followup.json / staggered-continuous-refresh / 100 / 3 | PASS | 0 / 0 / N/A / N/A | none |
+| native-positive-after-followup.json / staggered-continuous-refresh / 250 / 1 | PASS | 0 / 0 / N/A / N/A | none |
+| native-positive-after-followup.json / staggered-continuous-refresh / 250 / 2 | PASS | 0 / 0 / N/A / N/A | none |
+| native-positive-after-followup.json / staggered-continuous-refresh / 250 / 3 | PASS | 0 / 0 / N/A / N/A | none |
+| native-positive-after-followup.json / staggered-continuous-refresh / 500 / 1 | FAIL | 0 / 0 / N/A / N/A | none |
+| native-positive-after-followup.json / staggered-continuous-refresh / 500 / 2 | FAIL | 500 / 0 / N/A / N/A | 500 eligible viewers lacked an unexpired nonempty frame during ongoing activity; Input driver let an activity lease lapse |
+| native-positive-after-followup.json / staggered-continuous-refresh / 500 / 3 | FAIL | 0 / 0 / N/A / N/A | none |
+| native-positive-after-followup.json / sustained-busy-room / 1000 / 1 | PASS | 0 / 0 / N/A / N/A | none |
+| native-positive-after-followup.json / sustained-busy-room / 1000 / 2 | PASS | 0 / 0 / N/A / N/A | none |
+| native-positive-after-followup.json / sustained-busy-room / 1000 / 3 | PASS | 0 / 0 / N/A / N/A | none |
+| native-positive-after-followup.json / continuous-multiple-rooms / 1000 / 1 | PASS | 0 / 0 / N/A / N/A | none |
+
+A record result covers all of its warmup/measured samples; the sample problems column distinguishes an individual observation within a failed record. Failed or superseded development records never qualify the current result. Source activity must remain legitimately renewed: a source that misses admission long enough to reach its true eight-second deadline is an input/fixture validity failure, independently of whether viewers completed publication. No viewer is removed from the denominator and no expiry duration is extended to hide such a failure. The unqualified positive 500-account sample recorded its first denied refresh at approximately 1,981ms, an initial source interval of 8,055ms and a 14ms displayed-frame gap; required viewer delivery was below 64ms. The later phase-aligned setup corrects that initial cadence without changing the eight-second expiry.
+
+The v2 mixed workload reported 999 unsafe flags but captured only the count, so their exact frame-level cause cannot be recovered. Its failure remains unqualified. The diagnostic v3 run passed on the same production source and options at a different real epoch; that does not erase v2 or establish a resolved production privacy bug. Separately, the ninth deterministic oracle contract proves a hybrid-population upper-bound hole: a still-safe older population may legitimately use refreshed contributing sources, while a bound one millisecond beyond the current permitted subset must fail. The current independent oracle uses a shared current minimum for the still-safe shape; all nine oracle contracts pass. This explains the proven logical oracle defect without attributing the earlier 999 flags to it.
+
+### Current final validation and cleanup
+
+| Command / evidence record | Passed / failed / skipped / cancelled | Exit | Wall seconds |
+|---|---|---:|---:|
+| `npm test -- --test-concurrency=2` / ext-unit-final | 2246 / 0 / 0 / 0 | 0 | 115.543 |
+| `npm run lint` / ext-lint | N/A | 0 | 83.511 |
+| `npm run messaging:typecheck` / ext-messaging-typecheck | N/A | 0 | 34.027 |
+| `npm run chat:typecheck` / ext-chat-typecheck | N/A | 0 | 37.586 |
+| `npm run realtime:typecheck` / ext-realtime-typecheck | N/A | 0 | 28.279 |
+| `npm run realtime:client:typecheck` / ext-realtime-client-typecheck | N/A | 0 | 29.624 |
+| `npm run perf:typecheck` / ext-perf-typecheck | N/A | 0 | 18.259 |
+| `npm run build` / ext-web-build | N/A | 0 | 14.946 |
+| `npm run realtime:build` / ext-realtime-build | N/A | 0 | 3.416 |
+| `npm run chat:test:db` / ext-chat-test-db | 347 / 0 / 0 / 0 | 0 | 110.507 |
+| `npm run realtime:test:db` / ext-realtime-test-db | 98 / 0 / 0 / 0 | 0 | 38.822 |
+| `npm run chat:test:live` / ext-chat-test-live | 12 / 0 / 0 / 0 | 0 | 64.667 |
+| `npm run chat:test:occupancy` / ext-chat-test-occupancy | 8 / 0 / 0 / 0 | 0 | 49.310 |
+| `npm run chat:test:typing` / ext-group-typing-1 | 11 / 0 / 0 / 0 | 0 | 105.481 |
+| `npm run chat:test:typing` / ext-group-typing-2 | 11 / 0 / 0 / 0 | 0 | 97.131 |
+| `npm run chat:test:typing` / ext-group-typing-3 | 11 / 0 / 0 / 0 | 0 | 112.425 |
+
+Three consecutive current group browser executions: PASS; all 3/10/25/50 cohorts, zero invariants and both shutdown cycles per execution verified. Current owned-resource cleanup: PASS; all three database client/schema/role counts zero, task container/volume and credential descriptor absent, five original containers preserved, no SQL after removal. No older 7f validation or cleanup record is substituted for these guards.
+
+The expanded follow-up changes no private-messaging implementation, shared transport/authentication fixture or relevant dependency. The earlier 19-case private typing browser run and 269-case private database run remain scoped evidence for 7f3ddf4; they are not counted as fresh follow-up executions. The current unfiltered unit and realtime database commands cover affected shared regression surfaces.
+
+### Remaining limitations and publication
+
+The progress guarantee concerns sustained accepted ordinary activity under continuously valid authority. Real security/lifecycle changes still fence unsafe populations. An endless sequence of hard invalidations may prevent any snapshot remaining safe to publish; no guarantee is claimed for that adversarial workload. Hardware measurements are controlled local evidence, not a production capacity promise. The historical 76.808ms event-loop histogram outlier and 63.239ms earlier synchronous outlier remain below with their original qualifications; new outliers are reported separately rather than erased.
+
+A new normal commit will include this follow-up on the existing feature branch. Its SHA, authenticated remote SHA, PR #6 head and terminal CI status are verified after commit/push and included in the final delivery report. Main is not merged.
+
+## Completed 7f3ddf4 implementation — historical evidence
+
+The remainder is the completed handover from commit `7f3ddf4412387ab34d58806fad6b1a0a341274e1`, preserved with heading depth adjusted. In that historical section, “final”, source hashes, 2,222-unit counts, benchmark maxima and browser runs refer to 7f3ddf4. They are not current-source follow-up validation. GitHub Verification #28 passed that commit before this expanded follow-up began.
+
 Starting baseline: `d0f03f33ee894735e614b3772c1f23a0843ea428`. That commit completes 011A and is **not** the completed 011B correction. Work continues on `feature/ts-chat-011-live-group-typing-indicators` and existing [PR #6](https://github.com/ShareMyWebStuff/tutorseekers-railway/pull/6). Final new commit, normal remote push, CI result for that commit and unmerged PR state are recorded in the delivery report/PR after this handover is frozen. No new branch, pull request, history rewrite or merge into main is part of this ticket.
 
 The final native matrix serves every required viewer during input: all 21 warmup/measured windows have zero starved viewers and zero expired-frame gaps, including repeated 36-second 1,000-account windows and the busy room plus four smaller rooms (1,125 viewers). Maximum legitimate required-update delay is 79.812ms against the one-second target. All instrumented callback maxima are at most 18.548ms; the separately investigated 76.808ms timer histogram outlier remains disclosed below. Fresh final-source 500-account processing/storage reductions both exceed 99% versus the original implementation. Final local checks passed: 2,222 unit tests, 714 SQL tests, 19 private typing, 12 live and eight occupancy browser tests, plus three consecutive complete 11-test group runs. Every final test command had zero failures/skips/cancellations and natural exit 0. Owned-resource cleanup passed; publication and remote CI identity are verified after the corrective commit as described below.
 
-## Finding, reproduction and result
+### Finding, reproduction and result
 
 CHAT-R19 concerns scheduler liveness under ongoing accepted typing activity. The 011A implementation made each accepted start/refresh replace the room work object. `currentWork` then rejected the existing yielded generator. With 1,000 staggered sources, another legitimate input could arrive before a pass reached its viewer phase; work kept restarting even though the individual processing batches were short.
 
@@ -24,7 +263,7 @@ The baseline reproduction and corrected candidate use the same final frame-usabi
 
 The first exploratory detector demanded a new frame each second even when the existing authorised frame remained unchanged and valid. That was stricter than the existing coalescing/privacy contract. The corrected oracle checks actual frame usability plus fresh in-traffic service. The baseline still fails for all 1,000 eligible viewers under that identical final oracle; this is not a failure concealed by relaxing a test until both implementations pass.
 
-## Original specification coverage and final release evidence
+### Original specification coverage and final release evidence
 
 The original specification requires progress for continuously eligible viewers that need an update, with a one-second delivery target and renewal before expiry; it does not require a redundant event for every unchanged input. Its final native matrix includes 50/100/250/500/1,000 accounts, a primary 1,000-account window of at least 30 seconds spanning multiple typing expiries and a fixed authority renewal, and simultaneous service of four smaller rooms alongside the busy 1,000-account room. First, middle and final viewers remain in the eligible denominator throughout qualifying observations. Any post-traffic settlement is reported separately.
 
@@ -177,7 +416,7 @@ The retained-byte measure counts exact bounded viewer `projection`/`fingerprint`
 
 Before/final correctness records: 112/112 and 112/112. All record cleanup states: PASS. Largest measured final synchronous callback across all scenarios: 10.513ms. The following fully-active medians increased and remain visible rather than supporting a blanket speedup claim: 3 accounts, +0.020ms (11.075%); 10 accounts, +0.006ms (2.180%); 500 accounts, +0.057ms (0.911%). Three measured samples are a controlled preservation check; their nearest-rank p95/p99 equals the maximum and does not establish production tail behaviour. Full sparse/dense-block, hidden, multi-device, multi-room, security and teardown record details remain in the raw 112-record outputs.
 
-## Scheduler correction and ownership
+### Scheduler correction and ownership
 
 Accepted positive starts and refreshes no longer invalidate a finite authorised pass. They retain its work identity and coalesce one follow-up using the existing pending/ready room indexes. Further positive edits update that one dirty intent rather than adding a per-packet queue. On completion, pending work receives a fresh work object, generator and initial deadline; it cannot inherit a completed generator or its old minimum deadline. New source contributions that were not in the captured pass are evaluated by the follow-up.
 
@@ -207,7 +446,7 @@ One further scalar, `authorityIndexRejections`, identifies the existing fail-clo
 
 Capturing a finite source array and scalar facts adds O(S) work/storage per shared pass. Ordinary unblocked calculation remains O(S + A log A + V). With blocks it additionally visits E cached exclusion entries across viewer subscriptions; duplicate tabs can repeat those exclusions. Recovery floors retain the existing shared source/floor sweep and count/minimum tree. The full 011A complexity qualification, including inactive cached members/grants and dense-block worst cases, remains applicable; 011B does not claim constant-time dense filtering.
 
-## Privacy, expiry and previous corrections
+### Privacy, expiry and previous corrections
 
 Hard authority and removal fences are unchanged. Work/cache identity is checked between generator steps and after reentrant emission. Current viewer subscription, read access, session, membership/admission and posting/consent requirements remain server-derived. Bilateral blocks, explicit default-off presence plus typing consent, own-account exclusion and account deduplication still precede names, counts, revisions and deadlines.
 
@@ -221,7 +460,7 @@ Hidden-metadata equality is accompanied by proof that at least 1,000 viewer calc
 
 CHAT-R11 navigation, R12 hidden metadata, R13 fixed occupancy renewal, R14 visibility recovery, R15 shutdown ownership, R16 projection efficiency, R17 expiry/announcement safety and R18 complete private typing regression remain covered by fresh or explicitly scoped validation below. No typing/occupancy wire contract, privacy migration, dependency or production configuration is changed.
 
-## Initial 12-second native experiments
+### Initial 12-second native experiments
 
 The native benchmark uses the real selected manager and controlled fictional authenticated-source authority. It schedules staggered accepted input on real timers and lets real `setImmediate` continuations compete with that traffic. Viewer usability is sampled while input remains active; a final quiet drain cannot manufacture a successful liveness result. Construction, initial confirmation and cleanup are separated from the measured activity period. The benchmark records native timer cadence, admissions/suppression, viewer freshness, outgoing rate, CPU/heap, bounded retained strings, callback/event-loop delays and final resource counts.
 
@@ -283,7 +522,7 @@ The first native driver pair (`continuous-native-before.json` / `continuous-nati
 
 These are manager-level measurements, not 1,000 browser contexts, real Socket.IO network throughput or a production capacity guarantee. Timer granularity and runtime/GC noise are reported rather than hidden. A native workload in which the old implementation happens to finish between real timer callbacks must be reported honestly; the deterministic adversarial interleaving separately establishes the reproduced defect.
 
-## Initial burst performance preservation
+### Initial burst performance preservation
 
 The existing 14-scenario/eight-size benchmark drains scheduled work between finite transitions. It remains useful for projection cost, block filtering, resources and the previous performance corrections, but that quiet-drain pattern did not establish sustained liveness. Fresh preservation runs compare the 011A baseline and current manager under one identical harness. Historical 011A/011 results remain linked, not reused as new 011B measurements.
 
@@ -304,7 +543,7 @@ Retained-byte observations use the exact same bounded viewer strings as the orig
 
 Small-room timing varied: the 10-account fully-active median increased from 0.302ms to 0.531ms (0.230ms absolute increase). The table retains that increase. Three measured samples support this controlled median; nearest-rank p95 equals the maximum and does not establish production tail latency.
 
-## Fresh validation commands and browser runs
+### Fresh validation commands and browser runs
 
 | Command | Passed | Failed | Skipped | Cancelled | Exit | Duration | Scope/evidence |
 |---|---:|---:|---:|---:|---:|---|---|
@@ -466,19 +705,19 @@ Both shutdown cycles in each run release all sockets/transports, typing projecti
 
 Counts overlap focused suites and repeated executions. Benchmark scenario records are separate from Node test-runner counts. For lint/type/build/instrumentation commands, test counts are not applicable. Captured wall duration is distinguished from runner duration and uncaptured exploratory timings. The failed baseline, development and first validation executions remain in the retained development tables above; they are not counted as final passes.
 
-## Resource cleanup and database impact
+### Resource cleanup and database impact
 
 Guarded cleanup: **PASS**. Disposable database audit: tutorseekers_chat_test: 0 other clients, 0 fixture schemas, 0 temporary roles; tutorseekers_realtime_test: 0 other clients, 0 fixture schemas, 0 temporary roles; tutorseekers_messaging_test: 0 other clients, 0 fixture schemas, 0 temporary roles. Owned container absent: true; owned anonymous volume absent: true; 5 original containers and the cached image preserved. Database operations after removal: 0. The ephemeral local credential descriptor was removed after successful cleanup.
 
 The typing manager has no SQL dependency. Its zero database-operation diagnostic is architectural, not a SQL proxy measurement. Controlled browser windows separately fingerprint durable room/message/member/preference/audit and private messaging state, observe actual PostgreSQL notifications and count history/participant requests and browser sockets. Deliberate consent/block changes and persisted messages are outside the healthy typing-only zero-write windows. No additional lookup, activity record, HTTP operation, socket or PostgreSQL typing notification is introduced.
 
-## Deployment and limitations
+### Deployment and limitations
 
 Deploy the corrected realtime binary on the existing single replica. The version-1 web client and protocol remain compatible; no corrective database migration, grant, variable, dependency or infrastructure change is required. The complete feature still requires original migration 027 and its documented grants before first deployment. Preserve stored consent and generations on rollback. Restart discards ephemeral activity; recovery still requires genuine input.
 
 The liveness result applies to sustained accepted positive starts/refreshes with stable eligibility. Real stops, expiry and policy/security/floor/cache changes must still invalidate obsolete populations. An endless adversarial sequence of hard invalidations can keep preventing any captured population from being safe to publish; starvation freedom under that different negative-mutation workload is not claimed. Temporary fail-closed admission while a new authority snapshot is indexed is reported separately from rate-limit suppression and viewer-frame usability. No eligible viewer is removed from the benchmark denominator merely to make its starved count zero.
 
-## Corrective file inventory
+### Corrective file inventory
 
 Created:
 
@@ -501,6 +740,6 @@ Modified:
 - `tests/realtime-room-typing-scheduling.test.ts`
 - `tsconfig.performance.json`
 
-## Publication and CI
+### Publication and CI
 
 The existing PR #6 receives a new normal commit after the stated baseline. The exact corrective commit, remote push result, terminal GitHub Actions run URL/status and clean working tree are verified after this document is frozen and recorded in the delivery report/PR. GitHub synthetic merge-preview testing does not mean a merge into main occurred.

@@ -6,6 +6,23 @@ The TS-CHAT-011A results below measure finite bursts and transitions that drain 
 
 The reviewed implementation is commit `9acc0fb7f3274986a11f145ef21bc6a76d06b1a9`. Its complete runtime source/dependency snapshot was preserved under ignored `dist/ts-chat-011a/baseline`. An initial actual-manager probe then established its 50/500-account baseline **before any production implementation changes**: three measured executions after one warmup, medians 22.932ms / 2,094.896ms, with 158,710 / 16,187,110 retained projection characters. The full comparison below uses that immutable implementation and the final, identical benchmark harness; it does not substitute the initial probe's slightly different fixture identifiers into the comparison.
 
+## Expanded continuous workloads — TS-CHAT-011B
+
+The finite-burst results below remain historical TS-CHAT-011A evidence. The current [011B handover](ts-chat-011b-handover.md) separates the completed 7f3ddf4 measurements from the expanded follow-up and its current qualification. A draft follow-up is not a completed validation claim.
+
+The original entrypoint retains all finite scenarios and exposes the actual production scheduler through `--continuous`. These commands reproduce the current normal matrix and six expanded windows respectively:
+
+```text
+npm run perf:chat-typing -- --continuous --scenarios staggered-continuous-refresh,sustained-busy-room,continuous-multiple-rooms --sizes 50,100,250,500,1000 --seconds 9 --primary-seconds 36 --refresh-ms 3000 --seed 0 --jitter-percent 0 --iterations 3 --warmup 1 --output dist/ts-chat-011b-followup/my-current-native.json
+npm run perf:chat-typing -- --continuous --scenarios mixed-start-stop-refresh,continuous-authority-renewal,security-invalidation-during-continuous-work --sizes 1000 --transition-seconds 12 --authority-seconds 12 --refresh-ms 3000 --authority-refresh-ms 701 --iterations 2 --warmup 0 --seed 2026 --jitter-percent 5 --output dist/ts-chat-011b-followup/my-transition-native.json
+```
+
+Supported names are `staggered-continuous-refresh`, `sustained-busy-room`, `continuous-multiple-rooms`, `mixed-start-stop-refresh`, `continuous-authority-renewal` and `security-invalidation-during-continuous-work`. The ordinary default selects staggered, largest busy-room and four-small-room cases. Transition and authority cases are explicit or included by `--scenarios all`; `--transition-seconds` and `--authority-seconds` set their separate durations. The existing `--cross-room-only` and `--no-cross-room` controls remain available. `--module` selects an immutable actual baseline or candidate runtime; `--label` identifies it. Existing output files are refused.
+
+The configurable refresh budget is 2,500–3,200ms with 0–10% interval jitter; the fixed deterministic seed controls participant ordering and jitter. Production timings are unchanged. `--authority-refresh-ms` (default 701ms) adds deliberate equivalent-authority stress requests in that selected fixture; it does not change the production occupancy owner's fixed 30-second renewal. The primary 1,000-account workload remains at least 30 seconds across multiple eight-second source periods and a real authoritative renewal.
+
+Two real staggered input cycles establish phase-aligned source ages before measurement. Setup, initial publication, sustained input, separate post-input settlement and cleanup are distinct. The handover also reports the separate literal original simultaneous-start real-timer replay. Required presentation/deadline updates use independent fixture oracles; empty or overlong-expiry publications cannot substitute for a valid required frame. All authorised reader subscriptions remain in the denominator when a producer stops or withdraws sharing. Per-pass aggregate abandonment reasons, actual input spacing, accepted/rejected/suppressed slots, first/middle/final progress, latency percentiles, queue/concurrency, outbound frames, CPU/memory and resource cleanup are reported. A quiet settlement never rescues a failed live observation.
+
 ## Reproduction
 
 ```text

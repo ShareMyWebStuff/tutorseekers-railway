@@ -10,8 +10,18 @@ import type { createRoomTypingManager, RoomTypingSource } from "../realtime/src/
 import { createRoomOccupancyManager, type RoomOccupancySource } from "../realtime/src/messaging/room-occupancy";
 import type { RoomOccupancySnapshot } from "../realtime/src/notifications/room-store";
 import { isRoomTypingChanged, type RoomTypingAcknowledgement, type RoomTypingChanged } from "../shared/realtime/room-typing-events";
+import { TypingTransitionOracle } from "./chat-room-typing-transitions";
 
 type Factory = typeof createRoomTypingManager;
+const continuousScenarios = ["staggered-continuous-refresh", "sustained-busy-room", "continuous-multiple-rooms", "mixed-start-stop-refresh", "continuous-authority-renewal", "security-invalidation-during-continuous-work"] as const;
+type ContinuousScenario = (typeof continuousScenarios)[number];
+type Workload = { scenario: ContinuousScenario; refreshMs: number; jitterPercent: number; seed: number; authorityRefreshMs: number };
+function random(seed: number) { let state = seed >>> 0; return () => { state = (Math.imul(state, 1_664_525) + 1_013_904_223) >>> 0; return state / 0x1_0000_0000; }; }
+function sourceOrder<T>(values: readonly T[], seed: number) {
+  const result = [...values], next = random(seed);
+  if (seed) for (let index = result.length - 1; index > 0; index--) { const other = Math.floor(next() * (index + 1)); [result[index], result[other]] = [result[other], result[index]]; }
+  return result;
+}
 type DeadlineChange = { at: number; first: number; firstIndex: number; second: number };
 type Latest = { at: number; value: RoomTypingChanged };
 type Room = { id: string; sources: RoomTypingSource[]; occupancySources: RoomOccupancySource[]; snapshot: RoomOccupancySnapshot;
@@ -69,11 +79,16 @@ function recordDeadline(room: Room, at: number) {
   if (!previous || previous.first !== first || previous.second !== second || previous.firstIndex !== firstIndex) room.changes.push({ at, first, second, firstIndex });
 }
 
-async function measure(factory: Factory, size: number, seconds: number, crossRoom: boolean) {
+async function measure(factory: Factory, size: number, seconds: number, workload: Workload) {
+  const crossRoom = workload.scenario === "continuous-multiple-rooms";
+  const transitions = workload.scenario === "mixed-start-stop-refresh" || workload.scenario === "security-invalidation-during-continuous-work";
   const clock = new Clock(), latest = new Map<string, Latest>(), initialDeadlines = new Map<string, number>();
   const live = new Map<string, RoomTypingSource>(), locations = new Map<string, { room: Room; index: number }>();
   const rooms: Room[] = [], sources: RoomTypingSource[] = [];
+  const active = new Map<string, boolean>();
+  let transitionOracle: TypingTransitionOracle | undefined;
   let outgoing = 0, measuring = false, measuredStarted = 0, maximumExpiredGapMs = 0, minimumRemainingValidityMs = Infinity, maximumUpdateIntervalMs = 0;
+  let invalidOutboundFrames = 0;
   const authorityRenewals: { roomSize: number; elapsedMs: number; observedAt: number }[] = [];
   for (const [roomIndex, count] of [size, ...(crossRoom ? [10, 25, 40, 50] : [])].entries()) {
     const id = `71000000-0000-4000-8000-${String(roomIndex + 1).padStart(12, "0")}`;
@@ -85,7 +100,7 @@ async function measure(factory: Factory, size: number, seconds: number, crossRoo
       const source: RoomTypingSource = { socketId, userId: `continuous-native-user-${roomIndex}-${index}`, sessionId: `continuous-native-session-${roomIndex}-${index}`,
         roomId: id, subscriptionId: `72000000-0000-4000-8000-${String(sources.length + 1).padStart(12, "0")}`, fence: "admission-1", canSend: true,
         sessionExpiresAt: clock.now() + Math.max(120_000, seconds * 1_000 + 90_000), expiresAt: null, stamp: { revision: BigInt(0) }, current: () => live.get(socketId) === source };
-      live.set(socketId, source); sources.push(source); room.sources.push(source); locations.set(socketId, { room, index });
+      live.set(socketId, source); active.set(socketId, true); sources.push(source); room.sources.push(source); locations.set(socketId, { room, index });
       room.occupancySources.push({ ...source, role: "parent_guardian", visible: true, noGrace: true, stamp: { revision: BigInt(0), fingerprint: "" } });
     }
     room.snapshot = {
@@ -97,7 +112,10 @@ async function measure(factory: Factory, size: number, seconds: number, crossRoo
   const manager = factory({ clock, source: id => live.get(id), sources: id => rooms.find(room => room.id === id)?.sources ?? [], isHealthy: () => true,
     emit(socketId, _event, value) {
       const at = performance.now(), time = clock.now(), previous = latest.get(socketId), location = locations.get(socketId)!;
-      if (measuring && previous?.value.displayNames.length) {
+      const source = location.room.sources[location.index];
+      if (!isRoomTypingChanged(value) || value.roomId !== source.roomId || value.subscriptionId !== source.subscriptionId) invalidOutboundFrames++;
+      if (measuring && transitionOracle) transitionOracle.receive(socketId, value, at, time);
+      if (measuring && !transitionOracle && previous?.value.displayNames.length) {
         const remaining = previous.value.validUntil - time;
         minimumRemainingValidityMs = Math.min(minimumRemainingValidityMs, remaining);
         maximumUpdateIntervalMs = Math.max(maximumUpdateIntervalMs, at - previous.at);
@@ -117,9 +135,11 @@ async function measure(factory: Factory, size: number, seconds: number, crossRoo
     onSnapshot(id, snapshot, observedAt) {
       const room = rooms.find(room => room.id === id)!; room.authorityUntil = observedAt + 45_000; room.authorityObservedAt = observedAt;
       if (measuring) { room.snapshotsDuringActivity++; authorityRenewals.push({ roomSize: room.sources.length, elapsedMs: performance.now() - measuredStarted, observedAt }); }
+      transitionOracle?.capture(id, performance.now());
       clock.measure("authoritySnapshot", () => manager.updateRoom(id, snapshot, observedAt));
     } });
-  let inputTimer: ReturnType<typeof setTimeout> | undefined, sampleTimer: ReturnType<typeof setInterval> | undefined, checkpointTimer: ReturnType<typeof setTimeout> | undefined;
+  let inputTimer: ReturnType<typeof setTimeout> | undefined, sampleTimer: ReturnType<typeof setInterval> | undefined, checkpointTimer: ReturnType<typeof setTimeout> | undefined,
+    authorityRefreshTimer: ReturnType<typeof setInterval> | undefined, initialInputTimer: ReturnType<typeof setTimeout> | undefined;
   const histogram = monitorEventLoopDelay({ resolution: 10 });
   const input = (source: RoomTypingSource) => ({ version: 1 as const, roomId: source.roomId, subscriptionId: source.subscriptionId });
   const ready = async () => {
@@ -133,15 +153,42 @@ async function measure(factory: Factory, size: number, seconds: number, crossRoo
   try {
     for (const room of rooms) occupancy.refresh(room.id);
     await ready(); let initialAccepted = 0;
-    for (const source of sources) manager.start(source.socketId, input(source), (ack: RoomTypingAcknowledgement) => { if (ack.ok) initialAccepted++; });
-    assert.equal(initialAccepted, sources.length); await ready(); assert.equal(latest.size, sources.length);
+    const initialAcceptedSources = new Set<string>(), initialRejectedCodes: Record<string, number> = {}, initialStarted = performance.now();
+    const initialStart = (source: RoomTypingSource) => manager.start(source.socketId, input(source), (ack: RoomTypingAcknowledgement) => {
+      if (ack.ok) { initialAccepted++; initialAcceptedSources.add(source.socketId); }
+      else initialRejectedCodes[ack.code] = (initialRejectedCodes[ack.code] ?? 0) + 1;
+    });
+    {
+      // Sustained scenarios start with legitimate per-source phases rather
+      // than aging simultaneous starts by3s plus another3s spread. Two native
+      // setup cycles also allow a truthful indexing denial to recover at the
+      // next ordinary cadence. No source lease or target is extended.
+      const ordered = sourceOrder(sources, workload.seed), interval = workload.refreshMs / sources.length;
+      await new Promise<void>(resolve => {
+        let slot = 0;
+        const begin = () => {
+          let batch = 0;
+          while (slot < ordered.length * 2 && batch < 32 && performance.now() >= initialStarted + slot * interval) { initialStart(ordered[slot++ % ordered.length]); batch++; }
+          if (slot === ordered.length * 2) { initialInputTimer = undefined; resolve(); }
+          else initialInputTimer = setTimeout(begin, Math.max(1, initialStarted + slot * interval - performance.now()));
+        };
+        begin();
+      });
+    }
+    assert.equal(initialAcceptedSources.size, sources.length); await ready(); assert.equal(latest.size, sources.length);
+    assert.equal(manager.getDiagnostics().sources, sources.length, "Every controlled source must be actively typing before the live window.");
+    const initialPublicationMs = performance.now() - initialStarted;
     for (const source of sources) {
       const { room, index } = locations.get(source.socketId)!;
       assert.equal(latest.get(source.socketId)!.value.displayNames.length + latest.get(source.socketId)!.value.additionalCount, room.sources.length - 1);
       room.deadlines[index] = Math.min((source.stamp.acceptedAt ?? clock.now()) + 8_000, room.authorityUntil, source.sessionExpiresAt);
       initialDeadlines.set(source.socketId, latest.get(source.socketId)!.value.validUntil);
     }
-    await delay(3_000); global.gc?.();
+    if (transitions) {
+      transitionOracle = new TypingTransitionOracle(rooms, latest);
+      for (const room of rooms) transitionOracle.capture(room.id, performance.now());
+    }
+    global.gc?.();
     const before = manager.getDiagnostics(), authorityBefore = occupancy.getDiagnostics(), heapBefore = process.memoryUsage().heapUsed, outgoingBefore = outgoing;
     let lastAuthorityIndexRejections: number | undefined = before.authorityIndexRejections;
     const denialProvenance: { elapsedMs: number; roomSize: number; sourceIndex: number; code: string; snapshotAgeMs: number;
@@ -151,10 +198,17 @@ async function measure(factory: Factory, size: number, seconds: number, crossRoo
     clock.maximumSynchronousMs = 0; for (const key of Object.keys(clock.peaks)) delete clock.peaks[key];
     const started = performance.now(), cpuStart = process.cpuUsage(), duration = seconds * 1_000; measuredStarted = started;
     let attempted = 0, accepted = 0, rejected = 0, maximumStarved = 0, observations = 0, maximumInputLagMs = 0;
+    let stopTransitions = 0, freshStarts = 0, suppressedByConsent = 0, securityMutations = 0, explicitAuthorityRefreshes = 0, deferredAuthorityRefreshes = 0;
+    let steadyAcceptedAt: number | null = null, firstSecurityAt: number | null = null;
+    const structuralControls: { elapsedMs: number; kind: string; roomSize: number }[] = [];
+    const inputOrder = sourceOrder(sources, workload.seed), nextRandom = random(workload.seed || 1), actualInputIntervals: number[] = [];
+    let lastInputAt: number | undefined, nextDue = started;
     let maximumInputBatch = 0, maximumDriverCallbackMs = 0, maximumInitialSourceRefreshMs = 0, maximumSteadySourceRefreshMs = 0, minimumSteadySourceRefreshMs = Infinity;
+    let maximumRawAcceptedSourceIntervalMs = 0;
     const lastMeasuredInput = new Map<string, number>(), rejectedCodes: Record<string, number> = {};
-    const interval = 3_000 / sources.length;
+    const interval = workload.refreshMs / sources.length;
     const observe = () => {
+      if (transitionOracle) { observations++; transitionOracle.observe(performance.now(), clock.now()); return; }
       let starved = 0; const time = clock.now(); observations++;
       for (const source of sources) {
         const frame = latest.get(source.socketId), room = locations.get(source.socketId)!.room;
@@ -166,6 +220,7 @@ async function measure(factory: Factory, size: number, seconds: number, crossRoo
       maximumStarved = Math.max(maximumStarved, starved);
     };
     const coverage = (includePercentiles: boolean, at = performance.now()) => {
+      if (transitionOracle) return transitionOracle.metrics(includePercentiles, at);
       let maximumRequiredRenewalDelayMs = 0, eligibleViewersRequiringUpdates = 0, distinctRequiredViewersServed = 0, overdueRequiredViewers = 0, pendingRequiredViewers = 0;
       for (const source of sources) {
         const { room, index } = locations.get(source.socketId)!, frame = latest.get(source.socketId)!;
@@ -182,23 +237,57 @@ async function measure(factory: Factory, size: number, seconds: number, crossRoo
     };
     let running = true; let at9300ms: Record<string, unknown> | null = null;
     measuring = true; histogram.enable(); observe();
+    const applySecurityDecision = (sharing: boolean, at: number) => {
+      const room = rooms[0], source = room.sources[0];
+      room.snapshot = { ...room.snapshot, members: room.snapshot.members.map(member => member.userId === source.userId ? { ...member, shareRoomTyping: sharing } : member) };
+      if (!sharing) { active.set(source.socketId, false); room.deadlines[0] = Infinity; }
+      transitionOracle!.consent(room.id, 0, sharing, at);
+      room.authorityObservedAt = clock.now(); room.authorityUntil = room.authorityObservedAt + 45_000;
+      clock.measure("securitySnapshot", () => manager.updateRoom(room.id, room.snapshot, room.authorityObservedAt));
+      occupancy.refresh(room.id, true);
+      securityMutations++; structuralControls.push({ elapsedMs: at - started, kind: sharing ? "consent-restored-requires-fresh-input" : "consent-withdrawn", roomSize: room.sources.length });
+      if (!sharing) firstSecurityAt = at;
+    };
     const tick = () => {
       if (!running) return;
       const callbackStarted = performance.now(); let batch = 0;
       // Late native timers use bounded rolling-deadline batches. Actual input
       // batching, per-source cadence and lag are retained rather than hidden.
-      while (running && batch < 32 && performance.now() >= started + attempted * interval && performance.now() < started + duration) {
-        const at = performance.now(), due = started + attempted * interval;
+      while (running && batch < 32 && performance.now() >= nextDue && performance.now() < started + duration) {
+        const at = performance.now(), due = nextDue;
         maximumInputLagMs = Math.max(maximumInputLagMs, at - due);
-        const source = sources[attempted % sources.length], prior = source.stamp.acceptedAt, previousMeasured = lastMeasuredInput.get(source.socketId);
+        const source = inputOrder[attempted % sources.length], prior = source.stamp.acceptedAt, previousMeasured = lastMeasuredInput.get(source.socketId), cycle = Math.floor(attempted / sources.length);
         attempted++; batch++;
+        if (lastInputAt !== undefined) actualInputIntervals.push(at - lastInputAt); lastInputAt = at;
+        nextDue = workload.jitterPercent ? nextDue + interval * (1 + (nextRandom() * 2 - 1) * workload.jitterPercent / 100) : started + attempted * interval;
+        if (workload.scenario === "security-invalidation-during-continuous-work") {
+          if (securityMutations === 0 && steadyAcceptedAt !== null && at - started >= workload.refreshMs) applySecurityDecision(false, at);
+          // Different source phases avoid rejecting the same legitimate actor
+          // at two successive3s slots solely because both controls align.
+          if (securityMutations === 1 && firstSecurityAt !== null && at - firstSecurityAt >= workload.refreshMs + workload.authorityRefreshMs) applySecurityDecision(true, at);
+        }
+        const { room, index } = locations.get(source.socketId)!;
+        const sharing = room.snapshot.members[index].shareRoomTyping === true;
+        if (!sharing) { suppressedByConsent++; continue; }
+        if (workload.scenario === "mixed-start-stop-refresh" && index >= room.sources.length - Math.max(1, Math.floor(room.sources.length / 50)) && cycle % 2 === 0) {
+          if (active.get(source.socketId)) {
+            active.set(source.socketId, false); room.deadlines[index] = Infinity; transitionOracle!.setActive(room.id, index, false, at);
+            clock.measure("stop", () => manager.stopSource(source.socketId, input(source))); stopTransitions++;
+            structuralControls.push({ elapsedMs: at - started, kind: "explicit-stop", roomSize: room.sources.length });
+          }
+          continue;
+        }
         clock.measure("input", () => manager.start(source.socketId, input(source), (ack: RoomTypingAcknowledgement) => {
           if (ack.ok) {
-            accepted++; const { room, index } = locations.get(source.socketId)!;
-            room.deadlines[index] = Math.min(source.stamp.acceptedAt! + 8_000, room.authorityUntil, source.sessionExpiresAt); recordDeadline(room, at);
-            if (previousMeasured === undefined) maximumInitialSourceRefreshMs = Math.max(maximumInitialSourceRefreshMs, clock.now() - (prior ?? clock.now()));
-            else { maximumSteadySourceRefreshMs = Math.max(maximumSteadySourceRefreshMs, at - previousMeasured); minimumSteadySourceRefreshMs = Math.min(minimumSteadySourceRefreshMs, at - previousMeasured); }
+            accepted++; const wasActive = active.get(source.socketId) === true;
+            if (prior !== undefined) maximumRawAcceptedSourceIntervalMs = Math.max(maximumRawAcceptedSourceIntervalMs, source.stamp.acceptedAt! - prior);
+            active.set(source.socketId, true); if (!wasActive) freshStarts++;
+            room.deadlines[index] = Math.min(source.stamp.acceptedAt! + 8_000, room.authorityUntil, source.sessionExpiresAt);
+            if (transitionOracle) transitionOracle.setActive(room.id, index, true, at); else recordDeadline(room, at);
+            if (previousMeasured === undefined && wasActive) maximumInitialSourceRefreshMs = Math.max(maximumInitialSourceRefreshMs, clock.now() - (prior ?? clock.now()));
+            else if (previousMeasured !== undefined && wasActive) { maximumSteadySourceRefreshMs = Math.max(maximumSteadySourceRefreshMs, at - previousMeasured); minimumSteadySourceRefreshMs = Math.min(minimumSteadySourceRefreshMs, at - previousMeasured); }
             lastMeasuredInput.set(source.socketId, at);
+            if (steadyAcceptedAt === null && lastMeasuredInput.size === sources.length) steadyAcceptedAt = performance.now();
           } else {
             rejected++; rejectedCodes[ack.code] = (rejectedCodes[ack.code] ?? 0) + 1;
             const { room, index } = locations.get(source.socketId)!, time = clock.now();
@@ -224,9 +313,13 @@ async function measure(factory: Factory, size: number, seconds: number, crossRoo
         }));
       }
       maximumInputBatch = Math.max(maximumInputBatch, batch); maximumDriverCallbackMs = Math.max(maximumDriverCallbackMs, performance.now() - callbackStarted);
-      inputTimer = setTimeout(tick, Math.max(1, started + attempted * interval - performance.now()));
+      inputTimer = setTimeout(tick, Math.max(1, nextDue - performance.now()));
     };
-    tick(); sampleTimer = setInterval(observe, 50);
+    tick(); sampleTimer = setInterval(() => clock.measure("observation", observe), 50);
+    if (workload.scenario === "continuous-authority-renewal") authorityRefreshTimer = setInterval(() => clock.measure("equivalentAuthorityRequest", () => {
+      if (lastMeasuredInput.size !== sources.length) { deferredAuthorityRefreshes++; return; }
+      for (const room of rooms) occupancy.refresh(room.id, true); explicitAuthorityRefreshes++;
+    }), workload.authorityRefreshMs);
     if (seconds >= 10) checkpointTimer = setTimeout(() => {
       observe(); at9300ms = { elapsedMs: performance.now() - started, attempted, accepted, rejected, freshEligibleViewers: rooms.reduce((sum, room) => sum + room.fresh.size, 0),
         starvedEligibleViewers: rooms.reduce((sum, room) => sum + room.starved.size, 0), maximumExpiredGapMs, ...coverage(false), diagnostics: manager.getDiagnostics() };
@@ -237,7 +330,8 @@ async function measure(factory: Factory, size: number, seconds: number, crossRoo
     observe(); const observedBeforeTrafficStopped = running, capturedAt = performance.now(), elapsedMs = capturedAt - started;
     const cpu = process.cpuUsage(cpuStart), memory = process.memoryUsage(); running = false; measuring = false;
     if (inputTimer !== undefined) clearTimeout(inputTimer); if (sampleTimer !== undefined) clearInterval(sampleTimer); if (checkpointTimer !== undefined) clearTimeout(checkpointTimer);
-    inputTimer = sampleTimer = checkpointTimer = undefined; histogram.disable();
+    if (authorityRefreshTimer !== undefined) clearInterval(authorityRefreshTimer);
+    inputTimer = sampleTimer = checkpointTimer = authorityRefreshTimer = undefined; histogram.disable();
     const current = manager.getDiagnostics(), authorityCurrent = occupancy.getDiagnostics(), liveCoverage = coverage(true, capturedAt);
     const maximumSynchronousMs = clock.maximumSynchronousMs, callbackPeaksMs = { ...clock.peaks };
     const roomMetrics = rooms.map(room => ({ size: room.sources.length, eligibleViewers: room.sources.length, freshEligibleViewers: room.fresh.size,
@@ -247,18 +341,25 @@ async function measure(factory: Factory, size: number, seconds: number, crossRoo
       authoritySnapshotsDuringActivity: room.snapshotsDuringActivity, scalarOracleChanges: room.changes.length }));
     let retainedProjectionBytes = 0;
     for (const source of sources) for (const key of ["projection", "fingerprint"] as const) retainedProjectionBytes += Buffer.byteLength(source.stamp[key] ?? "");
-    const freshEligibleViewers = rooms.reduce((sum, room) => sum + room.fresh.size, 0), starvedEligibleViewers = rooms.reduce((sum, room) => sum + room.starved.size, 0);
+    const transitionMetrics = transitionOracle?.metrics(true, capturedAt);
+    const freshEligibleViewers = transitionMetrics?.freshEligibleViewers ?? rooms.reduce((sum, room) => sum + room.fresh.size, 0);
+    const starvedEligibleViewers = transitionMetrics?.starvedEligibleViewers ?? rooms.reduce((sum, room) => sum + room.starved.size, 0);
     const problems: string[] = [];
     if (starvedEligibleViewers) problems.push(`${starvedEligibleViewers} eligible viewers lacked an unexpired nonempty frame during ongoing activity`);
     if (freshEligibleViewers !== sources.length) problems.push(`${sources.length - freshEligibleViewers} viewers received no fresh activity frame before input stopped`);
     if (liveCoverage.distinctRequiredViewersServed !== liveCoverage.eligibleViewersRequiringUpdates) problems.push("Some viewers requiring a legitimate deadline renewal received none during input");
     if (liveCoverage.maximumRequiredRenewalDelayMs > 1_000) problems.push("A legitimate required update exceeded the one-second target during input");
+    if (transitionMetrics && (transitionMetrics.unsafeFrames || transitionMetrics.duplicateFrames)) problems.push("Transition work emitted an unsafe or duplicate frame");
+    if (invalidOutboundFrames) problems.push("An outbound frame violated its protocol or room/subscription scope");
+    if (workload.scenario === "continuous-authority-renewal" && !explicitAuthorityRefreshes) problems.push("Equivalent authority replacements were not exercised.");
+    if (workload.scenario === "security-invalidation-during-continuous-work" && securityMutations !== 2) problems.push("Both consent withdrawal and restoration must occur during input.");
     if (denialProvenance.some(denial => !denial.provenAuthorityIndexRejection)) problems.push("A controlled refresh denial lacks exact authority-indexing branch and valid-fixture provenance");
-    if (attempted < Math.floor(duration / interval) - 32) problems.push("Native input driver failed its bounded catch-up allowance");
+    if (nextDue < started + duration - interval * 32 * (1 + workload.jitterPercent / 100)) problems.push("Native input driver failed its bounded catch-up allowance");
     if (maximumInitialSourceRefreshMs >= 8_000 || maximumSteadySourceRefreshMs >= 8_000) problems.push("Input driver let an activity lease lapse");
     if (current.databaseOperations !== before.databaseOperations) problems.push("Typing introduced a database operation");
     if (seconds >= 30 && rooms.some(room => !room.snapshotsDuringActivity)) problems.push("Run did not cross a real authority-owner renewal boundary");
     for (const [viewerIndex, source] of sources.entries()) {
+      if (transitionOracle) continue; // Its oracle validates every emitted fence and coalesced required presentation.
       const { room, index } = locations.get(source.socketId)!, frame = latest.get(source.socketId)!.value;
       const expectedNames: string[] = [], maximum = room.sources.length - 1 >= 4 ? 2 : 3;
       for (let actor = 0; actor < room.sources.length && expectedNames.length < maximum; actor++) if (actor !== index) expectedNames.push(`Member ${String(actor).padStart(4, "0")}`);
@@ -269,13 +370,27 @@ async function measure(factory: Factory, size: number, seconds: number, crossRoo
     const previousDiagnostics = before as typeof diagnostics;
     const publicationPasses = Object.fromEntries((["startedPublicationPasses", "completedPublicationPasses", "abandonedPublicationPasses"] as const)
       .map(key => [key, diagnostics[key] === undefined || previousDiagnostics[key] === undefined ? null : diagnostics[key]! - previousDiagnostics[key]!]));
-    const result = { scenario: crossRoom ? "continuous-four-small-rooms" : "sustained-continuous", size, seconds, elapsedMs,
-      inputIntervalMs: interval, busyRoomNominalInputIntervalMs: 3_000 / size, expectedAttempts: Math.floor(duration / interval), attempted, accepted, rejected, rejectedCodes,
-      eligibleViewers: sources.length, observedBeforeTrafficStopped, observations, freshEligibleViewers, neverServedEligibleViewers: sources.length - freshEligibleViewers,
+    const abandonmentReasons = current.abandonedPublicationReasons && before.abandonedPublicationReasons
+      ? Object.fromEntries(Object.entries(current.abandonedPublicationReasons).map(([reason, count]) => [reason, count - before.abandonedPublicationReasons[reason as keyof typeof before.abandonedPublicationReasons]])) : null;
+    if (abandonmentReasons && Object.values(abandonmentReasons).reduce((total, count) => total + count, 0) !== publicationPasses.abandonedPublicationPasses) problems.push("Abandonment reasons do not reconcile with abandoned passes");
+    if (publicationPasses.startedPublicationPasses !== null && publicationPasses.completedPublicationPasses !== null && publicationPasses.abandonedPublicationPasses !== null
+      && publicationPasses.startedPublicationPasses !== publicationPasses.completedPublicationPasses + publicationPasses.abandonedPublicationPasses + current.active - before.active) problems.push("Started/completed/abandoned/running publication counts do not reconcile");
+    const result = { scenario: workload.scenario, size, seconds, elapsedMs, seed: workload.seed, jitterPercent: workload.jitterPercent, sourceRefreshMs: workload.refreshMs,
+      inputIntervalMs: interval, busyRoomNominalInputIntervalMs: workload.refreshMs / size, expectedAttempts: Math.floor(duration / interval), attempted, accepted, rejected, rejectedCodes,
+      attemptedRefreshes: accepted + rejected, inputSlots: attempted, stopTransitions, freshStarts, suppressedByConsent, securityMutations, explicitAuthorityRefreshes, structuralControls,
+      deferredAuthorityRefreshes, firstFullAcceptedCycleMs: steadyAcceptedAt === null ? null : steadyAcceptedAt - started,
+      setup: { mode: "phase-aligned-two-native-cycles", acceptedEvents: initialAccepted,
+        acceptedSources: initialAcceptedSources.size, rejectedCodes: initialRejectedCodes, initialPublicationMs, excludedFromSustainedMeasurement: true },
+      actualInputIntervals: { minimumMs: actualInputIntervals.reduce((minimum, value) => Math.min(minimum, value), Infinity), medianMs: percentile(actualInputIntervals, 0.5),
+        p95Ms: percentile(actualInputIntervals, 0.95), p99Ms: percentile(actualInputIntervals, 0.99), maximumMs: actualInputIntervals.reduce((maximum, value) => Math.max(maximum, value), 0) },
+      eligibleViewers: sources.length, continuouslyAuthorisedViewers: sources.length, excludedViewers: 0,
+      observedBeforeTrafficStopped, observations, freshEligibleViewers, neverServedEligibleViewers: sources.length - freshEligibleViewers,
       starvedEligibleViewers, maximumSimultaneousStarved: maximumStarved, ...liveCoverage, maximumInputLagMs,
       maximumInputBatch, maximumDriverCallbackMs, maximumInitialSourceRefreshMs, maximumSteadySourceRefreshMs,
+      maximumRawAcceptedSourceIntervalMs,
       minimumSteadySourceRefreshMs: Number.isFinite(minimumSteadySourceRefreshMs) ? minimumSteadySourceRefreshMs : null,
-      maximumExpiredGapMs, minimumRemainingValidityMs: Number.isFinite(minimumRemainingValidityMs) ? minimumRemainingValidityMs : null, maximumUpdateIntervalMs,
+      maximumExpiredGapMs: transitionMetrics?.maximumExpiredGapMs ?? maximumExpiredGapMs,
+      minimumRemainingValidityMs: transitionMetrics?.minimumRemainingValidityMs ?? (Number.isFinite(minimumRemainingValidityMs) ? minimumRemainingValidityMs : null), maximumUpdateIntervalMs,
       outgoingEvents: outgoing - outgoingBefore, outgoingEventsPerSecond: (outgoing - outgoingBefore) * 1_000 / elapsedMs,
       coalescedEvents: current.coalesced - before.coalesced, cpuUserMs: cpu.user / 1_000, cpuSystemMs: cpu.system / 1_000,
       heapBeforeBytes: heapBefore, heapAfterBytes: memory.heapUsed, heapDeltaBytes: memory.heapUsed - heapBefore, rssBytes: memory.rss,
@@ -284,25 +399,36 @@ async function measure(factory: Factory, size: number, seconds: number, crossRoo
       denialProvenance,
       eventLoopDelayResolutionMs: 10, maximumEventLoopDelayMs: histogram.max / 1_000_000, p95EventLoopDelayMs: histogram.percentile(95) / 1_000_000,
       p99EventLoopDelayMs: histogram.percentile(99) / 1_000_000, databaseOperations: current.databaseOperations - before.databaseOperations,
-      authorityLookupsDuringActivity: authorityCurrent.queries - authorityBefore.queries, authorityRenewals, roomMetrics,
+      authorityLookupsDuringActivity: authorityCurrent.queries - authorityBefore.queries, authorityRenewals,
+      roomMetrics: transitionMetrics?.roomMetrics ?? roomMetrics,
       activeSources: current.sources, distinctAccounts: sources.length, pendingDuringActivity: current.pending, activeDuringActivity: current.active,
-      maximumPending: current.maximumPending, maximumActive: current.maximumActive, publicationPasses, at9300ms, problems, correctness: problems.length ? "FAIL" : "PASS" };
+      maximumPending: current.maximumPending, maximumActive: current.maximumActive, publicationPasses, abandonmentReasons, at9300ms, invalidOutboundFrames,
+      viewerProgress: transitionMetrics?.viewerProgress ?? rooms.map(room => ({ roomSize: room.sources.length, positions: [0, Math.floor(room.sources.length / 2), room.sources.length - 1]
+        .map(index => ({ index, served: room.fresh.has(room.sources[index].socketId), starved: room.starved.has(room.sources[index].socketId) })) })),
+      transitionMetrics, problems, correctness: problems.length ? "FAIL" : "PASS" };
     const settleStarted = performance.now(); await ready();
     const postSettle = { elapsedMs: performance.now() - settleStarted, pending: manager.getDiagnostics().pending, active: manager.getDiagnostics().active,
       freshEligibleViewers: sources.filter(source => { const value = latest.get(source.socketId)?.value; return !!value?.displayNames.length && value.validUntil > clock.now(); }).length,
       maximumSynchronousMs: clock.maximumSynchronousMs };
     occupancy.stop(); manager.stop();
     const stopped = manager.getDiagnostics(), authorityStopped = occupancy.getDiagnostics();
+    transitionOracle?.dispose();
     const cleanup = { sources: stopped.sources, accounts: stopped.accounts, accountViews: stopped.accountViews, rooms: stopped.rooms,
       accountIndexes: stopped.accountIndexes ?? 0, roomWorkIndexes: stopped.roomWorkIndexes ?? 0, projectionCharacters: stopped.projectionCharacters ?? 0,
       expiryEntries: stopped.expiryEntries, timers: stopped.timerCount, immediateCount: stopped.immediateCount ?? 0, pending: stopped.pending, active: stopped.active,
       authorityRooms: authorityStopped.rooms, authorityPending: authorityStopped.pending, authorityActive: authorityStopped.active,
       authorityGraces: authorityStopped.graces, authorityExpiryEntries: authorityStopped.expiryEntries, authorityTimers: authorityStopped.timerCount,
-      clockTimers: clock.timers.size, clockImmediates: clock.immediates.size, inputTimers: Number(inputTimer !== undefined), sampleTimers: Number(sampleTimer !== undefined), checkpointTimers: Number(checkpointTimer !== undefined) };
+      clockTimers: clock.timers.size, clockImmediates: clock.immediates.size, inputTimers: Number(inputTimer !== undefined), sampleTimers: Number(sampleTimer !== undefined), checkpointTimers: Number(checkpointTimer !== undefined),
+      authorityRefreshTimers: Number(authorityRefreshTimer !== undefined), ...transitionOracle?.resources,
+      initialInputTimers: Number(initialInputTimer !== undefined),
+      abandonmentAccountingErrors: Number(!!stopped.abandonedPublicationReasons && Object.values(stopped.abandonedPublicationReasons).reduce((sum, count) => sum + count, 0) !== stopped.abandonedPublicationPasses) };
     return { ...result, postSettle, cleanup, cleanupStatus: Object.values(cleanup).every(value => value === 0) ? "PASS" : "FAIL" };
   } finally {
     measuring = false;
     if (inputTimer !== undefined) clearTimeout(inputTimer); if (sampleTimer !== undefined) clearInterval(sampleTimer); if (checkpointTimer !== undefined) clearTimeout(checkpointTimer);
+    if (authorityRefreshTimer !== undefined) clearInterval(authorityRefreshTimer);
+    if (initialInputTimer !== undefined) clearTimeout(initialInputTimer);
+    transitionOracle?.dispose();
     histogram.disable(); occupancy.stop(); manager.stop();
   }
 }
@@ -313,11 +439,22 @@ export async function runContinuousBenchmark() {
   const option = (name: string, fallback: string) => { const index = args.indexOf(name); return index < 0 ? fallback : args[index + 1] ?? fallback; };
   const sizes = option("--sizes", "50,100,250,500,1000").split(",").map(Number), seconds = Number(option("--seconds", "9"));
   const primarySeconds = Number(option("--primary-seconds", "36")), iterations = Number(option("--iterations", "3")), warmup = Number(option("--warmup", "1"));
+  const transitionSeconds = Number(option("--transition-seconds", "12")), authoritySeconds = Number(option("--authority-seconds", String(primarySeconds)));
+  const refreshMs = Number(option("--refresh-ms", "3000")), seed = Number(option("--seed", "0")), jitterPercent = Number(option("--jitter-percent", "0"));
+  const authorityRefreshMs = Number(option("--authority-refresh-ms", "701"));
   const crossRoom = !args.includes("--no-cross-room"), crossRoomOnly = args.includes("--cross-room-only");
+  const requested = option("--scenarios", crossRoomOnly ? "continuous-multiple-rooms" : "staggered-continuous-refresh,sustained-busy-room,continuous-multiple-rooms");
+  const scenarios = (requested === "all" ? [...continuousScenarios] : requested.split(",")) as ContinuousScenario[];
   const modulePath = resolve(option("--module", "realtime/src/messaging/room-typing.ts"));
   const output = resolve(option("--output", `dist/ts-chat-011b/sustained-native-${Date.now()}.json`)), label = option("--label", "working-tree");
   assert(sizes.every(size => Number.isSafeInteger(size) && size >= 3 && size <= 1_000));
   assert(Number.isFinite(seconds) && seconds >= 9 && seconds <= 120); assert(Number.isFinite(primarySeconds) && primarySeconds >= 30 && primarySeconds <= 120);
+  assert(Number.isFinite(transitionSeconds) && transitionSeconds >= refreshMs * 4 / 1_000 && transitionSeconds <= 120);
+  assert(Number.isFinite(authoritySeconds) && authoritySeconds >= 9 && authoritySeconds <= 120);
+  assert(Number.isFinite(refreshMs) && refreshMs >= 2_500 && refreshMs <= 3_200, "Refresh cadence must retain the unchanged2s admission/8s expiry safety budget.");
+  assert(Number.isSafeInteger(seed) && seed >= 0 && seed <= 0xffff_ffff); assert(Number.isFinite(jitterPercent) && jitterPercent >= 0 && jitterPercent <= 10);
+  assert(Number.isFinite(authorityRefreshMs) && authorityRefreshMs >= 100 && authorityRefreshMs <= 5_000);
+  assert(scenarios.length && scenarios.every(scenario => continuousScenarios.includes(scenario)));
   assert(Number.isSafeInteger(iterations) && iterations >= 1 && iterations <= 10); assert(Number.isSafeInteger(warmup) && warmup >= 0 && warmup <= 5);
   const loaded: unknown = await import(pathToFileURL(modulePath).href);
   const loadedModule = loaded as { createRoomTypingManager?: Factory; default?: { createRoomTypingManager?: Factory } };
@@ -327,24 +464,40 @@ export async function runContinuousBenchmark() {
   const result = { label, recordedAt: new Date().toISOString(), runtime: process.version, platform: platform(), release: release(), arch: process.arch,
     cpu: cpus()[0]?.model, logicalCpus: cpus().length, modulePath, moduleSha256: createHash("sha256").update(await readFile(modulePath)).digest("hex"),
     harnessSha256: createHash("sha256").update(await readFile(resolve("benchmarks/chat-room-typing-continuous.ts"))).digest("hex"),
+    transitionOracleSha256: createHash("sha256").update(await readFile(resolve("benchmarks/chat-room-typing-transitions.ts"))).digest("hex"),
     entrypointSha256: createHash("sha256").update(await readFile(resolve("benchmarks/chat-room-typing.ts"))).digest("hex"),
     authorityModuleSha256: createHash("sha256").update(await readFile(resolve("realtime/src/messaging/room-occupancy.ts"))).digest("hex"),
-    configuration: { sizes, seconds, primarySeconds, iterations, warmup, crossRoom, crossRoomOnly, smallRoomSizes: [10, 25, 40, 50], sourceRefreshMs: 3_000,
-      observationMs: 50, setupRefreshDelayMs: 3_000, maximumInputBatch: 32, rollingDeadlineCatchup: true, noFinalDrain: true,
+    configuration: { sizes, scenarios, seconds, primarySeconds, transitionSeconds, authoritySeconds, iterations, warmup, crossRoom, crossRoomOnly,
+      seed, jitterPercent, authorityRefreshMs, smallRoomSizes: [10, 25, 40, 50], sourceRefreshMs: refreshMs,
+      observationMs: 50, setupRefreshDelayMs: 0, setupNativeCycles: 2,
+      maximumInputBatch: 32, rollingDeadlineCatchup: true, noFinalDrain: true,
       authority: "Actual occupancy manager calendar-boundary 30s renewal; in-memory authorized lookup; typing cache 45s",
       requiredUpdateDefinition: "First accepted-input timeline change using source.stamp.acceptedAt+8000 whose earliest-other-account deadline exceeds prior frame validUntil; replacement reaches that target; intervening changes coalesce",
-      denialProvenanceDefinition: "NOT_AVAILABLE permitted only with delta1 in branch-specific authorityIndexRejections and current canonical source, session, grant, consent and snapshot bounds",
+      transitionUpdateDefinition: "First required independent shared presentation/deadline fact after the previous delivered frame; a newer safe coalesced fact may fulfil it without resetting its oldest age; all canonical reader subscriptions stay in the denominator",
+      sourceCadenceDefinition: "Raw maximum includes explicitly stopped/consent-disabled intervals; initial/steady lease checks apply only to actors active in the independent model before admission, never inferred from manager expiry; all sustained scenarios use two phase-aligned native setup cycles outside measurement; the original simultaneous-start reproduction is recorded separately",
+      denialProvenanceDefinition: "Every actual start-call NOT_AVAILABLE denial requires delta1 in branch-specific authorityIndexRejections and current canonical source/session/grant/consent/snapshot bounds; consent-disabled scheduled slots are separately counted as suppressedByConsent without calling start or excluding their authorised reader",
       requiredUpdateTargetMs: 1_000, scalarOracleAndLatestFrameObserverIncludedInCpu: true }, records };
   await mkdir(dirname(output), { recursive: true }); await writeFile(output, JSON.stringify(result, null, 2) + "\n", { flag: "wx" });
-  const cases = [...(crossRoomOnly ? [] : sizes.map(size => ({ size, cross: false, seconds: size === 1_000 ? primarySeconds : seconds, warmup, iterations }))),
-    ...(crossRoom ? [{ size: 1_000, cross: true, seconds: primarySeconds, warmup: 0, iterations: 1 }] : [])];
+  const largest = Math.max(...sizes), cases: { size: number; scenario: ContinuousScenario; seconds: number; warmup: number; iterations: number }[] = [];
+  const addCase = (scenario: ContinuousScenario, size: number, duration: number, repetitions = iterations, warmups = warmup) => cases.push({ size, scenario, seconds: duration, warmup: warmups, iterations: repetitions });
+  if (!crossRoomOnly && scenarios.includes("staggered-continuous-refresh")) for (const size of sizes) {
+    if (size === largest && scenarios.includes("sustained-busy-room")) continue;
+    addCase("staggered-continuous-refresh", size, size === 1_000 ? primarySeconds : seconds);
+  }
+  if (!crossRoomOnly && scenarios.includes("sustained-busy-room")) addCase("sustained-busy-room", largest, largest === 1_000 ? primarySeconds : seconds);
+  if (crossRoom && scenarios.includes("continuous-multiple-rooms")) addCase("continuous-multiple-rooms", largest, largest === 1_000 ? primarySeconds : seconds, 1, 0);
+  for (const scenario of ["mixed-start-stop-refresh", "continuous-authority-renewal", "security-invalidation-during-continuous-work"] as const) {
+    if (!crossRoomOnly && scenarios.includes(scenario)) addCase(scenario, largest, scenario === "continuous-authority-renewal" ? authoritySeconds : transitionSeconds);
+  }
+  assert(cases.length, "Select at least one enabled continuous scenario.");
   for (const current of cases) {
     const warmups: Sample[] = [], samples: Sample[] = [];
-    const record = { scenario: current.cross ? "continuous-four-small-rooms" : "sustained-continuous", size: current.size, warmups, samples,
+    const record = { scenario: current.scenario, size: current.size, warmups, samples,
       correctness: "RUNNING", cleanup: "PENDING", medianCpuMs: null as number | null, maximumSynchronousMs: 0 };
     records.push(record);
-    for (let index = 0; index < current.warmup; index++) { warmups.push(await measure(factory!, current.size, current.seconds, current.cross)); await writeFile(output, JSON.stringify(result, null, 2) + "\n"); }
-    for (let index = 0; index < current.iterations; index++) { samples.push(await measure(factory!, current.size, current.seconds, current.cross)); await writeFile(output, JSON.stringify(result, null, 2) + "\n"); }
+    const workload: Workload = { scenario: current.scenario, refreshMs, seed, jitterPercent, authorityRefreshMs };
+    for (let index = 0; index < current.warmup; index++) { warmups.push(await measure(factory!, current.size, current.seconds, workload)); await writeFile(output, JSON.stringify(result, null, 2) + "\n"); }
+    for (let index = 0; index < current.iterations; index++) { samples.push(await measure(factory!, current.size, current.seconds, workload)); await writeFile(output, JSON.stringify(result, null, 2) + "\n"); }
     const all = [...warmups, ...samples];
     Object.assign(record, { correctness: all.every(sample => sample.correctness === "PASS") ? "PASS" : "FAIL", cleanup: all.every(sample => sample.cleanupStatus === "PASS") ? "PASS" : "FAIL",
       medianCpuMs: percentile(samples.map(sample => sample.cpuUserMs + sample.cpuSystemMs), 0.5), maximumSynchronousMs: Math.max(...samples.map(sample => sample.maximumSynchronousMs)) });

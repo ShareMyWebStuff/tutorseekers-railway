@@ -31,7 +31,7 @@ const allScenarios = ["one-active", "ten-percent", "half-active", "fully-active"
 type Scenario = (typeof allScenarios)[number];
 const requested = option("--scenarios", "all");
 const scenarios = requested === "all" ? [...allScenarios] : requested.split(",") as Scenario[];
-assert(scenarios.length && scenarios.every(scenario => allScenarios.includes(scenario)));
+assert(continuousMode || scenarios.length && scenarios.every(scenario => allScenarios.includes(scenario)));
 
 // The controlled clock measures real callback execution, while eight-second
 // activity leases advance deterministically instead of waiting in real time.
