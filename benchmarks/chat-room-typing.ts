@@ -14,6 +14,7 @@ import { isRoomTypingChanged } from "../shared/realtime/room-typing-events";
 type Factory = typeof createRoomTypingManager;
 type Source = { -readonly [K in keyof RoomTypingSource]: RoomTypingSource[K] };
 const options = process.argv.slice(2);
+const continuousMode = options.includes("--continuous");
 function option(name: string, fallback: string) {
   const index = options.indexOf(name);
   return index < 0 ? fallback : options[index + 1] ?? fallback;
@@ -21,8 +22,8 @@ function option(name: string, fallback: string) {
 const sizes = option("--sizes", "3,10,25,50,100,250,500,1000").split(",").map(Number);
 const iterations = Number(option("--iterations", "3")), warmup = Number(option("--warmup", "1"));
 assert(sizes.every(size => Number.isSafeInteger(size) && size >= 3 && size <= 1_000));
-assert(Number.isSafeInteger(iterations) && iterations >= 2 && iterations <= 20);
-assert(Number.isSafeInteger(warmup) && warmup >= 1 && warmup <= 10);
+assert(continuousMode || Number.isSafeInteger(iterations) && iterations >= 2 && iterations <= 20);
+assert(continuousMode || Number.isSafeInteger(warmup) && warmup >= 1 && warmup <= 10);
 const modulePath = resolve(option("--module", "realtime/src/messaging/room-typing.ts"));
 const output = resolve(option("--output", `dist/ts-chat-011a/room-typing-benchmark-${Date.now()}.json`));
 const label = option("--label", "working-tree");
@@ -323,4 +324,6 @@ async function main() {
   if (records.some(record => record.correctness !== "PASS" || record.cleanup !== "PASS")) process.exitCode = 1;
   console.log(`Benchmark evidence: ${output}`);
 }
-void main().catch(error => { console.error(error); process.exitCode = 1; });
+if (continuousMode) {
+  void import("./chat-room-typing-continuous").then(module => module.runContinuousBenchmark()).catch(error => { console.error(error); process.exitCode = 1; });
+} else void main().catch(error => { console.error(error); process.exitCode = 1; });

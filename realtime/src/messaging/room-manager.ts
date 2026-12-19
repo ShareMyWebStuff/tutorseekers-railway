@@ -180,9 +180,11 @@ export function createRoomSubscriptionManager(options: {
         unavailable(source, view, "access"); continue;
       }
       unrelate(source, view); view.state = state; view.unavailable = false;
-      // Fence any yielded typing calculation before replacement policy
-      // metadata (including a shorter session bound) can become observable.
-      if (old) roomTyping.changed(view.roomId);
+      // Unchanged message permission checks and longer leases preserve safe
+      // publication work. Restrictive policy or shorter authority still fences
+      // every yielded calculation before the replacement becomes observable.
+      if (old && (old.canSend !== state.canSend || old.visibilityKey !== state.visibilityKey
+        || state.sessionExpiresAt < old.sessionExpiresAt || (state.expiresAt ?? Infinity) < (old.expiresAt ?? Infinity))) roomTyping.changed(view.roomId);
       view.noGrace = false;
       for (const userId of state.relatedUserIds ?? []) index(byUser, userId, source);
       schedule(source);

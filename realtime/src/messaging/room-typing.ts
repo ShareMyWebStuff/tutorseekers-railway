@@ -17,7 +17,8 @@ type Cache = { snapshot: RoomOccupancySnapshot; until: number; grants: Map<strin
   members: Map<string, RoomOccupancySnapshot["members"][number]>; blocks: Map<string, Set<string>>; ready: boolean; indexing?: Generator<void>;
   deniedUsers: Set<string>; deniedSessions: Set<string> };
 type Activity = { source: RoomTypingSource; until: number; order: number };
-type RoomWork = { roomId: string; generation: number; cache?: Cache; deadline: number; run?: Generator<void> };
+type ActivityFact = Readonly<Activity>;
+type RoomWork = { roomId: string; generation: number; cache?: Cache; deadline: number; run?: Generator<void>; settled?: boolean };
 export type RoomTypingClock = RoomOccupancyClock & Readonly<{
   setImmediate?(callback: () => void): ReturnType<typeof setImmediate> | number;
   clearImmediate?(handle: ReturnType<typeof setImmediate> | number): void;
@@ -46,7 +47,8 @@ export function createRoomTypingManager(options: {
   let immediate: ReturnType<typeof setImmediate> | number | ReturnType<RoomOccupancyClock["setTimeout"]> | undefined, pumping = false;
   const counts = { incoming: 0, accepted: 0, rejected: 0, outgoing: 0, coalesced: 0, expired: 0, databaseOperations: 0,
     processingTurns: 0, maximumSynchronousMs: 0, yielded: 0, maximumPending: 0, maximumActive: 0,
-    sourceValidations: 0, accountNormalizations: 0, populationSorts: 0, viewerCalculations: 0 };
+    sourceValidations: 0, accountNormalizations: 0, populationSorts: 0, viewerCalculations: 0,
+    startedPublicationPasses: 0, completedPublicationPasses: 0, abandonedPublicationPasses: 0, authorityIndexRejections: 0 };
   const now = () => clock.now();
   const accountFor = (source: RoomTypingSource) => {
     let account = accounts.get(source.userId);
@@ -116,6 +118,11 @@ export function createRoomTypingManager(options: {
     cache.ready = true; cache.indexing = undefined;
   }
   const currentWork = (entry: RoomWork) => !stopped && work.get(entry.roomId) === entry && caches.get(entry.roomId) === entry.cache;
+  const settle = (entry: RoomWork | undefined, completed = false) => {
+    if (!entry?.run || entry.settled) return;
+    entry.settled = true;
+    if (completed) counts.completedPublicationPasses++; else counts.abandonedPublicationPasses++;
+  };
   function publish(source: RoomTypingSource, cache: Cache | undefined, presentation: TypingPresentation) {
     if (!source.current()) return;
     const grant = cache && authority(source, cache), own = !!cache && options.isHealthy() && canPublish(source, cache);
@@ -148,18 +155,23 @@ export function createRoomTypingManager(options: {
     if (indexing) while (!indexing.next().done) yield;
     const cache = cacheFor(roomId), live = options.sources(roomId);
     if (cache) entry.deadline = Math.min(cache.until, cache.snapshot.expiresAt ?? Infinity);
-    const population = new Map<string, TypingAccount>(), active: Activity[] = [];
+    const population = new Map<string, TypingAccount>(), active: ActivityFact[] = [];
+    // A positive refresh may arrive while this bounded pass is yielding. Its
+    // follow-up must not restart this pass or mutate its recovery order and
+    // deadlines. New sources are collected by the next coalesced pass.
+    const captured = [...byRoom.get(roomId) ?? []];
     let minimumOrder = Infinity;
-    for (const activity of byRoom.get(roomId) ?? []) {
+    for (const activity of captured) {
       counts.sourceValidations++;
       if (!cache || !options.isHealthy() || activity.until <= now() || !currentActivity(activity, cache)) remove(activity);
       else {
-        active.push(activity); minimumOrder = Math.min(minimumOrder, activity.order); entry.deadline = Math.min(entry.deadline, activity.until);
-        const userId = activity.source.userId, previous = population.get(userId);
+        const fact: ActivityFact = { source: activity.source, until: activity.until, order: activity.order };
+        active.push(fact); minimumOrder = Math.min(minimumOrder, fact.order); entry.deadline = Math.min(entry.deadline, fact.until);
+        const userId = fact.source.userId, previous = population.get(userId);
         if (!previous) {
           counts.accountNormalizations++;
-          population.set(userId, { userId, name: roomPresenceDisplayName(cache.members.get(userId)!.displayName), until: activity.until });
-        } else if (activity.until > previous.until) population.set(userId, { ...previous, until: activity.until });
+          population.set(userId, { userId, name: roomPresenceDisplayName(cache.members.get(userId)!.displayName), until: fact.until });
+        } else if (fact.until > previous.until) population.set(userId, { ...previous, until: fact.until });
       }
       yield;
     }
@@ -208,21 +220,25 @@ export function createRoomTypingManager(options: {
         if (running.size >= 4) break;
         if (running.has(roomId)) continue;
         ready.delete(roomId); const entry = work.get(roomId); if (!entry) continue;
-        entry.run = calculate(entry); running.set(roomId, entry); turns.push(entry);
+        entry.run = calculate(entry); counts.startedPublicationPasses++; running.set(roomId, entry); turns.push(entry);
       }
       counts.maximumActive = Math.max(counts.maximumActive, running.size);
       const entry = turns.shift();
       if (entry) {
-        let done = false;
+        let done = false, completed = false;
         for (let unit = 0; unit < 512; unit++) {
           if (!currentWork(entry)) { done = true; break; }
           if (entry.deadline <= now()) { queue(entry.roomId, true); done = true; break; }
-          if (entry.run!.next().done) { done = true; break; }
+          if (entry.run!.next().done) { done = completed = true; break; }
           if ((unit & 31) === 31 && performance.now() - started >= 8) break;
         }
         if (done) {
+          settle(entry, completed);
           running.delete(entry.roomId);
-          if (work.get(entry.roomId) === entry && !pending.has(entry.roomId) && !ready.has(entry.roomId)) work.delete(entry.roomId);
+          if (work.get(entry.roomId) === entry) {
+            if (pending.has(entry.roomId) || ready.has(entry.roomId)) work.set(entry.roomId, replacement(entry.roomId, entry));
+            else work.delete(entry.roomId);
+          }
         } else { turns.push(entry); counts.yielded++; }
       }
     } finally {
@@ -230,16 +246,20 @@ export function createRoomTypingManager(options: {
       requestTurn();
     }
   }
-  function queue(roomId: string, prompt = false, startNow = true) {
+  const replacement = (roomId: string, previous?: RoomWork): RoomWork => ({ roomId, generation: (previous?.generation ?? 0) + 1, cache: caches.get(roomId), deadline: Infinity });
+  function queue(roomId: string, prompt = false, startNow = true, supersede = true) {
     if (stopped) return;
     if (pending.has(roomId) || ready.has(roomId)) counts.coalesced++;
     const previous = work.get(roomId);
-    work.set(roomId, { roomId, generation: (previous?.generation ?? 0) + 1, cache: caches.get(roomId), deadline: Infinity });
+    // Positive input cannot make a currently authorised fact less private.
+    // Finish its finite pass, then publish one fresh coalesced population.
+    // Authority, removal and expiry paths still supersede work immediately.
+    if (supersede || !previous || previous.cache !== caches.get(roomId)) work.set(roomId, replacement(roomId, previous));
     if (prompt) {
       pending.delete(roomId); ready.add(roomId);
       if (!pending.size && coalesce !== undefined) { clock.clearTimeout(coalesce); coalesce = undefined; }
       if (!pumping && startNow) pump();
-    } else {
+    } else if (!ready.has(roomId)) {
       pending.add(roomId);
       if (coalesce === undefined) {
         coalesce = clock.setTimeout(() => {
@@ -253,6 +273,7 @@ export function createRoomTypingManager(options: {
     counts.maximumPending = Math.max(counts.maximumPending, pending.size + ready.size);
   }
   const schedule = (roomId: string) => queue(roomId);
+  const schedulePositive = (roomId: string) => queue(roomId, false, true, false);
   const cancelImmediate = () => {
     if (immediate === undefined) return;
     if (clock.clearImmediate) clock.clearImmediate(immediate as ReturnType<typeof setImmediate> | number);
@@ -261,6 +282,7 @@ export function createRoomTypingManager(options: {
     immediate = undefined;
   };
   const cancelWork = (roomId: string) => {
+    settle(running.get(roomId));
     pending.delete(roomId); ready.delete(roomId); work.delete(roomId); running.delete(roomId);
     for (let i = turns.length - 1; i >= 0; i--) if (turns[i].roomId === roomId) turns.splice(i, 1);
     if (!pending.size && coalesce !== undefined) { clock.clearTimeout(coalesce); coalesce = undefined; }
@@ -294,7 +316,10 @@ export function createRoomTypingManager(options: {
       if (!isRoomTypingInput(input)) { reject({ ok: false, code: "INVALID_INPUT" }); return; }
       if (stopped || !options.isHealthy()) { reject({ ok: false, code: "UNAVAILABLE" }); return; }
       const source = options.source(socketId), cache = cacheFor(input.roomId);
-      if (!source || source.roomId !== input.roomId || source.subscriptionId !== input.subscriptionId || !cache || !canPublish(source, cache)) { reject({ ok: false, code: "NOT_AVAILABLE" }); return; }
+      if (!source || source.roomId !== input.roomId || source.subscriptionId !== input.subscriptionId || !cache || !canPublish(source, cache)) {
+        if (source?.roomId === input.roomId && source.subscriptionId === input.subscriptionId && !cache && caches.get(input.roomId)?.ready === false) counts.authorityIndexRejections++;
+        reject({ ok: false, code: "NOT_AVAILABLE" }); return;
+      }
       let activity = activities.get(source.stamp);
       if (activity && source.stamp.acceptedAt !== undefined && now() - source.stamp.acceptedAt < roomTypingTiming.minAcceptedRefreshMs) {
         reject({ ok: false, code: "RATE_LIMITED", retryAfterMs: Math.max(1, Math.ceil(roomTypingTiming.minAcceptedRefreshMs - (now() - source.stamp.acceptedAt))) }); return;
@@ -306,19 +331,19 @@ export function createRoomTypingManager(options: {
       const account = accountFor(source); account.tokens = Math.min(12, account.tokens + Math.max(0, now() - account.at) / 500); account.at = now();
       if (source.stamp.tokens < 1 || account.tokens < 1) { reject({ ok: false, code: "RATE_LIMITED", retryAfterMs: Math.max(1, Math.ceil(Math.max((1 - source.stamp.tokens) * roomTypingTiming.minAcceptedRefreshMs, (1 - account.tokens) * 500))) }); return; }
       source.stamp.tokens--; account.tokens--;
-      source.stamp.acceptedAt = now();
+      const acceptedAt = now(); source.stamp.acceptedAt = acceptedAt;
       // The shared bulk grant is the canonical read/send/consent authority.
       // Its fixed renewal has a safety margin; a second individual 30-second
       // deadline would expire at the instant its ordinary lookup is queued.
       const grant = authority(source, cache)!;
-      const until = Math.min(now() + roomTypingTiming.serverExpiryMs, source.sessionExpiresAt, source.expiresAt ?? Infinity, cache.until, grant.sessionExpiresAt, cache.snapshot.expiresAt ?? Infinity);
+      const until = Math.min(acceptedAt + roomTypingTiming.serverExpiryMs, source.sessionExpiresAt, source.expiresAt ?? Infinity, cache.until, grant.sessionExpiresAt, cache.snapshot.expiresAt ?? Infinity);
       if (!activity) {
         activity = { source, until, order: ++order }; activities.set(source.stamp, activity);
         const room = byRoom.get(source.roomId) ?? new Set<Activity>(); room.add(activity); byRoom.set(source.roomId, room);
         const indexed = roomAccounts.get(source.roomId) ?? new Map<string, number>(); indexed.set(source.userId, (indexed.get(source.userId) ?? 0) + 1); roomAccounts.set(source.roomId, indexed);
       }
       else { activity.source = source; activity.until = until; activity.order = ++order; }
-      expiries.set(activity, until); counts.accepted++; schedule(source.roomId); arm(); reply(callback, { ok: true });
+      expiries.set(activity, until); counts.accepted++; schedulePositive(source.roomId); arm(); reply(callback, { ok: true });
     },
     stopSource(socketId: string, input: unknown) {
       counts.incoming++;
@@ -368,6 +393,7 @@ export function createRoomTypingManager(options: {
       accountIndexes: roomAccounts.size, roomWorkIndexes: work.size }),
     stop() {
       if (stopped) return; stopped = true;
+      for (const entry of running.values()) settle(entry);
       if (timer !== undefined) clock.clearTimeout(timer); if (coalesce !== undefined) clock.clearTimeout(coalesce); cancelImmediate(); timer = coalesce = undefined;
       for (const stamp of views.keys()) { stamp.projection = stamp.fingerprint = undefined; stamp.visibleUntil = stamp.idleUntil = undefined; stamp.visible = false; stamp.canPublish = false; }
       caches.clear(); activities.clear(); byRoom.clear(); roomAccounts.clear(); views.clear(); accounts.clear(); pending.clear(); ready.clear(); work.clear(); running.clear(); turns.length = 0; expiries.clear();

@@ -2,6 +2,8 @@
 
 Reviewed/start commit: `9acc0fb7f3274986a11f145ef21bc6a76d06b1a9`. Existing branch: `feature/ts-chat-011-live-group-typing-indicators`. Existing PR: https://github.com/ShareMyWebStuff/tutorseekers-railway/pull/6. Main remained at `2206510f5fad3988e795aa0008c59c2c2e57c051`. This ticket corrects the existing feature; it creates no branch, PR or migration and authorizes no merge. Final commit, push and terminal CI identity are recorded in the delivery report and PR to avoid self-referencing commit metadata.
 
+The resulting commit `d0f03f33ee894735e614b3772c1f23a0843ea428` is the starting baseline for [TS-CHAT-011B / CHAT-R19](ts-chat-011b-handover.md). The measurements below establish the 011A burst projection, expiry and private-browser results; draining between bursts did not establish progress during sustained staggered input. The 011B handover records that separate reproduction, scheduler correction and fresh validation. Historical results below are not presented as new 011B executions.
+
 ## Findings and correction
 
 | Reference | Severity | Root cause | Correction | Regression evidence | Status |

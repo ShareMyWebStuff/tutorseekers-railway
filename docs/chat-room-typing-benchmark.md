@@ -2,6 +2,8 @@
 
 This benchmark exercises the production `createRoomTypingManager`, its source validation, projection, bilateral filtering, expiry queue, scheduler and teardown. It does not substitute an independent projection implementation. The oracle runs after measurement. Controlled, fictional authenticated-source snapshots represent already-confirmed room authority; no database, HTTP server, browser or socket is created by this manager-level benchmark.
 
+The TS-CHAT-011A results below measure finite bursts and transitions that drain scheduled work between steps. They do not prove scheduler liveness while new accepted input keeps arriving. [TS-CHAT-011B](ts-chat-011b-handover.md) adds sustained staggered activity, samples usable viewer frames before input stops and records its own fresh comparison against the 011A commit. Its continuous benchmark and fresh burst-preservation runs retain their own runtime/configuration and are not substituted into the historical table below.
+
 The reviewed implementation is commit `9acc0fb7f3274986a11f145ef21bc6a76d06b1a9`. Its complete runtime source/dependency snapshot was preserved under ignored `dist/ts-chat-011a/baseline`. An initial actual-manager probe then established its 50/500-account baseline **before any production implementation changes**: three measured executions after one warmup, medians 22.932ms / 2,094.896ms, with 158,710 / 16,187,110 retained projection characters. The full comparison below uses that immutable implementation and the final, identical benchmark harness; it does not substitute the initial probe's slightly different fixture identifiers into the comparison.
 
 ## Reproduction

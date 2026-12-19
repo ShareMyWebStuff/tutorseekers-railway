@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import { createRoomOccupancyManager, type RoomOccupancySource } from "../realtime/src/messaging/room-occupancy";
 import { createRoomTypingManager, type RoomTypingSource } from "../realtime/src/messaging/room-typing";
 import type { RoomOccupancySnapshot } from "../realtime/src/notifications/room-store";
 import { isRoomTypingChanged, type RoomTypingChanged } from "../shared/realtime/room-typing-events";
 import { createRoomSubscriptionManager } from "../realtime/src/messaging/room-manager";
 import type { RoomSubscriptionAcknowledgement } from "../shared/realtime/room-events";
+import type { RoomPermissionState } from "../realtime/src/notifications/room-store";
 
 const roomId = "10000000-0000-4000-8000-000000000001", subscriptionId = "20000000-0000-4000-8000-000000000001";
 const flush = async () => { for (let i = 0; i < 30; i++) await Promise.resolve(); };
@@ -113,3 +114,114 @@ test("50 continuously composing sources survive ordinary individual policy rollo
     assert.equal(manager.getDiagnostics().queries, 75); assert.equal(manager.getOccupancyDiagnostics().queries, 3);
   } finally { manager.stop(); }
 });
+
+/** The room manager's ordinary permission queue uses Node timers. Only typing
+ * continuations are manually yielded, so a permission response can interleave
+ * with an unfinished production calculation without draining it to completion. */
+async function permissionProgressFixture(t: TestContext) {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1_000 });
+  const continuations = new Map<number, () => void>(); let sequence = 0;
+  const clock = { now: Date.now,
+    setTimeout: (callback: () => void, delay: number) => setTimeout(callback, delay), clearTimeout: (handle: ReturnType<typeof setTimeout> | number) => clearTimeout(handle),
+    setImmediate: (callback: () => void) => { const id = ++sequence; continuations.set(id, callback); return id; },
+    clearImmediate: (handle: ReturnType<typeof setImmediate> | number) => { continuations.delete(Number(handle)); } };
+  const turn = () => { const next = continuations.entries().next().value; if (!next) return false; continuations.delete(next[0]); next[1](); return true; };
+  const drain = () => { for (let turns = 0; turn(); turns++) assert(turns < 100_000); };
+  const policies = new Map<string, RoomPermissionState>();
+  const peers = Array.from({ length: 1_000 }, (_, index) => {
+    const peer = { socketId: `permission-progress-${index}`, userId: `permission-user-${index}`, sessionId: `permission-session-${index}`,
+      roomId, subscriptionId: `20000000-0000-4000-8000-${String(index + 1).padStart(12, "0")}` };
+    policies.set(peer.userId, { role: "student", fence: "admission", sessionExpiresAt: 600_000, expiresAt: null, visibilityKey: "unchanged", visibleSequence: "0", canSend: true, relatedUserIds: [] });
+    return peer;
+  });
+  const frames = new Map<string, { at: number; value: RoomTypingChanged }>();
+  let acknowledged = 0;
+  const manager = createRoomSubscriptionManager({ now: Date.now, occupancyClock: clock, isHealthy: () => true,
+    async lookup(_room, userId) { return { ...policies.get(userId)! }; },
+    async occupancyLookup(_room, candidates) { return {
+      members: candidates.map(candidate => ({ userId: candidate.userId, shareRoomPresence: true, shareRoomTyping: true, displayName: `Member ${candidate.userId.slice(16).padStart(4, "0")}`, roomRole: "member" })),
+      grants: candidates.map(candidate => ({ ...candidate, sessionExpiresAt: 600_000, canSend: true })), blockedPairs: [], expiresAt: null,
+    }; },
+    async join() {}, async leave() {},
+    emit(socketId, event, value) { if (event === "chat:room:typing-changed") { assert(isRoomTypingChanged(value)); frames.set(socketId, { at: Date.now(), value }); } },
+  });
+  const acknowledge = (value: RoomSubscriptionAcknowledgement) => { assert(value.ok); acknowledged++; };
+  const subscribe = (peer: typeof peers[number]) => manager.subscribe(peer.socketId, { roomId, subscriptionId: peer.subscriptionId }, acknowledge);
+  const settleLookups = async () => { for (let turns = 0; manager.getDiagnostics().active || manager.getDiagnostics().pending; turns++) { assert(turns < 1_000); await flush(); } };
+  for (const peer of peers) { manager.register({ ...peer, role: "student", isCurrent: () => true }); subscribe(peer); }
+  t.mock.timers.tick(40); await settleLookups(); assert.equal(acknowledged, 1_000);
+  t.mock.timers.tick(40); await flush(); drain();
+  for (const peer of peers) manager.visibility(peer.socketId, { roomId, subscriptionId: peer.subscriptionId, visible: true });
+  t.mock.timers.tick(40); await flush(); drain();
+  const start = (peer: typeof peers[number]) => { let accepted = false; manager.typingStart(peer.socketId, { version: 1, roomId, subscriptionId: peer.subscriptionId }, (value: { ok: boolean }) => { accepted = value.ok; }); assert(accepted); };
+  for (const peer of peers) start(peer);
+  t.mock.timers.tick(40); await flush(); drain();
+  assert.equal(manager.getTypingDiagnostics().sources, 1_000);
+  t.mock.timers.tick(3_000); await flush();
+  const close = async () => {
+    manager.stop(); await flush(); assert.equal(continuations.size, 0);
+    const typing = manager.getTypingDiagnostics(), occupancy = manager.getOccupancyDiagnostics(), subscription = manager.getDiagnostics();
+    assert.equal(typing.startedPublicationPasses, typing.completedPublicationPasses + typing.abandonedPublicationPasses);
+    for (const field of ["sources", "accounts", "accountViews", "rooms", "accountIndexes", "roomWorkIndexes", "expiryEntries", "projectionCharacters", "timerCount", "immediateCount", "pending", "active"] as const) assert.equal(typing[field], 0, field);
+    for (const field of ["sources", "subscriptions", "pending", "pendingSources", "active", "timerCount", "expiryEntries"] as const) assert.equal(subscription[field], 0, field);
+    for (const field of ["rooms", "pending", "active", "graces", "subscriptions", "timerCount", "expiryEntries"] as const) assert.equal(occupancy[field], 0, field);
+  };
+  t.after(close);
+  return { manager, peers, policies, frames, turn, drain, start, subscribe, settleLookups, acknowledged: () => acknowledged };
+}
+
+test("R19 unchanged ordinary permission checks cannot starve 1,000 viewers while genuine staggered input continues", async t => {
+  const f = await permissionProgressFixture(t), started = Date.now(), before = f.manager.getTypingDiagnostics();
+  const occupancyQueries = f.manager.getOccupancyDiagnostics().queries;
+  for (let step = 0; step < 3_000; step++) {
+    const peer = f.peers[step % 1_000]; f.start(peer); f.subscribe(peer);
+    t.mock.timers.tick(3); await flush();
+    if (step % 7 === 0) f.turn();
+    const state = f.manager.getTypingDiagnostics();
+    assert.equal(state.startedPublicationPasses, state.completedPublicationPasses + state.abandonedPublicationPasses + state.active);
+  }
+  let starved = 0, neverUpdated = 0;
+  for (const peer of f.peers) {
+    const frame = f.frames.get(peer.socketId);
+    if (!frame?.value.displayNames.length || frame.value.validUntil <= Date.now()) starved++;
+    if (!frame || frame.at < started) neverUpdated++;
+  }
+  assert.equal(starved, 0); assert.equal(neverUpdated, 0);
+  for (const index of [0, 500, 999]) assert(f.frames.get(f.peers[index].socketId)!.at >= started);
+  const state = f.manager.getTypingDiagnostics();
+  assert(state.completedPublicationPasses > before.completedPublicationPasses);
+  assert.equal(state.abandonedPublicationPasses, before.abandonedPublicationPasses, "unchanged successful policy checks do not supersede safe work");
+  assert.equal(state.databaseOperations, 0);
+  assert.equal(f.manager.getOccupancyDiagnostics().queries, occupancyQueries, "ordinary checks cannot create or postpone bulk grant renewals");
+  assert(f.acknowledged() > 3_500, "ordinary permission queue actually executes while typing work yields");
+  t.diagnostic(JSON.stringify({ accounts: 1_000, ordinaryPermissions: f.acknowledged() - 1_000, simulatedMs: Date.now() - started, starved, neverUpdated, completedPasses: state.completedPublicationPasses - before.completedPublicationPasses }));
+});
+
+for (const restriction of ["posting", "visibility", "session bound", "room bound"] as const) {
+  test(`R19 an ordinary permission response with a changed ${restriction} fences a yielded 1,000-account pass`, async t => {
+    const f = await permissionProgressFixture(t), target = f.peers[0];
+    f.start(f.peers[2]); t.mock.timers.tick(40); await flush();
+    assert.equal(f.manager.getTypingDiagnostics().active, 1);
+    const before = f.manager.getTypingDiagnostics(), boundary = Date.now();
+    const policy = f.policies.get(target.userId)!;
+    f.policies.set(target.userId, { ...policy,
+      ...(restriction === "posting" ? { canSend: false } : {}),
+      ...(restriction === "visibility" ? { visibilityKey: "restricted-visibility" } : {}),
+      ...(restriction === "session bound" ? { sessionExpiresAt: boundary + 500 } : {}),
+      ...(restriction === "room bound" ? { expiresAt: boundary + 500 } : {}),
+    });
+    f.subscribe(target); t.mock.timers.tick(40); await flush();
+    t.mock.timers.tick(40); await flush(); f.drain();
+    assert.equal(f.manager.getTypingDiagnostics().abandonedPublicationPasses - before.abandonedPublicationPasses, 1);
+    assert(f.manager.getTypingDiagnostics().viewerCalculations - before.viewerCalculations >= 1_000, "the safe replacement actually visits every viewer");
+    for (const peer of f.peers) {
+      const frame = f.frames.get(peer.socketId)!;
+      if (restriction !== "visibility") assert(frame.at >= boundary, "a changed visible presentation is emitted after the policy response");
+      if (restriction === "posting") {
+        assert.equal(frame.value.canPublish, peer !== target);
+        assert.equal(frame.value.displayNames.length + frame.value.additionalCount, peer === target ? 999 : 998);
+      }
+      if (restriction === "session bound" || restriction === "room bound") assert(frame.value.validUntil <= boundary + 500, "new deadline bounds every affected presentation");
+    }
+  });
+}

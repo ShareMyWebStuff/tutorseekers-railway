@@ -137,6 +137,35 @@ test("R16 repeated changes retain one current replacement per room and shutdown 
   assert(f.clock.immediate.size > 0); f.cleanup();
 });
 
+test("R19 a newly accepted positive source does not restart a finite pass and joins its coalesced follow-up", () => {
+  const f = fixture(), sources = Array.from({ length: 1_000 }, (_, i) => f.add(i)); f.grant();
+  const before = f.manager.getDiagnostics(); f.events.length = 0;
+  f.manager.start(sources[0].socketId, input(sources[0])); f.clock.advance(40);
+  assert.equal(f.manager.getDiagnostics().active, 1);
+  assert.equal(f.manager.getDiagnostics().viewerCalculations - before.viewerCalculations, 0);
+  f.manager.start(sources[1].socketId, input(sources[1])); f.clock.drain();
+  assert.equal(f.manager.getDiagnostics().viewerCalculations - before.viewerCalculations, 1_000, "the already-running pass completes without a quiet interval");
+  assert.deepEqual(f.events.filter(event => event.socketId === sources[2].socketId).at(-1)!.value.displayNames, ["Fictional 0000"], "the finite captured population cannot grow while the pass yields");
+  f.clock.advance(40); f.clock.drain();
+  assert.deepEqual(f.events.filter(event => event.socketId === sources[2].socketId).at(-1)!.value.displayNames, ["Fictional 0000", "Fictional 0001"]);
+  assert.equal(f.manager.getDiagnostics().active, 0); assert.equal(f.manager.getDiagnostics().pending, 0); assert.equal(f.manager.getDiagnostics().roomWorkIndexes, 0);
+  f.cleanup();
+});
+
+test("R19 a hard stop fences a partially calculated population even after a positive follow-up was coalesced", () => {
+  const f = fixture(), sources = Array.from({ length: 1_000 }, (_, i) => f.add(i)); f.grant();
+  for (const source of sources.slice(0, 500)) f.manager.start(source.socketId, input(source));
+  f.clock.advance(40); assert.equal(f.manager.getDiagnostics().active, 1);
+  f.manager.start(sources[500].socketId, input(sources[500]));
+  const stoppedAt = f.events.length;
+  f.manager.stopSource(sources[0].socketId, input(sources[0]));
+  f.clock.drain(); f.clock.advance(40); f.clock.drain();
+  const afterStop = f.events.slice(stoppedAt);
+  assert(afterStop.length > 0);
+  assert(afterStop.every(event => !event.value.displayNames.includes("Fictional 0000")), "positive coalescing must never retain a subsequently stopped source");
+  assert.equal(f.manager.getDiagnostics().sources, 500); f.cleanup();
+});
+
 test("R16 1,000 distinct composing accounts enforce the existing public capacity while another device remains legal", () => {
   const f = fixture(), sources = Array.from({ length: 1_001 }, (_, i) => f.add(i));
   const tab = f.add(2_000, roomId, sources[0].userId); f.grant();
