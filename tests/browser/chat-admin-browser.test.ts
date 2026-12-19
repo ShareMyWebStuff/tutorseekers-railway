@@ -380,6 +380,30 @@ test("TS-CHAT-002 administrator workflows Aâ€“O against real Next.js, Bette
 
   await scenario("N six widths, long content, keyboard focus and accessible confirmation dialogs", async () => {
     const widths = [320, 375, 768, 1024, 1440, 1920];
+    // Four fresh pages each need their existing SSR and client-authority read.
+    // Reserve one additional focus check for each dialog entry and exit. This
+    // geometry scenario must not inherit A-M's nearly exhausted read window.
+    const readLimit = 120, requiredReadHeadroom = 4 * 2 + widths.length * 2;
+    const readBudget = async () => (await fixture.pool.query<{ requestCount: number; windowExpiresAt: string; serverNow: string; remainingSeconds: number }>(`
+      WITH moment AS MATERIALIZED (SELECT clock_timestamp() AS now)
+      SELECT "requestCount","windowExpiresAt"::text AS "windowExpiresAt",now::text AS "serverNow",
+        GREATEST(0,ceil(extract(epoch FROM ("windowExpiresAt"-now))))::int AS "remainingSeconds"
+      FROM chat_room_admin_rate_limit CROSS JOIN moment
+      WHERE "userId"=$1 AND action='admin-read'`, [fixture.members.admin.userId])).rows[0];
+    const currentBudget = await readBudget();
+    const waitSeconds = currentBudget && currentBudget.requestCount > readLimit - requiredReadHeadroom ? currentBudget.remainingSeconds : 0;
+    assert(Number.isSafeInteger(waitSeconds) && waitSeconds >= 0 && waitSeconds <= 60, "The authoritative administrator read window exceeds the bounded fixture budget.");
+    console.log("Scoped administrator responsive read pacing:", {
+      requestCount: currentBudget?.requestCount ?? 0, limit: readLimit, requiredReadHeadroom,
+      windowExpiresAt: currentBudget?.windowExpiresAt ?? null, serverNow: currentBudget?.serverNow ?? null, waitSeconds,
+    });
+    if (waitSeconds > 0) {
+      // Only the owned database's actual expiry permits this wait. Neither the
+      // quota row, production limit nor any entered form is changed or retried.
+      await new Promise<void>(resolveDelay => setTimeout(resolveDelay, waitSeconds * 1_000));
+      const afterWait = await readBudget();
+      assert(!afterWait || afterWait.remainingSeconds === 0 || afterWait.requestCount <= readLimit - requiredReadHeadroom, "The responsive scenario did not acquire its required administrator read headroom.");
+    }
     await goto(admin.page, overview);
     for (const width of widths) {
       await admin.page.setViewportSize({ width, height: 1000 });

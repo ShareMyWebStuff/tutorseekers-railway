@@ -7,6 +7,9 @@ import { createRoomOccupancyManager, type RoomOccupancyClock, type RoomOccupancy
 import type { RoomOccupancyCandidate, RoomOccupancySnapshot } from "../notifications/room-store";
 import { isRoomOccupancyVisibility, isRoomParticipantsInput, type RoomParticipantsAcknowledgement, type RoomVisibilityAcknowledgement } from "../../../shared/realtime/room-occupancy-events";
 import { createRoomTypingManager, type RoomTypingPayloads, type RoomTypingSource, type RoomTypingStamp } from "./room-typing";
+import type { RoomMessageModerated } from "../../../shared/realtime/room-moderation-events";
+import type { RoomModerationTarget } from "../notifications/room-moderation-store";
+import type { RoomModerationDeliveryContext } from "../notifications/room-moderation-delivery";
 
 type Identity = Readonly<{ socketId: string; userId: string; sessionId: string; role: AccountRole; isCurrent(): boolean }>;
 type Acknowledge = (value: RoomSubscriptionAcknowledgement) => void;
@@ -14,7 +17,7 @@ type View = { roomId: string; subscriptionId: string; revision: number; state?: 
 type Source = { identity: Identity; view?: View; tokens: number; tokenAt: number; visibilityTokens: number; visibilityTokenAt: number };
 type Entry = { view: View; revision: number; force: boolean; acknowledgements: Acknowledge[] };
 type Work = { key: string; roomId: string; userId: string; sessionId: string; entries: Map<Source, Entry> };
-type Payloads = { "chat:room:changed": RoomChangedEvent; "chat:room:access-changed": RoomChangedEvent; "chat:room:unavailable": RoomUnavailableEvent } & RoomOccupancyPayloads & RoomTypingPayloads;
+type Payloads = { "chat:room:changed": RoomChangedEvent; "chat:room:access-changed": RoomChangedEvent; "chat:room:unavailable": RoomUnavailableEvent; "chat:room-message-moderated": RoomMessageModerated } & RoomOccupancyPayloads & RoomTypingPayloads;
 
 /** Only active local views are indexed. One shared queue, indexed expiry heap
  * and timer serve every socket; no persistent-member fan-out or body lookup. */
@@ -38,6 +41,7 @@ export function createRoomSubscriptionManager(options: {
   const sources = new Map<string, Source>(), byRoom = new Map<string, Set<Source>>(), byUser = new Map<string, Set<Source>>(), bySession = new Map<string, Set<Source>>();
   const pending = new Map<string, Work>(), running = new Set<string>(), expiries = new ExpiryQueue<Source>();
   let stopped = false, active = 0, admissionRevision = 0, timer: ReturnType<typeof setTimeout> | undefined, coalesce: ReturnType<typeof setTimeout> | undefined;
+  let contentRecoveryActive: Promise<void> | undefined, contentRecoveryRequested = false;
   const counts = { received: 0, rejected: 0, queries: 0, outgoing: 0, maximumActive: 0, maximumPending: 0 };
   const visibilityCounts = { received: 0, accepted: 0, rateLimited: 0, rejected: 0 };
   const current = (source: Source, view = source.view, revision = view?.revision) => !stopped && !!view && sources.get(source.identity.socketId) === source && source.view === view && view.revision === revision && source.identity.isCurrent();
@@ -72,9 +76,9 @@ export function createRoomSubscriptionManager(options: {
   const unindex = (map: Map<string, Set<Source>>, key: string, source: Source) => { const entries = map.get(key); entries?.delete(source); if (!entries?.size) map.delete(key); };
   const payload = (view: View): RoomChangedEvent => ({ version: 1, roomId: view.roomId, subscriptionId: view.subscriptionId });
   const emit = <Event extends keyof Payloads>(source: Source, view: View, event: Event, value: Payloads[Event]) => {
-    if (!current(source, view)) return;
-    if (event === "chat:room:changed" && (!options.isHealthy() || !view.state || view.state.sessionExpiresAt <= now() || view.state.expiresAt !== null && view.state.expiresAt <= now())) return;
-    try { options.emit(source.identity.socketId, event, value); counts.outgoing++; } catch { /* HTTP remains authoritative. */ }
+    if (!current(source, view)) return false;
+    if (event === "chat:room:changed" && (!options.isHealthy() || !view.state || view.state.sessionExpiresAt <= now() || view.state.expiresAt !== null && view.state.expiresAt <= now())) return false;
+    try { options.emit(source.identity.socketId, event, value); counts.outgoing++; return true; } catch { return false; /* HTTP remains authoritative. */ }
   };
   const acknowledge = (callback: Acknowledge, response: RoomSubscriptionAcknowledgement) => { try { callback(response); } catch { /* Untrusted acknowledgement handlers cannot break the queue. */ } };
   const unrelate = (source: Source, view: View) => { for (const userId of view.state?.relatedUserIds ?? []) if (userId !== source.identity.userId) unindex(byUser, userId, source); };
@@ -288,6 +292,38 @@ export function createRoomSubscriptionManager(options: {
       const projection = occupancySource(source); reply(projection && occupancy ? occupancy.participants(projection, input) : { ok: false, code: "UNAVAILABLE" });
     },
     changed(roomId: string) { invalidate(byRoom.get(roomId) ?? [], false, false); },
+    /** A content change never withdraws a valid occupancy/typing admission.
+     * The batched store checked this exact session and original target gate. */
+    moderated(target: RoomModerationTarget, delivery: RoomModerationDeliveryContext) {
+      const sessions = new Set(target.sessionIds);
+      // byUser also indexes every viewer dependent on a room's owner. Exact
+      // session indexes keep one owner's delivery independent of that fanout.
+      for (const sessionId of sessions) for (const source of bySession.get(sessionId) ?? []) {
+        const view = source.view, state = view?.state;
+        if (!view || !state || !view.joined || view.unavailable || !current(source, view) || !options.isHealthy()
+          || view.roomId !== target.roomId || source.identity.userId !== target.userId || !sessions.has(source.identity.sessionId)
+          || source.identity.role !== target.role || state.fence !== target.fence || target.expiresAt <= now()
+          || state.sessionExpiresAt <= now() || state.expiresAt !== null && state.expiresAt <= now()) continue;
+        delivery.publish(view, view.revision, () => emit(source, view, "chat:room-message-moderated", { ...payload(view), messageId: target.messageId, revision: target.revision, removed: target.removed }));
+      }
+    },
+    contentRecovery() {
+      if (stopped) return;
+      contentRecoveryRequested = true;
+      if (contentRecoveryActive) return contentRecoveryActive;
+      contentRecoveryActive = (async () => {
+        do {
+          contentRecoveryRequested = false;
+          // A finite snapshot and one follow-up keep recovery fair under churn.
+          const captured = [...sources.values()];
+          for (let offset = 0; offset < captured.length && !stopped; offset += 50) {
+            for (const source of captured.slice(offset, offset + 50)) if (source.view && current(source, source.view)) emit(source, source.view, "chat:room:access-changed", payload(source.view));
+            if (offset + 50 < captured.length) await setImmediate();
+          }
+        } while (contentRecoveryRequested && !stopped);
+      })().finally(() => { contentRecoveryActive = undefined; });
+      return contentRecoveryActive;
+    },
     typingStart(socketId: string, input: unknown, callback?: unknown) { roomTyping.start(socketId, input, callback); },
     typingStop(socketId: string, input: unknown) { roomTyping.stopSource(socketId, input); },
     invalidateRoom(roomId: string) { admissionRevision++; roomTyping.invalidateRoom(roomId); occupancy?.invalidateRoom(roomId); invalidate(byRoom.get(roomId) ?? [], true, true); },
@@ -325,7 +361,7 @@ export function createRoomSubscriptionManager(options: {
     getVisibilityDiagnostics: () => Object.freeze({ ...visibilityCounts }),
     getDiagnostics: () => Object.freeze({ ...counts, sources: sources.size, subscriptions: [...sources.values()].filter(source => source.view).length, pending: pending.size, pendingSources: [...pending.values()].reduce((count, work) => count + work.entries.size, 0), active, timerCount: Number(!!timer) + Number(!!coalesce), expiryEntries: expiries.size }),
     getOccupancyDiagnostics: () => occupancy?.getDiagnostics() ?? { rooms: 0, pending: 0, active: 0, graces: 0, subscriptions: 0, timerCount: 0, expiryEntries: 0, queries: 0, outgoing: 0, rejected: 0, maximumActive: 0, maximumPending: 0 },
-    stop() { if (stopped) return; roomTyping.stop(); occupancy?.stop(); for (const source of sources.values()) if (source.view) leave(source, source.view); stopped = true; if (timer) clearTimeout(timer); if (coalesce) clearTimeout(coalesce); timer = coalesce = undefined; sources.clear(); byRoom.clear(); byUser.clear(); bySession.clear(); pending.clear(); expiries.clear(); },
+    stop() { if (stopped) return contentRecoveryActive; roomTyping.stop(); occupancy?.stop(); for (const source of sources.values()) if (source.view) leave(source, source.view); stopped = true; contentRecoveryRequested = false; if (timer) clearTimeout(timer); if (coalesce) clearTimeout(coalesce); timer = coalesce = undefined; sources.clear(); byRoom.clear(); byUser.clear(); bySession.clear(); pending.clear(); expiries.clear(); return contentRecoveryActive; },
   };
 }
 

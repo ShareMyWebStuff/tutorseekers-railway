@@ -6,6 +6,7 @@ import type { ChatRoom, ChatRoomAccount, ChatRoomMember, RoomPolicyContext } fro
 import { roomPresenceDisplayName } from "../../../shared/room-occupancy";
 import { roomReadAccessSql, unblockedRoomIdentitySql } from "../../../shared/server/room-read-access-sql";
 import type { RoomUnreadBatch, RoomUnreadTargets } from "./room-unread";
+import { roomMessageNotRemovedSql } from "../../../shared/server/room-message-visibility-sql";
 
 export type RoomPermissionState = Readonly<{
   role: AccountRole; fence: string; sessionExpiresAt: number; expiresAt: number | null;
@@ -157,7 +158,7 @@ export function createRoomNotificationStore(pool: Pick<Pool, "connect">) {
           (SELECT m."messageSequence"::text FROM chat_room_message m WHERE m."roomId"=$1 AND m."messageSequence">=$2::bigint
             AND NOT EXISTS (SELECT 1 FROM user_block b WHERE (b."blockerIdentityId"=$3 AND b."blockedIdentityId"=m."senderIdentityId")
               OR (b."blockedIdentityId"=$3 AND b."blockerIdentityId"=m."senderIdentityId")) ORDER BY m."messageSequence" DESC LIMIT 1) AS sequence,
-          EXISTS (SELECT 1 FROM chat_room_message m WHERE m."roomId"=$1 AND m.id=$4::uuid AND m."messageSequence">=$2::bigint
+          EXISTS (SELECT 1 FROM chat_room_message m WHERE m."roomId"=$1 AND m.id=$4::uuid AND m."messageSequence">=$2::bigint AND ${roomMessageNotRemovedSql("m")}
             AND NOT EXISTS (SELECT 1 FROM user_block b WHERE (b."blockerIdentityId"=$3 AND b."blockedIdentityId"=m."senderIdentityId")
               OR (b."blockedIdentityId"=$3 AND b."blockerIdentityId"=m."senderIdentityId"))) AS "messageVisible"`,
         [roomId, member.historyStartSequence, actor.identityId, messageId ?? null])).rows[0];

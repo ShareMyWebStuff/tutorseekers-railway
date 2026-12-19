@@ -1,6 +1,6 @@
 "use client";
 
-import { Component, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode, type RefObject } from "react";
+import { Component, useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode, type RefObject } from "react";
 import { flushSync } from "react-dom";
 import { ArrowLeft, ArrowDown, RefreshCw, Send, Users } from "lucide-react";
 import { authClient } from "@/lib/auth-client";
@@ -25,6 +25,7 @@ import { createRoomUnreadController, createRoomUnreadTransport } from "./room-un
 import { useRoomUnreadProgress } from "./use-room-unread-progress";
 import { useActiveNotificationRoom } from "../chat-notifications/notification-provider";
 import { RoomNotificationSettings } from "../chat-notifications/room-notification-settings";
+import { MessageReportAction } from "../chat-moderation/report-message";
 
 async function sessionScope(userId: string, sessionId: string) {
   const bytes = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(["chat-directory-v1", userId, sessionId])));
@@ -66,6 +67,8 @@ export function RoomChatWorkspace({ roomId, shell, scope, query }: { roomId: str
   const [jump, setJump] = useState(false);
   const [occupancySource, setOccupancySource] = useState<RoomOccupancySource | null>(null);
   const [peopleOpen, setPeopleOpen] = useState(false);
+  const [reportingOpen, setReportingOpen] = useState(false), reports = useRef(new Set<string>());
+  const reporting = useCallback((messageId: string, open: boolean) => { if (open) reports.current.add(messageId); else reports.current.delete(messageId); setReportingOpen(reports.current.size > 0); }, []);
   const peopleTrigger = useRef<HTMLButtonElement>(null);
   const history = useRef<HTMLDivElement>(null), textarea = useRef<HTMLTextAreaElement>(null), protectedContent = useRef<HTMLDivElement>(null);
   const suspended = useRef(false), validated = useRef<string | null>(null), mountEpoch = useRef(0);
@@ -261,11 +264,11 @@ export function RoomChatWorkspace({ roomId, shell, scope, query }: { roomId: str
   // Historical readers retain the existing Jump to latest indicator instead of
   // another toast. This signal never supplies automatic read evidence.
   useActiveNotificationRoom(roomId, ready, !jump && !state.hasMoreNewer);
-  const unreadState = useRoomUnreadProgress({ roomId, controller: unreadController, chat: controller, ready, history, workspace: protectedContent, denied: deny });
+  const unreadState = useRoomUnreadProgress({ roomId, controller: unreadController, chat: controller, ready: ready && !reportingOpen, history, workspace: protectedContent, denied: deny });
   // Entry/navigation positioning is historical. The rendered divider always
   // follows the latest authoritative boundary in the current authorised page.
   const unreadId = ready && unreadState.unread?.count !== "0" ? unreadState.unread?.firstUnreadMessageId : null;
-  const visibleUnreadBoundary = state.messages.some(message => message.id === unreadId && !message.isOwnMessage) ? unreadId ?? null : null;
+  const visibleUnreadBoundary = state.messages.some(message => message.id === unreadId && !message.isOwnMessage && !message.removed) ? unreadId ?? null : null;
   const occupancyEligible = ready && (state.room?.status === "active" || state.room?.status === "locked");
   const occupancy = useRoomOccupancy({ roomId, source: occupancySource, enabled: occupancyEligible, opened: peopleOpen });
   const checkingTyping = () => state.access === "checking" && !pending && !failedSession && !suspended.current && validated.current === JSON.stringify([userId, sessionId]);
@@ -316,6 +319,7 @@ export function RoomChatWorkspace({ roomId, shell, scope, query }: { roomId: str
           <div className="flex flex-wrap items-center justify-between gap-2"><p className="flex items-center gap-1.5 text-xs text-muted-foreground"><Users className="size-4" aria-hidden="true" />{room.activeMembers} of {room.maxMembers} members<span className="ml-2 rounded-full border px-2 py-0.5 capitalize">{room.status}</span></p><details className="group w-full rounded-lg border border-border bg-secondary/35 p-2.5"><summary className="min-h-7 cursor-pointer text-sm font-semibold focus-visible:outline-2 focus-visible:outline-offset-2">Room information</summary><div className="space-y-3 pt-3 text-sm leading-relaxed"><p className="break-words whitespace-pre-wrap [overflow-wrap:anywhere]">{room.description || "No description provided."}</p><dl className="grid gap-3 sm:grid-cols-2"><div><dt className="text-xs text-muted-foreground">Subject</dt><dd>{room.subject || "General discussion"}</dd></div><div><dt className="text-xs text-muted-foreground">Education level</dt><dd>{room.educationLevel || "All levels"}</dd></div><div><dt className="text-xs text-muted-foreground">Membership capacity</dt><dd>{room.activeMembers} of {room.maxMembers} members</dd></div><div><dt className="text-xs text-muted-foreground">Visibility</dt><dd className="capitalize">{room.visibility.replaceAll("_", " ")}</dd></div><div><dt className="text-xs text-muted-foreground">Posting permissions</dt><dd>{room.postingMode === "all_members" ? "All members" : room.postingMode === "owner_only" ? "Room owner only" : "Tutor and moderators"}</dd></div></dl><div><h2 className="font-semibold">Room rules</h2><p className="mt-1 break-words whitespace-pre-wrap [overflow-wrap:anywhere]">{room.rules || "No additional room rules have been provided."}</p></div><div className="flex flex-wrap gap-3">{room.canManage && <Button asChild variant="outline" className="min-h-11"><a href={`/tutor/chat-rooms/${room.id}`}>Manage room</a></Button>}{room.canLeave && shell.departure && <LeaveRoomButton roomId={roomId} roomName={room.name} token={shell.departure.leaveToken} moderator={shell.departure.moderator} requiresInvitation={room.visibility !== "public"} returnHref={departureHref} />}</div></div></details></div>
           {occupancyEligible && <RoomOnlineButton occupancy={occupancy} open={peopleOpen} onClick={() => changePeopleOpen(!peopleOpen)} trigger={peopleTrigger} />}
           <RoomNotificationSettings roomId={roomId} enabled={ready} />
+          {room.canModerateMessages && <a href={`/chat-rooms/${roomId}/moderation`} className="inline-flex min-h-11 items-center rounded-md text-sm font-medium underline underline-offset-4">Review message reports</a>}
           <div className="flex flex-wrap items-center gap-2" aria-label="Room unread messages">
             {unreadState.unread && unreadState.unread.count !== "0" && <><span role="status" className="text-xs font-medium">{unreadState.unread.count} unread {unreadState.unread.count === "1" ? "message" : "messages"}</span><Button type="button" variant="outline" className="min-h-11" disabled={unreadState.busy || state.historyLoading || state.sending} onClick={() => void goToUnread()}>Go to unread messages</Button></>}
             <Button type="button" variant="outline" className="min-h-11" disabled={unreadState.busy || !unreadState.unread?.readToken || unreadState.unread.count === "0"} onClick={() => void markAllRead()}>Mark all as read</Button>
@@ -328,7 +332,7 @@ export function RoomChatWorkspace({ roomId, shell, scope, query }: { roomId: str
           <div ref={history} role="region" aria-label="Room message history" tabIndex={0} className="min-h-0 flex-1 space-y-3 overflow-y-auto overscroll-contain p-3 focus-visible:outline-2 focus-visible:outline-inset sm:p-5" onScroll={() => { const element = history.current; if (element) setJump(element.scrollHeight - element.scrollTop - element.clientHeight > 90); }}>
             {state.olderCursor && <div className="text-center"><Button type="button" variant="outline" className="min-h-11" disabled={state.sending || state.historyLoading} onClick={() => run("older", controller.older)}>Load older messages</Button></div>}
             {!state.messages.length && !state.ownMessages.length && <p className="py-10 text-center text-sm text-muted-foreground">No messages are available in your current history.</p>}
-            <UnreadDividerViewport history={history} boundary={visibleUnreadBoundary} ready={ready} revision={state.revision}><RoomMessageHistory messages={state.messages} clock={clock} firstUnreadId={visibleUnreadBoundary} /><RoomMessageHistory messages={state.ownMessages} clock={clock} provisional /></UnreadDividerViewport>
+            <UnreadDividerViewport history={history} boundary={visibleUnreadBoundary} ready={ready} revision={state.revision}><RoomMessageHistory messages={state.messages} clock={clock} firstUnreadId={visibleUnreadBoundary} actions={message => <MessageReportAction roomId={roomId} roomName={room.name} context={shell.context} message={message} ready={ready} reporting={reporting} userId={userId} sessionId={sessionId} />} /><RoomMessageHistory messages={state.ownMessages} clock={clock} provisional /></UnreadDividerViewport>
             {state.hasMoreNewer && <div className="text-center"><Button type="button" variant="outline" className="min-h-11" disabled={state.sending || state.historyLoading} onClick={() => run("newer", controller.refresh)}>Load newer messages</Button></div>}
           </div>
           {(jump || state.hasMoreNewer || state.livePending) && <Button type="button" variant="secondary" className="absolute right-4 bottom-3 min-h-11 shadow-md" disabled={state.sending || state.historyLoading} onClick={() => run("initial", controller.latest)}><ArrowDown className="size-4" aria-hidden="true" />Jump to latest</Button>}

@@ -1,4 +1,5 @@
 import type { RoomNotificationEvent, RoomNotificationsReset } from "./room-notification-events";
+import type { RoomMessageModerated, RoomNotificationWithdrawn, RoomModerationChanged } from "./room-moderation-events";
 import type { PingAcknowledgement } from "./types";
 import type { ConversationTypingChanged, ConversationTypingInput } from "./typing-events";
 import type { PresenceSubscribe, PresenceActivity, PresenceVisibility, PresenceSnapshot, PresenceChanged, PresenceRemoved, PresencePreference } from "./presence-events";
@@ -29,6 +30,9 @@ export type ConversationReadPositionChangedEvent = Readonly<{ version: 1; conver
 export type ConversationChangedEvent = Readonly<{ version: 1; conversationId: string | null }>;
 
 export interface ServerToClientEvents {
+  "chat:room-message-moderated": (payload: RoomMessageModerated) => void;
+  "chat:notification-withdrawn": (payload: RoomNotificationWithdrawn) => void;
+  "chat:moderation-changed": (payload: RoomModerationChanged) => void;
   "chat:notification": (payload: RoomNotificationEvent) => void;
   "chat:notifications-reset": (payload: RoomNotificationsReset) => void;
   "chat:unread-changed": (payload: RoomUnreadChangedEvent) => void;

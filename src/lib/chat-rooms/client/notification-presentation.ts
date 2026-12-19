@@ -2,19 +2,21 @@ import type { RoomNotificationEvent } from "../../../../shared/realtime/room-not
 
 export type GroupNotificationCard = Readonly<{ id: string; roomId: string | null; roomName: string | null; count: number | null; announcement: string }>;
 export type NotificationPresentationClock = Readonly<{ now(): number; setTimeout(callback: () => void, delay: number): unknown; clearTimeout(timer: unknown): void }>;
-type Entry = { card: GroupNotificationCard; deadline: number; authorityDeadline: number; remaining: number | null };
-type Pending = { roomId: string | null; roomName: string | null; count: number | null; sound: boolean; authorityDeadline: number };
+type Contribution = { contributions: Set<string>; incomplete: boolean; cohort: number };
+type Entry = Contribution & { card: GroupNotificationCard; deadline: number; authorityDeadline: number; remaining: number | null };
+type Pending = Contribution & { roomId: string | null; roomName: string | null; count: number | null; sound: boolean; authorityDeadline: number };
 const clock: NotificationPresentationClock = { now: () => globalThis.performance.now(), setTimeout: (callback, delay) => globalThis.setTimeout(callback, delay), clearTimeout: timer => globalThis.clearTimeout(timer as ReturnType<typeof setTimeout>) };
 const empty: readonly GroupNotificationCard[] = Object.freeze([]);
-export const notificationPresentationLimits = Object.freeze({ visible: 3, pending: 32, retained: 1024, rooms: 128, lifetimeMs: 6000, soundIntervalMs: 10000, roomIntervalMs: 10000, dedupeMs: 60000 });
+export const notificationPresentationLimits = Object.freeze({ visible: 3, pending: 32, retained: 1024, rooms: 128, contributions: 128, lifetimeMs: 6000, soundIntervalMs: 10000, roomIntervalMs: 10000, dedupeMs: 60000 });
 
 /** A fixed-deadline, bounded presentation queue. It never calculates unread
  * counts, advances cursors, fetches history, or owns a transport connection. */
 export function createGroupNotificationPresentation(options: { clock?: NotificationPresentationClock; sound?: () => boolean | void } = {}) {
   const time = options.clock ?? clock;
   const listeners = new Set<() => void>(), visible = new Map<string, Entry>(), pending = new Map<string, Pending>();
-  const seen = new Map<string, number>(), sequences = new Map<string, bigint>(), cooldowns = new Map<string, number>();
-  let snapshot = empty, timer: unknown = null, wakeupAt = Infinity, disposed = false, serial = 0, lastSound = -Infinity, exactCounts = true;
+  const seen = new Map<string, { until: number; cohort: number | null; withdrawn?: true }>(), sequences = new Map<string, bigint>(), cooldowns = new Map<string, number>();
+  const withdrawn = new Map<string, number>();
+  let snapshot = empty, timer: unknown = null, wakeupAt = Infinity, disposed = false, serial = 0, cohortSerial = 0, lastSound = -Infinity, exactCounts = true, uncertainUntil = -Infinity;
   let accepted = 0, duplicate = 0, aggregated = 0, suppressed = 0, presented = 0, maximumPending = 0;
   const key = (roomId: string | null) => roomId ?? "summary";
   const trim = <V>(map: Map<string, V>, maximum: number) => { while (map.size > maximum) map.delete(map.keys().next().value!); };
@@ -26,10 +28,15 @@ export function createGroupNotificationPresentation(options: { clock?: Notificat
     for (const item of pending.values()) item.count = null;
     publish();
   };
-  const prune = () => { for (const [id, until] of seen) if (until <= time.now()) seen.delete(id); for (const [id, until] of cooldowns) if (until <= time.now()) cooldowns.delete(id); };
+  const prune = () => { for (const [id, item] of seen) if (item.until <= time.now()) seen.delete(id); for (const [id, until] of cooldowns) if (until <= time.now()) cooldowns.delete(id); for (const [id, until] of withdrawn) if (until <= time.now()) withdrawn.delete(id); };
+  const track = (item: Contribution, id: string) => {
+    if (item.contributions.size >= notificationPresentationLimits.contributions) item.incomplete = true;
+    else item.contributions.add(id);
+    return !item.incomplete;
+  };
   const show = (item: Pending) => {
     const id = `group-notification-${++serial}`, announcement = item.roomName ? `New messages in ${item.roomName}.` : "You have new messages in a chat room.";
-    visible.set(key(item.roomId), { card: { id, roomId: item.roomId, roomName: item.roomName, count: item.count, announcement }, deadline: time.now() + notificationPresentationLimits.lifetimeMs, authorityDeadline: item.authorityDeadline, remaining: null });
+    visible.set(key(item.roomId), { card: { id, roomId: item.roomId, roomName: item.roomName, count: item.count, announcement }, deadline: time.now() + notificationPresentationLimits.lifetimeMs, authorityDeadline: item.authorityDeadline, remaining: null, contributions: item.contributions, incomplete: item.incomplete, cohort: item.cohort });
     cooldowns.set(key(item.roomId), time.now() + notificationPresentationLimits.roomIntervalMs); trim(cooldowns, notificationPresentationLimits.rooms);
     presented++;
     if (item.sound && time.now() - lastSound >= notificationPresentationLimits.soundIntervalMs) {
@@ -71,22 +78,24 @@ export function createGroupNotificationPresentation(options: { clock?: Notificat
       if (disposed || event.expiresAt <= serverNow || event.authorityExpiresAt <= serverNow) { suppressed++; return false; }
       prune();
       const id = `${event.roomId}:${event.messageId}`, sequence = BigInt(event.sequence);
+      if (withdrawn.has(id) || time.now() < uncertainUntil) { suppressed++; return false; }
       if (seen.has(id)) { duplicate++; return false; }
       if (seen.size >= notificationPresentationLimits.retained) invalidateExactCounts();
-      seen.set(id, time.now() + notificationPresentationLimits.dedupeMs); trim(seen, notificationPresentationLimits.retained);
+      const receipt = { until: time.now() + notificationPresentationLimits.dedupeMs, cohort: null as number | null };
+      seen.set(id, receipt); trim(seen, notificationPresentationLimits.retained);
       sequences.set(event.roomId, sequence > (sequences.get(event.roomId) ?? BigInt(0)) ? sequence : sequences.get(event.roomId)!); trim(sequences, notificationPresentationLimits.rooms); accepted++;
       const existing = visible.get(event.roomId), authorityDeadline = time.now() + Math.max(0, event.authorityExpiresAt - Math.max(event.issuedAt, serverNow));
-      if (existing) { existing.card = { ...existing.card, count: existing.card.count === null ? null : existing.card.count + 1 }; existing.authorityDeadline = Math.min(existing.authorityDeadline, authorityDeadline); aggregated++; }
+      if (existing) { track(existing, id); receipt.cohort = existing.cohort; existing.card = { ...existing.card, count: existing.card.count === null ? null : existing.card.count + 1 }; existing.authorityDeadline = Math.min(existing.authorityDeadline, authorityDeadline); aggregated++; }
       else {
         const queued = pending.get(event.roomId);
-        if (queued) { if (queued.count !== null) queued.count++; queued.sound ||= event.sound; queued.authorityDeadline = Math.min(queued.authorityDeadline, authorityDeadline); aggregated++; }
-        else if (visible.size < notificationPresentationLimits.visible && (cooldowns.get(event.roomId) ?? 0) <= time.now()) show({ roomId: event.roomId, roomName: event.roomName, count: exactCounts ? 1 : null, sound: event.sound, authorityDeadline });
-        else if (pending.size < notificationPresentationLimits.pending - 1) pending.set(event.roomId, { roomId: event.roomId, roomName: event.roomName, count: exactCounts ? 1 : null, sound: event.sound, authorityDeadline });
+        if (queued) { track(queued, id); receipt.cohort = queued.cohort; if (queued.count !== null) queued.count++; queued.sound ||= event.sound; queued.authorityDeadline = Math.min(queued.authorityDeadline, authorityDeadline); aggregated++; }
+        else if (visible.size < notificationPresentationLimits.visible && (cooldowns.get(event.roomId) ?? 0) <= time.now()) { receipt.cohort = ++cohortSerial; show({ roomId: event.roomId, roomName: event.roomName, count: exactCounts ? 1 : null, sound: event.sound, authorityDeadline, contributions: new Set([id]), incomplete: false, cohort: receipt.cohort }); }
+        else if (pending.size < notificationPresentationLimits.pending - 1) { receipt.cohort = ++cohortSerial; pending.set(event.roomId, { roomId: event.roomId, roomName: event.roomName, count: exactCounts ? 1 : null, sound: event.sound, authorityDeadline, contributions: new Set([id]), incomplete: false, cohort: receipt.cohort }); }
         else {
           // Overflow contains no room list or unverifiable numeric unread total.
           const overflow = pending.get("summary");
-          if (overflow) overflow.authorityDeadline = Math.min(overflow.authorityDeadline, authorityDeadline);
-          else pending.set("summary", { roomId: null, roomName: null, count: null, sound: false, authorityDeadline });
+          if (overflow) { track(overflow, id); receipt.cohort = overflow.cohort; overflow.authorityDeadline = Math.min(overflow.authorityDeadline, authorityDeadline); }
+          else { receipt.cohort = ++cohortSerial; pending.set("summary", { roomId: null, roomName: null, count: null, sound: false, authorityDeadline, contributions: new Set([id]), incomplete: false, cohort: receipt.cohort }); }
           aggregated++;
         }
       }
@@ -96,10 +105,34 @@ export function createGroupNotificationPresentation(options: { clock?: Notificat
     pause(id: string) { for (const entry of visible.values()) if (entry.card.id === id && entry.remaining === null) entry.remaining = Math.max(0, entry.deadline - time.now()); schedule(); },
     resume(id: string) { for (const entry of visible.values()) if (entry.card.id === id && entry.remaining !== null) { entry.deadline = time.now() + entry.remaining; entry.remaining = null; } schedule(); },
     clear,
+    withdraw(roomId: string, messageId: string) {
+      if (disposed) return;
+      prune(); const id = `${roomId}:${messageId}`;
+      const receipt = seen.get(id);
+      if (receipt?.withdrawn || withdrawn.has(id)) return;
+      if (withdrawn.size >= notificationPresentationLimits.retained && !withdrawn.has(id)) {
+        // At overload, do not forget a still-live withdrawal and accept an old
+        // frame as new. Optional presentation pauses for its finite ingress life.
+        uncertainUntil = time.now() + notificationPresentationLimits.lifetimeMs; withdrawn.clear();
+      }
+      withdrawn.set(id, time.now() + notificationPresentationLimits.lifetimeMs);
+      seen.set(id, { until: time.now() + notificationPresentationLimits.dedupeMs, cohort: receipt?.cohort ?? null, withdrawn: true }); trim(seen, notificationPresentationLimits.retained);
+      // Reuse the bounded dedupe receipt's scalar cohort to identify later
+      // contributions without duplicating another message-ID collection.
+      for (const [room, entry] of visible) if (entry.contributions.delete(id) || receipt?.cohort === entry.cohort) {
+        if (entry.card.count === 1 || !entry.contributions.size && (entry.card.count === null || !entry.incomplete)) visible.delete(room);
+        else entry.card = { ...entry.card, count: entry.card.count === null ? null : entry.card.count - 1 };
+      } else if (entry.incomplete && !receipt?.cohort && (room === roomId || room === "summary")) visible.delete(room);
+      for (const [room, item] of pending) if (item.contributions.delete(id) || receipt?.cohort === item.cohort) {
+        if (item.count === 1 || !item.contributions.size && (item.count === null || !item.incomplete)) pending.delete(room);
+        else item.count = item.count === null ? null : item.count - 1;
+      } else if (item.incomplete && !receipt?.cohort && (room === roomId || room === "summary")) pending.delete(room);
+      promote(); publish(); schedule();
+    },
     invalidateExactCounts,
-    reset() { clear(); seen.clear(); sequences.clear(); cooldowns.clear(); exactCounts = true; lastSound = -Infinity; },
-    dispose() { if (disposed) return; disposed = true; if (timer !== null) time.clearTimeout(timer); timer = null; wakeupAt = Infinity; visible.clear(); pending.clear(); seen.clear(); sequences.clear(); cooldowns.clear(); snapshot = empty; listeners.clear(); },
-    diagnostics: () => ({ accepted, duplicate, aggregated, suppressed, presented, visible: visible.size, pending: pending.size, retained: seen.size, rooms: sequences.size, timer: timer === null ? 0 : 1, listeners: listeners.size, maximumPending, disposed }),
+    reset() { clear(); seen.clear(); sequences.clear(); cooldowns.clear(); withdrawn.clear(); uncertainUntil = -Infinity; exactCounts = true; lastSound = -Infinity; },
+    dispose() { if (disposed) return; disposed = true; if (timer !== null) time.clearTimeout(timer); timer = null; wakeupAt = Infinity; visible.clear(); pending.clear(); seen.clear(); withdrawn.clear(); sequences.clear(); cooldowns.clear(); snapshot = empty; listeners.clear(); },
+    diagnostics: () => ({ accepted, duplicate, aggregated, suppressed, presented, visible: visible.size, pending: pending.size, retained: seen.size, withdrawals: withdrawn.size, contributions: [...visible.values(), ...pending.values()].reduce((total, item) => total + item.contributions.size, 0), rooms: sequences.size, timer: timer === null ? 0 : 1, listeners: listeners.size, maximumPending, disposed }),
   });
 }
 

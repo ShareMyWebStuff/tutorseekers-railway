@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { readFile } from "node:fs/promises";
+import { readFile, readdir } from "node:fs/promises";
 import { resolve } from "node:path";
 import { test } from "node:test";
 import type { Pool } from "pg";
@@ -181,6 +181,10 @@ test("migration021 upgrades populated020 without rewriting historical suspension
   assert.equal(audit.items.find(event => event.eventType === "room_created")?.description, "Room created");
   const candidates = (await fixture.pool.query('SELECT r.id FROM chat_room r JOIN chat_room_audit_event a ON a."roomId"=r.id WHERE r.status=\'archived\' AND a."eventType"=\'room_status_changed\' AND a.metadata @> \'{"previousStatus":"suspended","status":"archived"}\'::jsonb')).rows;
   assert.deepEqual(candidates, [{ id: room.id }], "The read-only diagnostic identifies potential history; migration does not guess administrative intent.");
+  // The assertions above isolate 021's historical schema and replacements.
+  // Current readers deliberately require 031's visibility relation, even when
+  // moderation writes are disabled. Upgrade before exercising that reader.
+  for (const name of (await readdir(resolve(__dirname, "../../db/migrations"))).filter(name => /^\d{3}_[a-z_]+\.sql$/.test(name) && name > correctionMigration).sort()) await fixture.applyMigration(name);
   assert.equal((await core.listMessages(studentActor, { roomId: room.id, expectedGeneration: member.membershipGeneration })).items.length, 1, "Previously archived records are not automatically rewritten.");
 });
 

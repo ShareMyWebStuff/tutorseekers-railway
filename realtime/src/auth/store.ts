@@ -8,6 +8,7 @@ export interface Queryable {
 }
 
 export interface AuthenticationStore {
+  readonly moderation?: import("../notifications/room-moderation-store").RoomModerationStore;
   readonly groupNotifications?: import("../notifications/room-group-store").RoomGroupNotificationStore;
   readonly messaging?: MessagingNotificationStore;
   readonly rooms?: RoomNotificationStore;

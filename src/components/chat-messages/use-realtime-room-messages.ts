@@ -6,6 +6,7 @@ import { isRoomChangedEvent, isRoomUnavailableEvent, type RoomSubscriptionInput 
 import type { RoomChatController } from "./controller";
 import { createRoomLiveRefresh } from "./live-refresh";
 import type { RoomOccupancySource } from "./room-occupancy-controller";
+import { isRoomMessageModerated } from "../../../shared/realtime/room-moderation-events";
 
 type Options = {
   roomId: string; controller: RoomChatController; enabled: boolean; ready: boolean;
@@ -61,6 +62,12 @@ export function useRealtimeRoomMessages(options: Options) {
     // not fall into the initial-load/subscription gap.
     const cleanups = [
       subscribeEvent("chat:room:changed", value => { if (!stopped && isRoomChangedEvent(value) && matches(value)) connected(); }),
+      subscribeEvent("chat:room-message-moderated", value => {
+        if (stopped || !isRoomMessageModerated(value) || !matches(value)) return;
+        latest.current.beforeUpdate();
+        latest.current.controller.moderated(value);
+        connected();
+      }),
       subscribeEvent("chat:room:access-changed", value => {
         if (stopped || !isRoomChangedEvent(value) || !matches(value)) return;
         connected(); latest.current.accessChanged();

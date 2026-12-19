@@ -1,5 +1,6 @@
 import type { Pool, PoolClient } from "pg";
 import { publishRealtimeEvent } from "../../../shared/server/realtime-event-publisher";
+import { roomMessageNotRemovedSql, safeRoomMessageColumns } from "../../../shared/server/room-message-visibility-sql";
 import type { TrustedMessagingActor } from "../messaging/actor";
 import { validateUserId } from "../messaging/validation";
 import {
@@ -482,18 +483,21 @@ export async function persistRoomMessageInTransaction(tx: ChatRoomTransaction, i
   allow(canSendRoomMessage({ ...tx.context, expectedGeneration: undefined }));
   currentGeneration(currentMember(tx.context), input.generation);
   if (input.key) {
-    const existing = (await tx.client.query<ChatRoomMessage>(`SELECT ${messageColumns} FROM chat_room_message WHERE "senderIdentityId"=$1 AND "clientMessageId"=$2`, [tx.actor.identityId, input.key])).rows[0];
+    const existing = (await tx.client.query<ChatRoomMessage & { matchesBody: boolean }>(`SELECT ${safeRoomMessageColumns()},message.body=$3 AS "matchesBody"
+      FROM chat_room_message message LEFT JOIN chat_room_message_moderation moderation ON moderation."messageId"=message.id
+      WHERE message."senderIdentityId"=$1 AND message."clientMessageId"=$2`, [tx.actor.identityId, input.key, input.body])).rows[0];
     if (existing) {
+      const { matchesBody, ...message } = existing;
       const sameAdmissionReplay = input.replayGenerationFloor !== undefined
         && BigInt(existing.senderMembershipGeneration) >= BigInt(input.replayGenerationFloor)
         && BigInt(existing.senderMembershipGeneration) <= BigInt(input.generation);
-      if (existing.roomId !== input.roomId || existing.body !== input.body || (existing.senderMembershipGeneration !== input.generation && !sameAdmissionReplay) || BigInt(existing.messageSequence) < BigInt(currentMember(tx.context).historyStartSequence)) throw new ChatRoomError("IDEMPOTENCY_CONFLICT");
-      return { message: existing, idempotent: true };
+      if (existing.roomId !== input.roomId || !matchesBody || (existing.senderMembershipGeneration !== input.generation && !sameAdmissionReplay) || BigInt(existing.messageSequence) < BigInt(currentMember(tx.context).historyStartSequence)) throw new ChatRoomError("IDEMPOTENCY_CONFLICT");
+      return { message, idempotent: true };
     }
   }
   try {
     const result = await tx.client.query<ChatRoomMessage>(`INSERT INTO chat_room_message ("roomId","senderIdentityId","senderMembershipGeneration",body,"clientMessageId") VALUES ($1,$2,$3,$4,$5) RETURNING ${messageColumns}`, [input.roomId, tx.actor.identityId, input.generation, input.body, input.key]);
-    return { message: result.rows[0], idempotent: false };
+    return { message: { ...result.rows[0], removed: false, moderationRevision: "0" }, idempotent: false };
   } catch (error) {
     if (error && typeof error === "object" && "code" in error && error.code === "23505") throw new ChatRoomError("IDEMPOTENCY_CONFLICT");
     throw error;
@@ -503,10 +507,11 @@ export async function persistRoomMessageInTransaction(tx: ChatRoomTransaction, i
 export async function listRoomMessagesInTransaction(tx: ChatRoomTransaction, input: Readonly<{ roomId: string; generation: string; limit: number; before: string | null; after: string | null }>): Promise<ChatRoomPage<ChatRoomMessage>> {
   allow(canReadRoomMessages({ ...tx.context, expectedGeneration: undefined }));
   currentGeneration(currentMember(tx.context), input.generation);
-  const result = await tx.client.query<ChatRoomMessage>(`SELECT ${messageColumns} FROM chat_room_message
-    WHERE "roomId"=$1 AND "messageSequence">=$2::bigint AND ($3::bigint IS NULL OR "messageSequence"<$3)
-      AND ($4::bigint IS NULL OR "messageSequence">$4) AND ${unblockedIdentityPredicate('chat_room_message."senderIdentityId"', '$6::uuid')}
-    ORDER BY chat_room_message."messageSequence" ${input.after === null ? "DESC" : "ASC"} LIMIT $5`,
+  const result = await tx.client.query<ChatRoomMessage>(`SELECT ${safeRoomMessageColumns()} FROM chat_room_message message
+    LEFT JOIN chat_room_message_moderation moderation ON moderation."messageId"=message.id
+    WHERE message."roomId"=$1 AND message."messageSequence">=$2::bigint AND ($3::bigint IS NULL OR message."messageSequence"<$3)
+      AND ($4::bigint IS NULL OR message."messageSequence">$4) AND ${unblockedIdentityPredicate('message."senderIdentityId"', '$6::uuid')}
+    ORDER BY message."messageSequence" ${input.after === null ? "DESC" : "ASC"} LIMIT $5`,
   [input.roomId, currentMember(tx.context).historyStartSequence, input.before, input.after, input.limit + 1, tx.actor.identityId]);
   const selected = result.rows.slice(0, input.limit);
   const nextCursor = result.rows.length > input.limit ? selected.at(-1)!.messageSequence : null;
@@ -525,7 +530,7 @@ export async function advanceRoomReadInTransaction(tx: ChatRoomTransaction, inpu
   // Validate even stale/idempotent claims: a newly blocked target is invalid.
   const exists = await tx.client.query(`SELECT 1 FROM chat_room_message
     WHERE "roomId"=$1 AND "messageSequence"=$2 AND "messageSequence">=$3
-      AND ${unblockedIdentityPredicate('chat_room_message."senderIdentityId"', '$4::uuid')}`,
+      AND ${unblockedIdentityPredicate('chat_room_message."senderIdentityId"', '$4::uuid')} AND ${roomMessageNotRemovedSql("chat_room_message")}`,
   [input.roomId, sequence, member.historyStartSequence, tx.actor.identityId]);
   if (!exists.rowCount) fail("INVALID_INPUT");
   if (BigInt(sequence) <= BigInt(member.lastReadSequence)) return member;

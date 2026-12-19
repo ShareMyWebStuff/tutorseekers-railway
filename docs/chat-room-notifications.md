@@ -2,6 +2,14 @@
 
 TS-CHAT-013 adds account-private in-app alerts, optional original Web Audio tones and persistent global/room preferences. Private messages, external browser push and email keep their independent settings and delivery. There is no notification inbox, external provider, recipient outbox or additional socket.
 
+## Message moderation integration (TS-CHAT-014)
+
+Notification eligibility excludes currently removed messages. A content-free, current-authority `chat:notification-withdrawn {version:1,roomId,messageId}` withdraws only that target's contribution from visible aggregation, pending cards and the bounded foreground ownership buffer. Other eligible contributions retain their state; presentation does not mark anything read. Ordinary reporting, assignment, notes, escalation, resolution and restoration do not become new-message notifications. The moderation queue has its own protected outstanding-case count.
+
+Protected case metadata and audited evidence use the separate [moderation workflow](chat-room-moderation.md). Report text, reporter identity, original evidence and moderation reasons never enter ordinary notification frames, cross-tab coordination or message previews. Removal hints remain limited to viewers who could access that target under current original-history, bilateral-block and session policy.
+
+Before setting `CHAT_ROOM_MODERATION_ENABLED=true`, apply additive migration 031 and reviewed grants and update all serving web/realtime message, unread and notification readers. Mixed-version readers could otherwise return removed content. A rollback must retain compatible removal filtering and persisted moderation/audit state; disabling new moderation writes alone is insufficient. The TS-CHAT-013 rollout below describes its original notification-preference scope.
+
 ## Preferences and authority
 
 Account settings offer group notifications (default on), sounds (default off), and generic content (default) or the authorised room name. Alerts never contain a message body or sender name. Workspace notification controls offer inherit, explicitly enabled, one/eight/24 hours, seven days or indefinite mute. Unmute restores inherit. Joined cards and the workspace show the current mute state; dated mutes display the localised expiry.

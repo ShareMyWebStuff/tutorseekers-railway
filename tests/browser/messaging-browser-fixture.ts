@@ -1,4 +1,5 @@
 import { isRoomNotificationEvent, isRoomNotificationsReset } from "../../shared/realtime/room-notification-events";
+import { isRoomMessageModerated, isRoomNotificationWithdrawn, isRoomModerationChanged } from "../../shared/realtime/room-moderation-events";
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
@@ -188,6 +189,9 @@ export async function fixture(t: TestContext, options: MessagingBrowserFixtureOp
       const sequence = (item: unknown) => typeof item === "string" && /^[1-9][0-9]{0,18}$/.test(item) && BigInt(item) <= BigInt("9223372036854775807");
       const keys = record ? Object.keys(record).sort().join(",") : "";
       privacy.minimalEvents &&= args.length === 1 && record?.version === 1 && (
+        event === "chat:room-message-moderated" && isRoomMessageModerated(value) ||
+        event === "chat:notification-withdrawn" && isRoomNotificationWithdrawn(value) ||
+        event === "chat:moderation-changed" && isRoomModerationChanged(value) ||
         event === "chat:notification" && isRoomNotificationEvent(value) ||
         event === "chat:notifications-reset" && isRoomNotificationsReset(value) ||
         event === "chat:unread-changed" && isRoomUnreadChangedEvent(value) ||

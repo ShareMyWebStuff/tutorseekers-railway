@@ -534,6 +534,70 @@ test("real live messaging across authenticated tabs, devices, notifications and 
 
   await t.test("bidirectional Unicode replies merge once when realtime arrives before the HTTP acknowledgement", async () => {
     const body = "Algebra: 3 < 5, x² + y² = z²; π ≈ 3.14159 🙂\nSecond line: <b>plain text</b> and café.";
+    const traceStarted = performance.now(), trace: Record<string, unknown>[] = [], pages = [student.page, tutor.page, peer.page];
+    let tracePhase = "student-send", traceDropped = 0, traceRequest = 0;
+    let releaseControlledAuthority: (() => void) | undefined;
+    let completeControlledAuthority: (() => Promise<void>) | undefined;
+    const recordTrace = (value: Record<string, unknown>) => { if (trace.length === 128) { trace.shift(); traceDropped++; } trace.push({ phase: tracePhase, afterMs: Number((performance.now() - traceStarted).toFixed(3)), ...value }); };
+    const requests = new WeakMap<BrowserRequest, { number: number; started: number; device: number; category: string }>();
+    const requestListeners = pages.map((page, device) => {
+      const request = (value: BrowserRequest) => {
+        const path = new URL(value.url()).pathname, prefix = `/api/messaging/conversations/${liveId}`;
+        if (![prefix, `${prefix}/summary`, `${prefix}/messages`, `${prefix}/read`].includes(path)) return;
+        const category = path.endsWith("/summary") ? "summary" : path.endsWith("/messages") ? "history" : path.endsWith("/read") ? "read" : "detail";
+        const state = { number: ++traceRequest, started: performance.now(), device, category }; requests.set(value, state);
+        recordTrace({ event: "request", request: state.number, device, category, method: value.method() });
+      };
+      const response = (value: import("playwright-core").Response) => { const state = requests.get(value.request()); if (state) recordTrace({ event: "response", request: state.number, device, category: state.category, status: value.status(), elapsedMs: Number((performance.now() - state.started).toFixed(3)) }); };
+      const failed = (value: BrowserRequest) => { const state = requests.get(value); if (state) recordTrace({ event: "failed", request: state.number, device, category: state.category, elapsedMs: Number((performance.now() - state.started).toFixed(3)) }); };
+      page.on("request", request); page.on("response", response); page.on("requestfailed", failed);
+      return () => { page.off("request", request); page.off("response", response); page.off("requestfailed", failed); };
+    });
+    const snapshot = async (page: Page, event: string, expectedCount: number) => {
+      const observation = await page.evaluate(target => {
+        const history = document.querySelector('[aria-label="Message history"]');
+        const lists = [...document.querySelectorAll('ol[aria-label="Conversation messages"],ul[aria-label="Conversation messages"],[role="list"][aria-label="Conversation messages"]')];
+        const exposedLists = lists.filter(list => list.getClientRects().length && getComputedStyle(list).visibility === "visible" && !list.closest('[aria-hidden="true"],[hidden],[inert]'));
+        const editor = document.querySelector<HTMLTextAreaElement>('form[aria-label="Reply"] textarea');
+        const selectedMatches = new URL(location.href).searchParams.get("conversation") === target;
+        const checkingAccess = Boolean(history && [...history.querySelectorAll('[role="status"]')].some(node => node.textContent?.includes("Checking conversation access")));
+        const historyConcealed = Boolean(history?.closest('[aria-hidden="true"],[hidden],[inert]'));
+        const historyExposed = Boolean(history?.getClientRects().length && getComputedStyle(history).visibility === "visible" && !historyConcealed);
+        const authenticatedNavbar = [...document.querySelectorAll("button")].some(node => node.textContent?.trim() === "Sign Out" && node.getClientRects().length && !node.closest('[aria-hidden="true"],[hidden],[inert]'));
+        const authorityReady = selectedMatches && historyExposed && !checkingAccess && authenticatedNavbar && Boolean(editor && !editor.disabled && !editor.readOnly);
+        // List existence and content never decide readiness. A ready empty or
+        // missing list is captured as [] and must fail the one-shot assertions.
+        const items = authorityReady ? exposedLists.flatMap(list => [...list.querySelectorAll<HTMLElement>('li[data-message-id][data-message-sequence]')].map(node => ({ id: node.dataset.messageId!, sequence: node.dataset.messageSequence! }))) : [];
+        return { items, authorityReady, selectedMatches, historyPresent: Boolean(history), historyExposed, authenticatedNavbar, listPresent: lists.length > 0, exposedListCount: exposedLists.length, rowCount: exposedLists.reduce((count, list) => count + list.querySelectorAll('li[data-message-id][data-message-sequence]').length, 0), checkingAccess, historyConcealed, listVisible: exposedLists.length > 0, editorPresent: Boolean(editor), editorDisabled: editor?.disabled ?? null, editorReadOnly: editor?.readOnly ?? null, markupElements: authorityReady ? exposedLists.reduce((count, list) => count + list.querySelectorAll("b").length, 0) : 0 };
+      }, liveId);
+      const { items, ...state } = observation;
+      recordTrace({ event, device: pages.indexOf(page), expectedCount, ...state });
+      return { items, ...state };
+    };
+    const verifyOrdered = async (page: Page) => {
+      const expected = await persisted(liveId);
+      let authorized: Awaited<ReturnType<typeof snapshot>> | undefined;
+      await until(async () => {
+        const observation = await snapshot(page, "authority-observation", expected.length);
+        if (releaseControlledAuthority) {
+          const releaseAuthority = releaseControlledAuthority, completed = completeControlledAuthority;
+          releaseControlledAuthority = undefined; completeControlledAuthority = undefined;
+          releaseAuthority(); await completed?.();
+          recordTrace({ event: "controlled-authority-response-completed", device: pages.indexOf(page) });
+          return false;
+        }
+        if (observation.authorityReady) { authorized = observation; return true; }
+        return false;
+      }, "The selected history did not finish its actual current-authority presentation.");
+      assert(authorized);
+      const items = authorized.items;
+      assert(items.length > 0);
+      assert.equal(new Set(items.map(item => item.id)).size, items.length, "A live message was rendered more than once.");
+      for (let index = 1; index < items.length; index++) assert(BigInt(items[index].sequence) > BigInt(items[index - 1].sequence), "History is not in authoritative sequence order.");
+      assert.deepEqual(items, expected);
+      assert.equal(authorized.markupElements, 0);
+      recordTrace({ event: "strict-history-verified", device: pages.indexOf(page), expectedCount: expected.length, capturedCount: items.length });
+    };
     let held = false; let release!: () => void;
     const gate = new Promise<void>((resolveGate) => { release = resolveGate; });
     await student.page.route(`**/api/messaging/conversations/${liveId}/messages`, async (route) => {
@@ -546,16 +610,46 @@ test("real live messaging across authenticated tabs, devices, notifications and 
       await until(() => held, "The successful authenticated send acknowledgement was not held.");
       for (const page of [student.page, tutor.page, peer.page]) await historyList(page).getByText(body, { exact: true }).waitFor({ state: "attached" });
       release(); await until(async () => await student.page.getByRole("textbox", { name: "Write a reply", exact: true }).inputValue() === "", "The acknowledged send did not clear its own composer.");
+      tracePhase = "tutor-reply";
       const reply = "Yes — factorise x² − 9 = (x − 3)(x + 3). ✓";
       await tutor.page.getByRole("textbox", { name: "Write a reply", exact: true }).fill(reply);
       await tutor.page.getByRole("button", { name: "Send reply", exact: true }).click();
-      for (const page of [student.page, tutor.page, peer.page]) { await historyList(page).getByText(reply, { exact: true }).waitFor({ state: "attached" }); await orderedHistory(page, await persisted(liveId)); assert.equal(await historyList(page).locator("b").count(), 0); }
+      for (const page of [student.page, tutor.page, peer.page]) {
+        await historyList(page).getByText(reply, { exact: true }).waitFor({ state: "attached" });
+        if (page === student.page) {
+          let authorityClaimed = false;
+          const heldAuthority = await holdResponses(page, `**/api/messaging/conversations/${liveId}/summary`, 200, request => {
+            if (authorityClaimed || request.method() !== "GET") return false;
+            authorityClaimed = true; return true;
+          });
+          await withBrowserCleanup(async () => {
+            tracePhase = "controlled-authority";
+            await page.getByRole("button", { name: "Refresh conversation", exact: true }).click();
+            await heldAuthority.wait();
+            await page.getByRole("status").filter({ hasText: "Checking conversation access" }).waitFor();
+            await snapshot(page, "controlled-checking", (await persisted(liveId)).length);
+            releaseControlledAuthority = heldAuthority.release;
+            completeControlledAuthority = heldAuthority.completed;
+            await verifyOrdered(page);
+            await heldAuthority.completed();
+          }, [
+            { name: "Unicode current-authority response release", run: () => { heldAuthority.release(); releaseControlledAuthority = undefined; completeControlledAuthority = undefined; } },
+            { name: "Unicode current-authority response completion", run: () => heldAuthority.completed() },
+            { name: "Unicode current-authority route cleanup", run: () => heldAuthority.dispose() },
+          ]);
+          tracePhase = "tutor-reply";
+        } else await verifyOrdered(page);
+      }
+      tracePhase = "repeat-replies";
       const repeated = "Two legitimate messages may contain exactly the same text.";
       const first = await trustedSend(liveId, repeated); const second = await trustedSend(liveId, repeated); assert.notEqual(first.id, second.id);
-      for (const page of [student.page, tutor.page, peer.page]) { await until(async () => await historyList(page).getByText(repeated, { exact: true }).count() === 2, "Body-text deduplication removed a legitimate distinct message."); await orderedHistory(page, await persisted(liveId)); }
+      for (const page of [student.page, tutor.page, peer.page]) { await until(async () => await historyList(page).getByText(repeated, { exact: true }).count() === 2, "Body-text deduplication removed a legitimate distinct message."); await verifyOrdered(page); }
     }, [
       { name: "outgoing acknowledgement gate", run: () => release() },
+      { name: "Unicode authority gate", run: () => releaseControlledAuthority?.() },
       { name: "outgoing acknowledgement route", run: () => student.page.unroute(`**/api/messaging/conversations/${liveId}/messages`) },
+      { name: "Unicode history passive observers", run: () => { for (const dispose of requestListeners) dispose(); } },
+      { name: "Unicode history passive evidence", run: async () => { const evidence = { fictional: true, dropped: traceDropped, entries: trace }; console.log("Sanitized Unicode history trace:", JSON.stringify(evidence)); await writeFile(resolve(root, "dist/messaging-live-browser/private-unicode-history-trace.json"), `${JSON.stringify(evidence, null, 2)}\n`); } },
     ]);
   });
 
@@ -1095,9 +1189,66 @@ test("real live messaging across authenticated tabs, devices, notifications and 
     }, "The actual fixture-created notifications did not finish before paging verification.");
     const oracle = async () => (await environment.pool.query<{ id: string }>('SELECT id FROM conversation WHERE id=ANY($1::uuid[]) ORDER BY "lastMessageAt" DESC,id DESC', [ids])).rows.map((row) => row.id);
     let expected = await oracle(); const expectedSet = new Set(expected);
+    const pagingTrace: Record<string, unknown>[] = [];
+    const traceStarted = performance.now();
+    let tracePhase = "bootstrap", traceDropped = 0, traceRequests = 0, traceAfterLive = false;
+    let traceSelected: string | null = null;
+    let controlledFirstNewerPage: { itemCount: number; firstRank: number | null; lastRank: number | null; selectedIncluded: boolean; previousPresent: boolean; authorized: boolean } | undefined;
+    let currentNewerPage: { request: number; previousNull: boolean; authorized: boolean; ids: string[] } | undefined;
+    let terminalNoopCompletions = 0;
+    const traceRequestState = new WeakMap<BrowserRequest, { number: number; startedAt: number; phase: string; direction: string; hasCursor: boolean; exactFixtureSearch: boolean }>();
+    const traceBodies = new Set<Promise<void>>();
+    const trace = (event: Record<string, unknown>) => {
+      if (pagingTrace.length === 200) { pagingTrace.shift(); traceDropped++; }
+      pagingTrace.push({ phase: tracePhase, afterMs: Number((performance.now() - traceStarted).toFixed(3)), afterLive: traceAfterLive, ...event });
+    };
+    const tracedRequest = (request: BrowserRequest) => {
+      const url = new URL(request.url());
+      if (request.method() !== "GET" || url.pathname !== "/api/messaging/conversations") return;
+      const direction = url.searchParams.get("direction") === "newer" ? "newer" : "older";
+      const state = { number: ++traceRequests, startedAt: performance.now(), phase: tracePhase, direction, hasCursor: url.searchParams.has("cursor"), exactFixtureSearch: request.headers()["x-messaging-search"] === encodeURIComponent("Paging regression") };
+      traceRequestState.set(request, state);
+      trace({ event: "request", request: state.number, direction, limit: Number(url.searchParams.get("limit")), hasCursor: url.searchParams.has("cursor"), inclusive: url.searchParams.get("inclusive") === "true", exactFixtureSearch: request.headers()["x-messaging-search"] === encodeURIComponent("Paging regression") });
+    };
+    const tracedResponse = (response: import("playwright-core").Response) => {
+      const state = traceRequestState.get(response.request()); if (!state) return;
+      trace({ event: "response", request: state.number, requestPhase: state.phase, direction: state.direction, status: response.status(), elapsedMs: Number((performance.now() - state.startedAt).toFixed(3)) });
+      if (response.status() !== 200) return;
+      const body = bounded(response.json(), "The passive paging diagnostic response did not finish.", 2_500).then((value: unknown) => {
+        const page = value as { items?: { id?: unknown }[]; nextCursor?: unknown; previousCursor?: unknown };
+        const items = Array.isArray(page?.items) ? page.items : [];
+        const ranks = items.map(item => typeof item?.id === "string" ? expected.indexOf(item.id) : -1);
+        if (traceAfterLive && state.phase === "after-live-newer" && state.direction === "newer" && state.hasCursor && state.exactFixtureSearch) currentNewerPage = { request: state.number, previousNull: page?.previousCursor === null, authorized: items.every(item => typeof item?.id === "string" && expectedSet.has(item.id)), ids: items.flatMap(item => typeof item?.id === "string" ? [item.id] : []) };
+        if (traceAfterLive && state.phase === "after-live-newer" && state.direction === "newer" && controlledFirstNewerPage === undefined) controlledFirstNewerPage = { itemCount: items.length, firstRank: ranks[0] ?? null, lastRank: ranks.at(-1) ?? null, selectedIncluded: traceSelected !== null && items.some(item => item?.id === traceSelected), previousPresent: typeof page?.previousCursor === "string", authorized: items.every(item => typeof item?.id === "string" && expectedSet.has(item.id)) };
+        trace({ event: "body", request: state.number, requestPhase: state.phase, direction: state.direction, itemCount: items.length, firstRank: ranks[0] ?? null, lastRank: ranks.at(-1) ?? null, unknownRanks: ranks.filter(rank => rank < 0).length, nextPresent: typeof page?.nextCursor === "string", previousPresent: typeof page?.previousCursor === "string", nextNull: page?.nextCursor === null, previousNull: page?.previousCursor === null, selectedIncluded: traceSelected !== null && items.some(item => item?.id === traceSelected) });
+      }, () => { trace({ event: "body-unavailable", request: state.number, direction: state.direction }); }).finally(() => { traceBodies.delete(body); });
+      traceBodies.add(body);
+    };
+    const tracedFinished = (request: BrowserRequest) => { const state = traceRequestState.get(request); if (state) trace({ event: "finished", request: state.number, direction: state.direction, elapsedMs: Number((performance.now() - state.startedAt).toFixed(3)) }); };
+    const tracedFailed = (request: BrowserRequest) => { const state = traceRequestState.get(request); if (state) trace({ event: "failed", request: state.number, direction: state.direction, elapsedMs: Number((performance.now() - state.startedAt).toFixed(3)) }); };
+    student.page.on("request", tracedRequest); student.page.on("response", tracedResponse); student.page.on("requestfinished", tracedFinished); student.page.on("requestfailed", tracedFailed);
+    t.after(async () => {
+      student.page.off("request", tracedRequest); student.page.off("response", tracedResponse); student.page.off("requestfinished", tracedFinished); student.page.off("requestfailed", tracedFailed);
+      await Promise.allSettled([...traceBodies]);
+      const evidence = { fictional: true, requests: traceRequests, dropped: traceDropped, entries: pagingTrace };
+      console.log("Sanitized bounded paging progress trace:", JSON.stringify(evidence));
+      await writeFile(resolve(root, "dist/messaging-live-browser/corrective-pagination-trace.json"), `${JSON.stringify(evidence, null, 2)}\n`);
+    });
     await inboxReady(student.page); await changeFilter(student.page, "search", "Paging regression");
     const rows = () => student.page.getByRole("list", { name: "Conversations", exact: true }).locator("button[data-conversation-id]");
     const displayed = () => rows().evaluateAll((nodes) => nodes.map((node) => (node as HTMLElement).dataset.conversationId!));
+    const traceWindow = async (event: string, direction: "older" | "newer", iteration: number) => {
+      const dom = await student.page.evaluate(() => {
+        const buttons = [...document.querySelectorAll<HTMLButtonElement>("button")];
+        const controls = [];
+        for (const text of ["Load more conversations", "Load newer conversations"]) {
+          const node = buttons.find(button => button.textContent?.trim() === text); const visible = Boolean(node?.getClientRects().length);
+          controls.push({ visible, enabled: visible && node ? !node.disabled : null });
+        }
+        return { ids: [...document.querySelectorAll<HTMLElement>('ul[aria-label="Conversations"] button[data-conversation-id]')].map(node => node.dataset.conversationId!), older: controls[0], newer: controls[1], loadingControls: buttons.filter(node => node.getClientRects().length && /^Loading (?:newer )?conversations/.test(node.textContent?.trim() ?? "")).length, alertCount: document.querySelectorAll('[role="alert"]').length };
+      });
+      trace({ event, direction, iteration, rowCount: dom.ids.length, firstRank: dom.ids.length ? expected.indexOf(dom.ids[0]) : null, lastRank: dom.ids.length ? expected.indexOf(dom.ids.at(-1)!) : null, olderVisible: dom.older.visible, olderEnabled: dom.older.enabled, newerVisible: dom.newer.visible, newerEnabled: dom.newer.enabled, loadingControls: dom.loadingControls, alertCount: dom.alertCount, recoveryActive: recovery.active(), recoveryParsing: recovery.parsing(), recoveryRequests: recovery.statistics.requests, recoveryPages: recovery.pages.length, lastRecoveryChanges: recovery.pages.at(-1)?.response.changes.length ?? null, lastRecoveryMore: recovery.pages.at(-1)?.response.hasMore ?? null });
+    };
     await until(async () => { const visible = await displayed(); return visible.length > 0 && visible.every((id) => expectedSet.has(id)); }, "The large-inbox search did not load its first authorized page.");
     browsePhase = "paging-bootstrap";
     await until(() => recovery.active() === 0 && recovery.parsing() === 0, "The previous recovery request did not settle before the explicit paging snapshot.");
@@ -1112,18 +1263,61 @@ test("real live messaging across authenticated tabs, devices, notifications and 
       const position = expected.indexOf(visible[0]); assert(position >= 0); assert.deepEqual(visible, expected.slice(position, position + visible.length), "The bounded inbox window has a silently missing middle range.");
       for (const id of visible) seen.add(id); return visible;
     };
-    const walk = async (direction: "older" | "newer", seen: Set<string>) => {
+    const walk = async (direction: "older" | "newer", seen: Set<string>, pass: string) => {
+      tracePhase = pass;
       for (let page = 0; page < 30; page++) {
         const before = await record(seen); const control = student.page.getByRole("button", { name: direction === "older" ? "Load more conversations" : "Load newer conversations", exact: true });
+        await traceWindow("before-click", direction, page);
         if (!await control.isVisible()) return;
-        await control.click(); await until(async () => JSON.stringify(await displayed()) !== JSON.stringify(before), "A pagination cursor failed to advance the contiguous window.");
+        const requestsBeforeClick = traceRequests, beforeKey = JSON.stringify(before);
+        let canonicalTerminal = false;
+        await control.click(); await traceWindow("after-click", direction, page);
+        try { await until(async () => {
+          const visible = await displayed();
+          if (JSON.stringify(visible) !== beforeKey) return true;
+          // A selected summary can project the promoted row before its own
+          // terminal page arrives. That real page still advances the cursor,
+          // even when every returned row is already in the current window.
+          const terminal = currentNewerPage;
+          if (pass !== "after-live-newer" || direction !== "newer" || !terminal || terminal.request <= requestsBeforeClick || !terminal.previousNull || !terminal.authorized || !terminal.ids.length || !terminal.ids.every(id => before.includes(id))) return false;
+          if (visible.length !== 300 || !visible.every((id, index) => id === expected[index]) || await control.isVisible()) return false;
+          const ready = await student.page.evaluate(() => {
+            const refresh = document.querySelector<HTMLButtonElement>('button[aria-label="Refresh messages"]');
+            const list = document.querySelector('ul[aria-label="Conversations"]');
+            return Boolean(refresh?.getClientRects().length && !refresh.disabled && list?.getClientRects().length)
+              && document.querySelectorAll('[role="alert"]').length === 0
+              && ![...document.querySelectorAll("button")].some(node => node.getClientRects().length && /^Loading (?:newer )?conversations/.test(node.textContent?.trim() ?? ""));
+          });
+          if (!ready) return false;
+          canonicalTerminal = true; return true;
+        }, "A pagination cursor failed to advance the contiguous window."); }
+        catch (error) { await traceWindow("stalled", direction, page); throw error; }
+        if (canonicalTerminal) {
+          await frames(student.page);
+          const stable = await record(seen);
+          assert(JSON.stringify(stable) === beforeKey && stable[0] === expected[0], "The canonical terminal page must preserve the complete contiguous endpoint window.");
+          assert(!await control.isVisible(), "The canonical exhausted newer cursor must remove its paging action.");
+          terminalNoopCompletions++;
+          trace({ event: "canonical-terminal-unchanged-window", request: currentNewerPage?.request, status: 200, previousNull: true, duplicateOnly: true, rowCount: stable.length, firstRank: 0 });
+          return;
+        }
+        if (pass === "after-live-newer" && page === 0) {
+          await until(() => controlledFirstNewerPage !== undefined, "The real held newer-page body did not finish its passive verification.");
+          assert.deepEqual(controlledFirstNewerPage, { itemCount: 30, firstRank: 1, lastRank: 30, selectedIncluded: false, previousPresent: true, authorized: true }, "The canonical held page must exclude the separately promoted conversation.");
+          const projected = await record(seen);
+          assert.equal(projected.length, 300);
+          assert(projected[0] === expected[0], "The cached authoritative selected summary was not projected before the next newer-page click.");
+          trace({ event: "controlled-summary-projection-confirmed", rowCount: projected.length, firstRank: 0, canonicalPageExcludedSelected: true });
+        }
+        await traceWindow("advanced", direction, page);
       }
       assert.fail("The finite 330-conversation fixture did not reach its pagination boundary.");
     };
-    const forwards = new Set<string>(); await walk("older", forwards); assert.deepEqual([...forwards].sort(), [...expected].sort());
-    const backwards = new Set<string>(); await walk("newer", backwards); assert.deepEqual([...backwards].sort(), [...expected].sort());
-    await walk("older", new Set());
+    const forwards = new Set<string>(); await walk("older", forwards, "initial-forwards"); assert.deepEqual([...forwards].sort(), [...expected].sort());
+    const backwards = new Set<string>(); await walk("newer", backwards, "initial-backwards"); assert.deepEqual([...backwards].sort(), [...expected].sort());
+    await walk("older", new Set(), "return-to-older");
     const selected = expected[190]; const subject = (await environment.pool.query<{ subject: string }>('SELECT subject FROM conversation WHERE id=$1', [selected])).rows[0].subject;
+    traceSelected = selected; tracePhase = "live-selection";
     browsePhase = "paging-selection";
     await choose(student.page, selected, subject); const keepDraft = await draftSelection(student.page, "Keep this older-page conversation selected while a live reply moves its row.");
     const selectedUrl = student.page.url(); const list = student.page.getByTestId("conversation-scroll");
@@ -1132,9 +1326,42 @@ test("real live messaging across authenticated tabs, devices, notifications and 
     const body = "A live reply promotes this older-page conversation while preserving selection and paging."; await trustedSend(selected, body);
     await historyList(student.page).getByText(body, { exact: true }).waitFor({ state: "attached" }); await keepDraft(); assert.equal(student.page.url(), selectedUrl);
     const anchorOffset = await list.evaluate((node, id) => { const item = [...node.querySelectorAll<HTMLElement>("button[data-conversation-id]")].find((element) => element.dataset.conversationId === id); return item ? item.getBoundingClientRect().top - node.getBoundingClientRect().top : null; }, anchor.id); assert(anchorOffset !== null && Math.abs(anchorOffset - anchor.offset) <= 2, "Live reorder moved the older-page inbox reading anchor.");
-    expected = await oracle(); assert.equal(expected[0], selected); await record(new Set());
+    expected = await oracle(); traceAfterLive = true; assert.equal(expected[0], selected); await record(new Set());
     await student.page.screenshot({ path: resolve(screenshots, "corrective-paging-older-desktop.png") });
-    const afterLive = new Set<string>(); await walk("newer", afterLive); await walk("older", afterLive); assert.deepEqual([...afterLive].sort(), [...expected].sort());
+    const afterLive = new Set<string>();
+    let firstNewerClaimed = false, newerWalk: Promise<void> | undefined;
+    const heldNewer = await holdResponses(student.page, "**/api/messaging/conversations?*", 200, request => {
+      if (firstNewerClaimed || request.method() !== "GET" || new URL(request.url()).searchParams.get("direction") !== "newer" || request.headers()["x-messaging-search"] !== encodeURIComponent("Paging regression")) return false;
+      firstNewerClaimed = true; return true;
+    });
+    await withBrowserCleanup(async () => {
+      newerWalk = walk("newer", afterLive, "after-live-newer");
+      void newerWalk.catch(() => undefined);
+      await heldNewer.wait();
+      trace({ event: "controlled-newer-response-held" });
+      // This second real committed reply causes the production realtime path
+      // to apply a newer selected summary while the actual page is in flight.
+      // Refresh conversation would instead replace and cancel that page.
+      const overlappingBody = "A second actual live reply overlaps the held newer inbox page.";
+      const selectedSummary = student.page.waitForResponse(response => response.request().method() === "GET" && new URL(response.url()).pathname === `/api/messaging/conversations/${selected}/summary` && response.status() === 200);
+      void selectedSummary.catch(() => undefined);
+      await trustedSend(selected, overlappingBody); await selectedSummary;
+      await historyList(student.page).getByText(overlappingBody, { exact: true }).waitFor({ state: "attached" });
+      await authorizedDraft(student.page, "Keep this older-page conversation selected while a live reply moves its row.");
+      await frames(student.page);
+      expected = await oracle(); assert(expected[0] === selected, "The second real reply must preserve the canonical promoted endpoint.");
+      assert(!(await displayed()).includes(selected), "The held page must preserve the older window until its current response is released.");
+      await traceWindow("controlled-before-release", "newer", 0);
+      trace({ event: "controlled-selected-history-applied", expectedEndpointRank: 0 });
+      heldNewer.release(); await heldNewer.completed();
+      await newerWalk;
+    }, [
+      { name: "controlled newer-page response release", run: () => heldNewer.release() },
+      { name: "controlled newer-page walk settlement", run: () => newerWalk?.catch(() => undefined) },
+      { name: "controlled newer-page route cleanup", run: () => heldNewer.dispose() },
+    ]);
+    assert.equal(terminalNoopCompletions, 1, "The controlled schedule must exercise a canonical terminal page containing only an already projected row.");
+    await walk("older", afterLive, "after-live-older"); assert.deepEqual([...afterLive].sort(), [...expected].sort());
     const stale = await holdResponses(student.page, "**/api/messaging/conversations?*", 200, (request) => request.method() === "GET" && request.headers()["x-messaging-search"] === encodeURIComponent("Paging regression 0"));
     await withBrowserCleanup(async () => {
       await student.page.getByRole("searchbox", { name: "Search messages", exact: true }).fill("Paging regression 0"); await stale.wait();
@@ -1145,7 +1372,7 @@ test("real live messaging across authenticated tabs, devices, notifications and 
     }, [
       { name: "obsolete paging-search route", run: () => stale.dispose() },
     ]);
-    await writeFile(resolve(root, "dist/messaging-live-browser/corrective-pagination.json"), `${JSON.stringify({ fictional: true, conversations: 330, forwardsReached: forwards.size, backwardsReached: backwards.size, afterLiveReached: afterLive.size, maximumRenderedRows: maximumRows, duplicateRows: 0, contiguous: true, anchorDriftPixels: Number(Math.abs(anchorOffset - anchor.offset).toFixed(3)), quotaReadiness: quotaEvidence }, null, 2)}\n`);
+    await writeFile(resolve(root, "dist/messaging-live-browser/corrective-pagination.json"), `${JSON.stringify({ fictional: true, conversations: 330, forwardsReached: forwards.size, backwardsReached: backwards.size, afterLiveReached: afterLive.size, maximumRenderedRows: maximumRows, duplicateRows: 0, contiguous: true, terminalNoopCompletions, anchorDriftPixels: Number(Math.abs(anchorOffset - anchor.offset).toFixed(3)), quotaReadiness: quotaEvidence }, null, 2)}\n`);
     assert(environment.privacy.cookieFree && environment.privacy.minimalEvents);
     assert(statistics.every((item) => item.errors === 0 && item.maxActive <= 1), "Corrective flows produced an unhandled page error or overlapping unread request.");
   });

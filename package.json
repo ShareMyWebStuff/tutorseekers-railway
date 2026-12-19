@@ -89,7 +89,9 @@
     "perf:cleanup": "node --import tsx benchmarks/performance/cli.ts cleanup",
     "perf:resilience": "node --import tsx benchmarks/performance/cli.ts run --scenario resilience --profile small --prepared-sessions",
     "chat:test:notifications": "node --import tsx --test --test-reporter=tap tests/browser/chat-notifications-browser.test.ts",
-    "chat:benchmark:notifications": "node --import tsx benchmarks/chat-room-notifications.ts"
+    "chat:benchmark:notifications": "node --import tsx benchmarks/chat-room-notifications.ts",
+    "chat:test:moderation": "node --import tsx --test --test-reporter=tap tests/browser/chat-moderation-browser.test.ts",
+    "chat:benchmark:moderation": "node --import tsx benchmarks/chat-room-moderation.ts"
   },
   "dependencies": {
     "better-auth": "^1.7.30",

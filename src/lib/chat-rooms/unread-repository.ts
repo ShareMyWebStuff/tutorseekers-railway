@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import type { Pool } from "pg";
+import { roomMessageNotRemovedSql } from "../../../shared/server/room-message-visibility-sql";
 import { roomUnreadLimits, type RoomUnreadRoom, type RoomUnreadRoomPage, type RoomUnreadState, type RoomUnreadSummary } from "../../../shared/chat-room-unread";
 import { getMessagingActorIdentity, type TrustedMessagingActor } from "../messaging/actor";
 import { createDirectoryCursorCodec } from "./directory-cursor";
@@ -16,6 +17,7 @@ const invalid = (): never => { throw new ChatRoomError("INVALID_INPUT"); };
 const conflict = (): never => { throw new ChatRoomError("CONFLICT"); };
 const peerVisibility = `message."roomId"=$1 AND message."messageSequence">=$2::bigint
   AND message."senderIdentityId"<>$3::uuid
+  AND ${roomMessageNotRemovedSql("message")}
   AND ${unblockedIdentityPredicate('message."senderIdentityId"', '$3::uuid')}`;
 
 export type RoomUnreadAdvanceInput = Readonly<{ roomId: string; context: string; ids?: readonly string[]; markAll?: string }>;
@@ -38,7 +40,7 @@ export function createRoomUnreadRepository(pool: Pick<Pool, "connect">, options:
     ) SELECT count,first::text,last::text,
       (SELECT id FROM chat_room_message WHERE "roomId"=$1 AND "messageSequence"=bounds.first) AS "firstId" FROM bounds`,
     [roomId, member.historyStartSequence, tx.actor.identityId, member.lastReadSequence])).rows[0];
-    const key = result.last === null ? null : await roomMessageVisibilityKey(actor, roomId, tx, secret());
+    const key = result.last === null ? null : await roomMessageVisibilityKey(actor, roomId, tx, secret(), true);
     return { roomId, count: result.count, readContext: codec().encode(actor, roomId, "context", current), firstUnreadMessageId: result.firstId,
       firstUnreadCursor: result.first === null ? null : codec().encode(actor, roomId, "after", { ...current, position: String(BigInt(result.first) - BigInt(1)) }),
       readToken: result.last === null ? null : codec().encode(actor, roomId, "read", { ...current, position: result.last, visibility: key! }) };
@@ -111,7 +113,7 @@ export function createRoomUnreadRepository(pool: Pick<Pool, "connect">, options:
         if (input.markAll !== undefined) {
           const snapshot = codec().decode(actor, roomId, "read", input.markAll);
           if (!sameRoomMessageFence(snapshot, current) || snapshot.generation !== current.generation
-            || snapshot.visibility !== await roomMessageVisibilityKey(actor, roomId, tx, secret())) conflict();
+            || snapshot.visibility !== await roomMessageVisibilityKey(actor, roomId, tx, secret(), true)) conflict();
           target = snapshot.position!;
         } else {
           // Submitted visible IDs are merely claims. The server independently
