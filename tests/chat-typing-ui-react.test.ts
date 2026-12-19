@@ -99,6 +99,7 @@ async function fixture(t: TestContext) {
   let send: () => Promise<Response> = async () => Response.json({ ok: true, result: { message: { ...item, id: crypto.randomUUID(), body: sends.at(-1)!.body, isOwnMessage: true }, idempotent: false } });
   t.mock.method(globalThis, "fetch", async (input: RequestInfo | URL, options?: RequestInit) => {
     if (String(input).includes("get-session")) return authFetch();
+    if (String(input).endsWith("/unread")) return Response.json({ ok: true, unread: { roomId: room.id, count: "0", firstUnreadMessageId: null, firstUnreadCursor: null, readToken: null } });
     if (String(input).endsWith("/reconcile")) {
       reads++; const query = JSON.parse(String(options?.body)) as { ids: string[] };
       const page: RoomMessagePage = { room: currentRoom, items: [item], direction: "initial", olderCursor: null, newerCursor: "opaque-current", rangeBeforeCursor: "opaque-before", rangeAfterCursor: "opaque-current", hasMoreNewer: false, visibilityKey: "authorised-view" };

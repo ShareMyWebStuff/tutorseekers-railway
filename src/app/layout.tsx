@@ -3,6 +3,7 @@ import { Geist, Geist_Mono } from "next/font/google";
 import { SiteHeader, SiteFooter } from "@/components/site-chrome";
 import { RealtimeProvider } from "@/components/realtime/realtime-provider";
 import { UnreadMessageCountProvider } from "@/components/messaging/unread-count-provider";
+import { ChatUnreadProvider } from "@/components/chat-unread/unread-provider";
 import { PresenceProvider } from "@/components/presence/presence-provider";
 import { PushNotificationsProvider } from "@/components/push/push-provider";
 import "./globals.css";
@@ -33,6 +34,7 @@ export default function RootLayout({ children }: LayoutProps<"/">) {
           <PushNotificationsProvider>
           <PresenceProvider>
           <UnreadMessageCountProvider>
+          <ChatUnreadProvider>
             <a href="#main-content" className="sr-only z-50 rounded-md bg-background px-4 py-3 text-foreground focus:not-sr-only focus:fixed focus:top-4 focus:left-4">
               Skip to content
             </a>
@@ -41,6 +43,7 @@ export default function RootLayout({ children }: LayoutProps<"/">) {
               {children}
             </main>
             <SiteFooter />
+          </ChatUnreadProvider>
           </UnreadMessageCountProvider>
           </PresenceProvider>
           </PushNotificationsProvider>

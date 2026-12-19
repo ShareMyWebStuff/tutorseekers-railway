@@ -17,7 +17,7 @@ export function roomMessageDate(value: string, clock: ChatClock): string {
   return new Intl.DateTimeFormat("en-GB", { day: "numeric", month: "long", year: "numeric", timeZone: zone }).format(new Date(value));
 }
 
-export function RoomMessageHistory({ messages, clock, provisional = false }: { messages: readonly RoomChatMessage[]; clock: ChatClock; provisional?: boolean }) {
+export function RoomMessageHistory({ messages, clock, provisional = false, firstUnreadId }: { messages: readonly RoomChatMessage[]; clock: ChatClock; provisional?: boolean; firstUnreadId?: string | null }) {
   const zone = clock?.timeZone ?? "UTC";
   return <>{messages.map((message, index) => {
     const initials = message.displayName.trim().split(/\s+/u).filter(Boolean).slice(0, 2).map(part => [...part][0]).join("").toLocaleUpperCase("en-GB") || "M";
@@ -26,6 +26,7 @@ export function RoomMessageHistory({ messages, clock, provisional = false }: { m
     const separator = index === 0 || dayKey(messages[index - 1].createdAt, zone) !== dayKey(message.createdAt, zone);
     return <div key={message.id} className="min-w-0 space-y-3">
       {separator && !provisional && <p className="my-4 text-center text-xs font-medium text-muted-foreground">{roomMessageDate(message.createdAt, clock)}</p>}
+      {!provisional && message.id === firstUnreadId && <div role="separator" aria-label="New messages" data-unread-divider={message.id} className="my-3 flex items-center gap-3 text-xs font-semibold text-ink-navy"><span aria-hidden="true" className="h-px flex-1 bg-beacon-gold" /><span>New messages</span><span aria-hidden="true" className="h-px flex-1 bg-beacon-gold" /></div>}
       <article data-message-id={message.id} data-own={message.isOwnMessage ? "true" : "false"} aria-label={`Message from ${message.displayName}`} className={`flex min-w-0 items-end gap-2 ${message.isOwnMessage ? "justify-end" : "justify-start"}`}>
         {!message.isOwnMessage && <span aria-hidden="true" className="mb-1 flex size-8 shrink-0 items-center justify-center rounded-full bg-soft-honey/70 text-xs font-semibold text-ink-navy">{initials}</span>}
         <div className={`min-w-0 max-w-[85%] space-y-2 rounded-2xl px-3 py-2.5 shadow-sm sm:max-w-[75%] sm:px-4 ${message.isOwnMessage ? "rounded-br-sm bg-beacon-gold text-ink-navy" : "rounded-bl-sm border border-border bg-secondary/65 text-foreground"}`}>

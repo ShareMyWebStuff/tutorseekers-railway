@@ -6,6 +6,7 @@ import { test } from "node:test";
 import { io, type Socket } from "socket.io-client";
 import type { ClientToServerEvents, PresencePreference, ServerToClientEvents } from "../../shared/realtime/index.js";
 import { isPresencePreference } from "../../shared/realtime/index.js";
+import { isRoomUnreadChangedEvent, type RoomUnreadChangedEvent } from "../../shared/realtime/room-unread-events.js";
 import type { DatabaseRealtimeEvent } from "../../shared/realtime/database-event-types.js";
 import { parseDatabaseRealtimeNotification } from "../../shared/realtime/database-events.js";
 import { publishRealtimeEvent } from "../../shared/server/realtime-event-publisher.js";
@@ -45,7 +46,7 @@ test("permission changes reach only affected current devices across real realtim
     const address = service.httpServer.address(); assert(address && typeof address !== "string");
     return { service, seen, port: address.port };
   }));
-  const browsers: { socket: Browser; events: { name: string; payload: unknown }[]; ownPreferences: PresencePreference[] }[] = [];
+  const browsers: { socket: Browser; events: { name: string; payload: unknown }[]; ownPreferences: PresencePreference[]; roomUnread: RoomUnreadChangedEvent[] }[] = [];
   const connect = async (member: MessagingMemberFixture, instance = 0, expectedEligible = true) => {
     const initialPrivacy = await privacy.get(await messagingActorFor(member));
     assert.equal(initialPrivacy.eligible, expectedEligible);
@@ -58,23 +59,32 @@ test("permission changes reach only affected current devices across real realtim
     const socket: Browser = io(`http://127.0.0.1:${instances[instance].port}`, { autoConnect: false, reconnection: false, transports: ["websocket"], extraHeaders: { Origin: origin }, auth: { ticket: ticket.ticket } });
     const events: { name: string; payload: unknown }[] = [];
     const ownPreferences: PresencePreference[] = [];
+    const roomUnread: RoomUnreadChangedEvent[] = [];
     socket.onAny((name, payload: unknown) => {
       if (name === "presence:preference") {
         assert(isPresencePreference(payload), "A private own-preference packet violated its exact contract.");
         assert.deepEqual(payload, expectedPreference, "A private preference did not match this socket member's authoritative account settings.");
         ownPreferences.push(payload);
+      } else if (name === "chat:unread-changed") {
+        assert(isRoomUnreadChangedEvent(payload), "A group unread hint must contain exactly version and reset, without private metadata.");
+        roomUnread.push(payload);
       } else events.push({ name, payload });
     });
     cleanup.push(() => { socket.close(); socket.removeAllListeners(); socket.io.removeAllListeners(); });
     await new Promise<void>((done, reject) => { const timer = setTimeout(() => reject(new Error("A permission test socket did not authenticate.")), 3_000); socket.once("connect", () => { clearTimeout(timer); done(); }); socket.once("connect_error", (error) => { clearTimeout(timer); reject(error); }); socket.connect(); });
     await waitForMessagingCondition(() => ownPreferences.length > 0, "The authenticated member did not receive their authoritative own preference.", 3_000);
-    const browser = { socket, events, ownPreferences }; browsers.push(browser); return browser;
+    const browser = { socket, events, ownPreferences, roomUnread }; browsers.push(browser); return browser;
   };
   const barrier = async () => {
     const marker = await publishRealtimeEvent(pool, { type: "message.created", conversationId: randomUUID(), messageId: randomUUID() });
     for (const instance of instances) {
       await waitForMessagingCondition(() => instance.seen.has(marker.eventId), "A permission listener missed the transaction barrier.");
-      await waitForMessagingCondition(() => { const state = instance.service.notifications.dispatcher.getDiagnostics(); return state.active === 0 && state.pending === 0 && !state.reconciling && !state.reconciliationNeeded; }, "Permission handlers did not finish.");
+      await waitForMessagingCondition(() => {
+        const state = instance.service.notifications.dispatcher.getDiagnostics(), presence = instance.service.presence.getDiagnostics(), unread = instance.service.notifications.unread.diagnostics();
+        return state.active === 0 && state.pending === 0 && !state.reconciling && !state.reconciliationNeeded
+          && presence.activeLookups === 0 && presence.pending === 0
+          && unread.pending === 0 && !unread.timer && !unread.active && !unread.recovery;
+      }, "Permission, presence and group unread handlers did not finish.");
     }
     await Promise.all(browsers.map((browser) => browser.socket.timeout(3_000).emitWithAck("system:ping")));
   };
@@ -84,7 +94,15 @@ test("permission changes reach only affected current devices across real realtim
   const created = await repository.createConversation(studentActor, { tutorUserId: tutor.userId, subject: "Permission regression fixture", initialMessage: "Fictional historical content", clientMessageId: randomUUID() });
   const id = created.conversation.id;
   await barrier();
-  const clear = () => { for (const browser of browsers) browser.events.length = 0; };
+  const clear = () => { for (const browser of browsers) { browser.events.length = 0; browser.roomUnread.length = 0; } };
+  const assertRoomUnreadRecipients = (expected: readonly (typeof browsers)[number][]) => {
+    for (const browser of browsers) {
+      if (expected.includes(browser)) {
+        assert(browser.roomUnread.length > 0, "A changed account's devices must withdraw their potentially stale group unread state.");
+        for (const packet of browser.roomUnread) assert.deepEqual(packet, { version: 1, reset: true });
+      } else assert.deepEqual(browser.roomUnread, [], "A group unread hint must not target an unaffected account.");
+    }
+  };
   const assertPersonalChange = () => {
     for (const browser of tabs.slice(0, 3)) assert.deepEqual(browser.events, [{ name: "conversation:changed", payload: { version: 1, conversationId: id } }]);
     assert.deepEqual(tabs[3].events, []);
@@ -94,17 +112,20 @@ test("permission changes reach only affected current devices across real realtim
     clear();
     await repository.blockUser(tutorActor, student.userId); await barrier();
     assertPersonalChange();
+    assertRoomUnreadRecipients(tabs.slice(0, 3));
     for (const actor of [studentActor, tutorActor]) assert.equal((await views.getConversation(actor, id)).canReply, false);
     assert.equal((await repository.listMessages(studentActor, { conversationId: id })).items[0].body, "Fictional historical content");
     await assert.rejects(repository.sendMessage(studentActor, { conversationId: id, body: "Must be denied" }));
     clear();
     await repository.unblockUser(tutorActor, student.userId); await barrier(); assertPersonalChange();
+    assertRoomUnreadRecipients(tabs.slice(0, 3));
     assert.equal((await views.getConversation(studentActor, id)).canReply, true);
   });
 
   await t.test("closing and reopening are personal capability invalidations for both participants", async () => {
     for (const status of ["closed", "active"]) {
       clear(); await pool.query("UPDATE conversation SET status=$1 WHERE id=$2", [status, id]); await barrier(); assertPersonalChange();
+      assertRoomUnreadRecipients([]);
       for (const actor of [studentActor, tutorActor]) assert.equal((await views.getConversation(actor, id)).canReply, status === "active");
     }
   });
@@ -116,7 +137,9 @@ test("permission changes reach only affected current devices across real realtim
       await client.query("BEGIN");
       await client.query('INSERT INTO user_block ("blockerIdentityId","blockedIdentityId") VALUES ($1,$2)', [tutor.identityId, student.identityId]);
       await barrier(); assert(browsers.every((browser) => browser.events.length === 0));
+      assertRoomUnreadRecipients([]);
       await client.query("COMMIT"); await barrier(); assertPersonalChange();
+      assertRoomUnreadRecipients(tabs.slice(0, 3));
     } catch (error) { await client.query("ROLLBACK"); throw error; }
     finally { client.release(); }
     await repository.unblockUser(tutorActor, student.userId); await barrier();
@@ -126,11 +149,13 @@ test("permission changes reach only affected current devices across real realtim
     await repository.blockUser(tutorActor, student.userId); await barrier(); clear();
     await repository.blockUser(tutorActor, student.userId); await barrier();
     assert(browsers.every((browser) => browser.events.length === 0));
+    assertRoomUnreadRecipients([]);
     await repository.unblockUser(tutorActor, student.userId); await barrier(); clear();
     await repository.unblockUser(tutorActor, student.userId);
     await pool.query("UPDATE conversation SET status=status WHERE id=$1", [id]);
     await repository.blockUser(tutorActor, outsider.userId); await barrier();
     assert(browsers.every((browser) => browser.events.length === 0));
+    assertRoomUnreadRecipients([tabs[2], tabs[3]]);
   });
 
   await t.test("rollback discards block and status notifications while retaining read, archive and cursor state", async () => {
@@ -145,6 +170,7 @@ test("permission changes reach only affected current devices across real realtim
       await client.query("ROLLBACK");
     } finally { client.release(); }
     await barrier(); assert(browsers.every((browser) => browser.events.length === 0));
+    assertRoomUnreadRecipients([]);
     const current = await views.getConversation(studentActor, id);
     assert.equal(current.canReply, true); assert.equal(current.archived, true); assert.equal(current.lastReadSequence, "1");
   });
@@ -154,6 +180,7 @@ test("permission changes reach only affected current devices across real realtim
       clear(); await pool.query("UPDATE conversation SET status=$1 WHERE id=$2", [status, id]); await barrier();
       for (const browser of tabs.slice(0, 3)) assert.deepEqual(browser.events, [{ name: "message:unread-count-changed", payload: { version: 1 } }, { name: "conversation:changed", payload: { version: 1, conversationId: null } }]);
       assert.deepEqual(tabs[3].events, []);
+      assertRoomUnreadRecipients(tabs.slice(0, 3));
       if (status === "restricted") await assert.rejects(views.getConversation(studentActor, id));
       else assert.equal((await views.getConversation(studentActor, id)).canReply, true);
     }
@@ -172,13 +199,16 @@ test("permission changes reach only affected current devices across real realtim
       await barrier();
       for (const browser of [childTab, guardianTab, tabs[2]]) assert(browser.events.some((event) => event.name === "conversation:changed" && (event.payload as { conversationId: unknown }).conversationId === null));
       assert.deepEqual(tabs[0].events, []); assert.deepEqual(tabs[1].events, []); assert.deepEqual(tabs[3].events, []);
+      assertRoomUnreadRecipients([childTab, guardianTab, tabs[2]]);
       if (restore) assert.equal((await views.getConversation(childActor, supervised.conversation.id)).canReply, true);
       else await assert.rejects(views.getConversation(childActor, supervised.conversation.id));
     }
     clear(); await repository.blockUser(tutorActor, child.userId); await barrier();
     for (const browser of [childTab, guardianTab, tabs[2]]) assert(browser.events.some((event) => event.name === "message:unread-count-changed"));
+    assertRoomUnreadRecipients([childTab, guardianTab, tabs[2]]);
     await assert.rejects(views.getConversation(childActor, supervised.conversation.id));
     clear(); await repository.unblockUser(tutorActor, child.userId); await barrier();
+    assertRoomUnreadRecipients([childTab, guardianTab, tabs[2]]);
     assert.equal((await views.getConversation(childActor, supervised.conversation.id)).canReply, true);
   });
 });

@@ -10,6 +10,7 @@ import { JoinRoomButton, LeaveRoomButton, MembershipCursorRecovery } from "./mem
 import { DirectoryMembershipNotice } from "./membership-context";
 import type { RoomRequestActions } from "@/lib/chat-rooms/invitation-types";
 import { RoomRequestControls } from "./workflow-presentation";
+import { RoomUnreadBadge } from "../chat-unread/unread-provider";
 
 export const sectionLabels: Readonly<Record<DirectorySection, string>> = {
   "my-rooms": "My Rooms", community: "Community Rooms", tutors: "Tutor Rooms",
@@ -41,10 +42,10 @@ export function DirectoryHeading({ access, title = "Chat Rooms" }: { access: Dir
 }
 
 export function DirectorySections({ tab, query = {}, invitationCount }: { tab: DirectorySection | "invitations"; query?: DirectoryQuery; invitationCount?: number }) {
-  return <nav aria-label="Room sections" className="grid grid-cols-1 gap-1 rounded-xl border border-border bg-secondary p-1.5 min-[375px]:grid-cols-2 sm:w-fit sm:grid-cols-4 sm:gap-2">
+  return <div className="space-y-3"><nav aria-label="Room sections" className="grid grid-cols-1 gap-1 rounded-xl border border-border bg-secondary p-1.5 min-[375px]:grid-cols-2 sm:w-fit sm:grid-cols-4 sm:gap-2">
     {(Object.entries(sectionLabels) as [DirectorySection, string][]).map(([value, label]) => <a key={value} href={directoryHref(tab === "invitations" && value === (query.tab ?? "my-rooms") ? query : changeDirectorySection(query, value))} aria-current={tab === value ? "page" : undefined} className={`flex min-h-11 items-center justify-center rounded-lg px-3 py-2 text-center text-sm font-semibold ${focusClass} ${tab === value ? "bg-ink-navy text-warm-ivory shadow-sm" : "text-muted-foreground hover:bg-background hover:text-foreground"}`}>{label}</a>)}
     <a href={`/chat-rooms/invitations?${directoryQueryParams(query).toString()}`} aria-current={tab === "invitations" ? "page" : undefined} aria-label={invitationCount === undefined ? undefined : `Invitations, ${invitationCount} actionable invitations`} className={`flex min-h-11 items-center justify-center gap-2 rounded-lg px-3 py-2 text-center text-sm font-semibold ${focusClass} ${tab === "invitations" ? "bg-ink-navy text-warm-ivory shadow-sm" : "text-muted-foreground hover:bg-background hover:text-foreground"}`}>Invitations{invitationCount !== undefined && <span aria-hidden="true" className="rounded-full border border-current/30 px-2 py-0.5 text-xs">{invitationCount}</span>}</a>
-  </nav>;
+  </nav><a href="/chat-rooms/unread" className={`inline-flex min-h-11 items-center rounded-md text-sm font-medium underline underline-offset-4 ${focusClass}`}>Rooms with unread messages</a></div>;
 }
 
 function SubjectIcon({ subject }: { subject: string | null }) {
@@ -63,6 +64,7 @@ function Badge({ children, joined = false }: { children: ReactNode; joined?: boo
 export function RoomBadges({ room }: { room: DirectoryRoomSummary }) {
   return <div className="flex flex-wrap gap-2">
     {room.joined && <Badge joined><Check className="size-3.5" aria-hidden="true" />Joined</Badge>}
+    {room.joined && <RoomUnreadBadge roomId={room.id} />}
     <Badge>{visibilityLabels[room.visibility]}</Badge>
     {room.status === "locked" && <Badge><LockKeyhole className="size-3.5" aria-hidden="true" />Locked</Badge>}
     {room.activeMembers >= room.maxMembers && <Badge>Full</Badge>}

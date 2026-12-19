@@ -10,6 +10,33 @@ const room: RoomChatRoom = { id: "room", name: "Learning", description: null, su
 const message = (n: number, own = false): RoomChatMessage => ({ id: `message-${n}`, body: `Body ${n}`, createdAt: "2026-12-17T10:00:00.000Z", displayName: own ? "Approved member" : "Safe tutor", isOwnMessage: own });
 const page = (from: number, to: number, direction: RoomMessagePage["direction"] = "initial", extra: Partial<RoomMessagePage> = {}): RoomMessagePage => ({ direction, items: Array.from({ length: Math.max(0, to - from + 1) }, (_, index) => message(from + index)), olderCursor: from > 1 ? `before-${from}` : null, newerCursor: `after-${to}`, rangeBeforeCursor: to >= from ? `before-${from}` : null, rangeAfterCursor: to >= from ? `after-${to}` : null, hasMoreNewer: false, room, visibilityKey: "blocks-1", ...extra });
 const deferred = <T>() => { let resolve!: (value: T) => void, reject!: (error: unknown) => void; const promise = new Promise<T>((yes, no) => { resolve = yes; reject = no; }); return { promise, resolve, reject }; };
+
+test("opening unread history uses its opaque lower anchor and keeps older history reachable", async () => {
+  const queries: { before?: string; after?: string }[] = [];
+  const controller = createRoomChatController({ context: "original", departure: null }, {
+    read: async query => { queries.push(query); return query.before ? page(1, 50, "older") : page(51, 100, "newer", { olderCursor: null, hasMoreNewer: true }); },
+    authority: async ids => ({ allowedIds: ids, room, visibilityKey: "blocks-1" }), send: async () => ({ message: message(400, true), idempotent: false }),
+  });
+  await controller.unread("opaque-immediately-before-first-unread");
+  assert.deepEqual(queries, [{ after: "opaque-immediately-before-first-unread" }]);
+  assert.equal(controller.getSnapshot().messages[0].id, "message-51");
+  assert.equal(controller.getSnapshot().olderCursor, "before-51");
+  assert.equal(controller.getSnapshot().hasMoreNewer, true);
+  await controller.older(); assert.deepEqual(queries[1], { before: "before-51" });
+  assert.equal(controller.getSnapshot().messages[0].id, "message-1"); controller.stop();
+});
+
+test("unread anchoring does not automatically drain a larger backlog before explicit navigation", async () => {
+  const queries: unknown[] = [];
+  const controller = createRoomChatController({ context: "original", departure: null }, {
+    read: async query => { queries.push(query); return page(1, 50, "newer", { hasMoreNewer: true }); },
+    authority: async ids => ({ allowedIds: ids, room, visibilityKey: "blocks-1" }), send: async () => ({ message: message(400, true), idempotent: false }),
+  });
+  await controller.unread("opaque-unread-start");
+  assert.equal(queries.length, 1); assert.equal(controller.getSnapshot().messages.length, 50);
+  assert.equal(controller.getSnapshot().hasMoreNewer, true); controller.stop();
+});
+
 function fixture(initial = page(51, 100)) {
   const reads: { before?: string; after?: string }[] = [], attempts: { id: string; body: string }[] = [];
   let read: ChatTransport["read"] = async () => page(1, 0, "newer");

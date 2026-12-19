@@ -38,6 +38,7 @@ async function fixture(t: TestContext, realtime?: RealtimeReactController<Server
   t.mock.method(globalThis, "fetch", async (input: RequestInfo | URL, options?: RequestInit) => {
     const url = String(input);
     if (url.includes("get-session")) return authFetch();
+    if (url.endsWith("/unread")) return Response.json({ ok: true, unread: { roomId: room.id, count: "0", firstUnreadMessageId: null, firstUnreadCursor: null, readToken: null } });
     if (url.endsWith("/reconcile")) {
       historyReads++;
       const permission = await authority();
