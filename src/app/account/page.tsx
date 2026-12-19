@@ -5,6 +5,7 @@ import { roleLabels } from "@/lib/roles";
 import { AccountActions, AccountForm } from "./account-controls";
 import { PrivacySettings } from "../../components/presence/privacy-settings";
 import { NotificationSettings } from "../../components/push/notification-settings";
+import { GroupNotificationSettings } from "../../components/chat-notifications/notification-settings";
 import { accountReturnToken } from "../../../shared/auth-return";
 
 export const metadata = { title: "Your account | TutorSeekers" };
@@ -37,6 +38,7 @@ async function Account({ searchParams }: { searchParams: AccountSearchParams }) 
       </dl>
       <PrivacySettings key={session.user.id} accountUserId={session.user.id} accountDisplayName={session.user.name} />
       <NotificationSettings key={`notifications:${session.user.id}`} accountUserId={session.user.id} accountSessionId={session.session.id} />
+      <GroupNotificationSettings accountUserId={session.user.id} accountSessionId={session.session.id} />
       <AccountActions key={`${session.user.id}:${errorCode ?? ""}`} googleEnabled={googleEnabled}
         googleConnected={accounts.some((account) => account.providerId === "google")} errorCode={errorCode} />
     </>

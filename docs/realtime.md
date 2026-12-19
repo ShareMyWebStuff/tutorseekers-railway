@@ -1,5 +1,9 @@
 # Realtime service
 
+## Group notification delivery (TS-CHAT-013)
+
+The existing connection carries a distinct, strictly validated account-private `chat:notification` and `chat:notifications-reset`. A fixed-deadline bounded publisher uses current set-based message visibility, exact sessions and persistent preferences; it has no per-recipient queries, recipient outbox or preference allow-cache. Security fences precede ordinary dispatch; listener recovery drops optional alerts and durable unread recovers missed messages. Old unread and group transport contracts remain unchanged. See [notification contracts, rollout and rollback](chat-room-notifications.md) and [executed evidence](ts-chat-013-handover.md).
+
 ## Exact membership invalidation (TS-CHAT-012A)
 
 Internal `chat.room.membership_changed {roomId,userId}` identifies the account affected by a committed membership change. Migration 029 supplies the subject that the legacy room-only event omitted. The strict parser and pre-dispatch fence retire that account's unread/room/typing/occupancy authority immediately, including running admissions. Unchanged viewers receive no membership-activity unread hint and retain safe work; ordinary incoming/read changes coalesce behind finite running reconciliation. Missing subjects and legacy room/configuration/account/recovery events retain conservative fences.

@@ -1,3 +1,4 @@
+import { createRoomNotificationPublisher } from "./notifications/room-notifications";
 import { createServer } from "node:http";
 import type { Socket as NetworkSocket } from "node:net";
 import type { Duplex } from "node:stream";
@@ -126,9 +127,26 @@ export function createRealtimeServer<Events extends EventContract<Events> = Serv
     },
     onError: () => logger.warn("chat_unread_invalidation_failed"),
   });
+  const groupNotifications = createRoomNotificationPublisher({
+    connectedUsers: () => connectionManager.getConnectedUserIds(),
+    sessionUser: sessionId => connectionManager.getConnectedSessionUserId(sessionId),
+    recipients: (ids, users) => store.groupNotifications?.recipients(ids, users, connectionManager.getConnectedSessionIds()) ?? Promise.resolve([]),
+    emit(_userId, payload, target) {
+      if (shuttingDown || !store.groupNotifications) return;
+      const emit = connectionManager.emitToSessionAfterBaseline as ConnectionManager<ServerToClientEvents>["emitToSessionAfterBaseline"];
+      for (const sessionId of target.sessionIds) emit(sessionId, target.committedAt, "chat:notification", payload);
+    },
+    reset(userId, roomId) {
+      if (shuttingDown || !store.groupNotifications) return;
+      const emit = connectionManager.emitToUser as ConnectionManager<ServerToClientEvents>["emitToUser"];
+      emit(userId, "chat:notifications-reset", { version: 1, roomId });
+    },
+    onError: () => logger.warn("chat_notification_delivery_failed"),
+  });
   const dispatcher = createEventDispatcher({
     handlers: {
       ...createDatabaseEventHandlers(connectionManager, store.messaging),
+      "chat.notifications.preference_changed": async () => { /* Fenced before bounded dispatcher admission. */ },
       "chat.room.message_created": async event => { rooms.changed(event.roomId); },
       "chat.room.access_changed": async () => { /* Fenced before bounded dispatch below. */ },
       "chat.room.membership_changed": async () => { /* Exact member fenced before dispatch. */ },
@@ -140,6 +158,7 @@ export function createRealtimeServer<Events extends EventContract<Events> = Serv
     queueMax: config.eventQueueMax,
     reconcile: async () => {
       groupUnread.recover();
+      groupNotifications.recover();
       typing.invalidateAll();
       presence.invalidateAll();
       await rooms.reconcile();
@@ -159,6 +178,7 @@ export function createRealtimeServer<Events extends EventContract<Events> = Serv
       const parsed = parseDatabaseRealtimeNotification(notification.channel, notification.payload);
       if (parsed.ok) {
         const event = parsed.event;
+        groupNotifications.receive(event);
         // Read-cursor events retain their dispatcher ordering above. Access
         // fences run before queue admission, including an exact member subject.
         if (event.type !== "chat.room.read_changed") groupUnread.receive(event);
@@ -173,7 +193,7 @@ export function createRealtimeServer<Events extends EventContract<Events> = Serv
       dispatcher.receive(notification.channel, notification.payload);
     },
     onSubscribed: () => { typing.invalidateAll(); presence.invalidateAll(); dispatcher.reconcile(); },
-    onUnavailable: () => { typing.invalidateAll(); presence.invalidateAll(); rooms.unavailable(); groupUnread.recover(); },
+    onUnavailable: () => { typing.invalidateAll(); presence.invalidateAll(); rooms.unavailable(); groupUnread.recover(); groupNotifications.recover(); },
   });
   const observability = createRealtimeObservability(logger, {
     network: () => ({ sockets: io.sockets.sockets.size, transports: io.engine.clientsCount, tcpConnections: connections.size }),
@@ -205,7 +225,7 @@ export function createRealtimeServer<Events extends EventContract<Events> = Serv
       const stopped = Promise.allSettled([
         attempt(() => observability.stop()), attempt(() => listener.stop()),
         attempt(() => dispatcher.stop()), attempt(() => monitor.stop()),
-        attempt(() => groupUnread.stop()),
+        attempt(() => groupUnread.stop()), attempt(() => groupNotifications.stop()),
         attempt(() => typing.stop()), attempt(() => presence.stop()),
         attempt(() => rooms.stop()), attempt(() => connectionManager.stop()),
         attempt(() => authenticator.stop()), attempt(() => cleanup.stop()),
@@ -245,7 +265,7 @@ export function createRealtimeServer<Events extends EventContract<Events> = Serv
     typing,
     presence,
     rooms,
-    notifications: { listener, dispatcher, unread: groupUnread },
+    notifications: { listener, dispatcher, unread: groupUnread, group: groupNotifications },
     push,
     email,
     observability,

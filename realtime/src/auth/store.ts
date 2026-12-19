@@ -8,6 +8,7 @@ export interface Queryable {
 }
 
 export interface AuthenticationStore {
+  readonly groupNotifications?: import("../notifications/room-group-store").RoomGroupNotificationStore;
   readonly messaging?: MessagingNotificationStore;
   readonly rooms?: RoomNotificationStore;
   getPoolDiagnostics?(): Readonly<{ total: number; idle: number; waiting: number; max: number }>;

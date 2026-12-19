@@ -7,6 +7,7 @@ type DatabaseEventEnvelope = Readonly<{
 // Internal invalidation signals are distinct from browser-facing Socket.IO
 // events. They identify authoritative records, never credentials or room names.
 export type DatabaseRealtimeEvent = DatabaseEventEnvelope & (
+  | Readonly<{ type: "chat.notifications.preference_changed"; userId: string; roomId: string | null }>
   | Readonly<{ type: "chat.room.read_changed"; userId: string }>
   | Readonly<{ type: "chat.room.message_created"; roomId: string; messageId: string }>
   | Readonly<{ type: "chat.room.access_changed"; roomId: string }>
@@ -24,6 +25,7 @@ export type DatabaseRealtimeEvent = DatabaseEventEnvelope & (
 );
 
 export type DatabaseRealtimeEventInput = Partial<DatabaseEventEnvelope> & (
+  | Readonly<{ type: "chat.notifications.preference_changed"; userId: string; roomId: string | null }>
   | Readonly<{ type: "chat.room.read_changed"; userId: string }>
   | Readonly<{ type: "chat.room.message_created"; roomId: string; messageId: string }>
   | Readonly<{ type: "chat.room.access_changed"; roomId: string }>

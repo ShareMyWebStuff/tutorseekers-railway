@@ -9,6 +9,7 @@ import { admitSocketWrite, discardSocketTransport, privatePacketBytes } from "./
 
 export function createConnectionManager<Events extends EventContract<Events> = ServerToClientEvents>(io: RealtimeSocketServer<Events>, monitor: ReturnType<typeof createSessionMonitor>, options: { timeoutMs: number; isShuttingDown: () => boolean; logger: Logger; onDisconnect?: () => void; validateSessions: AuthenticationStore["validateSessions"] }) {
   const lifecycle = createConnectionLifecycle<Events>(monitor, options);
+  const notificationBaselines = new WeakMap<AuthenticatedSocket<Events>, number>();
   const reasons = new Set<ConnectionDisconnectReason>(["server_request", "session_revoked", "user_revoked", "session_expired", "shutdown", "initialisation_failed"]);
   const operationalReason = (reason: ConnectionDisconnectReason) => reasons.has(reason) ? reason : "server_request";
   let slowConsumers = 0, unavailableBuffers = 0, lastSlowWarning = -Infinity;
@@ -61,9 +62,27 @@ export function createConnectionManager<Events extends EventContract<Events> = S
 
   return {
     register: lifecycle.register,
-    activate: lifecycle.activate,
+    activate(socket: AuthenticatedSocket<Events>, registerHandlers: (socket: AuthenticatedSocket<Events>) => () => void): boolean {
+      const ready = lifecycle.activate(socket, registerHandlers);
+      // Authentication can precede a slow adapter join. Reconnect alerts start
+      // only when this connection actually becomes ready.
+      if (ready && !notificationBaselines.has(socket)) notificationBaselines.set(socket, Math.max(Date.now(), socket.data.authenticatedAt));
+      return ready;
+    },
     isReady: lifecycle.isReady,
     getConnectedUserIds: monitor.getConnectedUserIds,
+    getConnectedSessionIds: () => [...new Set([...io.sockets.sockets.values()].filter(socket => lifecycle.isReady(socket)).map(socket => socket.data.sessionId))],
+    getConnectedSessionUserId(sessionId: string): string | undefined {
+      const ids = io.sockets.adapter.rooms.get(getSessionRoom(sessionId));
+      if (ids) for (const id of ids) {
+        const socket = io.sockets.sockets.get(id);
+        if (socket && socket.data.sessionId === sessionId && lifecycle.isReady(socket)) return socket.data.userId;
+      }
+      return undefined;
+    },
+    emitToSessionAfterBaseline<Event extends PrivateEventName<Events>>(sessionId: string, committedAt: number, event: Event, ...args: Parameters<Events[Event]>): number {
+      return visit(getSessionRoom(sessionId), socket => socket.data.sessionId === sessionId, socket => (notificationBaselines.get(socket) ?? Infinity) <= committedAt ? emit(socket, event, args) : 0);
+    },
     remove: lifecycle.remove,
     getDeliveryDiagnostics: () => Object.freeze({ slowConsumers, unavailableBuffers }),
     canWriteToSocket(socketId: string, prospectiveBytes: number): boolean {

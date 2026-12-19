@@ -12,7 +12,9 @@ import { DEFAULT_EMAIL_POLICY } from "../../shared/server/email-config.js";
 import { DEFAULT_PUSH_POLICY } from "../../shared/server/push-config.js";
 import { chatActorFor, chatFixture, rejectedChatTransaction, seedChatMember } from "../chat-test-helpers.js";
 
-const tables = ["chat_room", "chat_room_member", "chat_room_message", "chat_room_audit_event", "chat_room_restriction", "chat_room_admin_create_request", "chat_room_admin_rate_limit", "chat_room_tutor_create_request", "chat_room_tutor_rate_limit", "chat_room_member_rate_limit", "chat_room_membership_request", "chat_room_invitation", "chat_room_workflow_rate_limit", "chat_room_message_rate_limit"];
+// The populated016 regression deliberately stops at migration025.
+const historicalTables = ["chat_room", "chat_room_member", "chat_room_message", "chat_room_audit_event", "chat_room_restriction", "chat_room_admin_create_request", "chat_room_admin_rate_limit", "chat_room_tutor_create_request", "chat_room_tutor_rate_limit", "chat_room_member_rate_limit", "chat_room_membership_request", "chat_room_invitation", "chat_room_workflow_rate_limit", "chat_room_message_rate_limit"];
+const tables = [...historicalTables, "chat_room_notification_preference"];
 async function snapshots(pool: Pool, schema: string) {
   const relations = (await pool.query<{ name: string }>('SELECT tablename AS name FROM pg_tables WHERE schemaname=$1 ORDER BY tablename', [schema])).rows;
   return Promise.all(relations.map(async ({ name }) => {
@@ -67,11 +69,11 @@ test("populated016 upgrade preserves accounts, private history/unread, receipt/p
   await f.applyMigration("024_chat_room_message_rate_limit.sql");
   await f.applyMigration("025_chat_room_live_notifications.sql");
   const after = await snapshots(f.pool, f.schema);
-  assert.deepEqual(after.filter(row => !tables.includes(row.table)), before);
+  assert.deepEqual(after.filter(row => !historicalTables.includes(row.table)), before);
   assert.deepEqual(await messages.getUnreadCounts(s), unreadBefore);
   assert.equal(reply.message.sequence, "2");
   for (const item of originalFunctions) assert.equal((await f.pool.query<{ definition: string }>('SELECT pg_get_functiondef($1::regprocedure) AS definition', [item.name])).rows[0].definition, item.definition);
-  for (const table of tables) assert.equal((await f.pool.query(`SELECT count(*)::int AS count FROM "${table}"`)).rows[0].count, 0);
+  for (const table of historicalTables) assert.equal((await f.pool.query(`SELECT count(*)::int AS count FROM "${table}"`)).rows[0].count, 0);
 });
 
 test("database chat integrity allocates ordering, preserves ownership and bounds generation/read state", { timeout: 45_000 }, async t => {
