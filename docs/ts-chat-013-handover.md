@@ -135,11 +135,19 @@ The first broad unread-browser attempt stopped in scenario I with an aggregate n
 
 Final environment cleanup initially reported `No such container` from a redundant `docker rm`: the disposable container had been created with `--rm` and removed itself when stopped. Independent Docker unmount/destroy events and subsequent container/volume absence checks confirmed its exact anonymous volume was removed. The final cleanup proof also verifies all three database audits, preserved original containers and released ports.
 
+## CI private-wire fixture correction
+
+The first GitHub Actions run on commit `546721aa1b83264a6c40e3e1584e10d9afd3826b` passed its complete application job but failed the private database job. An older permission regression placed the new `chat:notifications-reset` packet in an exact private-conversation event array. Local reproduction recorded 3/9 passing and 6 failed records, including consequential failures after the first block assertion interrupted its scenario. The secondary always-cleanup step also rejected because the performance seed had not run.
+
+Only `tests/integration/messaging-reply-permissions.test.ts` changes in the correction: group resets are captured separately, validated strictly as exactly `{version:1,roomId:null}`, and checked for each affected recipient. Unrelated accounts, uncommitted changes, no-op changes and rollbacks must receive zero group resets. Existing exact private-event expectations are preserved; an unexpected group new-message notification still fails. The focused corrected regression passed **9/9**, targeted ESLint passed, and `messaging:typecheck` passed. The complete `npm run messaging:test:db` then passed **269/269** in **187.594s**, with natural exit 0 and zero skips/cancellations. The focused nine records are not added again to the selected aggregate below.
+
+No product, native-browser fixture, benchmark or runtime dependency changed. This integration file is outside the declared 492-entry native manifest; all 492 entries, the build ID, nine benchmark dependencies and the separately reviewed React unit fixture still match. Three browser qualifications and measured performance therefore remain applicable. Final proof: `final-after-ci-fix-source-proof.json`. Exact-head CI is checked again on the new corrective commit; its final result belongs to the delivery report.
+
 ## Final command ledger
 
-All **23 required command families plus 5 applicable additional families** passed: **30/30 qualified invocations**, including the three consecutive notification browser runs. Their Node summaries contain **3040 passing records**, with zero final failures, skips or cancellations. This count includes aggregate parents, nested tests and the three qualified repetitions; it is not a count of unique assertions. Earlier failures remain explicitly excluded and retained in the development ledger.
+All **23 required command families plus 6 applicable additional families** passed: **31/31 qualified invocations**, including the three consecutive notification browser runs. Their Node summaries contain **3309 passing records**, with zero final failures, skips or cancellations. This count includes aggregate parents, nested tests and the three qualified repetitions; it is not a count of unique assertions. Earlier failures remain explicitly excluded and retained in the development ledger.
 
-The additional families are `perf:typecheck`, `realtime:build`, and the private browser, push and email checks. Push/email use controlled fixture transports, not external recipients. The initial ignored push-runner preflight used an obsolete default import from the installed ESM `web-push` package and failed before npm/test startup; correcting it to the installed named export required no repository source change. `npm test` is a separate GitHub Actions command, not a claimed local execution.
+The additional families are `perf:typecheck`, `realtime:build`, and the private database, browser, push and email checks. Push/email use controlled fixture transports, not external recipients. The initial ignored push-runner preflight used an obsolete default import from the installed ESM `web-push` package and failed before npm/test startup; correcting it to the installed named export required no repository source change. `npm test` is a separate GitHub Actions command, not a claimed local execution.
 
 | Command | Result | Passing records | Seconds | Evidence label |
 | --- | --- | ---: | ---: | --- |
@@ -152,8 +160,9 @@ The additional families are `perf:typecheck`, `realtime:build`, and the private 
 | npm run realtime:client:typecheck | PASS | - | 21.272 | final-v2-realtime-client-typecheck |
 | npm run realtime:test | PASS | 757/757 | 86.790 | final-core-realtime-test |
 | npm run realtime:test:db | PASS | 98/98 | 42.479 | final-realtime-db |
-| npm run messaging:typecheck | PASS | - | 23.846 | final-v2-messaging-typecheck |
+| npm run messaging:typecheck | PASS | - | 11.625 | ci-final-messaging-typecheck |
 | npm run messaging:test | PASS | 548/548 | 47.006 | final-core-messaging-test |
+| npm run messaging:test:db | PASS | 269/269 | 187.594 | ci-final-messaging-db |
 | npm run chat:test:directory | PASS | 23/23 | 128.269 | final-browsers-chat-test-directory |
 | npm run chat:test:membership | PASS | 12/12 | 56.493 | final-browsers-chat-test-membership |
 | npm run chat:test:messages | PASS | 9/9 | 35.693 | final-browsers-chat-test-messages |
@@ -181,3 +190,5 @@ The additional families are `perf:typecheck`, `realtime:build`, and the private 
 Every qualified browser invocation terminated naturally and closed its owned fixture, realtime listener/server, sockets and pools. Final independent SQL checks across all **three** disposable test databases found **0 fixture schemas, 0 other client backends and 0 temporary roles**. The exact ticket-labelled test container and its owned volumes were stopped and removed after validation. All four pre-existing containers were preserved. Test ports **64898, 64921 and 64922** were rebound successfully, and the generated private database configuration was removed. Normal application configuration and the ordinary development database were preserved.
 
 Proof: ignored `cleanup-database-proof.json` and `cleanup-container-proof.json`, plus the per-run shutdown reports. Large generated evidence remains under ignored `dist/ts-chat-013`; permanent regression tests and measured summaries are committed. Final GitHub SHA/PR/Actions/mergeability results belong to the delivery report and `delivery-proof.json`. There are no outstanding local validation commands.
+
+The CI correction used a freshly created second disposable environment. After its final private-database run, independent checks again found zero fixture schemas, other client backends or temporary roles in all three test databases. Its exact owned volume names were recorded before stop and verified absent afterward, with the original four containers preserved and all test ports released. The generated correction credentials were removed. Additional proof is retained under `dist/ts-chat-013/ci-correction/cleanup-*.json`.
