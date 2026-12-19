@@ -426,10 +426,15 @@ export function createRoomTypingManager(options: {
       else schedule(source.roomId, "departure");
       arm();
     },
-    invalidateUser(userId: string, roomIds: readonly string[]) {
+    invalidateUser(userId: string, roomIds: readonly string[], exactMembership = false) {
       if (stopped) return;
       for (const roomId of roomIds) {
         const cache = caches.get(roomId);
+        // A precise membership hint for an absent subject cannot affect the
+        // captured activity/authority. Keep it out of pending work and denied
+        // sets; real subjects retain the same immediate publication fence.
+        if (exactMembership && !cache?.snapshot.members.some(member => member.userId === userId)
+          && !options.sources(roomId).some(source => source.userId === userId) && !roomAccounts.get(roomId)?.has(userId)) continue;
         cache?.deniedUsers.add(userId);
         for (const [id, grant] of cache?.grants ?? []) if (grant.userId === userId) cache!.grants.delete(id);
         for (const source of options.sources(roomId)) if (source.userId === userId) invalidateView(source);

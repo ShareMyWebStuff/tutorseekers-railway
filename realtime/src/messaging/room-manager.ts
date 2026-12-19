@@ -291,6 +291,14 @@ export function createRoomSubscriptionManager(options: {
     typingStart(socketId: string, input: unknown, callback?: unknown) { roomTyping.start(socketId, input, callback); },
     typingStop(socketId: string, input: unknown) { roomTyping.stopSource(socketId, input); },
     invalidateRoom(roomId: string) { admissionRevision++; roomTyping.invalidateRoom(roomId); occupancy?.invalidateRoom(roomId); invalidate(byRoom.get(roomId) ?? [], true, true); },
+    invalidateMembership(roomId: string, userId: string) {
+      // The trusted subject is exact: fence its running admission/typing/
+      // occupancy immediately, while unrelated viewers keep their valid
+      // admission and read evidence. Owner account/config changes still use
+      // the broader existing invalidations below.
+      roomTyping.invalidateUser(userId, [roomId], true); occupancy?.invalidateMembership(roomId, userId);
+      invalidate([...(byRoom.get(roomId) ?? [])].filter(source => source.identity.userId === userId), true, true);
+    },
     invalidateUser(userId: string) {
       admissionRevision++;
       const entries = [...byUser.get(userId) ?? []], ownerRooms = new Set(entries.flatMap(source => source.view && source.identity.userId !== userId ? [source.view.roomId] : []));

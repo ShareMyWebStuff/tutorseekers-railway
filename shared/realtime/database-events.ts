@@ -3,8 +3,10 @@ import type { DatabaseEventParseResult, DatabaseRealtimeEvent } from "./database
 export const realtimeNotificationChannel = "tutorseekers_realtime";
 export const maximumDatabaseEventBytes = 2_048;
 export const databaseEventFields = Object.freeze({
+  "chat.room.read_changed": ["userId"],
   "chat.room.message_created": ["roomId", "messageId"],
   "chat.room.access_changed": ["roomId"],
+  "chat.room.membership_changed": ["roomId", "userId"],
   "chat.room.account_changed": ["userId"],
   "session.revoked": ["sessionId"],
   "user.access_changed": ["userId"],
@@ -54,10 +56,14 @@ export function validateDatabaseRealtimeEvent(value: unknown): DatabaseRealtimeE
   // Copy only allowlisted primitive fields. Inherited fields, custom toJSON
   // behavior and later caller mutations cannot change a validated event.
   switch (value.type) {
+    case "chat.room.read_changed": return isIdentifier(value.userId)
+      ? Object.freeze({ ...envelope, type: "chat.room.read_changed", userId: value.userId }) : null;
     case "chat.room.message_created": return typeof value.roomId === "string" && uuid.test(value.roomId) && typeof value.messageId === "string" && uuid.test(value.messageId)
       ? Object.freeze({ ...envelope, type: "chat.room.message_created", roomId: value.roomId, messageId: value.messageId }) : null;
     case "chat.room.access_changed": return typeof value.roomId === "string" && uuid.test(value.roomId)
       ? Object.freeze({ ...envelope, type: "chat.room.access_changed", roomId: value.roomId }) : null;
+    case "chat.room.membership_changed": return typeof value.roomId === "string" && uuid.test(value.roomId) && isIdentifier(value.userId)
+      ? Object.freeze({ ...envelope, type: "chat.room.membership_changed", roomId: value.roomId, userId: value.userId }) : null;
     case "chat.room.account_changed": return isIdentifier(value.userId)
       ? Object.freeze({ ...envelope, type: "chat.room.account_changed", userId: value.userId }) : null;
     case "session.revoked": return isIdentifier(value.sessionId) ? Object.freeze({ ...envelope, type: "session.revoked", sessionId: value.sessionId }) : null;

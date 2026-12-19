@@ -90,6 +90,18 @@ function fixture(size = 1_000) {
     healthy: (value: boolean) => { healthy = value; }, fail: (value: boolean) => { failing = value; }, failedEmits: () => failedEmits };
 }
 
+test("R22 absent membership subjects cannot cancel safe yielded typing publication or grow its pending work", t => {
+  const f = fixture(); t.after(f.close); f.warm(); f.beginYield();
+  const before = f.manager.getDiagnostics();
+  for (let index = 0; index < 1_000; index++) { f.manager.invalidateUser(`absent-member-${index}`, [roomId], true); f.clock.turn(); }
+  f.clock.drain();
+  const after = f.manager.getDiagnostics();
+  assert.equal(after.abandonedPublicationPasses, before.abandonedPublicationPasses);
+  assert.equal(after.abandonedPublicationReasons.user, before.abandonedPublicationReasons.user);
+  assert(after.completedPublicationPasses > before.completedPublicationPasses);
+  assert.equal(after.pending, 0); assert.equal(after.active, 0);
+});
+
 test("R19 occasional accepted bursts and one highly active rate-limited participant cannot starve 1,000 eligible viewers", t => {
   const f = fixture(); t.after(f.close); f.warm();
   const started = f.clock.now(); let hotAccepted = 0, hotLimited = 0, burstAccepted = 0;

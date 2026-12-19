@@ -1,6 +1,6 @@
 {
   "extends": "./tsconfig.json",
   "compilerOptions": { "noEmit": true, "incremental": false, "target": "ES2022", "plugins": [] },
-  "include": ["benchmarks/performance/**/*.ts", "benchmarks/chat-room-typing.ts", "benchmarks/chat-room-typing-continuous.ts", "tests/performance-*.test.ts"],
+  "include": ["benchmarks/performance/**/*.ts", "benchmarks/chat-room-typing.ts", "benchmarks/chat-room-typing-continuous.ts", "benchmarks/chat-room-unread.ts", "benchmarks/chat-room-unread-reconciliation.ts", "benchmarks/chat-room-unread-reconciliation-workload.ts", "tests/performance-*.test.ts"],
   "exclude": ["node_modules", "dist"]
 }

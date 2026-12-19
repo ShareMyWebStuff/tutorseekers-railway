@@ -39,8 +39,13 @@ test("room cards identify each View room action and show joined, private and ful
 test("directory links provide real selected section navigation and a bounded-page return", () => {
   const doc = documentFor(renderToStaticMarkup(DirectorySections({ tab: "community" })));
   assert.equal(doc.querySelector("nav")?.getAttribute("aria-label"), "Room sections");
-  assert.deepEqual([...doc.querySelectorAll("a")].map(link => link.textContent), ["My Rooms", "Community Rooms", "Tutor Rooms", "Invitations"]);
+  assert.deepEqual([...doc.querySelectorAll("a")].map(link => link.textContent), ["My Rooms", "Community Rooms", "Tutor Rooms", "Invitations", "Rooms with unread messages"]);
   assert.equal(doc.querySelector('[aria-current="page"]')?.textContent, "Community Rooms");
+  assert.equal(doc.querySelectorAll('[aria-current="page"]').length, 1);
+  const unread = [...doc.querySelectorAll("a")].find(link => link.textContent === "Rooms with unread messages")!;
+  assert.equal(unread.getAttribute("href"), "/chat-rooms/unread");
+  assert.equal(unread.hasAttribute("aria-current"), false);
+  assert.equal(unread.hasAttribute("target"), false, "Unread navigation must remain in the current browsing context.");
   const result = documentFor(renderToStaticMarkup(DirectoryResults({ page: { items: [], nextCursor: null }, query: { tab: "tutors", cursor } })));
   assert(result.body.textContent?.includes("There are no more rooms on this page."));
   const first = [...result.querySelectorAll("a")].find(link => link.textContent === "First page")!;

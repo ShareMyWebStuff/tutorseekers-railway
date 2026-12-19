@@ -13,16 +13,18 @@ import { validateRoomEnum, validateRoomFields, validateRoomMessageBody, validate
 
 const denied = (): never => { throw new ChatRoomError("UNAVAILABLE", "ROOM_UNAVAILABLE"); };
 const conflict = (): never => { throw new ChatRoomError("CONFLICT"); };
-const fence = (tx: ChatRoomTransaction): RoomMessageFence => {
+export const roomMessageFence = (tx: ChatRoomTransaction): RoomMessageFence => {
   const member = tx.context.membership ?? denied();
   return { generation: member.membershipGeneration, history: member.historyStartSequence, revision: member.restrictionRevision, admission: member.joinedAt };
 };
+const fence = roomMessageFence;
 // Role changes advance the canonical mutation generation, but preserve the
 // database-managed joinedAt of a continuous admission. Leave/rejoin always
 // replaces joinedAt, even when no message advanced the history boundary.
 // Legacy contexts without admission retain the original exact-generation fence.
-const sameFence = (first: RoomMessageFence, second: RoomMessageFence) => first.history === second.history && first.revision === second.revision
+export const sameRoomMessageFence = (first: RoomMessageFence, second: RoomMessageFence) => first.history === second.history && first.revision === second.revision
   && (first.admission !== undefined ? first.admission === second.admission && BigInt(first.generation) <= BigInt(second.generation) : first.generation === second.generation);
+const sameFence = sameRoomMessageFence;
 function readable(tx: ChatRoomTransaction) {
   if (!canReadRoomMessages(tx.context).allowed) denied();
 }
@@ -52,6 +54,14 @@ async function roomProjection(tx: ChatRoomTransaction): Promise<RoomChatRoom> {
     canLeave: canLeaveRoom(tx.context).allowed, canManage: canManageRoom(tx.context).allowed };
 }
 
+export async function roomMessageVisibilityKey(actor: TrustedMessagingActor, roomId: string, tx: ChatRoomTransaction, secret: string): Promise<string> {
+  const { digest } = (await tx.client.query<{ digest: string }>(`SELECT md5(COALESCE(string_agg("blockerIdentityId"::text||':'||"blockedIdentityId"::text,','
+    ORDER BY "blockerIdentityId","blockedIdentityId"),'')) AS digest FROM user_block WHERE "blockerIdentityId"=$1 OR "blockedIdentityId"=$1`, [tx.actor.identityId])).rows[0];
+  const current = fence(tx);
+  return createHmac("sha256", secret).update(JSON.stringify(["room-message-visibility-v1", getMessagingActorIdentity(actor), roomId,
+    { admission: current.admission, history: current.history, revision: current.revision }, digest])).digest("base64url");
+}
+
 export function createRoomMessageRepository(pool: Pick<Pool, "connect">, options: Readonly<{ secret?: string; readLimit?: number; sendLimit?: number }> = {}) {
   validateRoomFields(options, ["secret", "readLimit", "sendLimit"]);
   const readLimit = options.readLimit ?? roomMessageLimits.readDefault, sendLimit = options.sendLimit ?? roomMessageLimits.sendDefault;
@@ -69,11 +79,7 @@ export function createRoomMessageRepository(pool: Pick<Pool, "connect">, options
     // Existing readAccessGeneration belongs to private conversation participants
     // and misses room-only peers. Hash the caller's indexed block edges in SQL;
     // neither identifiers nor block counts leave the server.
-    const { digest } = (await tx.client.query<{ digest: string }>(`SELECT md5(COALESCE(string_agg("blockerIdentityId"::text||':'||"blockedIdentityId"::text,','
-      ORDER BY "blockerIdentityId","blockedIdentityId"),'')) AS digest FROM user_block WHERE "blockerIdentityId"=$1 OR "blockedIdentityId"=$1`, [tx.actor.identityId])).rows[0];
-    const current = fence(tx);
-    return createHmac("sha256", secret()).update(JSON.stringify(["room-message-visibility-v1", getMessagingActorIdentity(actor), roomId,
-      { admission: current.admission, history: current.history, revision: current.revision }, digest])).digest("base64url");
+    return roomMessageVisibilityKey(actor, roomId, tx, secret());
   };
   const page = async (actor: TrustedMessagingActor, roomId: string, tx: ChatRoomTransaction, input: Readonly<{ before?: string; after?: string; limit?: number }>, currentVisibilityKey?: string): Promise<RoomMessagePage> => {
     readable(tx);

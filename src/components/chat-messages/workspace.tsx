@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
+import { Component, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode, type RefObject } from "react";
 import { flushSync } from "react-dom";
 import { ArrowLeft, ArrowDown, RefreshCw, Send, Users } from "lucide-react";
 import { authClient } from "@/lib/auth-client";
@@ -21,17 +21,43 @@ import { useRoomOccupancy } from "./use-room-occupancy";
 import { RoomOnlineButton, RoomParticipantsPanel } from "./room-participants";
 import { useRoomTyping } from "./use-room-typing";
 import { RoomTypingIndicator } from "./room-typing-indicator";
+import { createRoomUnreadController, createRoomUnreadTransport } from "./room-unread-controller";
+import { useRoomUnreadProgress } from "./use-room-unread-progress";
 
 async function sessionScope(userId: string, sessionId: string) {
   const bytes = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(["chat-directory-v1", userId, sessionId])));
   return btoa(String.fromCharCode(...new Uint8Array(bytes))).replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "");
 }
-type ScrollPosition = { id: string | null; top: number; scrollTop: number; nearBottom: boolean; kind: "older" | "newer" | "initial" | "verify" | "sent" };
+type ScrollPosition = { id: string | null; top: number; scrollTop: number; nearBottom: boolean; kind: "older" | "newer" | "initial" | "unread" | "verify" | "sent" };
+type DividerViewportProps = { boundary: string | null; revision: number; ready: boolean; history: RefObject<HTMLDivElement | null>; children: ReactNode };
+type DividerViewportSnapshot = { id: string; top: number };
+
+/** Capture immediately before React changes the divider. Earlier resizing,
+ * reflow or page scrolling must never be mistaken for that commit's movement. */
+class UnreadDividerViewport extends Component<DividerViewportProps, object, DividerViewportSnapshot | null> {
+  getSnapshotBeforeUpdate(previous: Readonly<DividerViewportProps>): DividerViewportSnapshot | null {
+    if (!previous.ready || !this.props.ready || previous.revision !== this.props.revision || previous.boundary === this.props.boundary) return null;
+    const element = this.props.history.current;
+    if (!element) return null;
+    const bounds = element.getBoundingClientRect();
+    const anchor = [...element.querySelectorAll<HTMLElement>("article[data-message-id]")].find(item => item.getBoundingClientRect().bottom > bounds.top + 3);
+    return bounds.height > 0 && anchor?.dataset.messageId ? { id: anchor.dataset.messageId, top: anchor.getBoundingClientRect().top - bounds.top } : null;
+  }
+  componentDidUpdate(_previous: Readonly<DividerViewportProps>, _state: Readonly<object>, snapshot?: DividerViewportSnapshot | null) {
+    const element = this.props.history.current;
+    if (!snapshot || !element) return;
+    const anchor = [...element.querySelectorAll<HTMLElement>("article[data-message-id]")].find(item => item.dataset.messageId === snapshot.id);
+    if (anchor) element.scrollTop += anchor.getBoundingClientRect().top - element.getBoundingClientRect().top - snapshot.top;
+  }
+  render() { return this.props.children; }
+}
 
 /** All protected metadata and bodies arrive through the client transport. The
  * server shell contains neither, so a confirmed loss removes every DOM copy. */
 export function RoomChatWorkspace({ roomId, shell, scope, query }: { roomId: string; shell: RoomChatShell; scope: string; query: DirectoryQuery }) {
   const [controller] = useState(() => createRoomChatController(shell, createRoomChatTransport(roomId, shell.context)));
+  const [unreadController] = useState(() => createRoomUnreadController(createRoomUnreadTransport(roomId, shell.context)));
+  const unreadOpened = useRef(false), unreadPositionMessage = useRef<string | null>(null), unreadPositionPending = useRef(false);
   const state = useSyncExternalStore(controller.subscribe, controller.getSnapshot, controller.getServerSnapshot);
   const session = authClient.useSession();
   const [clock, setClock] = useState<ChatClock>(null);
@@ -64,12 +90,26 @@ export function RoomChatWorkspace({ roomId, shell, scope, query }: { roomId: str
   };
   const conceal = () => {
     capture("verify");
+    unreadController.pause();
     const element = protectedContent.current;
     if (element) { element.hidden = true; element.inert = true; element.setAttribute("aria-hidden", "true"); }
     controller.conceal();
   };
-  const verifyHistoryAccess = () => {
+  const verifyHistoryAccess = async () => {
     capture("verify");
+    if (!unreadOpened.current) {
+      const epoch = authEpoch.current;
+      const unread = await unreadController.load();
+      if (epoch !== authEpoch.current || suspended.current || document.visibilityState === "hidden" || controller.getSnapshot().access === "denied") return;
+      if (!unread) {
+        if (unreadController.getSnapshot().denied) deny();
+        else controller.temporary("We couldn't load your unread position. Check access again to retry safely.");
+        return;
+      }
+      unreadOpened.current = true; unreadPositionMessage.current = unread.firstUnreadMessageId; unreadPositionPending.current = unread.firstUnreadCursor !== null;
+      capture(unread.firstUnreadCursor ? "unread" : "initial");
+      return controller.unread(unread.firstUnreadCursor);
+    }
     return controller.verify(scroll.current?.nearBottom === false);
   };
   const invalidateVerification = () => {
@@ -79,7 +119,7 @@ export function RoomChatWorkspace({ roomId, shell, scope, query }: { roomId: str
     if (work.timeout !== null) clearTimeout(work.timeout);
     work.timeout = null;
   };
-  const deny = () => { invalidateVerification(); verification.current.pending = false; suspended.current = true; controller.deny(); };
+  const deny = () => { invalidateVerification(); verification.current.pending = false; suspended.current = true; unreadController.clear(); controller.deny(); };
   const verifySession = async () => {
     const work = verification.current;
     if (!work.mounted || controller.getSnapshot().access === "denied") return;
@@ -194,7 +234,12 @@ export function RoomChatWorkspace({ roomId, shell, scope, query }: { roomId: str
     const element = history.current;
     if (!element) return;
     const saved = scroll.current;
-    if (!saved || saved.kind === "initial" || saved.kind === "sent" || (saved.kind === "newer" && saved.nearBottom)) {
+    if (unreadPositionPending.current || saved?.kind === "unread") {
+      const divider = [...element.querySelectorAll<HTMLElement>("[data-unread-divider]")].find(item => item.dataset.unreadDivider === unreadPositionMessage.current);
+      const anchor = divider ?? [...element.querySelectorAll<HTMLElement>("article[data-message-id]")].find(item => item.dataset.messageId === unreadPositionMessage.current);
+      element.scrollTop = anchor ? element.scrollTop + anchor.getBoundingClientRect().top - element.getBoundingClientRect().top - 12 : 0;
+      unreadPositionPending.current = false;
+    } else if (!saved || saved.kind === "initial" || saved.kind === "sent" || (saved.kind === "newer" && saved.nearBottom)) {
       element.scrollTop = element.scrollHeight;
     } else {
       const anchor = saved.id ? [...element.querySelectorAll<HTMLElement>("article[data-message-id]")].find(item => item.dataset.messageId === saved.id) : null;
@@ -211,6 +256,11 @@ export function RoomChatWorkspace({ roomId, shell, scope, query }: { roomId: str
   }, [state.draft, state.access]);
 
   const ready = state.access === "ready";
+  const unreadState = useRoomUnreadProgress({ roomId, controller: unreadController, chat: controller, ready, history, workspace: protectedContent, denied: deny });
+  // Entry/navigation positioning is historical. The rendered divider always
+  // follows the latest authoritative boundary in the current authorised page.
+  const unreadId = ready && unreadState.unread?.count !== "0" ? unreadState.unread?.firstUnreadMessageId : null;
+  const visibleUnreadBoundary = state.messages.some(message => message.id === unreadId && !message.isOwnMessage) ? unreadId ?? null : null;
   const occupancyEligible = ready && (state.room?.status === "active" || state.room?.status === "locked");
   const occupancy = useRoomOccupancy({ roomId, source: occupancySource, enabled: occupancyEligible, opened: peopleOpen });
   const checkingTyping = () => state.access === "checking" && !pending && !failedSession && !suspended.current && validated.current === JSON.stringify([userId, sessionId]);
@@ -224,6 +274,19 @@ export function RoomChatWorkspace({ roomId, shell, scope, query }: { roomId: str
   };
   const changePeopleOpen = (open: boolean) => { if (open && !canAct()) return; capture("verify", true); setPeopleOpen(open); };
   const run = (kind: ScrollPosition["kind"], action: () => Promise<void>) => { if (!canAct()) return; capture(kind); void action(); };
+  const goToUnread = async () => {
+    if (!canAct()) return;
+    const unread = await unreadController.load();
+    if (!canAct() || !unread) return;
+    unreadPositionMessage.current = unread.firstUnreadMessageId;
+    unreadPositionPending.current = unread.firstUnreadCursor !== null;
+    run(unread.firstUnreadCursor ? "unread" : "initial", () => controller.unread(unread.firstUnreadCursor));
+  };
+  const markAllRead = async () => {
+    const token = unreadController.getSnapshot().unread?.readToken;
+    if (!canAct() || !token) return;
+    if (await unreadController.markAll(token) && canAct()) controller.announce("Messages up to the agreed snapshot were marked as read. Newer messages stay unread.");
+  };
   const send = () => { typing.stop(); if (controller.getSnapshot().sendCooldownUntil === null) run("sent", controller.send); };
   const count = [...state.draft].length;
   const sendCoolingDown = state.sendCooldownUntil !== null;
@@ -247,6 +310,11 @@ export function RoomChatWorkspace({ roomId, shell, scope, query }: { roomId: str
           <div className="flex min-w-0 flex-col items-start justify-between gap-3 sm:flex-row"><div className="min-w-0 flex-1"><a href={backHref} className="mb-2 inline-flex min-h-9 items-center gap-2 rounded text-xs font-medium underline-offset-4 hover:underline"><ArrowLeft className="size-4" aria-hidden="true" />Back to Chat Rooms</a><h1 className="break-words text-xl leading-tight font-semibold [overflow-wrap:anywhere] sm:text-2xl">{room.name}</h1><p className="mt-1 break-words text-xs text-muted-foreground [overflow-wrap:anywhere]">{[room.subject, room.educationLevel].filter(Boolean).join(" · ") || "Group discussion"}</p></div><Button type="button" variant="outline" className="min-h-11 shrink-0 self-start" disabled={state.sending || state.historyLoading} onClick={() => run("newer", controller.refresh)}><RefreshCw className="size-4" aria-hidden="true" /><span>Refresh messages</span></Button></div>
           <div className="flex flex-wrap items-center justify-between gap-2"><p className="flex items-center gap-1.5 text-xs text-muted-foreground"><Users className="size-4" aria-hidden="true" />{room.activeMembers} of {room.maxMembers} members<span className="ml-2 rounded-full border px-2 py-0.5 capitalize">{room.status}</span></p><details className="group w-full rounded-lg border border-border bg-secondary/35 p-2.5"><summary className="min-h-7 cursor-pointer text-sm font-semibold focus-visible:outline-2 focus-visible:outline-offset-2">Room information</summary><div className="space-y-3 pt-3 text-sm leading-relaxed"><p className="break-words whitespace-pre-wrap [overflow-wrap:anywhere]">{room.description || "No description provided."}</p><dl className="grid gap-3 sm:grid-cols-2"><div><dt className="text-xs text-muted-foreground">Subject</dt><dd>{room.subject || "General discussion"}</dd></div><div><dt className="text-xs text-muted-foreground">Education level</dt><dd>{room.educationLevel || "All levels"}</dd></div><div><dt className="text-xs text-muted-foreground">Membership capacity</dt><dd>{room.activeMembers} of {room.maxMembers} members</dd></div><div><dt className="text-xs text-muted-foreground">Visibility</dt><dd className="capitalize">{room.visibility.replaceAll("_", " ")}</dd></div><div><dt className="text-xs text-muted-foreground">Posting permissions</dt><dd>{room.postingMode === "all_members" ? "All members" : room.postingMode === "owner_only" ? "Room owner only" : "Tutor and moderators"}</dd></div></dl><div><h2 className="font-semibold">Room rules</h2><p className="mt-1 break-words whitespace-pre-wrap [overflow-wrap:anywhere]">{room.rules || "No additional room rules have been provided."}</p></div><div className="flex flex-wrap gap-3">{room.canManage && <Button asChild variant="outline" className="min-h-11"><a href={`/tutor/chat-rooms/${room.id}`}>Manage room</a></Button>}{room.canLeave && shell.departure && <LeaveRoomButton roomId={roomId} roomName={room.name} token={shell.departure.leaveToken} moderator={shell.departure.moderator} requiresInvitation={room.visibility !== "public"} returnHref={departureHref} />}</div></div></details></div>
           {occupancyEligible && <RoomOnlineButton occupancy={occupancy} open={peopleOpen} onClick={() => changePeopleOpen(!peopleOpen)} trigger={peopleTrigger} />}
+          <div className="flex flex-wrap items-center gap-2" aria-label="Room unread messages">
+            {unreadState.unread && unreadState.unread.count !== "0" && <><span role="status" className="text-xs font-medium">{unreadState.unread.count} unread {unreadState.unread.count === "1" ? "message" : "messages"}</span><Button type="button" variant="outline" className="min-h-11" disabled={unreadState.busy || state.historyLoading || state.sending} onClick={() => void goToUnread()}>Go to unread messages</Button></>}
+            <Button type="button" variant="outline" className="min-h-11" disabled={unreadState.busy || !unreadState.unread?.readToken || unreadState.unread.count === "0"} onClick={() => void markAllRead()}>Mark all as read</Button>
+            {unreadState.error && <p role="status" className="w-full text-xs text-muted-foreground">{unreadState.error}</p>}
+          </div>
         </header>
         <div className="flex min-h-0 flex-1 gap-3">
         <div className="flex min-h-0 min-w-0 flex-1 flex-col gap-3">
@@ -254,7 +322,7 @@ export function RoomChatWorkspace({ roomId, shell, scope, query }: { roomId: str
           <div ref={history} role="region" aria-label="Room message history" tabIndex={0} className="min-h-0 flex-1 space-y-3 overflow-y-auto overscroll-contain p-3 focus-visible:outline-2 focus-visible:outline-inset sm:p-5" onScroll={() => { const element = history.current; if (element) setJump(element.scrollHeight - element.scrollTop - element.clientHeight > 90); }}>
             {state.olderCursor && <div className="text-center"><Button type="button" variant="outline" className="min-h-11" disabled={state.sending || state.historyLoading} onClick={() => run("older", controller.older)}>Load older messages</Button></div>}
             {!state.messages.length && !state.ownMessages.length && <p className="py-10 text-center text-sm text-muted-foreground">No messages are available in your current history.</p>}
-            <RoomMessageHistory messages={state.messages} clock={clock} /><RoomMessageHistory messages={state.ownMessages} clock={clock} provisional />
+            <UnreadDividerViewport history={history} boundary={visibleUnreadBoundary} ready={ready} revision={state.revision}><RoomMessageHistory messages={state.messages} clock={clock} firstUnreadId={visibleUnreadBoundary} /><RoomMessageHistory messages={state.ownMessages} clock={clock} provisional /></UnreadDividerViewport>
             {state.hasMoreNewer && <div className="text-center"><Button type="button" variant="outline" className="min-h-11" disabled={state.sending || state.historyLoading} onClick={() => run("newer", controller.refresh)}>Load newer messages</Button></div>}
           </div>
           {(jump || state.hasMoreNewer || state.livePending) && <Button type="button" variant="secondary" className="absolute right-4 bottom-3 min-h-11 shadow-md" disabled={state.sending || state.historyLoading} onClick={() => run("initial", controller.latest)}><ArrowDown className="size-4" aria-hidden="true" />Jump to latest</Button>}

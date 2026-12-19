@@ -12,10 +12,13 @@ import { useUnreadMessageCount } from "@/hooks/messaging/use-unread-count";
 import { unreadBadge } from "@/lib/messaging/client/unread-count";
 import { UnreadMessageBadge } from "@/components/messaging/unread-message-badge";
 import { clearPushBeforeAuthenticationChange } from "@/lib/push/client/auth-cleanup";
+import { GroupUnreadBadge, useChatUnread } from "@/components/chat-unread/unread-provider";
+import { groupUnreadBadge } from "@/lib/chat-rooms/client/unread-summary";
 
 export function NavbarAuthButton() {
   const realtime = useRealtimeAuthLifecycle();
   const { unreadMessages } = useUnreadMessageCount();
+  const { total: unreadGroupMessages } = useChatUnread();
   const { data: session, isPending } = authClient.useSession();
   const [signingOut, setSigningOut] = useState(false);
   const [error, setError] = useState("");
@@ -52,7 +55,7 @@ export function NavbarAuthButton() {
         <>
           <div className="hidden max-w-full flex-wrap justify-end gap-2 lg:flex">
             {navigation.map(({ href, label }) => <Button key={href} asChild variant="ghost" size="lg" className={`min-h-11 ${current(href) ? "bg-secondary font-semibold" : ""}`}>
-              {href === "/chat-rooms" ? <a href={href} aria-current={current(href) ? "page" : undefined}>{label}</a> : <Link href={href} aria-current={current(href) ? "page" : undefined} aria-label={href === "/messages" ? unreadBadge(unreadMessages).label : undefined}>{label}{href === "/messages" && <UnreadMessageBadge count={unreadMessages} />}</Link>}
+              {href === "/chat-rooms" ? <a href={href} aria-current={current(href) ? "page" : undefined} aria-label={groupUnreadBadge(unreadGroupMessages).label} data-chat-unread-count={unreadGroupMessages ?? ""}>{label}<GroupUnreadBadge count={unreadGroupMessages} /></a> : <Link href={href} aria-current={current(href) ? "page" : undefined} aria-label={href === "/messages" ? unreadBadge(unreadMessages).label : undefined}>{label}{href === "/messages" && <UnreadMessageBadge count={unreadMessages} />}</Link>}
             </Button>)}
             <Button type="button" variant="outline" size="lg" className="min-h-11" onClick={signOut} disabled={signingOut} aria-busy={signingOut}>{signingOut ? "Signing out…" : "Sign Out"}</Button>
           </div>
@@ -61,7 +64,7 @@ export function NavbarAuthButton() {
               <DropdownMenu.Trigger asChild><Button variant="outline" className="min-h-11 gap-2" aria-label="Open account menu"><Menu className="size-4" aria-hidden="true" />Menu</Button></DropdownMenu.Trigger>
               <DropdownMenu.Portal><DropdownMenu.Content align="end" sideOffset={8} className="z-50 min-w-52 max-w-[calc(100vw-2rem)] rounded-xl border border-border bg-background p-1.5 shadow-lg">
                 {navigation.map(({ href, label }) => <DropdownMenu.Item key={href} asChild className="flex min-h-11 items-center gap-2 rounded-lg px-3 py-2 text-sm outline-none focus:bg-secondary data-highlighted:bg-secondary">
-                  <a href={href} aria-current={current(href) ? "page" : undefined} aria-label={href === "/messages" ? unreadBadge(unreadMessages).label : undefined} className={current(href) ? "bg-secondary font-semibold" : undefined}>{label}{href === "/messages" && <UnreadMessageBadge count={unreadMessages} />}</a>
+                  <a href={href} aria-current={current(href) ? "page" : undefined} aria-label={href === "/messages" ? unreadBadge(unreadMessages).label : href === "/chat-rooms" ? groupUnreadBadge(unreadGroupMessages).label : undefined} data-chat-unread-count={href === "/chat-rooms" ? unreadGroupMessages ?? "" : undefined} className={current(href) ? "bg-secondary font-semibold" : undefined}>{label}{href === "/messages" && <UnreadMessageBadge count={unreadMessages} />}{href === "/chat-rooms" && <GroupUnreadBadge count={unreadGroupMessages} />}</a>
                 </DropdownMenu.Item>)}
                 <DropdownMenu.Separator className="my-1 h-px bg-border" />
                 <DropdownMenu.Item asChild className="flex min-h-11 w-full items-center rounded-lg px-3 py-2 text-left text-sm outline-none focus:bg-secondary data-highlighted:bg-secondary"><button type="button" onClick={signOut} disabled={signingOut} aria-busy={signingOut}>{signingOut ? "Signing out…" : "Sign Out"}</button></DropdownMenu.Item>

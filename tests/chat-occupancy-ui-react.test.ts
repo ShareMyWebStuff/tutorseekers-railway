@@ -54,6 +54,7 @@ async function fixture(t: TestContext, desktop = true) {
   let reads = 0, unmounted = false;
   t.mock.method(globalThis, "fetch", async (input: RequestInfo | URL, options?: RequestInit) => {
     if (String(input).includes("get-session")) return authFetch();
+    if (String(input).endsWith("/unread")) return Response.json({ ok: true, unread: { roomId: room.id, count: "0", firstUnreadMessageId: null, firstUnreadCursor: null, readToken: null } });
     assert(String(input).endsWith("/reconcile"), "Occupancy must not create another HTTP message endpoint."); reads++;
     const query = JSON.parse(String(options?.body)) as { ids: string[] };
     return Response.json({ ok: true, result: { page, allowedIds: query.ids, reset: false } });

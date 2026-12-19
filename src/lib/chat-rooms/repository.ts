@@ -1,4 +1,5 @@
 import type { Pool, PoolClient } from "pg";
+import { publishRealtimeEvent } from "../../../shared/server/realtime-event-publisher";
 import type { TrustedMessagingActor } from "../messaging/actor";
 import { validateUserId } from "../messaging/validation";
 import {
@@ -512,6 +513,27 @@ export async function listRoomMessagesInTransaction(tx: ChatRoomTransaction, inp
   return { items: input.after === null ? selected.reverse() : selected, nextCursor };
 }
 
+/** Shared monotonic cursor owner. Caller must use the canonical readCursor
+ * transaction, which locks this membership before observing lastReadSequence. */
+export async function advanceRoomReadInTransaction(tx: ChatRoomTransaction, input: Readonly<{ roomId: string; generation: string; sequence: string }>): Promise<ChatRoomMember> {
+  allow(canReadRoomMessages({ ...tx.context, expectedGeneration: undefined }));
+  const member = currentMember(tx.context), sequence = input.sequence;
+  currentGeneration(member, input.generation);
+  if (BigInt(sequence) < BigInt(member.historyStartSequence) - BigInt(1)
+    || BigInt(sequence) >= BigInt(room(tx.context).nextMessageSequence)) fail("INVALID_INPUT");
+  if (sequence === String(BigInt(member.historyStartSequence) - BigInt(1))) return member;
+  // Validate even stale/idempotent claims: a newly blocked target is invalid.
+  const exists = await tx.client.query(`SELECT 1 FROM chat_room_message
+    WHERE "roomId"=$1 AND "messageSequence"=$2 AND "messageSequence">=$3
+      AND ${unblockedIdentityPredicate('chat_room_message."senderIdentityId"', '$4::uuid')}`,
+  [input.roomId, sequence, member.historyStartSequence, tx.actor.identityId]);
+  if (!exists.rowCount) fail("INVALID_INPUT");
+  if (BigInt(sequence) <= BigInt(member.lastReadSequence)) return member;
+  await tx.client.query('UPDATE chat_room_member SET "lastReadSequence"=$3 WHERE "roomId"=$1 AND "identityId"=$2', [input.roomId, tx.actor.identityId, sequence]);
+  await publishRealtimeEvent(tx.client, { type: "chat.room.read_changed", userId: tx.actor.userId! });
+  return (await loadMember(tx.client, input.roomId, requiredIdentity(tx.actor))) ?? fail();
+}
+
 export function createChatRoomRepository(pool: Pick<Pool, "connect">) {
   const create = (actor: TrustedMessagingActor, input: CreateRoomInput, ownershipType: RoomOwnershipType) => withChatRoomTransaction(pool, actor, { write: true }, tx => createRoomInTransaction(tx, input, ownershipType));
   return Object.freeze({
@@ -892,40 +914,8 @@ export function createChatRoomRepository(pool: Pick<Pool, "connect">) {
       const roomId = validateRoomUuid(input.roomId);
       const generation = validateMembershipGeneration(input.expectedGeneration);
       const sequence = validateRoomSequence(input.sequence);
-      return withChatRoomTransaction(pool, actor, { roomId, readCursor: true, expectedGeneration: generation }, async (tx) => {
-        allow(canReadRoomMessages({ ...tx.context, expectedGeneration: undefined }));
-        const member = currentMember(tx.context);
-        currentGeneration(member, generation);
-
-        if (BigInt(sequence) < BigInt(member.historyStartSequence) - BigInt(1)) {
-          fail("INVALID_INPUT");
-        }
-
-        if (BigInt(sequence) >= BigInt(room(tx.context).nextMessageSequence)) {
-          fail("INVALID_INPUT");
-        }
-
-        // A hidden target remains invalid even when it is behind the cursor.
-        // The boundary-minus-one sentinel is private state, not a message read.
-        if (sequence === String(BigInt(member.historyStartSequence) - BigInt(1))) {
-          return member;
-        }
-
-        const exists = await tx.client.query(`SELECT 1 FROM chat_room_message
-          WHERE "roomId"=$1 AND "messageSequence"=$2 AND "messageSequence">=$3
-            AND ${unblockedIdentityPredicate('chat_room_message."senderIdentityId"', '$4::uuid')}`, [roomId, sequence, member.historyStartSequence, tx.actor.identityId]);
-
-        if (!exists.rowCount) {
-          fail("INVALID_INPUT");
-        }
-
-        if (BigInt(sequence) <= BigInt(member.lastReadSequence)) {
-          return member;
-        }
-
-        await tx.client.query('UPDATE chat_room_member SET "lastReadSequence"=$3 WHERE "roomId"=$1 AND "identityId"=$2', [roomId, tx.actor.identityId, sequence]);
-        return (await loadMember(tx.client, roomId, requiredIdentity(tx.actor))) ?? fail();
-      });
+      return withChatRoomTransaction(pool, actor, { roomId, readCursor: true, expectedGeneration: generation },
+        tx => advanceRoomReadInTransaction(tx, { roomId, generation, sequence }));
     },
 
     listMembers(actor: TrustedMessagingActor, input: RoomScope & Readonly<{

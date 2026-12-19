@@ -39,11 +39,13 @@ export async function liveRoomBrowserFixture(t: TestContext) {
   assert.notEqual(web.hostname, realtime.hostname, "Separate loopback hostnames keep web cookies off the realtime connection.");
   const deferred: (() => unknown | Promise<unknown>)[] = [];
   const services = new Set<Service>(), peers = new Set<Peer>();
+  const serviceStores = new WeakMap<Service, ReturnType<typeof createAuthenticationStore>>();
   const closes = new Map<Service, Promise<void>>();
   const shutdownMeasurements: { elapsedMs: number; completed: boolean; before: ReturnType<typeof shutdownState>; after: ReturnType<typeof shutdownState> }[] = [];
   function shutdownState(instance: Service) {
     return { sockets: instance.io.sockets.sockets.size, transports: instance.io.engine.clientsCount, listening: instance.httpServer.listening,
       occupancy: instance.rooms.getOccupancyDiagnostics(), typing: instance.rooms.getTypingDiagnostics(), roomAuthority: instance.rooms.getDiagnostics(),
+      unread: instance.notifications.unread.diagnostics(), pool: serviceStores.get(instance)?.getPoolDiagnostics?.(),
       listener: instance.notifications.listener.getDiagnostics(), dispatcher: instance.notifications.dispatcher.getDiagnostics() };
   }
   function closeService(instance: Service) {
@@ -144,7 +146,7 @@ export async function liveRoomBrowserFixture(t: TestContext) {
         options.onNotification(notification);
       },
     }) });
-    const instance = service; services.add(instance);
+    const instance = service; services.add(instance); serviceStores.set(instance, store);
     instance.httpServer.prependListener("request", request => { if (request.url?.startsWith("/socket.io/")) wire.cookieFree &&= request.headers.cookie === undefined; });
     instance.httpServer.on("upgrade", request => { wire.cookieFree &&= request.headers.cookie === undefined; });
     instance.io.on("connection", socket => {

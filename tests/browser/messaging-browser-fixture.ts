@@ -24,6 +24,7 @@ import { parseDatabaseRealtimeNotification } from "../../shared/realtime/databas
 import { isConversationTypingChanged } from "../../shared/realtime/typing-events.js";
 import { isPresenceChanged, isPresencePreference, isPresenceRemoved, isPresenceSnapshot } from "../../shared/realtime/presence-events.js";
 import { isConversationReceiptsChanged, isReceiptPreference } from "../../shared/realtime/receipt-events.js";
+import { isRoomUnreadChangedEvent } from "../../shared/realtime/room-unread-events.js";
 import type { PresenceClock } from "../../realtime/src/presence/presence-manager.js";
 import { receiptConversationEligibilitySql } from "../../shared/server/receipt-eligibility.js";
 import { waitForAccountPageReady } from "./account-page-readiness.js";
@@ -186,6 +187,7 @@ export async function fixture(t: TestContext, options: MessagingBrowserFixtureOp
       const sequence = (item: unknown) => typeof item === "string" && /^[1-9][0-9]{0,18}$/.test(item) && BigInt(item) <= BigInt("9223372036854775807");
       const keys = record ? Object.keys(record).sort().join(",") : "";
       privacy.minimalEvents &&= args.length === 1 && record?.version === 1 && (
+        event === "chat:unread-changed" && isRoomUnreadChangedEvent(value) ||
         event === "message:unread-count-changed" && keys === "version" ||
         event === "message:created" && keys === "conversationId,messageId,sequence,version" && uuid(record?.conversationId) && uuid(record?.messageId) && sequence(record?.sequence) ||
         event === "conversation:read-position-changed" && keys === "conversationId,sequence,version" && uuid(record?.conversationId) && sequence(record?.sequence) ||

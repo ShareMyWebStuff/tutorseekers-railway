@@ -26,6 +26,7 @@ import type { PresenceClock } from "./presence/presence-manager";
 import { createPushRuntime } from "./push/runtime";
 import { createEmailRuntime, type EmailRuntime } from "./email/runtime";
 import { createRealtimeObservability, type ObservationOptions } from "./observability";
+import { createRoomUnreadInvalidator } from "./notifications/room-unread";
 
 export function createRealtimeServer<Events extends EventContract<Events> = ServerToClientEvents>(config: RealtimeConfig, logger: Logger = createLogger(config.logLevel), options: {
   shutdownTimeoutMs?: number;
@@ -45,6 +46,7 @@ export function createRealtimeServer<Events extends EventContract<Events> = Serv
   let startup: Promise<void> | undefined;
   let shutdown: Promise<void> | undefined;
   const connections = new Set<NetworkSocket>();
+  const activeResponses = new WeakMap<NetworkSocket, number>();
   const upgradedConnections = new Set<Duplex>();
   const store = options.store ?? createAuthenticationStore(config, logger);
   const authenticator = createSocketAuthenticator<Events>(store, { authTimeoutMs: config.authTimeoutMs, isShuttingDown: () => shuttingDown, logger });
@@ -83,6 +85,9 @@ export function createRealtimeServer<Events extends EventContract<Events> = Serv
   httpServer.on("connection", (connection) => {
     connections.add(connection);
     connection.once("close", () => connections.delete(connection));
+    // Socket.IO may still be awaiting its adapters before it closes the HTTP
+    // listener. A late browser preconnect cannot become new shutdown work.
+    if (shuttingDown) connection.destroy();
   });
   httpServer.on("upgrade", (_request, connection) => {
     upgradedConnections.add(connection);
@@ -91,17 +96,50 @@ export function createRealtimeServer<Events extends EventContract<Events> = Serv
   });
   httpServer.on("error", (error) => logger.error("server_error", { code: operationalErrorCode(error) }));
   const { io, connections: connectionManager, typing, presence, rooms } = createSocketServer<Events>(httpServer, config, logger, () => shuttingDown, authenticator, monitor, store, () => listener.isListening(), options.presenceClock);
+  // Register after Socket.IO attaches, ahead of its wrapper, so every admitted
+  // response is tracked before a handler can finish it. Counts also preserve
+  // concurrent pipelined responses; weak ownership retains no idle socket.
+  httpServer.prependListener("request", (request, response) => {
+    const connection = request.socket;
+    activeResponses.set(connection, (activeResponses.get(connection) ?? 0) + 1);
+    let released = false;
+    const release = () => {
+      if (released) return;
+      released = true;
+      response.off("finish", release); response.off("close", release);
+      const remaining = (activeResponses.get(connection) ?? 1) - 1;
+      if (remaining > 0) activeResponses.set(connection, remaining);
+      else {
+        activeResponses.delete(connection);
+        if (shuttingDown) connection.destroy();
+      }
+    };
+    response.once("finish", release); response.once("close", release);
+  });
+  const groupUnread = createRoomUnreadInvalidator({
+    connectedUsers: () => connectionManager.getConnectedUserIds(),
+    recipients: (batch, users) => store.rooms?.unreadRecipients(batch, users) ?? Promise.resolve([]),
+    emit(userId, reset) {
+      if (shuttingDown || !store.rooms) return;
+      const emit = connectionManager.emitToUser as ConnectionManager<ServerToClientEvents>["emitToUser"];
+      emit(userId, "chat:unread-changed", { version: 1, reset });
+    },
+    onError: () => logger.warn("chat_unread_invalidation_failed"),
+  });
   const dispatcher = createEventDispatcher({
     handlers: {
       ...createDatabaseEventHandlers(connectionManager, store.messaging),
       "chat.room.message_created": async event => { rooms.changed(event.roomId); },
       "chat.room.access_changed": async () => { /* Fenced before bounded dispatch below. */ },
+      "chat.room.membership_changed": async () => { /* Exact member fenced before dispatch. */ },
       "chat.room.account_changed": async () => { /* Fenced before bounded dispatch below. */ },
+      "chat.room.read_changed": async event => { groupUnread.ownRead(event.userId); },
       ...options.notificationHandlers?.(connectionManager),
     },
     concurrency: config.eventConcurrency,
     queueMax: config.eventQueueMax,
     reconcile: async () => {
+      groupUnread.recover();
       typing.invalidateAll();
       presence.invalidateAll();
       await rooms.reconcile();
@@ -121,9 +159,13 @@ export function createRealtimeServer<Events extends EventContract<Events> = Serv
       const parsed = parseDatabaseRealtimeNotification(notification.channel, notification.payload);
       if (parsed.ok) {
         const event = parsed.event;
+        // Read-cursor events retain their dispatcher ordering above. Access
+        // fences run before queue admission, including an exact member subject.
+        if (event.type !== "chat.room.read_changed") groupUnread.receive(event);
         if (event.type === "session.revoked") { typing.invalidateSession(event.sessionId); presence.invalidateSession(event.sessionId); rooms.invalidateSession(event.sessionId); }
         else if (event.type === "user.access_changed") { typing.invalidateUser(event.userId); presence.invalidateUser(event.userId); rooms.invalidateUser(event.userId); }
         else if (event.type === "chat.room.access_changed") rooms.invalidateRoom(event.roomId);
+        else if (event.type === "chat.room.membership_changed") rooms.invalidateMembership(event.roomId, event.userId);
         else if (event.type === "chat.room.account_changed") rooms.invalidateUser(event.userId);
         else if (event.type === "conversation.capabilities_changed") { typing.invalidateConversation(event.conversationId); presence.invalidateConversation(event.conversationId); }
         else if (event.type === "presence.preference_changed") { presence.invalidateUser(event.userId); rooms.invalidateOccupancyUser(event.userId); }
@@ -131,7 +173,7 @@ export function createRealtimeServer<Events extends EventContract<Events> = Serv
       dispatcher.receive(notification.channel, notification.payload);
     },
     onSubscribed: () => { typing.invalidateAll(); presence.invalidateAll(); dispatcher.reconcile(); },
-    onUnavailable: () => { typing.invalidateAll(); presence.invalidateAll(); rooms.unavailable(); },
+    onUnavailable: () => { typing.invalidateAll(); presence.invalidateAll(); rooms.unavailable(); groupUnread.recover(); },
   });
   const observability = createRealtimeObservability(logger, {
     network: () => ({ sockets: io.sockets.sockets.size, transports: io.engine.clientsCount, tcpConnections: connections.size }),
@@ -163,12 +205,18 @@ export function createRealtimeServer<Events extends EventContract<Events> = Serv
       const stopped = Promise.allSettled([
         attempt(() => observability.stop()), attempt(() => listener.stop()),
         attempt(() => dispatcher.stop()), attempt(() => monitor.stop()),
+        attempt(() => groupUnread.stop()),
         attempt(() => typing.stop()), attempt(() => presence.stop()),
         attempt(() => rooms.stop()), attempt(() => connectionManager.stop()),
         attempt(() => authenticator.stop()), attempt(() => cleanup.stop()),
         attempt(() => syncCleanup.stop()), attempt(() => push?.close()),
         attempt(() => email?.close()), attempt(() => store.close()),
       ]);
+      // HTTP closeIdleConnections does not cover TCP preconnects or partial
+      // headers. They have no admitted response to finish. Admitted requests
+      // retain their existing graceful shutdown deadline, including a stalled
+      // handler; upgraded transports retain the explicit close below.
+      for (const connection of connections) if (!activeResponses.has(connection)) connection.destroy();
       // Namespace disconnect starts the application shutdown. An upgraded
       // transport can then wait up to 30 seconds for an uncooperative peer's
       // WebSocket close reply, even with no remaining Engine.IO clients.
@@ -197,7 +245,7 @@ export function createRealtimeServer<Events extends EventContract<Events> = Serv
     typing,
     presence,
     rooms,
-    notifications: { listener, dispatcher },
+    notifications: { listener, dispatcher, unread: groupUnread },
     push,
     email,
     observability,

@@ -1,4 +1,5 @@
 import type { Pool, PoolClient } from "pg";
+import { unblockedRoomIdentitySql } from "../../../shared/server/room-read-access-sql";
 import { isAccountRole } from "../../../shared/account-roles";
 import { getMessagingActorIdentity, type TrustedMessagingActor } from "../messaging/actor";
 import { assertMessagingSession } from "../messaging/transactions";
@@ -68,13 +69,7 @@ export async function hasOwnerBlockConflict(client: PoolClient, viewerId: string
 /** These expressions contain only developer-owned SQL aliases/parameter names.
  * Apply before LIMIT, including retained authors who have left the room. */
 export function unblockedIdentityPredicate(identityExpression: string, viewerParameter: string): string {
-  return `NOT EXISTS (
-    SELECT 1 FROM user_block hidden_author
-    WHERE (hidden_author."blockerIdentityId"=${viewerParameter}
-           AND hidden_author."blockedIdentityId"=${identityExpression})
-       OR (hidden_author."blockedIdentityId"=${viewerParameter}
-           AND hidden_author."blockerIdentityId"=${identityExpression})
-  )`;
+  return unblockedRoomIdentitySql(identityExpression, viewerParameter);
 }
 
 export async function loadMember(client: PoolClient, roomId: string, identityId: string, lockForCursor = false): Promise<ChatRoomMember | null> {

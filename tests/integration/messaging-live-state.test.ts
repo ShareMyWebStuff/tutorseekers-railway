@@ -54,13 +54,14 @@ test("real committed live messaging, private state events and targeted summary p
   const barrier = async () => {
     const marker = await publishRealtimeEvent(pool, { type: "message.created", conversationId: randomUUID(), messageId: randomUUID() });
     await waitForMessagingCondition(() => seen.has(marker.eventId), "The listener did not receive the committed barrier.");
-    // User-access notifications also schedule the presence manager's own
-    // preference lookup. Dispatcher idle alone does not fence its socket emit.
+    // User-access notifications also schedule presence lookups and the group
+    // unread invalidator. Fence their real queues before ordering socket emits.
     await waitForMessagingCondition(() => {
-      const state = service.notifications.dispatcher.getDiagnostics(), presence = service.presence.getDiagnostics();
+      const state = service.notifications.dispatcher.getDiagnostics(), presence = service.presence.getDiagnostics(), unread = service.notifications.unread.diagnostics();
       return state.active === 0 && state.pending === 0 && !state.reconciling && !state.reconciliationNeeded
-        && presence.activeLookups === 0 && presence.pending === 0;
-    }, "Live state and presence handlers did not finish.");
+        && presence.activeLookups === 0 && presence.pending === 0
+        && unread.pending === 0 && !unread.timer && !unread.active && !unread.recovery;
+    }, "Live state, presence and group unread handlers did not finish.");
     await Promise.all(connections.filter((connection) => connection.socket.connected).map((connection) => connection.socket.timeout(3_000).emitWithAck("system:ping")));
   };
   const of = (connection: typeof tutorTab, name: string) => connection.events.filter((event) => event.name === name).map((event) => event.payload);
@@ -180,7 +181,10 @@ test("real committed live messaging, private state events and targeted summary p
     await publishRealtimeEvent(pool, { type: "message.created", conversationId: enquiry.conversation.id, messageId: reply.message.id });
     await publishRealtimeEvent(pool, { type: "message.read", conversationId: enquiry.conversation.id, userId: child.userId, sequence: "1" });
     await publishRealtimeEvent(pool, { type: "conversation.archive_changed", conversationId: enquiry.conversation.id, userId: guardian.userId }); await barrier();
-    assert.equal(childTab.events.length, before[0]); assert.equal(guardianTab.events.length, before[1]);
+    const newPacketShape = (connection: typeof childTab, offset: number) => JSON.stringify(connection.events.slice(offset).map(event => ({ name: event.name,
+      keys: event.payload && typeof event.payload === "object" ? Object.keys(event.payload).sort() : [] })));
+    assert.equal(childTab.events.length, before[0], `Unexpected post-revocation child packets: ${newPacketShape(childTab, before[0])}`);
+    assert.equal(guardianTab.events.length, before[1], `Unexpected post-revocation guardian packets: ${newPacketShape(guardianTab, before[1])}`);
     await assert.rejects(views.getConversationSummary(guardianActor, enquiry.conversation.id, ""));
   });
 });
