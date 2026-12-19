@@ -104,7 +104,7 @@ test("batched occupancy policy uses current canonical authority, explicit consen
         GRANT SELECT(id,"userId","expiresAt") ON session TO "${role}";
         GRANT SELECT(id,"userId") ON messaging_identity TO "${role}";
         GRANT SELECT("userId","ageCategory","tutorVerificationStatus","messagingStatus") ON messaging_profile TO "${role}";
-        GRANT SELECT("userId","shareRoomPresence") ON account_presence_preference TO "${role}";
+        GRANT SELECT("userId","shareRoomPresence","shareRoomTyping") ON account_presence_preference TO "${role}";
         GRANT SELECT("blockerIdentityId","blockedIdentityId") ON user_block TO "${role}";
         GRANT SELECT(id,"ownershipType","ownerIdentityId","createdByIdentityId",visibility,audience,status,"postingMode","maxMembers","nextMessageSequence",version,"expiresAt") ON chat_room TO "${role}";
         GRANT SELECT("roomId","identityId","membershipRole","membershipStatus","leftAt","joinedAt","membershipGeneration","restrictionRevision","historyStartSequence") ON chat_room_member TO "${role}"`);

@@ -205,6 +205,37 @@ Run a **single realtime service replica**. Local occupancy maps and process-keye
 
 The [TS-CHAT-010 handover](ts-chat-010-handover.md) retains original resource, consent and validation evidence. The [TS-CHAT-010A corrective handover](ts-chat-010a-handover.md) supersedes its lease, visibility-admission and recovery descriptions and records current validation. Deploy updated realtime before the updated web client; older clients may omit the acknowledgement, while a newer client against an old server conceals unconfirmed occupancy after bounded retries. No new migration or dependency is required by 010A. `npm run chat:test:occupancy` uses the existing disposable live-room browser fixture and compatible production build, with the established `CHAT_TEST_DATABASE_URL`, `CHAT_LIVE_BROWSER_WEB_URL`, `CHAT_LIVE_BROWSER_REALTIME_URL` and optional screenshot directory conventions. Design bounds and historical tests are not production capacity measurements.
 
+## Live room typing (TS-CHAT-011)
+
+Room typing reuses the authenticated room view, visible `subscriptionId`, shared Socket.IO client and existing bounded bulk room-authority snapshots. It has no SQL lookup/write/NOTIFY or HTTP operation of its own. No extra connection, room subscription, history reconciliation, participant-page request, occupancy renewal or notification is caused by a typing transition. Existing fixed authority renewal and durable privacy invalidation remain separate owners.
+
+The strict version1 client events are `chat:room:typing-start` and `chat:room:typing-stop`, each containing only `{version:1,roomId,subscriptionId}`. Identity, session, membership fence, role, current visibility and canonical posting authority are server-derived. The start acknowledgement reports acceptance, unavailability or a bounded rate-limit deadline. Stops remain effective independently of positive admission. Extra fields, obsolete views and invalid identifiers are rejected.
+
+`chat:room:typing-changed` is a viewer-specific `{version:1,roomId,subscriptionId,revision,displayNames,additionalCount,canPublish,validUntil}` projection. It excludes the viewer's own account, deduplicates independent sources by account and filters bilateral blocks before deriving any labels, count, revision or deadline. At most three approved labels are shown; four or more typists use two labels and the authorised remainder. Duplicate labels remain separate permitted accounts without exposing an identifier. Unusable/contact-like labels use the existing `Room member` fallback. Refreshes with unchanged wording do not rerender or repeatedly announce that wording. Hidden activity cannot renew an unrelated viewer's typing lease or occupancy cursor.
+
+Both `shareRoomPresence` and new explicit `shareRoomTyping` consent are mandatory for publication. V4 account privacy negotiation adds only `shareRoomTyping` while V1–V3 keep their exact historical contracts. Existing visibility consent is retained and typing starts disabled for existing/new accounts, missing records, legacy responses and unavailable states. Non-sharing eligible readers can receive permitted activity. Posting restrictions, active/locked lifecycle, current membership/session/account/owner eligibility and read policies remain canonical; reading alone never grants publication. Typing failures leave normal authorised HTTP messaging available.
+
+Genuine content changes, including paste and IME completion, trigger the first publication. A three-second refresh accompanies continued edits; four seconds of inactivity stops the source. Server expiry is eight seconds and client safety expiry at most ten seconds, shortened by server authority deadlines. Hide, disconnect, send attempt, navigation, disposal and security invalidation clear activity without occupancy disconnect grace. Reconnection, restored drafts, unblocking and renewed consent do not replay old typing; a new edit is required. Sources include account/session/socket/subscription/admission/visibility scope. One source stopping does not clear another legitimate source of the same account.
+
+TS-CHAT-011A keeps this version-1 contract unchanged. Within an account, only currently authorised sources contribute and their latest deadline preserves a legitimate second device. Across permitted accounts, the earliest deadline bounds the entire combined display, including unnamed additional participants. If a replacement is lost, the existing client clears the indicator and its announcement at that deadline; it does not invent remaining names or counts. Expiry queues prompt a fresh authorised replacement without the normal dirty-room coalescing delay.
+
+Projection work shares account deduplication, approved labels and ordering once per room update. Viewer state contains only an exact bounded presentation fingerprint. Indexed bilateral exclusions and a shared recovery-watermark index preserve self filtering, hidden metadata protection and source generations. Four room jobs share bounded processing turns and one event-loop continuation. TS-CHAT-011B lets a finite calculation finish during accepted positive starts/refreshes and coalesces one follow-up. TS-CHAT-011C also preserves progress during explicit stops: the exact activity is withdrawn immediately, and any captured contribution is removed from a lazily reconciled shared account index before a later frame can use it. Remaining devices retain their legitimate maximum; the final device removes its account. A stop followed by a genuine new start belongs to the follow-up rather than reviving an older captured fact. Hiding, source retirement, expiry, cache/policy replacement and security changes still fence unsafe work. Snapshot member/grant/block indexing uses the same work owner, and the existing expiry/coalescing timers remain shared. No new lookup, socket, protocol version, database migration or deployment variable is introduced. See the [011A corrective handover](ts-chat-011a-handover.md), [011B positive-activity evidence](ts-chat-011b-handover.md) and [011C mixed-activity handover](ts-chat-011c-handover.md) for their separate measurements and qualifications.
+
+Apply additive migration `027_chat_room_typing_privacy.sql` before these binaries. It preserves all previous consent values and receipt/email generations, adds default-false typing consent and reuses the minimal durable `presence.preference_changed` invalidation. No activity is stored. Extend an existing restricted realtime role with:
+
+```sql
+GRANT SELECT ("shareRoomTyping") ON TABLE public.account_presence_preference TO realtime_service;
+```
+
+An existing column-restricted web writer additionally needs only these rights alongside its current preference grants:
+
+```sql
+GRANT SELECT ("shareRoomTyping"), INSERT ("shareRoomTyping"), UPDATE ("shareRoomTyping")
+  ON TABLE public.account_presence_preference TO web_service;
+```
+
+Readiness fails safely without the new SELECT grant. Deploy migration/grants, then realtime, then web. Keep one realtime replica; process-local typing cannot be combined across independent replicas. Rolling back binaries may leave the additive false-default column and stored explicit preference intact; never drop populated privacy data to disable the optional UI. No new infrastructure, dependency or environment variable is required. The [011 handover](ts-chat-011-handover.md) records resource bounds, implementation corrections, executed browser/load results and limitations. `npm run chat:test:typing` uses the same guarded loopback fixture variables as the existing live/occupancy suites and includes controlled3/10/25/50-account workloads.
+
 ## Ticket endpoint and rate limiting
 
 `POST /api/realtime/ticket` requires no body. It validates `getAuth().api.getSession({headers: request.headers, query: {disableCookieCache: true}})`, then independently verifies the current PostgreSQL session, user, supported role and ban state. Body-supplied user, session or role fields are never read.
@@ -545,6 +576,9 @@ GRANT SELECT ("userId", "shareOnlinePresence", "sendReadReceipts", version)
 -- Migration 026 / TS-CHAT-010: explicitly consented room projection only.
 GRANT SELECT (name) ON TABLE public."user" TO realtime_service;
 GRANT SELECT ("shareRoomPresence")
+  ON TABLE public.account_presence_preference TO realtime_service;
+-- Migration 027 / TS-CHAT-011: separate default-off room typing consent.
+GRANT SELECT ("shareRoomTyping")
   ON TABLE public.account_presence_preference TO realtime_service;
 -- Migration 014: delivery evidence needed for current recipient validation.
 GRANT SELECT ("conversationId", "identityId", "policyGeneration", "deliveredRanges")

@@ -12,6 +12,7 @@ import type { Logger } from "../../realtime/src/logger.js";
 import type { ClientToServerEvents, ServerToClientEvents, RoomSubscriptionAcknowledgement } from "../../shared/realtime/index.js";
 import { isRoomChangedEvent, isRoomUnavailableEvent, isRoomSubscriptionAcknowledgement } from "../../shared/realtime/index.js";
 import { isRoomOccupancySummary, isRoomOccupancyUnavailableEvent, isRoomParticipantsAcknowledgement, isRoomVisibilityAcknowledgement } from "../../shared/realtime/room-occupancy-events.js";
+import { isRoomTypingChanged, type RoomTypingChanged } from "../../shared/realtime/room-typing-events.js";
 import { createRealtimeTicket } from "../../shared/server/realtime-ticket.js";
 import { parseDatabaseRealtimeNotification } from "../../shared/realtime/database-events.js";
 import type { ChatMemberFixture } from "../chat-test-helpers.js";
@@ -42,7 +43,7 @@ export async function liveRoomBrowserFixture(t: TestContext) {
   const shutdownMeasurements: { elapsedMs: number; completed: boolean; before: ReturnType<typeof shutdownState>; after: ReturnType<typeof shutdownState> }[] = [];
   function shutdownState(instance: Service) {
     return { sockets: instance.io.sockets.sockets.size, transports: instance.io.engine.clientsCount, listening: instance.httpServer.listening,
-      occupancy: instance.rooms.getOccupancyDiagnostics(), roomAuthority: instance.rooms.getDiagnostics(),
+      occupancy: instance.rooms.getOccupancyDiagnostics(), typing: instance.rooms.getTypingDiagnostics(), roomAuthority: instance.rooms.getDiagnostics(),
       listener: instance.notifications.listener.getDiagnostics(), dispatcher: instance.notifications.dispatcher.getDiagnostics() };
   }
   function closeService(instance: Service) {
@@ -101,7 +102,7 @@ export async function liveRoomBrowserFixture(t: TestContext) {
     'SELECT ("guardianIdentityId","studentIdentityId",status,"verifiedAt","revokedAt") ON guardian_student',
     'SELECT ("blockerIdentityId","blockedIdentityId") ON user_block',
     'SELECT ON messaging_sync_state,messaging_sync_change',
-    'SELECT ("userId","shareOnlinePresence","shareRoomPresence","sendReadReceipts",version) ON account_presence_preference',
+    'SELECT ("userId","shareOnlinePresence","shareRoomPresence","shareRoomTyping","sendReadReceipts",version) ON account_presence_preference',
     'SELECT ("conversationId","identityId","policyGeneration","deliveredRanges") ON conversation_receipt',
     'UPDATE ("retainedThrough") ON messaging_sync_state',
     'DELETE ON messaging_sync_change',
@@ -117,9 +118,11 @@ export async function liveRoomBrowserFixture(t: TestContext) {
     assert.equal((await restricted.query('SELECT current_user AS principal')).rows[0].principal, role);
     for (const sql of ['SELECT body FROM chat_room_message LIMIT 1', 'SELECT name FROM chat_room LIMIT 1', 'SELECT body FROM message LIMIT 1', 'SELECT email FROM "user" LIMIT 1', 'SELECT token FROM session LIMIT 1', 'UPDATE chat_room SET version=version WHERE false']) await assert.rejects(restricted.query(sql), { code: "42501" });
   } finally { await restricted.end(); }
-  const wire = { cookieFree: true, minimalEvents: true, roomEvents: 0, occupancyEvents: 0, roomMessageNotifications: 0, roomAccessNotifications: 0 };
+  const wire = { cookieFree: true, minimalEvents: true, roomEvents: 0, occupancyEvents: 0, typingEvents: 0, roomMessageNotifications: 0, roomAccessNotifications: 0 };
   const observedRooms = new Set(Object.values(fixture.messageRooms).map(room => room.id));
   const outgoing = new Map<string, number>();
+  const typingProjections = new Map<string, RoomTypingChanged>();
+  const typingOutgoing = new Map<string, number>();
   const protocolMetrics = {
     participants: { requests: 0, accepted: 0, failures: {} as Record<string, number> },
     visibility: { requests: 0, positive: 0, negative: 0, acknowledged: 0, accepted: 0, failures: {} as Record<string, number>, recoveryAttempts: 0, recovered: 0 },
@@ -127,6 +130,7 @@ export async function liveRoomBrowserFixture(t: TestContext) {
   let store: ReturnType<typeof createAuthenticationStore> | undefined;
   const startRealtime = async () => {
     if (service && !service.isShuttingDown) return;
+    typingProjections.clear();
     const config = loadRealtimeConfig({ NODE_ENV: "test", DATABASE_URL: restrictedUrl.toString(), REALTIME_PORT: realtime.port,
       REALTIME_ALLOWED_ORIGINS: web.origin, REALTIME_DB_POOL_MAX: "4", REALTIME_SESSION_CHECK_INTERVAL_SECONDS: "60", REALTIME_LOG_LEVEL: "error" });
     store = createAuthenticationStore(config, quiet);
@@ -179,6 +183,13 @@ export async function liveRoomBrowserFixture(t: TestContext) {
       });
       socket.onAnyOutgoing((event, ...args: unknown[]) => {
       if (!event.startsWith("chat:room:")) return;
+      if (event === "chat:room:typing-changed") {
+        wire.typingEvents++;
+        wire.minimalEvents &&= args.length === 1 && isRoomTypingChanged(args[0]);
+        if (isRoomTypingChanged(args[0])) typingProjections.set(socket.data.userId!, args[0]);
+        typingOutgoing.set(socket.data.userId!, (typingOutgoing.get(socket.data.userId!) ?? 0) + 1);
+        return;
+      }
       if (event === "chat:room:occupancy" || event === "chat:room:occupancy-unavailable") {
         wire.occupancyEvents++;
         wire.minimalEvents &&= args.length === 1 && (event === "chat:room:occupancy" ? isRoomOccupancySummary(args[0]) : isRoomOccupancyUnavailableEvent(args[0]));
@@ -221,5 +232,5 @@ export async function liveRoomBrowserFixture(t: TestContext) {
     const result = await fixture.pool.query<{ count: number }>('SELECT count(*)::int AS count FROM pg_stat_activity WHERE usename=$1', [role]);
     return { connections: result.rows[0].count, pool: store?.getPoolDiagnostics?.(), listener: current().notifications.listener.getDiagnostics() };
   };
-  return { ...fixture, realtime, wire, outgoing, shutdownMeasurements, occupancyProtocolMetrics: () => structuredClone(protocolMetrics), observeRoom: (roomId: string) => observedRooms.add(roomId), service: current, startRealtime, stopRealtime, connectPeer, subscribe, connectionUsage };
+  return { ...fixture, realtime, wire, outgoing, typingProjections, typingOutgoing, shutdownMeasurements, occupancyProtocolMetrics: () => structuredClone(protocolMetrics), observeRoom: (roomId: string) => observedRooms.add(roomId), service: current, startRealtime, stopRealtime, connectPeer, subscribe, connectionUsage };
 }

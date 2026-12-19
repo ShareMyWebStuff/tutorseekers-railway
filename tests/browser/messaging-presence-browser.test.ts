@@ -6,7 +6,7 @@ import { test, type TestContext } from "node:test";
 import { io, type Socket as ClientSocket } from "socket.io-client";
 import type { Page } from "playwright-core";
 import type { LocalMessagingAccountKey } from "../../scripts/lib/local-messaging-fixture.js";
-import { accountPrivacyVersionHeader, isAccountPrivacyV3 } from "../../shared/account-privacy.js";
+import { accountPrivacyVersionHeader, isAccountPrivacyV4 } from "../../shared/account-privacy.js";
 import { createMessagingRepository } from "../../src/lib/messaging/repository.js";
 import { isPresenceActivity, isPresenceChanged, isPresencePreference, isPresenceRemoved, isPresenceSnapshot, isPresenceSubscribe, isPresenceVisibility, presenceLimits, presenceTiming, type PresenceChanged, type PresencePreference, type PresenceRemoved, type PresenceSnapshot, type PresenceStatus, type PresenceSubscribe } from "../../shared/realtime/presence-events.js";
 import { cleanupBrowserFixture, withBrowserCleanup } from "./browser-test-cleanup.js";
@@ -88,8 +88,8 @@ async function savePrivacy(environment: Environment, member: Member, enabled: bo
   if (await control.isChecked() !== enabled) {
     const response = member.page.waitForResponse((item) => new URL(item.url()).pathname === "/api/account/privacy" && item.request().method() === "PATCH");
     await control.click(); const saved = await response; assert.equal(saved.status(), 200);
-    assert.equal(await saved.request().headerValue(accountPrivacyVersionHeader), "3");
-    const authoritative: unknown = await saved.json(); assert(isAccountPrivacyV3(authoritative), "The actual privacy interface did not return the exact negotiated five-field contract."); assert.equal(authoritative.sendReadReceipts, false, "Changing presence unexpectedly enabled read sharing in a legacy default-off fixture."); assert.equal(authoritative.shareRoomPresence, false, "Changing private presence unexpectedly enabled room sharing."); assert.equal(authoritative.shareOnlinePresence, enabled); assert(authoritative.eligible);
+    assert.equal(await saved.request().headerValue(accountPrivacyVersionHeader), "4");
+    const authoritative: unknown = await saved.json(); assert(isAccountPrivacyV4(authoritative), "The actual privacy interface did not return the exact negotiated six-field contract."); assert.equal(authoritative.sendReadReceipts, false, "Changing presence unexpectedly enabled read sharing in a legacy default-off fixture."); assert.equal(authoritative.shareRoomPresence, false, "Changing private presence unexpectedly enabled room sharing."); assert.equal(authoritative.shareRoomTyping, false, "Changing private presence unexpectedly enabled room typing."); assert.equal(authoritative.shareOnlinePresence, enabled); assert(authoritative.eligible);
     await member.page.getByRole("status").filter({ hasText: "Privacy setting saved." }).waitFor();
   }
   assert.equal(await control.isChecked(), enabled);

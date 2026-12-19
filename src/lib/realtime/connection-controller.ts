@@ -13,6 +13,7 @@ import { getRetryDelayMs } from "./retry";
 import { isConversationTypingInput } from "../../../shared/realtime/typing-events";
 import { isRoomSubscriptionInput, type RoomSubscriptionInput, type RoomSubscriptionAcknowledgement } from "../../../shared/realtime/room-events";
 import { isRoomOccupancyVisibility, isRoomParticipantsInput, type RoomOccupancyVisibility, type RoomVisibilityAcknowledgement, type RoomParticipantsInput, type RoomParticipantsAcknowledgement } from "../../../shared/realtime/room-occupancy-events";
+import { isRoomTypingInput, type RoomTypingInput } from "../../../shared/realtime/room-typing-events";
 
 export type RealtimeAuthentication = { status: "loading" | "unauthenticated" | "error" } | ({ status: "authenticated" } & RealtimeSessionIdentity);
 export type RealtimeBrowserEvent = "online" | "offline" | "visible" | "pageshow" | "pagehide";
@@ -49,6 +50,7 @@ export interface RealtimeController<Events extends RealtimeEventMap<Events> = Se
   subscribeRoom?(value: RoomSubscriptionInput): Promise<RoomSubscriptionAcknowledgement | null>;
   unsubscribeRoom?(value: RoomSubscriptionInput): boolean;
   publishRoomVisibility?(value: RoomOccupancyVisibility): boolean;
+  publishRoomTyping?(value: RoomTypingInput, isTyping: boolean): boolean;
   syncRoomVisibility?(value: RoomOccupancyVisibility): Promise<RoomVisibilityAcknowledgement | null>;
   getRoomParticipants?(value: RoomParticipantsInput): Promise<RoomParticipantsAcknowledgement | null>;
 }
@@ -463,6 +465,10 @@ export function createRealtimeController<Events extends RealtimeEventMap<Events>
     publishRoomVisibility(value) {
       if (!available() || !online() || !identity || identity.expiresAt <= clock.now() || state.status !== "connected" || !port?.connected || !isRoomOccupancyVisibility(value)) return false;
       try { return port.publishRoomVisibility?.(value) === true; } catch { return false; }
+    },
+    publishRoomTyping(value, isTyping) {
+      if (!available() || !online() || !identity || identity.expiresAt <= clock.now() || state.status !== "connected" || !port?.connected || !isRoomTypingInput(value) || typeof isTyping !== "boolean") return false;
+      try { return port.publishRoomTyping?.(value, isTyping) === true; } catch { return false; }
     },
     async syncRoomVisibility(value) {
       if (!available() || !online() || !identity || identity.expiresAt <= clock.now() || state.status !== "connected" || !port?.connected || !isRoomOccupancyVisibility(value)) return null;

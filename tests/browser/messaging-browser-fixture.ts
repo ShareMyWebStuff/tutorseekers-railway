@@ -255,7 +255,13 @@ export async function fixture(t: TestContext, options: MessagingBrowserFixtureOp
       const delay = Number(response.headers()["retry-after"] ?? "10");
       await page.waitForTimeout(Math.max(1_000, Math.min(15_000, Number.isFinite(delay) ? delay * 1_000 : 10_000)));
     }
-    await page.waitForURL(new URL(options.destination ?? "/dashboard", web).href, { waitUntil: "domcontentloaded" }); await requireAccount(page, key);
+    const destination = new URL(options.destination ?? "/dashboard", web);
+    // A completed client transition can precede this waiter and have no new
+    // document lifecycle event. The destination, trusted session and visible
+    // authenticated interface are the actual sign-in prerequisites.
+    await until(() => page.url() === destination.href, "The successful sign-in did not reach its intended destination.", 20_000);
+    await requireAccount(page, key);
+    if (destination.pathname === "/dashboard") await page.getByRole("heading", { name: "Dashboard", exact: true }).waitFor();
   };
   const restoreAccount = async (page: Page, key: LocalMessagingAccountKey) => {
     assert(!page.isClosed() && new URL(page.url()).origin === web.origin, "The live authentication cleanup cannot recover an unavailable or unexpected-origin page.");

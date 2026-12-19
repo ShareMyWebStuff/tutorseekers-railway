@@ -6,14 +6,15 @@ import { ExpiryQueue } from "../auth/expiry-queue";
 import { createRoomOccupancyManager, type RoomOccupancyClock, type RoomOccupancyPayloads, type RoomOccupancySource, type RoomOccupancyStamp } from "./room-occupancy";
 import type { RoomOccupancyCandidate, RoomOccupancySnapshot } from "../notifications/room-store";
 import { isRoomOccupancyVisibility, isRoomParticipantsInput, type RoomParticipantsAcknowledgement, type RoomVisibilityAcknowledgement } from "../../../shared/realtime/room-occupancy-events";
+import { createRoomTypingManager, type RoomTypingPayloads, type RoomTypingSource, type RoomTypingStamp } from "./room-typing";
 
 type Identity = Readonly<{ socketId: string; userId: string; sessionId: string; role: AccountRole; isCurrent(): boolean }>;
 type Acknowledge = (value: RoomSubscriptionAcknowledgement) => void;
-type View = { roomId: string; subscriptionId: string; revision: number; state?: RoomPermissionState; joined: boolean; unavailable: boolean; visible: boolean; noGrace: boolean; occupancy: RoomOccupancyStamp };
+type View = { roomId: string; subscriptionId: string; revision: number; state?: RoomPermissionState; joined: boolean; unavailable: boolean; visible: boolean; noGrace: boolean; occupancy: RoomOccupancyStamp; typing: RoomTypingStamp };
 type Source = { identity: Identity; view?: View; tokens: number; tokenAt: number; visibilityTokens: number; visibilityTokenAt: number };
 type Entry = { view: View; revision: number; force: boolean; acknowledgements: Acknowledge[] };
 type Work = { key: string; roomId: string; userId: string; sessionId: string; entries: Map<Source, Entry> };
-type Payloads = { "chat:room:changed": RoomChangedEvent; "chat:room:access-changed": RoomChangedEvent; "chat:room:unavailable": RoomUnavailableEvent } & RoomOccupancyPayloads;
+type Payloads = { "chat:room:changed": RoomChangedEvent; "chat:room:access-changed": RoomChangedEvent; "chat:room:unavailable": RoomUnavailableEvent } & RoomOccupancyPayloads & RoomTypingPayloads;
 
 /** Only active local views are indexed. One shared queue, indexed expiry heap
  * and timer serve every socket; no persistent-member fan-out or body lookup. */
@@ -47,9 +48,26 @@ export function createRoomSubscriptionManager(options: {
     return { ...source.identity, roomId: view.roomId, subscriptionId: view.subscriptionId, fence: state.fence, visible: view.visible, noGrace: view.noGrace,
       sessionExpiresAt: state.sessionExpiresAt, expiresAt: state.expiresAt, stamp: view.occupancy, current: () => current(source, view, revision) && !view.unavailable };
   };
+  const typingSource = (source: Source): RoomTypingSource | undefined => {
+    const view = source.view, state = view?.state;
+    if (!view || !state || !view.joined) return undefined;
+    const revision = view.revision;
+    return { ...source.identity, roomId: view.roomId, subscriptionId: view.subscriptionId, fence: state.fence, stamp: view.typing,
+      canSend: state.canSend, sessionExpiresAt: state.sessionExpiresAt, expiresAt: state.expiresAt,
+      current: () => current(source, view, revision) && view.visible && !view.unavailable && view.occupancy.authorized === true && view.state?.fence === state.fence && view.state.canSend === state.canSend };
+  };
+  const roomTyping = createRoomTypingManager({ isHealthy: options.isHealthy, clock: options.occupancyClock,
+    source: socketId => { const source = sources.get(socketId); return source && typingSource(source); },
+    sources: roomId => [...byRoom.get(roomId) ?? []].flatMap(source => { const value = typingSource(source); return value ? [value] : []; }), emit: options.emit });
   const occupancy = options.occupancyLookup ? createRoomOccupancyManager({ lookup: options.occupancyLookup, isHealthy: options.isHealthy, clock: options.occupancyClock,
     sources: roomId => [...byRoom.get(roomId) ?? []].flatMap(source => { const value = occupancySource(source); return value ? [value] : []; }),
-    emit: options.emit }) : undefined;
+    emit: options.emit, onSnapshot: (roomId, snapshot, observedAt, confirmations = []) => {
+      const confirmed = new Set(confirmations);
+      for (const source of byRoom.get(roomId) ?? []) if (source.view && confirmed.has(source.view.occupancy)) {
+        const projection = typingSource(source); if (projection) roomTyping.resynchronize(projection);
+      }
+      roomTyping.updateRoom(roomId, snapshot, observedAt);
+    } }) : undefined;
   const index = (map: Map<string, Set<Source>>, key: string, source: Source) => { const entries = map.get(key) ?? new Set<Source>(); entries.add(source); map.set(key, entries); };
   const unindex = (map: Map<string, Set<Source>>, key: string, source: Source) => { const entries = map.get(key); entries?.delete(source); if (!entries?.size) map.delete(key); };
   const payload = (view: View): RoomChangedEvent => ({ version: 1, roomId: view.roomId, subscriptionId: view.subscriptionId });
@@ -61,6 +79,7 @@ export function createRoomSubscriptionManager(options: {
   const acknowledge = (callback: Acknowledge, response: RoomSubscriptionAcknowledgement) => { try { callback(response); } catch { /* Untrusted acknowledgement handlers cannot break the queue. */ } };
   const unrelate = (source: Source, view: View) => { for (const userId of view.state?.relatedUserIds ?? []) if (userId !== source.identity.userId) unindex(byUser, userId, source); };
   const leave = (source: Source, view: View, grace = false) => {
+    const typingProjection = typingSource(source); if (typingProjection) roomTyping.forget(typingProjection);
     const projection = occupancySource(source); if (projection && !grace) occupancy?.hide(projection);
     view.revision++; unrelate(source, view); unindex(byRoom, view.roomId, source); expiries.delete(source);
     const key = JSON.stringify([view.roomId, source.identity.userId, source.identity.sessionId]), waiting = pending.get(key);
@@ -74,6 +93,7 @@ export function createRoomSubscriptionManager(options: {
   const unavailable = (source: Source, view: View, reason: "access" | "temporary") => {
     if (!current(source, view)) return;
     if (reason === "access" || !view.unavailable) emit(source, view, "chat:room:unavailable", { ...payload(view), reason });
+    const typingProjection = typingSource(source); if (typingProjection) roomTyping.hide(typingProjection);
     view.unavailable = true;
     if (reason === "access") leave(source, view);
   };
@@ -160,6 +180,11 @@ export function createRoomSubscriptionManager(options: {
         unavailable(source, view, "access"); continue;
       }
       unrelate(source, view); view.state = state; view.unavailable = false;
+      // Unchanged message permission checks and longer leases preserve safe
+      // publication work. Restrictive policy or shorter authority still fences
+      // every yielded calculation before the replacement becomes observable.
+      if (old && (old.canSend !== state.canSend || old.visibilityKey !== state.visibilityKey
+        || state.sessionExpiresAt < old.sessionExpiresAt || (state.expiresAt ?? Infinity) < (old.expiresAt ?? Infinity))) roomTyping.changed(view.roomId);
       view.noGrace = false;
       for (const userId of state.relatedUserIds ?? []) index(byUser, userId, source);
       schedule(source);
@@ -222,7 +247,7 @@ export function createRoomSubscriptionManager(options: {
       if (source.tokens < 1) { counts.rejected++; acknowledge(ack, { ok: false, code: "RATE_LIMITED" }); return; } source.tokens--;
       if (!source.view || source.view.roomId !== input.roomId || source.view.subscriptionId !== input.subscriptionId) {
         if (source.view) leave(source, source.view);
-        source.view = { ...input, revision: 0, joined: false, unavailable: false, visible: false, noGrace: false, occupancy: { revision: BigInt(0), fingerprint: "" } }; index(byRoom, input.roomId, source);
+        source.view = { ...input, revision: 0, joined: false, unavailable: false, visible: false, noGrace: false, occupancy: { revision: BigInt(0), fingerprint: "" }, typing: { revision: BigInt(0) } }; index(byRoom, input.roomId, source);
       }
       enqueue(source, false, ack);
     },
@@ -249,6 +274,8 @@ export function createRoomSubscriptionManager(options: {
       }
       const projection = occupancySource(source);
       if (!input.visible && projection) occupancy?.hide(projection); else occupancy?.refresh(view.roomId);
+      const typingProjection = typingSource(source);
+      if (typingProjection) { if (input.visible) roomTyping.resynchronize(typingProjection); else roomTyping.hide(typingProjection); }
       visibilityCounts.accepted++; reply({ ok: true, ...input });
     },
     participants(socketId: string, input: unknown, callback: unknown) {
@@ -261,29 +288,36 @@ export function createRoomSubscriptionManager(options: {
       const projection = occupancySource(source); reply(projection && occupancy ? occupancy.participants(projection, input) : { ok: false, code: "UNAVAILABLE" });
     },
     changed(roomId: string) { invalidate(byRoom.get(roomId) ?? [], false, false); },
-    invalidateRoom(roomId: string) { admissionRevision++; occupancy?.invalidateRoom(roomId); invalidate(byRoom.get(roomId) ?? [], true, true); },
+    typingStart(socketId: string, input: unknown, callback?: unknown) { roomTyping.start(socketId, input, callback); },
+    typingStop(socketId: string, input: unknown) { roomTyping.stopSource(socketId, input); },
+    invalidateRoom(roomId: string) { admissionRevision++; roomTyping.invalidateRoom(roomId); occupancy?.invalidateRoom(roomId); invalidate(byRoom.get(roomId) ?? [], true, true); },
     invalidateUser(userId: string) {
       admissionRevision++;
       const entries = [...byUser.get(userId) ?? []], ownerRooms = new Set(entries.flatMap(source => source.view && source.identity.userId !== userId ? [source.view.roomId] : []));
+      roomTyping.invalidateUser(userId, [...new Set(entries.flatMap(source => source.view ? [source.view.roomId] : []))]);
+      for (const roomId of ownerRooms) roomTyping.invalidateRoom(roomId);
       for (const roomId of ownerRooms) occupancy?.invalidateRoom(roomId);
       occupancy?.invalidateUser(userId, [...new Set(entries.flatMap(source => source.view && !ownerRooms.has(source.view.roomId) ? [source.view.roomId] : []))]);
       invalidate(entries, true, true);
     },
     invalidateOccupancyUser(userId: string) {
+      roomTyping.invalidateUser(userId, [...new Set([...byUser.get(userId) ?? []].flatMap(source => source.view && source.identity.userId === userId ? [source.view.roomId] : []))]);
       occupancy?.invalidateUser(userId, [...new Set([...byUser.get(userId) ?? []].flatMap(source => source.view && source.identity.userId === userId ? [source.view.roomId] : []))]);
     },
     invalidateSession(sessionId: string) {
       admissionRevision++;
       const entries = [...bySession.get(sessionId) ?? []];
+      roomTyping.invalidateSession(sessionId, [...new Set(entries.flatMap(source => source.view ? [source.view.roomId] : []))]);
       occupancy?.invalidateSession(sessionId, [...new Set(entries.flatMap(source => source.view ? [source.view.roomId] : []))]);
       invalidate(entries, true, true);
     },
-    async reconcile() { occupancy?.invalidateAll(); let index = 0; for (const source of sources.values()) { invalidate([source], true, true); if (++index % 100 === 0) await setImmediate(); } },
-    unavailable() { occupancy?.invalidateAll(); for (const source of sources.values()) if (source.view && current(source)) { source.view.noGrace = true; source.view.revision++; unavailable(source, source.view, "temporary"); schedule(source); } },
+    async reconcile() { roomTyping.invalidateAll(); occupancy?.invalidateAll(); let index = 0; for (const source of sources.values()) { invalidate([source], true, true); if (++index % 100 === 0) await setImmediate(); } },
+    unavailable() { roomTyping.invalidateAll(); occupancy?.invalidateAll(); for (const source of sources.values()) if (source.view && current(source)) { source.view.noGrace = true; source.view.revision++; unavailable(source, source.view, "temporary"); schedule(source); } },
+    getTypingDiagnostics: roomTyping.getDiagnostics,
     getVisibilityDiagnostics: () => Object.freeze({ ...visibilityCounts }),
     getDiagnostics: () => Object.freeze({ ...counts, sources: sources.size, subscriptions: [...sources.values()].filter(source => source.view).length, pending: pending.size, pendingSources: [...pending.values()].reduce((count, work) => count + work.entries.size, 0), active, timerCount: Number(!!timer) + Number(!!coalesce), expiryEntries: expiries.size }),
     getOccupancyDiagnostics: () => occupancy?.getDiagnostics() ?? { rooms: 0, pending: 0, active: 0, graces: 0, subscriptions: 0, timerCount: 0, expiryEntries: 0, queries: 0, outgoing: 0, rejected: 0, maximumActive: 0, maximumPending: 0 },
-    stop() { if (stopped) return; occupancy?.stop(); for (const source of sources.values()) if (source.view) leave(source, source.view); stopped = true; if (timer) clearTimeout(timer); if (coalesce) clearTimeout(coalesce); timer = coalesce = undefined; sources.clear(); byRoom.clear(); byUser.clear(); bySession.clear(); pending.clear(); expiries.clear(); },
+    stop() { if (stopped) return; roomTyping.stop(); occupancy?.stop(); for (const source of sources.values()) if (source.view) leave(source, source.view); stopped = true; if (timer) clearTimeout(timer); if (coalesce) clearTimeout(coalesce); timer = coalesce = undefined; sources.clear(); byRoom.clear(); byUser.clear(); bySession.clear(); pending.clear(); expiries.clear(); },
   };
 }
 

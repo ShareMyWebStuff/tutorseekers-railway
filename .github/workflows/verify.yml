@@ -27,6 +27,7 @@ jobs:
       - run: npm test
       - run: npm run lint
       - run: npm run messaging:typecheck
+      - run: npm run chat:typecheck
       - run: npm run realtime:typecheck
       - run: npm run realtime:client:typecheck
       - run: npm run perf:typecheck
@@ -68,7 +69,7 @@ jobs:
           docker exec "${{ job.services.postgres.id }}" psql -U rt014_ci -d postgres -v ON_ERROR_STOP=1 -c 'CREATE DATABASE tutorseekers_realtime_test'
           docker exec "${{ job.services.postgres.id }}" psql -U rt014_ci -d postgres -v ON_ERROR_STOP=1 -c 'CREATE DATABASE tutorseekers_chat_test'
           docker exec "${{ job.services.postgres.id }}" psql -U rt014_ci -d postgres -v ON_ERROR_STOP=1 -c 'CREATE DATABASE tutorseekers_performance_test'
-      - run: node --import tsx --test --test-concurrency=1 tests/integration/chat-occupancy-privacy.test.ts
+      - run: node --import tsx --test --test-concurrency=1 tests/integration/chat-occupancy-privacy.test.ts tests/integration/chat-typing-privacy.test.ts
       - run: node --import tsx --test --test-concurrency=1 tests/integration/messaging-*.test.ts
       - run: npm run realtime:test:db
       - run: npm run build

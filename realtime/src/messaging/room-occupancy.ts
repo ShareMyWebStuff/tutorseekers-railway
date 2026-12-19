@@ -32,6 +32,7 @@ export function createRoomOccupancyManager(options: {
   sources(roomId: string): readonly RoomOccupancySource[];
   emit<Event extends keyof RoomOccupancyPayloads>(socketId: string, event: Event, value: RoomOccupancyPayloads[Event]): void;
   isHealthy(): boolean;
+  onSnapshot?(roomId: string, snapshot: RoomOccupancySnapshot | null, observedAt: number, confirmations?: readonly RoomOccupancyStamp[]): void;
   clock?: RoomOccupancyClock;
   concurrency?: number; queueMax?: number; maxRooms?: number; maxGraces?: number;
 }) {
@@ -118,6 +119,7 @@ export function createRoomOccupancyManager(options: {
     unindexGrace(graceByUser, grace.userId, grace); unindexGrace(graceBySession, grace.sessionId, grace);
   };
   const removeRoom = (entry: Room) => {
+    options.onSnapshot?.(entry.id, null, now());
     entry.epoch++; entry.cache = undefined; pending.delete(entry.id); expiries.delete(entry);
     for (const grace of [...entry.graces.values()]) removeGrace(grace);
     if (rooms.get(entry.id) === entry) rooms.delete(entry.id);
@@ -185,7 +187,12 @@ export function createRoomOccupancyManager(options: {
         // An identity/session cache hit cannot approve a replacement view
         // after departure and an unobserved consent change while absent.
         for (const source of live(entry.id)) source.stamp.authorized = !!entry.cache && work.views.get(source.stamp) === keyFor(source) && !!grant(entry.cache, source);
+        const confirmations = live(entry.id).filter(source => source.stamp.available !== true).map(source => source.stamp);
         const needsFreshAuthority = publish(entry, work.renewal);
+        // Notify supplementary projections only after the authorised occupancy
+        // frame, while retaining which exact views needed initial/recovery
+        // confirmation. Hidden-only cache warmups cannot renew other views.
+        options.onSnapshot?.(entry.id, snapshot, work.startedAt, confirmations);
         if (work.renewal && !needsFreshAuthority) entry.renewalDue = false;
         scheduleRoom(entry);
       }).catch(() => { if (!stopped && rooms.get(entry.id) === entry && entry.epoch === work.epoch) { publish(entry); scheduleRoom(entry); } })

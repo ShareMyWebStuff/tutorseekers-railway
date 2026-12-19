@@ -52,13 +52,14 @@ test("room presence consent previews the approved label and changes only its own
   let saved = { eligible: true, shareOnlinePresence: true, sendReadReceipts: true, shareRoomPresence: false, version: "2" };
   const writes: unknown[] = [];
   t.mock.method(globalThis, "fetch", async (_url: unknown, init: RequestInit) => {
-    assert.equal(new Headers(init.headers).get("X-Account-Privacy-Version"), "3");
+    assert.equal(new Headers(init.headers).get("X-Account-Privacy-Version"), "4");
     if (init.method === "PATCH") { const input = JSON.parse(String(init.body)); writes.push(input); saved = { ...saved, ...input, version: "3" }; }
     return Response.json(saved);
   });
   await f.render(createElement(f.PrivacySettings, { accountUserId: "me", accountDisplayName: "  E\u0301lodie   Tutor  " }));
   const controls = [...f.dom.window.document.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')];
-  assert.equal(controls.length, 3); assert.equal(controls[2].checked, false); assert.equal(controls[2].disabled, false);
+  assert.equal(controls.length, 4); assert.equal(controls[2].checked, false); assert.equal(controls[2].disabled, false);
+  assert.equal(controls[3].checked, false); assert.equal(controls[3].disabled, true, "Legacy room visibility consent must not enable the new typing disclosure.");
   assert.match(controls[2].closest("label")!.textContent!, /Show when I’m online in chat rooms/);
   assert.equal(controls[2].getAttribute("aria-describedby"), "room-presence-help room-presence-name room-presence-state");
   assert.match(f.dom.window.document.getElementById("room-presence-name")!.textContent!, /chat display name “Élodie Tutor” and room role/);
@@ -67,6 +68,44 @@ test("room presence consent previews the approved label and changes only its own
   assert.deepEqual(writes, [{ shareRoomPresence: true, version: "2" }]);
   assert.equal(controls[0].checked, true); assert.equal(controls[1].checked, true); assert.equal(controls[2].checked, true);
   assert.match(f.dom.window.document.body.textContent!, /Room presence sharing is enabled/);
+});
+
+test("room typing requires its own explicit opt-in and preserves every independent privacy setting", async t => {
+  const f = await fixture(t);
+  let saved = { eligible: true, shareOnlinePresence: true, sendReadReceipts: true, shareRoomPresence: false, shareRoomTyping: false, version: "2" };
+  const writes: unknown[] = [];
+  t.mock.method(globalThis, "fetch", async (_url: unknown, init: RequestInit) => {
+    assert.equal(new Headers(init.headers).get("X-Account-Privacy-Version"), "4");
+    if (init.method === "PATCH") { const input = JSON.parse(String(init.body)); writes.push(input); saved = { ...saved, ...input, version: String(BigInt(saved.version) + BigInt(1)) }; }
+    return Response.json(saved);
+  });
+  await f.privacy();
+  const controls = [...f.dom.window.document.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')];
+  const typing = controls[3];
+  assert.match(typing.closest("label")!.textContent!, /Show when I’m typing in chat rooms/);
+  assert.equal(typing.getAttribute("aria-describedby"), "room-typing-help room-typing-dependency room-typing-state");
+  assert.equal(typing.checked, false); assert.equal(typing.disabled, true);
+  assert.match(f.dom.window.document.getElementById("room-typing-help")!.textContent!, /message content is never shared until you send it/);
+  await f.click(typing); assert.equal(writes.length, 0);
+  await f.click(controls[2]);
+  assert.equal(typing.checked, false); assert.equal(typing.disabled, false, "Existing room visibility enables a choice, not typing consent itself.");
+  await f.click(typing);
+  assert.deepEqual(writes, [{ shareRoomPresence: true, version: "2" }, { shareRoomTyping: true, version: "3" }]);
+  assert(typing.checked); assert(controls[0].checked && controls[1].checked && controls[2].checked);
+  await f.click(typing); assert(!typing.checked); assert(controls[2].checked, "Typing opt-out must leave room presence enabled.");
+  await f.click(typing); assert(typing.checked);
+  await f.click(controls[2]); assert(!controls[2].checked); assert(typing.checked, "Presence withdrawal preserves the independent saved typing choice but prevents its use.");
+  assert.match(f.dom.window.document.getElementById("room-typing-state")!.textContent!, /Room typing is inactive/);
+  await f.click(typing); assert(!typing.checked, "A saved typing choice can still be withdrawn while presence is disabled.");
+});
+
+test("legacy, unconfirmed and ineligible privacy states never opt into room typing", async t => {
+  const f = await fixture(t);
+  t.mock.method(globalThis, "fetch", async () => Response.json({ eligible: false, shareOnlinePresence: false, sendReadReceipts: false, shareRoomPresence: false, shareRoomTyping: false, version: "0" }));
+  await f.privacy();
+  const typing = [...f.dom.window.document.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')][3];
+  assert.equal(typing.checked, false); assert.equal(typing.disabled, true);
+  assert.match(f.dom.window.document.getElementById("room-typing-state")!.textContent!, /eligible adult accounts/);
 });
 
 test("room consent never previews a contact-bearing account name as a participant label", async t => {

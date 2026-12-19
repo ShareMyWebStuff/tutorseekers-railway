@@ -7,6 +7,9 @@ export type AccountPrivacyUpdateV2 = Readonly<{ shareOnlinePresence?: boolean; s
 export const accountPrivacyRoomVersion = "3";
 export type AccountPrivacyV3 = AccountPrivacyV2 & Readonly<{ shareRoomPresence: boolean }>;
 export type AccountPrivacyUpdateV3 = AccountPrivacyUpdateV2 & Readonly<{ shareRoomPresence?: boolean }>;
+export const accountPrivacyTypingVersion = "4";
+export type AccountPrivacyV4 = AccountPrivacyV3 & Readonly<{ shareRoomTyping: boolean }>;
+export type AccountPrivacyUpdateV4 = AccountPrivacyUpdateV3 & Readonly<{ shareRoomTyping?: boolean }>;
 export const isAccountPrivacyVersion = (value: unknown): value is string => typeof value === "string" && /^(0|[1-9][0-9]{0,18})$/.test(value) && BigInt(value) <= BigInt("9223372036854775807");
 function exact(value: unknown, fields: readonly string[]): value is Record<string, unknown> {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
@@ -39,6 +42,18 @@ export function isAccountPrivacyV3(value: unknown): value is AccountPrivacyV3 {
 export function isAccountPrivacyUpdateV3(value: unknown): value is AccountPrivacyUpdateV3 {
   if (!value || typeof value !== "object" || Array.isArray(value) || ![Object.prototype, null].includes(Object.getPrototypeOf(value))) return false;
   const record = value as Record<string, unknown>, fields = Reflect.ownKeys(value), preferences = ["shareOnlinePresence", "sendReadReceipts", "shareRoomPresence"];
+  return fields.every(key => typeof key === "string" && (key === "version" || preferences.includes(key))) && Object.hasOwn(record, "version") && isAccountPrivacyVersion(record.version)
+    && preferences.some(key => Object.hasOwn(record, key)) && preferences.every(key => !Object.hasOwn(record, key) || typeof record[key] === "boolean");
+}
+export function isAccountPrivacyV4(value: unknown): value is AccountPrivacyV4 {
+  return exact(value, ["eligible", "shareOnlinePresence", "sendReadReceipts", "shareRoomPresence", "shareRoomTyping", "version"])
+    && typeof value.eligible === "boolean" && typeof value.shareOnlinePresence === "boolean" && typeof value.sendReadReceipts === "boolean"
+    && typeof value.shareRoomPresence === "boolean" && typeof value.shareRoomTyping === "boolean"
+    && (value.eligible || !value.shareOnlinePresence && !value.sendReadReceipts && !value.shareRoomPresence && !value.shareRoomTyping) && isAccountPrivacyVersion(value.version);
+}
+export function isAccountPrivacyUpdateV4(value: unknown): value is AccountPrivacyUpdateV4 {
+  if (!value || typeof value !== "object" || Array.isArray(value) || ![Object.prototype, null].includes(Object.getPrototypeOf(value))) return false;
+  const record = value as Record<string, unknown>, fields = Reflect.ownKeys(value), preferences = ["shareOnlinePresence", "sendReadReceipts", "shareRoomPresence", "shareRoomTyping"];
   return fields.every(key => typeof key === "string" && (key === "version" || preferences.includes(key))) && Object.hasOwn(record, "version") && isAccountPrivacyVersion(record.version)
     && preferences.some(key => Object.hasOwn(record, key)) && preferences.every(key => !Object.hasOwn(record, key) || typeof record[key] === "boolean");
 }

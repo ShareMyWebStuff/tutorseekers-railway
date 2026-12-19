@@ -11,8 +11,8 @@ export type RoomPermissionState = Readonly<{
   messageVisible?: boolean; relatedUserIds: readonly string[];
 }>;
 export type RoomOccupancyCandidate = Readonly<{ userId: string; sessionId: string; role: AccountRole; fence: string }>;
-export type RoomOccupancyMember = Readonly<{ userId: string; shareRoomPresence: boolean; displayName: string | null; roomRole: "owner" | "moderator" | "member" }>;
-export type RoomOccupancyGrant = Readonly<{ userId: string; sessionId: string; fence: string; sessionExpiresAt: number }>;
+export type RoomOccupancyMember = Readonly<{ userId: string; shareRoomPresence: boolean; shareRoomTyping?: boolean; displayName: string | null; roomRole: "owner" | "moderator" | "member" }>;
+export type RoomOccupancyGrant = Readonly<{ userId: string; sessionId: string; fence: string; sessionExpiresAt: number; canSend?: boolean }>;
 export type RoomOccupancySnapshot = Readonly<{ members: readonly RoomOccupancyMember[]; grants: readonly RoomOccupancyGrant[]; blockedPairs: readonly (readonly [string, string])[]; expiresAt: number | null }>;
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const identifier = (value: string) => typeof value === "string" && value.length > 0 && value.length <= 512 && !/[\s\p{C}]/u.test(value);
@@ -41,10 +41,11 @@ export function createRoomNotificationStore(pool: Pick<Pool, "connect">) {
         const sessions = (await client.query<{ id: string; userId: string; expires: string; now: string }>(`SELECT id,"userId",extract(epoch FROM "expiresAt")::text AS expires,
           extract(epoch FROM clock_timestamp())::text AS now FROM "session" WHERE id=ANY($1::text[]) AND "userId"=ANY($2::text[]) AND "expiresAt">clock_timestamp()`,
         [[...new Set(candidates.map(value => value.sessionId))], users])).rows;
-        type Account = ChatRoomAccount & { shareRoomPresence: boolean; displayName: string | null };
+        type Account = ChatRoomAccount & { shareRoomPresence: boolean; shareRoomTyping: boolean; displayName: string | null };
         const accounts = (await client.query<Account>(`SELECT i.id AS "identityId",u.id AS "userId",u.role,
           (u.banned IS TRUE AND (u."banExpires" IS NULL OR u."banExpires">clock_timestamp())) AS "activeBan",
           p."ageCategory",p."tutorVerificationStatus",p."messagingStatus",COALESCE(preference."shareRoomPresence",false) AS "shareRoomPresence",
+          COALESCE(preference."shareRoomTyping",false) AS "shareRoomTyping",
           CASE WHEN preference."shareRoomPresence" IS TRUE THEN left(u.name,1000) ELSE NULL END AS "displayName"
           FROM messaging_identity i JOIN "user" u ON u.id=i."userId" LEFT JOIN messaging_profile p ON p."userId"=u.id
           LEFT JOIN account_presence_preference preference ON preference."userId"=u.id WHERE u.id=ANY($1::text[]) OR i.id=$2::uuid`, [users, room.ownerIdentityId])).rows;
@@ -73,8 +74,8 @@ export function createRoomNotificationStore(pool: Pick<Pool, "connect">) {
           if (fence !== candidate.fence || !canReadRoomMessages(context).allowed) continue;
           const sessionExpiresAt = Number(session.expires) * 1000;
           if (sessionExpiresAt <= Date.now()) continue;
-          grants.push({ userId: candidate.userId, sessionId: candidate.sessionId, fence, sessionExpiresAt });
-          allowed.set(candidate.userId, { userId: candidate.userId, shareRoomPresence: actor.shareRoomPresence === true,
+          grants.push({ userId: candidate.userId, sessionId: candidate.sessionId, fence, sessionExpiresAt, canSend: canSendRoomMessage(context).allowed });
+          allowed.set(candidate.userId, { userId: candidate.userId, shareRoomPresence: actor.shareRoomPresence === true, shareRoomTyping: actor.shareRoomTyping === true,
             displayName: actor.shareRoomPresence === true ? roomPresenceDisplayName(actor.displayName) : null,
             roomRole: actor.identityId === room.ownerIdentityId ? "owner" : member.membershipRole });
         }

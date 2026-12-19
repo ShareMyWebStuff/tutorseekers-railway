@@ -218,7 +218,7 @@ test("privacy v2 negotiation preserves strict v1 payloads and independent prefer
   assert.equal((await api.patch(request("PATCH", { shareOnlinePresence: true, version: "0" }))).status, 409);
   assert.deepEqual(await (await api.patch(request("PATCH", { shareOnlinePresence: true, version: "1" }))).json(), { eligible: true, shareOnlinePresence: true, version: "2" });
   assert.deepEqual(await (await api.get(request("GET", undefined, "2"))).json(), { eligible: true, shareOnlinePresence: true, sendReadReceipts: true, version: "2" });
-  assert.equal((await api.patch(request("PATCH", { version: "2" }, "2"))).status, 400); assert.equal((await api.get(request("GET", undefined, "4"))).status, 400);
+  assert.equal((await api.patch(request("PATCH", { version: "2" }, "2"))).status, 400); assert.equal((await api.get(request("GET", undefined, "5"))).status, 400);
 });
 
 test("failed delivery and public-read transactions roll back receipt rows, private cursors, revisions and journal entries together", async (t) => {

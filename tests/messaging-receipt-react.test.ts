@@ -97,20 +97,21 @@ test("receipt-only updates keep the same focused editor and body, while reset re
 
 function witnessRange() { return { fromSequence: "1", toSequence: "1" }; }
 
-test("the existing Privacy form updates read sharing independently and preserves private and room presence through negotiatedv3", async (t) => {
+test("the existing Privacy form updates read sharing independently and preserves private, room and typing consent through negotiatedv4", async (t) => {
   const view = await domFixture(t); const { PrivacySettings } = await import("../src/components/presence/privacy-settings.js"); const { PresenceControllerProvider } = await import("../src/components/presence/presence-provider.js");
   const presence = createPresenceClientController({ userId: "member", sessionId: "session" }, () => true); presence.start(); presence.connect(true); presence.visibility(true); t.after(() => presence.dispose());
-  let saved = { eligible: true, shareOnlinePresence: true, sendReadReceipts: false, shareRoomPresence: false, version: "1" }; const writes: unknown[] = [];
+  let saved = { eligible: true, shareOnlinePresence: true, sendReadReceipts: false, shareRoomPresence: false, shareRoomTyping: false, version: "1" }; const writes: unknown[] = [];
   t.mock.method(globalThis, "fetch", async (_input: string, options: RequestInit) => {
-    assert.equal(new Headers(options.headers).get("X-Account-Privacy-Version"), "3");
+    assert.equal(new Headers(options.headers).get("X-Account-Privacy-Version"), "4");
     if (options.method === "PATCH") { const update = JSON.parse(options.body as string); writes.push(update); saved = { ...saved, ...update, version: String(BigInt(saved.version) + BigInt(1)) }; }
     return Response.json(saved);
   });
   await view.render(createElement(PresenceControllerProvider, { controller: presence }, createElement(PrivacySettings, { accountUserId: "member" })));
-  const controls = [...view.container.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')]; assert.equal(controls.length, 3); assert.equal(controls[0].checked, true); assert.equal(controls[1].checked, false); assert.equal(controls[2].checked, false);
-  await act(async () => { controls[1].click(); await flush(); }); assert.deepEqual(writes, [{ sendReadReceipts: true, version: "1" }]); assert.equal(controls[0].checked, true); assert.equal(controls[1].checked, true);
-  await act(async () => { controls[0].click(); await flush(); }); assert.deepEqual(writes[1], { shareOnlinePresence: false, version: "2" }); assert.equal(controls[0].checked, false); assert.equal(controls[1].checked, true);
+  const controls = [...view.container.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')]; assert.equal(controls.length, 4); assert.equal(controls[0].checked, true); assert.equal(controls[1].checked, false); assert.equal(controls[2].checked, false); assert.equal(controls[3].checked, false); assert.equal(controls[3].disabled, true);
+  await act(async () => { controls[1].click(); await flush(); }); assert.deepEqual(writes, [{ sendReadReceipts: true, version: "1" }]); assert.equal(controls[0].checked, true); assert.equal(controls[1].checked, true); assert.equal(controls[2].checked, false); assert.equal(controls[3].checked, false);
+  await act(async () => { controls[0].click(); await flush(); }); assert.deepEqual(writes[1], { shareOnlinePresence: false, version: "2" }); assert.equal(controls[0].checked, false); assert.equal(controls[1].checked, true); assert.equal(controls[2].checked, false); assert.equal(controls[3].checked, false);
   await view.emit("receipts:preference", { version: 1, eligible: true, sendReadReceipts: false, preferenceVersion: "4" }); assert.equal(controls[1].checked, false);
+  assert.equal(controls[2].checked, false); assert.equal(controls[3].checked, false); assert.equal(saved.shareRoomTyping, false);
   assert.match(view.container.textContent!, /This only applies to eligible adult conversations/);
 });
 
