@@ -258,6 +258,7 @@ for (const reason of ["session revocation", "explicit stop", "socket disconnecti
     assert.equal(f.manager.getDiagnostics().viewerCalculations, beforeCalculations, "invalidation happens before this pass reaches its viewers");
     const boundary = f.events.length;
     const abandonedBefore = f.manager.getDiagnostics().abandonedPublicationPasses;
+    const completedBefore = f.manager.getDiagnostics().completedPublicationPasses;
     if (reason === "session revocation") f.manager.invalidateSession(sarah.sessionId, [roomId]);
     if (reason === "explicit stop") f.manager.stopSource(sarah.socketId, { version: 1, roomId, subscriptionId: sarah.subscriptionId });
     if (reason === "socket disconnection") { f.enabled.delete(sarah.socketId); f.live.delete(sarah.socketId); f.manager.forget(sarah); }
@@ -272,7 +273,11 @@ for (const reason of ["session revocation", "explicit stop", "socket disconnecti
     assert(later.length > 0, "eligible viewers still receive a safe population during input");
     assert(later.every(event => !event.value.displayNames.includes("A Sarah")));
     assert.equal(f.manager.getDiagnostics().sources, 999);
-    assert.equal(f.manager.getDiagnostics().abandonedPublicationPasses - abandonedBefore, 1, "the one invalidated running pass is abandoned exactly once");
+    const diagnostics = f.manager.getDiagnostics();
+    assert.equal(diagnostics.abandonedPublicationPasses - abandonedBefore, reason === "explicit stop" ? 0 : 1,
+      reason === "explicit stop" ? "ordinary stop withdraws captured activity without abandoning safe viewer progress"
+        : "the one security-invalidated running pass is abandoned exactly once");
+    if (reason === "explicit stop") assert(diagnostics.completedPublicationPasses > completedBefore, "the preserved pass actually completes during continued input");
     assert(!f.client.getSnapshot().wording.includes("Sarah"));
     assert(!f.client.getSnapshot().announcement.includes("Sarah"));
     if (reason === "subscription replacement") {

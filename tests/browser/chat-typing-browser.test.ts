@@ -144,6 +144,29 @@ test("TS-CHAT-011 real room typing: explicit consent, viewer privacy, source lif
     assert(!(await indicator(signed.tutor.page).textContent())?.includes(labels.tutor));
     for (const page of pages) await composer(page).fill(""); for (const page of pages) await empty(page);
   });
+  await scenario("mixed starts and stops preserve other typing, drafts and real message delivery", async () => {
+    const body = "A real fictional message during mixed participant typing.";
+    const draft = "An independent student draft stays intact during other participants' stops.";
+    await composer(signed.tutor.page).fill(body);
+    await composer(signed.student.page).fill(draft);
+    await shown(signed.guardian.page, "are typing");
+    for (let cycle = 0; cycle < 2; cycle++) {
+      await composer(signed.guardian.page).fill(`A genuine alternating guardian edit ${cycle}.`);
+      await shown(signed.student.page, labels.guardian);
+      await composer(signed.guardian.page).fill("");
+      await shown(signed.student.page, `${labels.tutor} is typing`);
+      assert(!(await indicator(signed.student.page).textContent())?.includes(labels.guardian));
+    }
+    const response = signed.tutor.page.waitForResponse(value => new URL(value.url()).pathname === `/api/chat-rooms/${room.id}/messages` && value.request().method() === "POST");
+    await signed.tutor.page.getByRole("button", { name: "Send message", exact: true }).click();
+    assert.equal((await response).status(), 200);
+    await shown(signed.guardian.page, `${labels.student} is typing`);
+    assert(!(await indicator(signed.guardian.page).textContent())?.includes(labels.tutor));
+    assert.equal(await composer(signed.student.page).inputValue(), draft);
+    for (const page of pages) await untilTutor(async () => await history(page).getByText(body, { exact: true }).count() === 1, "Mixed typing interrupted or duplicated a committed message.");
+    for (const page of pages) await composer(page).fill("");
+    for (const page of pages) await empty(page);
+  });
   await scenario("sending stops typing and delivers once; failed sending retains its draft", async () => {
     const page = signed.tutor.page, body = "A real fictional lesson message with supplementary typing.";
     await composer(page).fill(body); await shown(signed.student.page, labels.tutor);

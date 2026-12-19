@@ -46,7 +46,16 @@ export class TypingPopulationIndex {
   admit(userId: string, until: number) {
     const index = this.positions.get(userId);
     if (index === undefined || this.active[index] >= until) return;
-    this.active[index] = until; this.update(index, until);
+    this.set(userId, until);
+  }
+
+  /** Replace an account's contribution after an indexed source withdrawal.
+   * A remaining device may shorten its maximum deadline; the final device
+   * removes the account without rebuilding the population or viewer cursor. */
+  set(userId: string, until: number | undefined) {
+    const index = this.positions.get(userId), value = until ?? 0;
+    if (index === undefined || this.active[index] === value) return;
+    this.active[index] = value; this.update(index, until ?? Infinity);
   }
 
   presentation(userId: string, blocked: ReadonlySet<string> | undefined): TypingPresentation {

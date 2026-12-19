@@ -170,11 +170,17 @@ async function permissionProgressFixture(t: TestContext) {
   return { manager, peers, policies, frames, turn, drain, start, subscribe, settleLookups, acknowledged: () => acknowledged };
 }
 
-test("R19 unchanged ordinary permission checks cannot starve 1,000 viewers while genuine staggered input continues", async t => {
+for (const mixed of [false, true]) test(mixed
+  ? "R20 unchanged message permission checks preserve 1,000-viewer progress during distributed starts, refreshes and stops"
+  : "R19 unchanged ordinary permission checks cannot starve 1,000 viewers while genuine staggered input continues", async t => {
   const f = await permissionProgressFixture(t), started = Date.now(), before = f.manager.getTypingDiagnostics();
   const occupancyQueries = f.manager.getOccupancyDiagnostics().queries;
   for (let step = 0; step < 3_000; step++) {
-    const peer = f.peers[step % 1_000]; f.start(peer); f.subscribe(peer);
+    const peer = f.peers[step % 1_000];
+    if (mixed && step % 2 === 0 && Math.floor(step / 2) % 2 === Math.floor(step / 1_000) % 2) {
+      f.manager.typingStop(peer.socketId, { version: 1, roomId, subscriptionId: peer.subscriptionId });
+    } else f.start(peer);
+    f.subscribe(peer);
     t.mock.timers.tick(3); await flush();
     if (step % 7 === 0) f.turn();
     const state = f.manager.getTypingDiagnostics();
@@ -194,7 +200,7 @@ test("R19 unchanged ordinary permission checks cannot starve 1,000 viewers while
   assert.equal(state.databaseOperations, 0);
   assert.equal(f.manager.getOccupancyDiagnostics().queries, occupancyQueries, "ordinary checks cannot create or postpone bulk grant renewals");
   assert(f.acknowledged() > 3_500, "ordinary permission queue actually executes while typing work yields");
-  t.diagnostic(JSON.stringify({ accounts: 1_000, ordinaryPermissions: f.acknowledged() - 1_000, simulatedMs: Date.now() - started, starved, neverUpdated, completedPasses: state.completedPublicationPasses - before.completedPublicationPasses }));
+  t.diagnostic(JSON.stringify({ accounts: 1_000, mixed, ordinaryPermissions: f.acknowledged() - 1_000, simulatedMs: Date.now() - started, starved, neverUpdated, completedPasses: state.completedPublicationPasses - before.completedPublicationPasses }));
 });
 
 for (const restriction of ["posting", "visibility", "session bound", "room bound"] as const) {

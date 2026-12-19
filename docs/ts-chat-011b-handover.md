@@ -1,5 +1,7 @@
 # TS-CHAT-011B - Continuous typing scheduler fairness (CHAT-R19)
 
+The subsequent [TS-CHAT-011C handover](ts-chat-011c-handover.md) starts from `992345b` and addresses distributed explicit-stop starvation. The 011B implementation and measurements below remain historical evidence for that reviewed commit; they are not relabelled as 011C validation.
+
 ## Expanded requirements follow-up
 
 Current correctness, required validation and cleanup are qualified. Two synchronous callbacks missed the 20ms aim (22.457ms and 36.100ms); those measured limitations are retained below. Publication SHA, authenticated remote identity and terminal CI are verified after this document is committed.

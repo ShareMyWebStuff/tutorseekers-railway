@@ -17,9 +17,10 @@ type Cache = { snapshot: RoomOccupancySnapshot; until: number; grants: Map<strin
   members: Map<string, RoomOccupancySnapshot["members"][number]>; blocks: Map<string, Set<string>>; ready: boolean; indexing?: Generator<void>;
   deniedUsers: Set<string>; deniedSessions: Set<string> };
 type Activity = { source: RoomTypingSource; until: number; order: number };
-type ActivityFact = Readonly<Activity>;
+type ActivityFact = Readonly<Activity & { activity: Activity }>;
 type AbandonReason = "authority" | "policy" | "expiry" | "stop" | "view" | "departure" | "user" | "session" | "room" | "service" | "shutdown" | "superseded";
-type RoomWork = { roomId: string; generation: number; cache?: Cache; deadline: number; run?: Generator<void>; settled?: boolean; abandonReason?: AbandonReason };
+type RoomWork = { roomId: string; generation: number; cache?: Cache; deadline: number; run?: Generator<void>; settled?: boolean; abandonReason?: AbandonReason;
+  withdraw?(activity: Activity): void };
 export type RoomTypingClock = RoomOccupancyClock & Readonly<{
   setImmediate?(callback: () => void): ReturnType<typeof setImmediate> | number;
   clearImmediate?(handle: ReturnType<typeof setImmediate> | number): void;
@@ -85,6 +86,7 @@ export function createRoomTypingManager(options: {
   const remove = (activity: Activity) => {
     if (activities.get(activity.source.stamp) !== activity) return;
     activities.delete(activity.source.stamp); expiries.delete(activity);
+    running.get(activity.source.roomId)?.withdraw?.(activity);
     const room = byRoom.get(activity.source.roomId); room?.delete(activity); if (!room?.size) byRoom.delete(activity.source.roomId);
     const indexed = roomAccounts.get(activity.source.roomId), remaining = (indexed?.get(activity.source.userId) ?? 1) - 1;
     if (remaining) indexed!.set(activity.source.userId, remaining); else indexed?.delete(activity.source.userId);
@@ -123,7 +125,7 @@ export function createRoomTypingManager(options: {
   const currentWork = (entry: RoomWork) => !stopped && work.get(entry.roomId) === entry && caches.get(entry.roomId) === entry.cache;
   const settle = (entry: RoomWork | undefined, completed = false, reason: AbandonReason = "superseded") => {
     if (!entry?.run || entry.settled) return;
-    entry.settled = true;
+    entry.settled = true; entry.withdraw = undefined;
     if (completed) counts.completedPublicationPasses++;
     else { counts.abandonedPublicationPasses++; abandonedPublicationReasons[entry.abandonReason ?? reason]++; }
   };
@@ -158,8 +160,31 @@ export function createRoomTypingManager(options: {
     const indexing = entry.cache?.indexing;
     if (indexing) while (!indexing.next().done) yield;
     const cache = cacheFor(roomId), live = options.sources(roomId);
-    if (cache) entry.deadline = Math.min(cache.until, cache.snapshot.expiresAt ?? Infinity);
+    const authorityDeadline = cache ? Math.min(cache.until, cache.snapshot.expiresAt ?? Infinity) : Infinity;
+    entry.deadline = authorityDeadline;
     const population = new Map<string, TypingAccount>(), active: ActivityFact[] = [];
+    const facts = new Map<Activity, ActivityFact>(), admitted = new Map<string, ExpiryQueue<ActivityFact>>();
+    let withdrawn = false, reconciled = false, index: TypingPopulationIndex | undefined, capturedExpiries: ExpiryQueue<ActivityFact> | undefined;
+    const deadline = () => { entry.deadline = Math.min(authorityDeadline, capturedExpiries?.peek()?.deadline ?? Infinity); };
+    entry.withdraw = activity => {
+      const fact = facts.get(activity); if (!fact) return;
+      facts.delete(activity); withdrawn = true; capturedExpiries?.delete(fact);
+      const devices = admitted.get(fact.source.userId);
+      if (devices?.delete(fact)) {
+        index?.set(fact.source.userId, devices.peek() ? -devices.peek()!.deadline : undefined);
+        if (!devices.size) admitted.delete(fact.source.userId);
+      }
+      // While rebuilding the stop-safe index there is no publication. Once
+      // ready, the remaining captured sources restore the exact expiry fence.
+      if (reconciled) deadline(); else entry.deadline = authorityDeadline;
+    };
+    const admit = (fact: ActivityFact) => {
+      if (facts.get(fact.activity) !== fact) return;
+      let devices = admitted.get(fact.source.userId);
+      if (!devices) { devices = new ExpiryQueue<ActivityFact>(); admitted.set(fact.source.userId, devices); }
+      devices.set(fact, -fact.until);
+      index!.set(fact.source.userId, -devices.peek()!.deadline);
+    };
     // A positive refresh may arrive while this bounded pass is yielding. Its
     // follow-up must not restart this pass or mutate its recovery order and
     // deadlines. New sources are collected by the next coalesced pass.
@@ -167,10 +192,12 @@ export function createRoomTypingManager(options: {
     let minimumOrder = Infinity;
     for (const activity of captured) {
       counts.sourceValidations++;
+      if (activities.get(activity.source.stamp) !== activity) { yield; continue; }
       if (!cache || !options.isHealthy() || activity.until <= now() || !currentActivity(activity, cache)) remove(activity);
       else {
-        const fact: ActivityFact = { source: activity.source, until: activity.until, order: activity.order };
-        active.push(fact); minimumOrder = Math.min(minimumOrder, fact.order); entry.deadline = Math.min(entry.deadline, fact.until);
+        const fact: ActivityFact = { activity, source: activity.source, until: activity.until, order: activity.order };
+        facts.set(activity, fact); active.push(fact); minimumOrder = Math.min(minimumOrder, fact.order);
+        if (!withdrawn) entry.deadline = Math.min(entry.deadline, fact.until);
         const userId = fact.source.userId, previous = population.get(userId);
         if (!previous) {
           counts.accountNormalizations++;
@@ -182,26 +209,50 @@ export function createRoomTypingManager(options: {
     const named = [...population.values()].sort(compareTypingAccounts); counts.populationSorts++;
     let hasRecoveryExclusion = false;
     for (const source of live) { if ((source.stamp.floor ?? 0) > minimumOrder) hasRecoveryExclusion = true; yield; }
+    // The ordinary no-stop path keeps its shared sorted-array queries. A stop
+    // lazily upgrades this finite pass to one shared mutable index. Stops then
+    // remove captured identities in O(log sources + log devices + log accounts),
+    // including during the yielded rebuild; no viewer restarts at zero.
+    function* reconcile(): Generator<void> {
+      if (capturedExpiries) return;
+      index ??= new TypingPopulationIndex(named);
+      capturedExpiries = new ExpiryQueue<ActivityFact>();
+      entry.deadline = authorityDeadline;
+      for (const fact of active) {
+        if (facts.get(fact.activity) === fact) {
+          if (fact.until <= now()) entry.withdraw!(fact.activity);
+          else { capturedExpiries.set(fact, fact.until); if (!hasRecoveryExclusion) admit(fact); }
+        }
+        yield;
+      }
+      reconciled = true; deadline();
+    }
     const empty: TypingPresentation = { displayNames: [], additionalCount: 0, until: Infinity };
     if (!hasRecoveryExclusion) {
       const deadlines = [...named].sort((a, b) => a.until - b.until); counts.populationSorts++;
       for (const source of live) {
+        if (withdrawn) yield* reconcile();
+        if (entry.deadline <= now()) { yield; return; }
         counts.viewerCalculations++;
-        publish(source, cache, cache ? typingPresentation(named, deadlines, population, source.userId, cache.blocks.get(source.userId)) : empty);
+        publish(source, cache, cache ? index ? index.presentation(source.userId, cache.blocks.get(source.userId))
+          : typingPresentation(named, deadlines, population, source.userId, cache.blocks.get(source.userId)) : empty);
         yield;
       }
     } else {
       // A recovery floor excludes pre-invalidation edits, including older
       // devices of an otherwise active account. Sweep sources/floors once;
       // indexed count/min/name queries replace per-viewer population scans.
-      const index = new TypingPopulationIndex(named), ordered = [...active].sort((a, b) => b.order - a.order);
+      index = new TypingPopulationIndex(named);
+      const ordered = [...active].sort((a, b) => b.order - a.order);
       const viewers = [...live].sort((a, b) => (b.stamp.floor ?? 0) - (a.stamp.floor ?? 0));
       let position = 0;
       for (const source of viewers) {
         const floor = source.stamp.floor ?? 0;
         while (position < ordered.length && ordered[position].order >= floor) {
-          const activity = ordered[position++]; index.admit(activity.source.userId, activity.until); yield;
+          admit(ordered[position++]); yield;
         }
+        if (withdrawn) yield* reconcile();
+        if (entry.deadline <= now()) { yield; return; }
         counts.viewerCalculations++;
         publish(source, cache, cache ? index.presentation(source.userId, cache.blocks.get(source.userId)) : empty);
         yield;
@@ -362,7 +413,9 @@ export function createRoomTypingManager(options: {
       if (!source || source.roomId !== input.roomId || source.subscriptionId !== input.subscriptionId) return;
       const activity = source && activities.get(source.stamp);
       if (!activity) return;
-      remove(activity); counts.accepted++; schedule(source.roomId, "stop"); arm();
+      // Withdrawal updates any captured population before further publication.
+      // Preserve its cursor and coalesce one fresh follow-up for newer edits.
+      remove(activity); counts.accepted++; schedulePositive(source.roomId); arm();
     },
     hide(source: RoomTypingSource) { if (stopped) return; invalidateView(source); schedule(source.roomId, "view"); arm(); },
     forget(source: RoomTypingSource) {

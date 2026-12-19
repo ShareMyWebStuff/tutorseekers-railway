@@ -213,7 +213,7 @@ test("R19 repeated room creation, interrupted departure, security invalidation a
 });
 
 for (const reason of ["expiry", "session", "stop", "departure", "shutdown"] as const) {
-  test(`R19 aggregate abandonment accounting records ${reason} once without retaining identifiers or mutable snapshots`, t => {
+  test(`R19 aggregate abandonment accounting records ${reason === "stop" ? "session invalidation after an ordinary stop" : reason} once without retaining identifiers or mutable snapshots`, t => {
     const f = fixture(); t.after(f.close);
     if (reason === "expiry") f.sources[0].sessionExpiresAt = 3_400;
     f.warm(); f.beginYield();
@@ -222,16 +222,19 @@ for (const reason of ["expiry", "session", "stop", "departure", "shutdown"] as c
     if (reason === "session") f.manager.invalidateSession(f.sources[0].sessionId, [roomId]);
     if (reason === "stop") {
       f.manager.stopSource(f.sources[0].socketId, input(f.sources[0]));
-      // A later security signal must not count the same running pass twice
-      // or overwrite the first hard reason which invalidated it.
+      f.clock.turn();
+      assert.equal(f.manager.getDiagnostics().abandonedPublicationPasses, before.abandonedPublicationPasses, "an ordinary stop preserves safe progress");
+      // The first hard signal still fences the preserved pass. A second hard
+      // policy signal must not overwrite that cause or count the pass twice.
       f.manager.invalidateSession(f.sources[1].sessionId, [roomId]);
+      f.manager.changed(roomId);
     }
     if (reason === "departure") f.depart(f.sources[0]);
     if (reason === "shutdown") f.manager.stop(); else assert(f.traffic() > 0);
     const after = f.manager.getDiagnostics();
     assert.equal(after.abandonedPublicationPasses - before.abandonedPublicationPasses, 1);
-    assert.equal(after.abandonedPublicationReasons[reason] - snapshot[reason], 1);
-    if (reason === "stop") assert.equal(after.abandonedPublicationReasons.session, snapshot.session);
+    assert.equal(after.abandonedPublicationReasons[reason === "stop" ? "session" : reason] - snapshot[reason === "stop" ? "session" : reason], 1);
+    if (reason === "stop") assert.equal(after.abandonedPublicationReasons.stop, snapshot.stop, "safe ordinary stops are not abandoned security work");
     assert.equal(JSON.stringify(snapshot), serialized, "prior diagnostic snapshots cannot mutate after later work settles");
     assert(Object.isFrozen(snapshot)); assert(Object.isFrozen(after.abandonedPublicationReasons));
     assert.notEqual(after.abandonedPublicationReasons, snapshot, "each read returns a detached fixed-size aggregate snapshot");
