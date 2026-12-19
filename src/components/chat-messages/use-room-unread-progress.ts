@@ -6,6 +6,7 @@ import { useRoomRealtime } from "../realtime/realtime-bindings";
 import { isRoomUnreadChangedEvent } from "../../../shared/realtime/room-unread-events";
 import type { RoomChatController } from "./controller";
 import { visibleRoomUnreadPrefix, type RoomUnreadController } from "./room-unread-controller";
+import { conversationReadViewport, observeReadableMessage, type LongMessageProgress } from "./room-unread-visibility";
 
 type Options = Readonly<{
   roomId: string;
@@ -19,7 +20,8 @@ type Options = Readonly<{
  * peer prefix are checked again when the observation is consumed. */
 export function useRoomUnreadProgress(options: Options) {
   const state = useSyncExternalStore(options.controller.subscribe, options.controller.getSnapshot, options.controller.getServerSnapshot);
-  const latest = useRef(options), seen = useRef(new Set<string>()), mounted = useRef({ epoch: 0 }), priorWrites = useRef(0);
+  const latest = useRef(options), seen = useRef(new Set<string>()), longMessages = useRef(new Map<string, LongMessageProgress>()), mounted = useRef({ epoch: 0 }), priorWrites = useRef(0);
+  const ownership = useRef({ roomId: options.roomId, controller: options.controller, chat: options.chat });
   const global = useChatUnread(), realtime = useRoomRealtime();
   const { subscribeEvent, scope } = realtime;
   const roomCount = useRoomUnreadCount(options.roomId);
@@ -33,8 +35,13 @@ export function useRoomUnreadProgress(options: Options) {
   }, [state.denied, state.writes]);
 
   useLayoutEffect(() => {
-    if (!options.ready) { seen.current.clear(); options.controller.setReadEligibility(() => false); options.controller.pause(); }
-  }, [options.controller, options.ready]);
+    const prior = ownership.current;
+    if (!options.ready || prior.roomId !== options.roomId || prior.controller !== options.controller || prior.chat !== options.chat) {
+      seen.current.clear(); longMessages.current.clear(); options.controller.setReadEligibility(() => false);
+      if (!options.ready) options.controller.pause();
+    }
+    ownership.current = { roomId: options.roomId, controller: options.controller, chat: options.chat };
+  }, [options.controller, options.chat, options.roomId, options.ready]);
 
   useEffect(() => {
     const lifecycle = mounted.current, epoch = ++lifecycle.epoch;
@@ -46,7 +53,7 @@ export function useRoomUnreadProgress(options: Options) {
     const recover = () => { if (current()) void options.controller.load(); };
     const unsubscribe = subscribeEvent("chat:unread-changed", value => {
       if (!isRoomUnreadChangedEvent(value)) return;
-      if (value.reset) { seen.current.clear(); options.controller.clear(); recover(); }
+      if (value.reset) { seen.current.clear(); longMessages.current.clear(); options.controller.clear(); recover(); }
       else if (current()) options.controller.signal();
     });
     window.addEventListener("online", recover);
@@ -69,48 +76,73 @@ export function useRoomUnreadProgress(options: Options) {
     if (!options.ready || !history || !workspace || typeof IntersectionObserver === "undefined") return;
     const canonical = new Set(messages.map(message => message.id));
     seen.current = new Set([...seen.current].filter(id => canonical.has(id)));
-    const visibleStyle = (element: Element) => {
-      const style = window.getComputedStyle(element);
-      return style.display !== "none" && style.visibility !== "hidden" && style.visibility !== "collapse" && style.opacity !== "0";
-    };
-    const presented = () => {
-      const rectangle = history.getBoundingClientRect();
-      if (rectangle.height <= 0 || rectangle.width <= 0 || rectangle.top >= window.innerHeight || rectangle.bottom <= 0 || rectangle.left >= window.innerWidth || rectangle.right <= 0) return false;
-      for (let ancestor: Element | null = history; ancestor; ancestor = ancestor.parentElement) if (!visibleStyle(ancestor)) return false;
-      return true;
-    };
-    const active = () => {
+    for (const id of longMessages.current.keys()) if (!canonical.has(id)) longMessages.current.delete(id);
+    const focused = () => {
       const owner = latest.current;
       return owner.ready && owner.chat.getSnapshot().access === "ready" && !owner.chat.getSnapshot().historyLoading
         && document.visibilityState === "visible" && document.hasFocus()
-        && !!document.activeElement && workspace.contains(document.activeElement) && !workspace.hidden && !workspace.inert && presented();
+        && !!document.activeElement && workspace.contains(document.activeElement);
     };
+    const active = () => focused() && conversationReadViewport(history) !== null;
     options.controller.setReadEligibility(active);
-    const observe = () => {
-      if (!active()) return;
-      const rectangle = history.getBoundingClientRect();
-      const bounds = { top: Math.max(0, rectangle.top), bottom: Math.min(window.innerHeight, rectangle.bottom), left: Math.max(0, rectangle.left), right: Math.min(window.innerWidth, rectangle.right) };
-      const visibleHeight = bounds.bottom - bounds.top;
-      if (visibleHeight <= 0 || bounds.right <= bounds.left || !visibleStyle(history)) return;
-      for (let ancestor: Element | null = workspace; ancestor; ancestor = ancestor.parentElement) if (!visibleStyle(ancestor)) return;
-      for (const article of history.querySelectorAll<HTMLElement>('article[data-message-id][data-own="false"]')) {
-        const id = article.dataset.messageId, rectangle = article.getBoundingClientRect();
-        if (!id || !canonical.has(id) || rectangle.height <= 0 || rectangle.width <= 0 || !visibleStyle(article)) continue;
-        const visible = Math.max(0, Math.min(rectangle.bottom, bounds.bottom) - Math.max(rectangle.top, bounds.top));
-        if (visible >= Math.min(rectangle.height, visibleHeight) * .6 && rectangle.right > bounds.left && rectangle.left < bounds.right) seen.current.add(id);
+    const articles = [...history.querySelectorAll<HTMLElement>('article[data-message-id][data-own="false"]')];
+    let frame: number | null = null, disposed = false;
+    const retire = () => { seen.current.clear(); longMessages.current.clear(); options.controller.cancelObserved(); };
+    const measure = () => {
+      frame = null;
+      if (disposed) return;
+      if (!focused()) { retire(); return; }
+      const viewport = conversationReadViewport(history);
+      if (!viewport) { longMessages.current.clear(); options.controller.cancelObserved(); return; }
+      for (const article of articles) {
+        const id = article.dataset.messageId;
+        if (!id || !canonical.has(id) || seen.current.has(id)) continue;
+        const result = observeReadableMessage(article, history, viewport, longMessages.current.get(id));
+        if (result.progress) longMessages.current.set(id, result.progress);
+        else longMessages.current.delete(id);
+        if (result.read) { seen.current.add(id); longMessages.current.delete(id); }
       }
       const unread = options.controller.getSnapshot().unread;
       options.controller.observe(visibleRoomUnreadPrefix(latest.current.chat.getSnapshot().messages, unread?.firstUnreadMessageId ?? null, seen.current));
     };
-    const observer = new IntersectionObserver(observe, { root: history, threshold: [0, .5, 1] });
-    for (const article of history.querySelectorAll('article[data-message-id][data-own="false"]')) observer.observe(article);
-    history.addEventListener("scroll", observe, { passive: true });
+    const observe = () => { if (!disposed && frame === null) frame = window.requestAnimationFrame(measure); };
+    const observer = new IntersectionObserver(observe, { root: history, threshold: [0, .36, .6, 1] });
+    const resize = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(observe);
+    for (const article of articles) observer.observe(article);
+    const presentations = new Set<HTMLElement>();
+    for (let element: HTMLElement | null = history; element; element = element.parentElement) presentations.add(element);
+    for (const article of articles) for (let element: HTMLElement | null = article; element && element !== history; element = element.parentElement) presentations.add(element);
+    const mutation = typeof MutationObserver === "undefined" ? null : new MutationObserver(records => {
+      // Incomplete long-message coverage cannot cross a presentation change;
+      // already valid normal reading evidence survives ordinary scrolling.
+      for (const record of records) {
+        const id = (record.target as HTMLElement).dataset.messageId;
+        if (id) longMessages.current.delete(id); else longMessages.current.clear();
+      }
+      observe();
+    });
+    for (const element of presentations) { resize?.observe(element); mutation?.observe(element, { attributes: true, attributeFilter: ["class", "style", "hidden", "inert", "aria-hidden"] }); }
+    // Captured document scroll includes nested scrolling ancestors as well as
+    // the history. All notifications coalesce into one measurement per frame.
+    document.addEventListener("scroll", observe, { passive: true, capture: true });
     workspace.addEventListener("focusin", observe);
-    const focusOut = () => { queueMicrotask(() => { if (!active()) { seen.current.clear(); options.controller.cancelObserved(); } }); };
+    const focusOut = () => { queueMicrotask(() => { if (!disposed && !focused()) retire(); }); };
     workspace.addEventListener("focusout", focusOut);
     window.addEventListener("focus", observe);
+    window.addEventListener("resize", observe);
+    const visual = window.visualViewport;
+    visual?.addEventListener("resize", observe); visual?.addEventListener("scroll", observe);
+    const inactive = () => { if (!focused()) retire(); observe(); };
+    window.addEventListener("blur", inactive);
+    document.addEventListener("visibilitychange", inactive);
     observe();
-    return () => { options.controller.setReadEligibility(() => false); observer.disconnect(); history.removeEventListener("scroll", observe); workspace.removeEventListener("focusin", observe); workspace.removeEventListener("focusout", focusOut); window.removeEventListener("focus", observe); };
+    return () => {
+      disposed = true; if (frame !== null) window.cancelAnimationFrame(frame);
+      options.controller.setReadEligibility(() => false); observer.disconnect(); resize?.disconnect(); mutation?.disconnect();
+      document.removeEventListener("scroll", observe, true); workspace.removeEventListener("focusin", observe); workspace.removeEventListener("focusout", focusOut);
+      window.removeEventListener("focus", observe); window.removeEventListener("resize", observe); window.removeEventListener("blur", inactive); document.removeEventListener("visibilitychange", inactive);
+      visual?.removeEventListener("resize", observe); visual?.removeEventListener("scroll", observe);
+    };
   }, [options.controller, options.chat, options.history, options.workspace, options.ready, messages, state.unread]);
 
   return state;

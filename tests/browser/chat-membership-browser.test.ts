@@ -10,6 +10,42 @@ const actionPath = (roomId: string, action: "join" | "leave") => `/api/chat-room
 const card = (page: Page, name: string) => page.getByRole("article").filter({ has: page.getByRole("heading", { name, exact: true }) });
 const noOverflow = async (page: Page) => assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), "Membership controls overflow the page.");
 
+const authenticatedNavigation = async <T>(page: Page, operation: () => Promise<T>, expected: (url: URL) => boolean, title: string | RegExp, settled?: () => Promise<boolean>): Promise<T> => {
+  let result!: T, performed = false, readURL: string | undefined, limited: BrowserResponse | undefined;
+  const received = (response: BrowserResponse) => { if (new URL(response.url()).pathname === "/api/auth/get-session" && response.status() === 429) limited = response; };
+  const navigated = (frame: import("playwright-core").Frame) => {
+    if (frame !== page.mainFrame()) return;
+    const url = new URL(frame.url());
+    // Keep the original selected read URL, including a genuine post-action
+    // success fragment, before the page consumes that fragment once.
+    if (!readURL && expected(url)) readURL = url.href;
+  };
+  page.on("response", received); page.on("framenavigated", navigated);
+  try {
+    for (let attempt = 0; attempt < 4; attempt++) {
+      limited = undefined;
+      if (!performed) { result = await operation(); performed = true; }
+      else {
+        assert(readURL, "A retry must retain the already selected read URL.");
+        const response = await page.goto(readURL);
+        // Restoring a consumed success fragment can be same-document only.
+        // That cannot recover a failed session GET, so force the selected read.
+        if (response === null) await page.reload();
+      }
+      await page.waitForURL(expected);
+      readURL ??= page.url();
+      await untilTutor(async () => Boolean(limited) || (await page.getByRole("heading", { level: 1, name: title, exact: true }).isVisible()
+        && (await page.getByRole("button", { name: "Sign Out", exact: true }).isVisible() || await page.getByRole("button", { name: "Open account menu", exact: true }).isVisible())
+        && (!settled || await settled())), "Membership navigation did not establish current authenticated content.");
+      if (!limited) return result;
+      // Only a read is replayed after the observed deadline. An operation
+      // that confirmed HTTP 200 is never submitted again by this helper.
+      await honourTutorRetryAfter(limited);
+    }
+    throw new Error("Membership navigation exhausted the bounded observed session retry budget.");
+  } finally { page.off("response", received); page.off("framenavigated", navigated); }
+};
+
 test("TS-CHAT-006 membership workflows use real Next.js, Better Auth and PostgreSQL", { timeout: 900_000 }, async t => {
   const fixture = await membershipBrowserFixture(t);
   const student = await fixture.signIn("student");
@@ -18,35 +54,6 @@ test("TS-CHAT-006 membership workflows use real Next.js, Better Auth and Postgre
     try { await operation(); }
     catch (error) { await fixture.diagnose(`membership-${name.split(" ", 1)[0]}`).catch(() => t.diagnostic("Sanitised membership diagnostics were unavailable.")); throw error; }
   });
-  const authenticatedNavigation = async <T>(page: Page, operation: () => Promise<T>, expected: (url: URL) => boolean, title: string | RegExp, settled?: () => Promise<boolean>): Promise<T> => {
-    let result!: T, performed = false, readURL: string | undefined, limited: BrowserResponse | undefined;
-    const received = (response: BrowserResponse) => { if (new URL(response.url()).pathname === "/api/auth/get-session" && response.status() === 429) limited = response; };
-    const navigated = (frame: import("playwright-core").Frame) => {
-      if (frame !== page.mainFrame()) return;
-      const url = new URL(frame.url());
-      // Keep the original selected read URL, including a genuine post-action
-      // success fragment, before the page consumes that fragment once.
-      if (!readURL && expected(url)) readURL = url.href;
-    };
-    page.on("response", received); page.on("framenavigated", navigated);
-    try {
-      for (let attempt = 0; attempt < 4; attempt++) {
-        limited = undefined;
-        if (!performed) { result = await operation(); performed = true; }
-        else { assert(readURL, "A retry must retain the already selected read URL."); await page.goto(readURL); }
-        await page.waitForURL(expected);
-        readURL ??= page.url();
-        await untilTutor(async () => Boolean(limited) || (await page.getByRole("heading", { level: 1, name: title, exact: true }).isVisible()
-          && (await page.getByRole("button", { name: "Sign Out", exact: true }).isVisible() || await page.getByRole("button", { name: "Open account menu", exact: true }).isVisible())
-          && (!settled || await settled())), "Membership navigation did not establish current authenticated content.");
-        if (!limited) return result;
-        // Only a read is replayed after the observed deadline. An operation
-        // that confirmed HTTP 200 is never submitted again by this helper.
-        await honourTutorRetryAfter(limited);
-      }
-      throw new Error("Membership navigation exhausted the bounded observed session retry budget.");
-    } finally { page.off("response", received); page.off("framenavigated", navigated); }
-  };
   const goto = async (page: Page, path: string, title: string | RegExp = "Chat Rooms", initialNavigation?: () => Promise<unknown>) => {
     const url = new URL(path, fixture.web);
     await authenticatedNavigation(page, initialNavigation ?? (() => page.goto(url.href)), value => value.origin === url.origin && value.pathname === url.pathname && value.search === url.search, title);
@@ -384,4 +391,36 @@ test("TS-CHAT-006 membership workflows use real Next.js, Better Auth and Postgre
   });
   assert.equal(fixture.diagnostics.pageErrors, 0, "Membership workflows reported uncaught JavaScript errors.");
   assert.equal(fixture.directoryPageErrors.length, 0);
+});
+
+test("same-document session retry reloads only the selected read after a successful action", async () => {
+  const selected = "http://localhost:3000/chat-rooms?tab=my-rooms#room-left";
+  let current = selected, mutations = 0, reads = 0, reloads = 0, ready = false, sameDocument = false;
+  const listeners = new Map<string, Set<(value: unknown) => void>>();
+  const emit = (name: string, value: unknown) => { for (const listener of listeners.get(name) ?? []) listener(value); };
+  const frame = { url: () => current };
+  const page = {
+    on(name: string, listener: (value: unknown) => void) { const entries = listeners.get(name) ?? new Set(); entries.add(listener); listeners.set(name, entries); },
+    off(name: string, listener: (value: unknown) => void) { listeners.get(name)?.delete(listener); },
+    mainFrame: () => frame,
+    url: () => current,
+    async goto(url: string) { assert.equal(url, selected); reads++; current = url; sameDocument = true; return null; },
+    async reload() { assert.equal(current, selected); reloads++; ready = true; return {}; },
+    async waitForURL(expected: (url: URL) => boolean) { assert(expected(new URL(current))); },
+    getByRole: () => ({ isVisible: async () => {
+      assert(!sameDocument || reloads > 0, "A fragment-only retry must reload before inspecting stale authenticated content");
+      return ready;
+    } }),
+  } as unknown as Page;
+  const result = await authenticatedNavigation(page, async () => {
+    mutations++; emit("framenavigated", frame);
+    current = selected.replace("#room-left", "");
+    emit("response", { url: () => "http://localhost:3000/api/auth/get-session", status: () => 429, headers: () => ({ "retry-after": "0" }) });
+    return "confirmed mutation";
+  }, url => url.pathname === "/chat-rooms", "Chat Rooms", async () => ready);
+  assert.equal(result, "confirmed mutation");
+  assert.equal(mutations, 1, "A successful membership mutation is never replayed");
+  assert.equal(reads, 1); assert.equal(reloads, 1);
+  assert.equal(current, selected, "The original success fragment and directory criteria survive the fresh read");
+  assert([...listeners.values()].every(entries => entries.size === 0), "Navigation listeners are released");
 });

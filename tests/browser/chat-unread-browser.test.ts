@@ -15,6 +15,8 @@ import type { ChatRoom } from "../../src/lib/chat-rooms/types.js";
 import { liveRoomBrowserFixture } from "./chat-live-browser-fixture.js";
 import { honourTutorRetryAfter, untilTutor } from "./chat-tutor-browser-fixture.js";
 import { launchNativeVisibilityBrowser } from "./native-visibility-browser.js";
+import { unreadReconciliationCorrections } from "./chat-unread-reconciliation-corrections.js";
+import { unreadGeometryCorrections } from "./chat-unread-geometry-corrections.js";
 
 const history = (page: Page) => page.getByRole("region", { name: "Room message history", exact: true });
 const composer = (page: Page) => page.getByRole("textbox", { name: "Message", exact: true });
@@ -127,6 +129,31 @@ test("TS-CHAT-012 persisted group unread counts, viewport reads and offline/devi
     const response = await request(page.context(), `/api/chat-rooms/${roomId}/unread`, undefined, await contextFor(page, roomId)); assert.equal(response.status(), 200);
     return (await response.json()).unread;
   };
+  const divider = async (page: Page, messageId: string | null) => {
+    const separators = page.getByRole("separator", { name: "New messages", exact: true });
+    await untilTutor(async () => messageId === null ? await separators.count() === 0
+      : await separators.count() === 1 && await separators.getAttribute("data-unread-divider") === messageId,
+    "The rendered New messages divider did not follow its current authoritative message.");
+    if (messageId !== null) {
+      assert.equal(await separators.getAttribute("aria-label"), "New messages");
+      assert.equal(await separators.evaluate(node => node.nextElementSibling?.getAttribute("data-message-id")), messageId);
+      assert.equal(await history(page).locator(`article[data-message-id="${messageId}"]`).getAttribute("data-own"), "false");
+    }
+  };
+  const currentDivider = async (page: Page, roomId: string) => {
+    await untilTutor(async () => {
+      const current = await unread(page, roomId), id = current.firstUnreadMessageId;
+      const loaded = id !== null && await history(page).locator(`article[data-message-id="${id}"][data-own="false"]`).count() === 1;
+      const separators = page.getByRole("separator", { name: "New messages", exact: true });
+      return current.count === "0" || !loaded ? await separators.count() === 0
+        : await separators.count() === 1 && await separators.getAttribute("data-unread-divider") === id;
+    }, "The DOM divider disagreed with the current eligible unread boundary or its loaded window.");
+    const separator = page.getByRole("separator", { name: "New messages", exact: true });
+    if (await separator.count()) {
+      assert.equal(await separator.getAttribute("aria-label"), "New messages");
+      assert.equal(await separator.evaluate(node => node.nextElementSibling?.getAttribute("data-message-id")), await separator.getAttribute("data-unread-divider"));
+    }
+  };
   const count = async (context: BrowserContext, roomId: string) => (await summary(context, [roomId])).rooms.find(value => value.roomId === roomId)?.count;
   const badge = async (page: Page, expected: string) => {
     await untilTutor(async () => await nav(page).getAttribute("data-chat-unread-count") === expected, "The visible navigation did not reconcile the exact authoritative total.");
@@ -219,10 +246,11 @@ test("TS-CHAT-012 persisted group unread counts, viewport reads and offline/devi
   await scenario("D opening alone preserves backlog; snapshot mark-all leaves concurrently newer messages unread", async () => {
     await open(student); await student.getByRole("separator", { name: "New messages", exact: true }).waitFor();
     assert.equal((await unread(student, room.id)).count, "100", "Opening/mounting a room marked unseen history as read.");
-    const state = await unread(student, room.id); assert(state.readToken && state.firstUnreadMessageId);
+    const state = await unread(student, room.id); assert(state.readToken && state.firstUnreadMessageId); await divider(student, state.firstUnreadMessageId);
     await f.send(room.id, "A message arriving after the agreed read snapshot.");
     const response = await request(signed.student.context, `/api/chat-rooms/${room.id}/unread`, { markAll: state.readToken }, await contextFor(student, room.id));
     assert.equal(response.status(), 200); assert.equal((await response.json()).unread.count, "1");
+    await currentDivider(student, room.id);
     assert.equal(await count(signed.student.context, f.messageRooms.history.id), "0");
     await dashboard(student); await badge(student, "1");
   });
@@ -279,10 +307,12 @@ test("TS-CHAT-012 persisted group unread counts, viewport reads and offline/devi
     assert.equal(await nav(page).getAttribute("aria-label"), "Chat Rooms, 11 unread group messages");
     assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), "The mobile unread badge overflows the viewport.");
     await page.keyboard.press("Escape"); await open(page);
+    await currentDivider(page, room.id);
     const before = await f.member(room.id); assert(before);
     const submitted = page.waitForResponse(response => new URL(response.url()).pathname === `/api/chat-rooms/${room.id}/unread` && response.request().method() === "POST");
     await page.getByRole("button", { name: "Mark all as read", exact: true }).click(); assert.equal((await submitted).status(), 200);
     await untilTutor(async () => (await unread(page, room.id)).count === "0", "The device's explicit read did not persist.");
+    await divider(page, null);
     await student.bringToFront(); await badge(student, "0");
     const read = await f.member(room.id); assert(read && BigInt(read.lastReadSequence) > BigInt(before.lastReadSequence));
     const oldId = (await f.messages(room.id))[0].id;
@@ -298,12 +328,14 @@ test("TS-CHAT-012 persisted group unread counts, viewport reads and offline/devi
       assert.equal((await unread(student, room.id)).count, "1"); assert.equal((await unread(tab, other.id)).count, "1");
       const otherRead = tab.waitForResponse(response => new URL(response.url()).pathname === `/api/chat-rooms/${other.id}/unread` && response.request().method() === "POST");
       await tab.getByRole("button", { name: "Mark all as read", exact: true }).click(); assert.equal((await otherRead).status(), 200);
+      await divider(tab, null);
       assert.equal(await count(signed.student.context, other.id), "0"); assert.equal(await count(signed.student.context, room.id), "1", "Reading a different room affected this room's cursor.");
       await student.bringToFront(); await badge(student, "1");
       await open(tab);
       const sameRead = tab.waitForResponse(response => new URL(response.url()).pathname === `/api/chat-rooms/${room.id}/unread` && response.request().method() === "POST");
       await tab.getByRole("button", { name: "Mark all as read", exact: true }).click(); assert.equal((await sameRead).status(), 200);
       await student.bringToFront(); await badge(student, "0"); assert.equal(await count(signed.student.context, room.id), "0");
+      await divider(tab, null); await divider(student, null);
       measurements.sameBrowserTabs = { sharedCookieSession: true, independentRoomCursors: true, sameRoomReadSynchronised: true };
     } finally {
       const observation = observations.get(tab)!; observation.samplePhysical();
@@ -325,6 +357,7 @@ test("TS-CHAT-012 persisted group unread counts, viewport reads and offline/devi
     await history(student).locator(`article[data-message-id="${first}"]`).scrollIntoViewIfNeeded(); await history(student).click({ position: { x: 10, y: 15 } });
     await untilTutor(async () => { const remaining = await count(signed.student.context, target.id); return remaining !== undefined && BigInt(remaining) < 65n; }, "Focused visible messages were never committed as read.");
     const remaining = BigInt((await count(signed.student.context, target.id))!); assert(remaining > 0n, "Automatic reading skipped the unseen backlog.");
+    await currentDivider(student, target.id);
     const at = await history(student).evaluate(node => node.scrollTop), cursor = (await f.member(target.id))!.lastReadSequence;
     await f.send(target.id, "A new reply while the student is reading an older backlog page.");
     await untilTutor(async () => await student.getByRole("button", { name: /Go to (?:unread|new) messages/ }).count() > 0, "An older reader did not receive a new-message navigation control.");
@@ -334,6 +367,17 @@ test("TS-CHAT-012 persisted group unread counts, viewport reads and offline/devi
     const sent = student.waitForResponse(response => new URL(response.url()).pathname === `/api/chat-rooms/${target.id}/messages` && response.request().method() === "POST");
     await student.getByRole("button", { name: "Send message", exact: true }).click(); assert.equal((await sent).status(), 200);
     assert.equal((await f.member(target.id))!.lastReadSequence, cursor, "An outgoing send advanced through unseen incoming messages.");
+    await currentDivider(student, target.id);
+    const boundary = (await unread(student, target.id)).firstUnreadMessageId; assert(boundary);
+    const blur = () => student.evaluate(() => { const active = document.activeElement; if (active instanceof HTMLElement) active.blur(); });
+    await student.getByRole("button", { name: "Go to unread messages", exact: true }).click(); await blur();
+    await untilTutor(async () => await history(student).locator(`article[data-message-id="${boundary}"]`).count() === 1
+      && await student.getByRole("button", { name: "Load newer messages", exact: true }).count() === 1, "Explicit unread navigation did not restore its bounded unread page.");
+    await student.getByRole("button", { name: "Jump to latest", exact: true }).click(); await blur();
+    await untilTutor(async () => await history(student).locator(`article[data-message-id="${boundary}"]`).count() === 0, "The deliberate latest page did not place the earlier unread boundary outside its window.");
+    await divider(student, null);
+    await student.getByRole("button", { name: "Go to unread messages", exact: true }).click(); await blur();
+    await history(student).locator(`article[data-message-id="${boundary}"]`).waitFor(); await divider(student, boundary);
     await dashboard(student);
   });
   await scenario("I hidden and unfocused conversations do not advance; membership withdrawal clears private state", async () => {
@@ -374,6 +418,8 @@ test("TS-CHAT-012 persisted group unread counts, viewport reads and offline/devi
     await open(student); const hidden = (await f.messages(room.id)).at(-2)!;
     const response = await request(signed.student.context, `/api/chat-rooms/${room.id}/unread`, { ids: [hidden.id] }, await contextFor(student, room.id)); assert.equal(response.status(), 400);
     assert(!(await history(student).textContent())?.includes(hidden.body));
+    assert.equal(await student.locator(`[data-unread-divider="${hidden.id}"]`).count(), 0);
+    await currentDivider(student, room.id);
     await messaging.unblockUser(f.members.guardian.actor, f.members.student.userId); await dashboard(student); await badge(student, String(existing + 2n));
     // The existing block/unblock workflow legitimately writes private recovery
     // journal hints. Verify every stable private record exactly, then retain
@@ -470,6 +516,112 @@ test("TS-CHAT-012 persisted group unread counts, viewport reads and offline/devi
       measurements.localReadReconciliation = { committedReadWritesDuringHeldGlobalRequest: 3, runningGlobalRequestAbandoned: false, globalRequests: observations.get(student)!.requests - requestsBefore, finalAuthoritativeCount: "0" };
     } finally { release(); await student.unrouteAll({ behavior: "wait" }); student.off("requestfailed", failed); }
     await dashboard(student);
+  });
+  await scenario("K3 current unread dividers survive failures, snapshot races and remote reads without moving the reader", async () => {
+    const emit = f.service().connections.emitToUser as ConnectionManager<ServerToClientEvents>["emitToUser"];
+    const baseline = BigInt((await summary(signed.student.context)).total);
+    const target = await f.repository.createPlatformRoom(f.members.admin.actor, { name: "Unread divider correction lessons", status: "active", visibility: "public", audience: "adults" });
+    f.observeRoom(target.id);
+    await f.repository.joinRoom(f.members.student.actor, { roomId: target.id });
+    await f.repository.joinRoom(f.members.tutor.actor, { roomId: target.id });
+    for (let index = 1; index <= 5; index++) await f.send(target.id, `Divider snapshot lesson ${index}. ${"A fictional explanation with several steps to read carefully. ".repeat(15)}`);
+    await badge(student, String(baseline + 5n)); await open(student, target.id);
+    const first = (await unread(student, target.id)).firstUnreadMessageId; assert(first); await divider(student, first);
+    const blur = (page: Page) => page.evaluate(() => { const active = document.activeElement; if (active instanceof HTMLElement) active.blur(); });
+    const endpoint = `**/api/chat-rooms/${target.id}/unread`;
+    let failedWrites = 0;
+    await student.route(endpoint, async route => {
+      if (route.request().method() === "POST" && failedWrites === 0) {
+        failedWrites++; await route.fulfill({ status: 503, contentType: "application/json", body: JSON.stringify({ ok: false, error: { code: "UNAVAILABLE", message: "Controlled temporary write failure." } }) });
+      } else await route.continue();
+    });
+    try {
+      const failed = student.waitForResponse(response => new URL(response.url()).pathname === `/api/chat-rooms/${target.id}/unread` && response.request().method() === "POST");
+      await student.getByRole("button", { name: "Mark all as read", exact: true }).click(); await blur(student); assert.equal((await failed).status(), 503);
+      await student.getByText("We couldn't confirm your read position. Your unread messages will be checked again.", { exact: true }).waitFor();
+      assert.equal((await unread(student, target.id)).count, "5"); await divider(student, first);
+    } finally { await student.unrouteAll({ behavior: "wait" }); }
+    let failedRefreshes = 0;
+    await student.route(endpoint, async route => {
+      if (route.request().method() === "GET" && failedRefreshes === 0) {
+        failedRefreshes++; await route.fulfill({ status: 503, contentType: "application/json", body: JSON.stringify({ ok: false, error: { code: "UNAVAILABLE", message: "Controlled temporary refresh failure." } }) });
+      } else await route.continue();
+    });
+    try {
+      emit(f.members.student.userId, "chat:unread-changed", { version: 1 as const, reset: false });
+      await untilTutor(() => failedRefreshes === 1, "The controlled current-room refresh failure was not exercised.");
+      await divider(student, first);
+    } finally { await student.unrouteAll({ behavior: "wait" }); }
+    await history(student).evaluate(node => new Promise<void>(resolveFrame => { node.scrollTop = 250; requestAnimationFrame(() => resolveFrame()); }));
+    const anchored = await history(student).evaluate(node => {
+      const top = node.getBoundingClientRect().top;
+      const article = [...node.querySelectorAll<HTMLElement>("article[data-message-id]")].find(item => item.getBoundingClientRect().bottom > top + 3)!;
+      return { id: article.dataset.messageId!, top: article.getBoundingClientRect().top - top };
+    });
+    let documentRequests = 0;
+    const documentRequest = (request: BrowserRequest) => { if (request.isNavigationRequest() && request.frame() === student.mainFrame()) documentRequests++; };
+    student.on("request", documentRequest);
+    try {
+      const written = student.waitForResponse(response => new URL(response.url()).pathname === `/api/chat-rooms/${target.id}/unread` && response.request().method() === "POST");
+      await student.getByRole("button", { name: "Mark all as read", exact: true }).click(); await blur(student);
+      const response = await written; assert.equal(response.status(), 200); assert.equal((await response.json()).unread.count, "0");
+      await divider(student, null); await badge(student, baseline.toString());
+      assert.equal(await student.getByRole("button", { name: "Mark all as read", exact: true }).isDisabled(), true);
+      const after = await history(student).locator(`article[data-message-id="${anchored.id}"]`).evaluate(node => node.getBoundingClientRect().top - node.closest('[aria-label="Room message history"]')!.getBoundingClientRect().top);
+      assert(Math.abs(after - anchored.top) < 2, "Removing the unread divider moved the reader's current article.");
+      assert.equal(documentRequests, 0, "A divider update reloaded the conversation document.");
+    } finally { student.off("request", documentRequest); }
+    for (let index = 1; index <= 5; index++) await f.send(target.id, `A concurrent divider snapshot lesson ${index}.`);
+    await untilTutor(async () => (await unread(student, target.id)).count === "5", "The five-message race snapshot did not become authoritative.");
+    await history(student).getByText("A concurrent divider snapshot lesson 5.", { exact: true }).waitFor();
+    await currentDivider(student, target.id);
+    let release!: () => void, held = false, released = false, overlappingReads = 0;
+    const gate = new Promise<void>(resume => { release = resume; });
+    await student.route(endpoint, async route => {
+      if (route.request().method() === "POST" && !held) {
+        assert.equal(typeof route.request().postDataJSON().markAll, "string"); held = true; await gate;
+        const response = await route.fetch(); await route.fulfill({ response });
+      } else {
+        if (route.request().method() === "GET" && held && !released) overlappingReads++;
+        await route.continue();
+      }
+    });
+    try {
+      const written = student.waitForResponse(response => new URL(response.url()).pathname === `/api/chat-rooms/${target.id}/unread` && response.request().method() === "POST");
+      await student.getByRole("button", { name: "Mark all as read", exact: true }).click(); await blur(student);
+      await untilTutor(() => held, "The real snapshot POST did not reach its controlled delivery gate.");
+      await f.send(target.id, "The sixth concurrent lesson remains independently unread.");
+      const sixth = (await f.messages(target.id)).at(-1)!;
+      emit(f.members.student.userId, "chat:unread-changed", { version: 1 as const, reset: false });
+      assert.equal(overlappingReads, 0, "A stale room refresh raced the active snapshot write.");
+      released = true; release();
+      const response = await written; assert.equal(response.status(), 200); assert.equal((await response.json()).unread.count, "1");
+      await history(student).getByText(sixth.body, { exact: true }).waitFor(); await divider(student, sixth.id);
+      await badge(student, String(baseline + 1n));
+      assert.equal((await unread(student, target.id)).count, "1");
+      assert.equal(await student.getByLabel("Room unread messages", { exact: true }).getByText("1 unread message", { exact: true }).count(), 1);
+      await navigateAuthenticated(student, `${f.web.origin}/chat-rooms?tab=my-rooms&q=Unread%20divider%20correction`);
+      await untilTutor(async () => student.locator(`[data-room-unread="${target.id}"]`).evaluateAll(nodes => nodes.length > 0 && nodes.every(node => node.getAttribute("data-count") === "1")), "Every visible room card must retain the concurrently unread sixth lesson.");
+      await open(student, target.id); await divider(student, sixth.id);
+      const context = await f.browser.newContext({ storageState: await signed.student.context.storageState(), viewport: { width: 1440, height: 1000 } }); extraContexts.add(context);
+      try {
+        const peer = await context.newPage(); observe(peer); f.observe(peer); await open(peer, target.id); await divider(peer, sixth.id);
+        const remoteWrite = peer.waitForResponse(value => new URL(value.url()).pathname === `/api/chat-rooms/${target.id}/unread` && value.request().method() === "POST");
+        await peer.getByRole("button", { name: "Mark all as read", exact: true }).click(); await blur(peer); assert.equal((await remoteWrite).status(), 200);
+        await divider(peer, null); await student.bringToFront(); await divider(student, null); await badge(student, baseline.toString());
+      } finally { await context.close(); extraContexts.delete(context); }
+      await f.send(target.id, "An own reply never gains an unread divider.", "student");
+      await history(student).getByText("An own reply never gains an unread divider.", { exact: true }).waitFor();
+      await divider(student, null); assert.equal((await unread(student, target.id)).count, "0");
+      measurements.dividerCorrection = { initialUnread: 5, afterMarkAll: 0, concurrentSnapshotUnread: 5, concurrentNewMessages: 1, afterConcurrentMarkAll: 1, remoteReadUnread: 0, failedWrites, failedRefreshes, overlappingReads, documentReloadsForDivider: documentRequests, articlePositionPreserved: true, exactMessageIdentifiersAndAccessibleLabels: true };
+    } finally { released = true; release(); await student.unrouteAll({ behavior: "wait" }); }
+    await dashboard(student); await badge(student, baseline.toString());
+  });
+  await scenario("K4 real browser geometry requires sufficiently visible peer messages", async () => {
+    measurements.geometryCorrections = await unreadGeometryCorrections({ f, page: student, open, dashboard, unread, readRequests: () => observations.get(student)!.reads });
+  });
+  await scenario("K5 real membership churn preserves unread progress during delayed HTTP reconciliation", async () => {
+    measurements.continuousMembershipReconciliation = await unreadReconciliationCorrections({ f, page: student, dashboard, summary: () => summary(signed.student.context) });
   });
   await scenario("L unread navigation includes readable archived rooms and preserves totals across twelve-room pages", async () => {
     await dashboard(student); const baseline = BigInt((await summary(signed.student.context)).total), created: ChatRoom[] = [];

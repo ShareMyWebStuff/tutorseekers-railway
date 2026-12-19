@@ -1,5 +1,7 @@
 # TS-CHAT-012 — Persistent group unread counts and offline recovery
 
+**Historical TS-CHAT-012 qualification:** the subsequent [TS-CHAT-012A corrective handover](ts-chat-012a-handover.md) records CHAT-R21/R22/R23 and their new evidence. Its rollout order supersedes the original deployment advice here: upgrade compatible realtime consumers **before enabling migration 029**, then update web. Older strict realtime parsers cannot consume 029's new membership event. Migration 028's original measurements and instructions below retain their historical scope.
+
 Implementation and local qualification are complete on `feature/ts-chat-012-unread-message-counts`, based on reviewed main commit `a41c73d562240fbacd9e8c9438b3c8ce45669c6f`. All 20 required command families and eight relevant additional command families have successful recorded executions. The selected final suites contain 3,126 passing Node records, including 237 browser records, with zero failures/skips/cancellations. Earlier failed attempts remain explicitly documented below. Publication identity and the exact published head's GitHub Actions result are recorded with the pull request and delivery report; this is readiness for senior review, not a production-capacity claim.
 
 ## Architecture and durable state

@@ -6,6 +6,7 @@ export const databaseEventFields = Object.freeze({
   "chat.room.read_changed": ["userId"],
   "chat.room.message_created": ["roomId", "messageId"],
   "chat.room.access_changed": ["roomId"],
+  "chat.room.membership_changed": ["roomId", "userId"],
   "chat.room.account_changed": ["userId"],
   "session.revoked": ["sessionId"],
   "user.access_changed": ["userId"],
@@ -61,6 +62,8 @@ export function validateDatabaseRealtimeEvent(value: unknown): DatabaseRealtimeE
       ? Object.freeze({ ...envelope, type: "chat.room.message_created", roomId: value.roomId, messageId: value.messageId }) : null;
     case "chat.room.access_changed": return typeof value.roomId === "string" && uuid.test(value.roomId)
       ? Object.freeze({ ...envelope, type: "chat.room.access_changed", roomId: value.roomId }) : null;
+    case "chat.room.membership_changed": return typeof value.roomId === "string" && uuid.test(value.roomId) && isIdentifier(value.userId)
+      ? Object.freeze({ ...envelope, type: "chat.room.membership_changed", roomId: value.roomId, userId: value.userId }) : null;
     case "chat.room.account_changed": return isIdentifier(value.userId)
       ? Object.freeze({ ...envelope, type: "chat.room.account_changed", userId: value.userId }) : null;
     case "session.revoked": return isIdentifier(value.sessionId) ? Object.freeze({ ...envelope, type: "session.revoked", sessionId: value.sessionId }) : null;

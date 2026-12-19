@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
+import { Component, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode, type RefObject } from "react";
 import { flushSync } from "react-dom";
 import { ArrowLeft, ArrowDown, RefreshCw, Send, Users } from "lucide-react";
 import { authClient } from "@/lib/auth-client";
@@ -29,14 +29,35 @@ async function sessionScope(userId: string, sessionId: string) {
   return btoa(String.fromCharCode(...new Uint8Array(bytes))).replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "");
 }
 type ScrollPosition = { id: string | null; top: number; scrollTop: number; nearBottom: boolean; kind: "older" | "newer" | "initial" | "unread" | "verify" | "sent" };
+type DividerViewportProps = { boundary: string | null; revision: number; ready: boolean; history: RefObject<HTMLDivElement | null>; children: ReactNode };
+type DividerViewportSnapshot = { id: string; top: number };
+
+/** Capture immediately before React changes the divider. Earlier resizing,
+ * reflow or page scrolling must never be mistaken for that commit's movement. */
+class UnreadDividerViewport extends Component<DividerViewportProps, object, DividerViewportSnapshot | null> {
+  getSnapshotBeforeUpdate(previous: Readonly<DividerViewportProps>): DividerViewportSnapshot | null {
+    if (!previous.ready || !this.props.ready || previous.revision !== this.props.revision || previous.boundary === this.props.boundary) return null;
+    const element = this.props.history.current;
+    if (!element) return null;
+    const bounds = element.getBoundingClientRect();
+    const anchor = [...element.querySelectorAll<HTMLElement>("article[data-message-id]")].find(item => item.getBoundingClientRect().bottom > bounds.top + 3);
+    return bounds.height > 0 && anchor?.dataset.messageId ? { id: anchor.dataset.messageId, top: anchor.getBoundingClientRect().top - bounds.top } : null;
+  }
+  componentDidUpdate(_previous: Readonly<DividerViewportProps>, _state: Readonly<object>, snapshot?: DividerViewportSnapshot | null) {
+    const element = this.props.history.current;
+    if (!snapshot || !element) return;
+    const anchor = [...element.querySelectorAll<HTMLElement>("article[data-message-id]")].find(item => item.dataset.messageId === snapshot.id);
+    if (anchor) element.scrollTop += anchor.getBoundingClientRect().top - element.getBoundingClientRect().top - snapshot.top;
+  }
+  render() { return this.props.children; }
+}
 
 /** All protected metadata and bodies arrive through the client transport. The
  * server shell contains neither, so a confirmed loss removes every DOM copy. */
 export function RoomChatWorkspace({ roomId, shell, scope, query }: { roomId: string; shell: RoomChatShell; scope: string; query: DirectoryQuery }) {
   const [controller] = useState(() => createRoomChatController(shell, createRoomChatTransport(roomId, shell.context)));
   const [unreadController] = useState(() => createRoomUnreadController(createRoomUnreadTransport(roomId, shell.context)));
-  const unreadOpened = useRef(false), unreadBoundary = useRef<string | null>(null), unreadPositionPending = useRef(false);
-  const [unreadBoundaryId, setUnreadBoundaryId] = useState<string | null>(null);
+  const unreadOpened = useRef(false), unreadPositionMessage = useRef<string | null>(null), unreadPositionPending = useRef(false);
   const state = useSyncExternalStore(controller.subscribe, controller.getSnapshot, controller.getServerSnapshot);
   const session = authClient.useSession();
   const [clock, setClock] = useState<ChatClock>(null);
@@ -85,8 +106,7 @@ export function RoomChatWorkspace({ roomId, shell, scope, query }: { roomId: str
         else controller.temporary("We couldn't load your unread position. Check access again to retry safely.");
         return;
       }
-      unreadOpened.current = true; unreadBoundary.current = unread.firstUnreadMessageId; unreadPositionPending.current = unread.firstUnreadCursor !== null;
-      setUnreadBoundaryId(unread.firstUnreadMessageId);
+      unreadOpened.current = true; unreadPositionMessage.current = unread.firstUnreadMessageId; unreadPositionPending.current = unread.firstUnreadCursor !== null;
       capture(unread.firstUnreadCursor ? "unread" : "initial");
       return controller.unread(unread.firstUnreadCursor);
     }
@@ -215,8 +235,8 @@ export function RoomChatWorkspace({ roomId, shell, scope, query }: { roomId: str
     if (!element) return;
     const saved = scroll.current;
     if (unreadPositionPending.current || saved?.kind === "unread") {
-      const divider = [...element.querySelectorAll<HTMLElement>("[data-unread-divider]")].find(item => item.dataset.unreadDivider === unreadBoundary.current);
-      const anchor = divider ?? [...element.querySelectorAll<HTMLElement>("article[data-message-id]")].find(item => item.dataset.messageId === unreadBoundary.current);
+      const divider = [...element.querySelectorAll<HTMLElement>("[data-unread-divider]")].find(item => item.dataset.unreadDivider === unreadPositionMessage.current);
+      const anchor = divider ?? [...element.querySelectorAll<HTMLElement>("article[data-message-id]")].find(item => item.dataset.messageId === unreadPositionMessage.current);
       element.scrollTop = anchor ? element.scrollTop + anchor.getBoundingClientRect().top - element.getBoundingClientRect().top - 12 : 0;
       unreadPositionPending.current = false;
     } else if (!saved || saved.kind === "initial" || saved.kind === "sent" || (saved.kind === "newer" && saved.nearBottom)) {
@@ -237,6 +257,10 @@ export function RoomChatWorkspace({ roomId, shell, scope, query }: { roomId: str
 
   const ready = state.access === "ready";
   const unreadState = useRoomUnreadProgress({ roomId, controller: unreadController, chat: controller, ready, history, workspace: protectedContent, denied: deny });
+  // Entry/navigation positioning is historical. The rendered divider always
+  // follows the latest authoritative boundary in the current authorised page.
+  const unreadId = ready && unreadState.unread?.count !== "0" ? unreadState.unread?.firstUnreadMessageId : null;
+  const visibleUnreadBoundary = state.messages.some(message => message.id === unreadId && !message.isOwnMessage) ? unreadId ?? null : null;
   const occupancyEligible = ready && (state.room?.status === "active" || state.room?.status === "locked");
   const occupancy = useRoomOccupancy({ roomId, source: occupancySource, enabled: occupancyEligible, opened: peopleOpen });
   const checkingTyping = () => state.access === "checking" && !pending && !failedSession && !suspended.current && validated.current === JSON.stringify([userId, sessionId]);
@@ -254,8 +278,7 @@ export function RoomChatWorkspace({ roomId, shell, scope, query }: { roomId: str
     if (!canAct()) return;
     const unread = await unreadController.load();
     if (!canAct() || !unread) return;
-    unreadBoundary.current = unread.firstUnreadMessageId;
-    setUnreadBoundaryId(unread.firstUnreadMessageId);
+    unreadPositionMessage.current = unread.firstUnreadMessageId;
     unreadPositionPending.current = unread.firstUnreadCursor !== null;
     run(unread.firstUnreadCursor ? "unread" : "initial", () => controller.unread(unread.firstUnreadCursor));
   };
@@ -279,7 +302,6 @@ export function RoomChatWorkspace({ roomId, shell, scope, query }: { roomId: str
   };
   if (state.access === "denied") return <RoomChatUnavailable href={backHref} />;
   const room = state.room;
-  const visibleUnreadBoundary = unreadBoundaryId && state.messages.some(message => message.id === unreadBoundaryId) ? unreadBoundaryId : unreadState.unread?.firstUnreadMessageId;
   return <DirectorySessionActionsContext.Provider value={{ ready, canAct, clearProtectedRoom: () => flushSync(deny), announce: controller.announce, notice: state.notice, membershipChanged: false }}>
     {!ready && <div role="status" className="mx-auto max-w-xl space-y-4 px-5 py-12"><h1 className="text-2xl font-semibold">Room chat</h1><p>{state.access === "temporary" ? state.error || "We couldn't check room access just now. Your unsent text has been kept in this tab." : "Checking your room access…"}</p><Button type="button" className="min-h-11" onClick={() => void verifySession()}>Check access again</Button><a className="block py-2 text-sm underline" href={backHref}>Back to Chat Rooms</a></div>}
     <div ref={protectedContent} hidden={!ready} inert={!ready} aria-hidden={!ready ? true : undefined}>
@@ -300,7 +322,7 @@ export function RoomChatWorkspace({ roomId, shell, scope, query }: { roomId: str
           <div ref={history} role="region" aria-label="Room message history" tabIndex={0} className="min-h-0 flex-1 space-y-3 overflow-y-auto overscroll-contain p-3 focus-visible:outline-2 focus-visible:outline-inset sm:p-5" onScroll={() => { const element = history.current; if (element) setJump(element.scrollHeight - element.scrollTop - element.clientHeight > 90); }}>
             {state.olderCursor && <div className="text-center"><Button type="button" variant="outline" className="min-h-11" disabled={state.sending || state.historyLoading} onClick={() => run("older", controller.older)}>Load older messages</Button></div>}
             {!state.messages.length && !state.ownMessages.length && <p className="py-10 text-center text-sm text-muted-foreground">No messages are available in your current history.</p>}
-            <RoomMessageHistory messages={state.messages} clock={clock} firstUnreadId={visibleUnreadBoundary} /><RoomMessageHistory messages={state.ownMessages} clock={clock} provisional />
+            <UnreadDividerViewport history={history} boundary={visibleUnreadBoundary} ready={ready} revision={state.revision}><RoomMessageHistory messages={state.messages} clock={clock} firstUnreadId={visibleUnreadBoundary} /><RoomMessageHistory messages={state.ownMessages} clock={clock} provisional /></UnreadDividerViewport>
             {state.hasMoreNewer && <div className="text-center"><Button type="button" variant="outline" className="min-h-11" disabled={state.sending || state.historyLoading} onClick={() => run("newer", controller.refresh)}>Load newer messages</Button></div>}
           </div>
           {(jump || state.hasMoreNewer || state.livePending) && <Button type="button" variant="secondary" className="absolute right-4 bottom-3 min-h-11 shadow-md" disabled={state.sending || state.historyLoading} onClick={() => run("initial", controller.latest)}><ArrowDown className="size-4" aria-hidden="true" />Jump to latest</Button>}

@@ -131,6 +131,7 @@ export function createRealtimeServer<Events extends EventContract<Events> = Serv
       ...createDatabaseEventHandlers(connectionManager, store.messaging),
       "chat.room.message_created": async event => { rooms.changed(event.roomId); },
       "chat.room.access_changed": async () => { /* Fenced before bounded dispatch below. */ },
+      "chat.room.membership_changed": async () => { /* Exact member fenced before dispatch. */ },
       "chat.room.account_changed": async () => { /* Fenced before bounded dispatch below. */ },
       "chat.room.read_changed": async event => { groupUnread.ownRead(event.userId); },
       ...options.notificationHandlers?.(connectionManager),
@@ -158,12 +159,13 @@ export function createRealtimeServer<Events extends EventContract<Events> = Serv
       const parsed = parseDatabaseRealtimeNotification(notification.channel, notification.payload);
       if (parsed.ok) {
         const event = parsed.event;
-        if (event.type === "chat.room.message_created") groupUnread.message(event.messageId);
-        else if (event.type === "chat.room.access_changed") groupUnread.room(event.roomId);
-        else if (event.type === "chat.room.account_changed" || event.type === "user.access_changed") { groupUnread.withdraw(event.userId); groupUnread.user(event.userId); }
+        // Read-cursor events retain their dispatcher ordering above. Access
+        // fences run before queue admission, including an exact member subject.
+        if (event.type !== "chat.room.read_changed") groupUnread.receive(event);
         if (event.type === "session.revoked") { typing.invalidateSession(event.sessionId); presence.invalidateSession(event.sessionId); rooms.invalidateSession(event.sessionId); }
         else if (event.type === "user.access_changed") { typing.invalidateUser(event.userId); presence.invalidateUser(event.userId); rooms.invalidateUser(event.userId); }
         else if (event.type === "chat.room.access_changed") rooms.invalidateRoom(event.roomId);
+        else if (event.type === "chat.room.membership_changed") rooms.invalidateMembership(event.roomId, event.userId);
         else if (event.type === "chat.room.account_changed") rooms.invalidateUser(event.userId);
         else if (event.type === "conversation.capabilities_changed") { typing.invalidateConversation(event.conversationId); presence.invalidateConversation(event.conversationId); }
         else if (event.type === "presence.preference_changed") { presence.invalidateUser(event.userId); rooms.invalidateOccupancyUser(event.userId); }

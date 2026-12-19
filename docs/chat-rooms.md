@@ -1,5 +1,13 @@
 # Chat room architecture and management
 
+## Unread corrections (TS-CHAT-012A)
+
+Normal automatic reads require at least 60% of the message's own rendered height and width within the usable conversation, browser and ancestor clips. Oversized messages require a meaningful viewport and contiguous observed coverage from their top through their bottom; a clipped first strip is insufficient. Small/unsupported presentations retain explicit read controls. The New messages divider follows the current authoritative loaded peer boundary and disappears at zero; its entry scroll anchor is separate.
+
+Another participant joining/leaving no longer clears an unchanged viewer's unread summary or conversation authority. Migration 029 gives the existing internal notification a precise affected account; that account is still fenced immediately. Room-wide configuration, owner eligibility, blocking and uncertain recovery retain conservative resets. Browser hints remain content-free and account-private.
+
+Update all realtime listeners to understand the new internal event before applying **029_chat_room_member_unread_invalidation.sql**, then update web. Old realtime binaries do not understand the new emission. No data backfill, cursor change, table, index or new service is introduced. See the [corrective handover](ts-chat-012a-handover.md) for reproductions, permanent regressions, measured validation and rollout/rollback constraints.
+
 ## Persistent unread state (TS-CHAT-012)
 
 The account navigation and joined-room directory badges now show exact eligible unread group messages, capped visually at 99+ with the full accessible count. Private Messages totals are independent. The global total includes every currently readable joined room, including rooms outside the current search or page. Counts stay private decimal strings and are not derived by sequence subtraction.

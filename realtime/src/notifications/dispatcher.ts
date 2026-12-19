@@ -18,7 +18,7 @@ export function createEventDispatcher(options: { handlers: DatabaseEventHandlers
   let completeStop: (() => void) | undefined;
   const counters = { received: 0, processed: 0, rejected: 0, handlerFailures: 0, saturated: 0, reconciliations: 0 };
   const permissionCritical = (event: DatabaseRealtimeEvent) => event.type === "session.revoked" || event.type === "user.access_changed" ||
-    event.type === "chat.room.access_changed" || event.type === "chat.room.account_changed" ||
+    event.type === "chat.room.access_changed" || event.type === "chat.room.membership_changed" || event.type === "chat.room.account_changed" ||
     event.type === "conversation.capabilities_changed" || event.type === "presence.preference_changed" || event.type === "receipts.preference_changed";
 
   const warn = (event: string, reason?: string) => {
@@ -32,6 +32,7 @@ export function createEventDispatcher(options: { handlers: DatabaseEventHandlers
       case "chat.room.read_changed": await options.handlers["chat.room.read_changed"]?.(event); break;
       case "chat.room.message_created": await options.handlers["chat.room.message_created"]?.(event); break;
       case "chat.room.access_changed": await options.handlers["chat.room.access_changed"]?.(event); break;
+      case "chat.room.membership_changed": await options.handlers["chat.room.membership_changed"]?.(event); break;
       case "chat.room.account_changed": await options.handlers["chat.room.account_changed"]?.(event); break;
       case "session.revoked": await options.handlers["session.revoked"](event); break;
       case "user.access_changed": await options.handlers["user.access_changed"](event); break;
@@ -87,7 +88,7 @@ export function createEventDispatcher(options: { handlers: DatabaseEventHandlers
   };
   const enqueue = (event: DatabaseRealtimeEvent): boolean => {
     if (!accepting) return false;
-    const key = event.type === "chat.room.read_changed" ? `chat-room-read:${event.userId}` : event.type === "chat.room.message_created" ? `chat-room-message:${event.roomId}` : event.type === "chat.room.access_changed" ? `chat-room-access:${event.roomId}` : event.type === "chat.room.account_changed" ? `chat-room-account:${event.userId}` : event.type === "session.revoked" ? `session:${event.sessionId}` : event.type === "user.access_changed" ? `user:${event.userId}` : event.type === "presence.preference_changed" ? `presence-preference:${event.userId}` :
+    const key = event.type === "chat.room.read_changed" ? `chat-room-read:${event.userId}` : event.type === "chat.room.message_created" ? `chat-room-message:${event.roomId}` : event.type === "chat.room.access_changed" ? `chat-room-access:${event.roomId}` : event.type === "chat.room.membership_changed" ? `chat-room-member:${event.roomId}:${event.userId}` : event.type === "chat.room.account_changed" ? `chat-room-account:${event.userId}` : event.type === "session.revoked" ? `session:${event.sessionId}` : event.type === "user.access_changed" ? `user:${event.userId}` : event.type === "presence.preference_changed" ? `presence-preference:${event.userId}` :
       event.type === "receipts.preference_changed" ? `receipt-preference:${event.userId}` : event.type === "message.receipts_changed" ? `receipts:${event.conversationId}:${event.userId}` :
       event.type === "message.created" ? `message-created:${event.messageId}` : event.type === "message.read" ? `message-read:${event.conversationId}:${event.userId}` : event.type === "conversation.archive_changed" ? `archive:${event.conversationId}:${event.userId}` : `capabilities:${event.conversationId}`;
     if (!queue.has(key) && queue.size >= options.queueMax) {

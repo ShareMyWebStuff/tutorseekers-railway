@@ -1,5 +1,11 @@
 # Realtime service
 
+## Exact membership invalidation (TS-CHAT-012A)
+
+Internal `chat.room.membership_changed {roomId,userId}` identifies the account affected by a committed membership change. Migration 029 supplies the subject that the legacy room-only event omitted. The strict parser and pre-dispatch fence retire that account's unread/room/typing/occupancy authority immediately, including running admissions. Unchanged viewers receive no membership-activity unread hint and retain safe work; ordinary incoming/read changes coalesce behind finite running reconciliation. Missing subjects and legacy room/configuration/account/recovery events retain conservative fences.
+
+The browser event stays exactly `chat:unread-changed {version:1,reset:boolean}`. No room/member identifier, hidden activity, count or cursor is added. Existing queue limits, single-flight ownership, authority generations and cleanup remain in force. Update compatible realtime listeners before enabling migration 029 emission; retain compatible parsing on rollback. The [TS-CHAT-012A handover](ts-chat-012a-handover.md) records continuous-input, expiry-renewal, security and resource evidence separately from the earlier ticket.
+
 ## Group unread reconciliation (TS-CHAT-012)
 
 `chat:unread-changed {version:1,reset:boolean}` is an account-private hint on the existing connection. Ordinary committed incoming messages and that account's committed reads use `reset:false`; access/visibility withdrawal and listener recovery use `reset:true` to clear and fence stale private snapshots. The event exposes no room identifier, body, hidden author, count, membership, cursor or read timestamp. Read cursors are never broadcast to peers.

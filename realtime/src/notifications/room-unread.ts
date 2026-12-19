@@ -1,4 +1,5 @@
 import { setImmediate } from "node:timers/promises";
+import type { DatabaseRealtimeEvent } from "../../../shared/realtime/database-event-types";
 
 export type RoomUnreadTargets = Readonly<{ userId: string; reset: boolean }>;
 export type RoomUnreadBatch = Readonly<{ messages: readonly string[]; rooms: readonly string[]; users: readonly string[] }>;
@@ -64,6 +65,17 @@ export function createRoomUnreadInvalidator(options: {
     schedule();
   };
   return {
+    /** Only validated database events reach this path. Other members' changes
+     * neither change this viewer's unread authority nor require a frame. An
+     * unknown/legacy room event still follows the conservative reset path. */
+    receive(event: DatabaseRealtimeEvent) {
+      if (stopped) return;
+      if (event.type === "chat.room.message_created") add(messages, event.messageId);
+      else if (event.type === "chat.room.access_changed") add(rooms, event.roomId);
+      else if (event.type === "chat.room.membership_changed") options.emit(event.userId, true);
+      else if (event.type === "chat.room.account_changed" || event.type === "user.access_changed") { options.emit(event.userId, true); add(users, event.userId); }
+      else if (event.type === "chat.room.read_changed") options.emit(event.userId, false);
+    },
     message: (id: string) => add(messages, id),
     room: (id: string) => add(rooms, id),
     user: (id: string) => add(users, id),

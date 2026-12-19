@@ -457,3 +457,38 @@ for (const boundary of ["session", "room"] as const) {
     assert.equal(view.manager.getDiagnostics().rooms, 0); assert.equal(view.manager.getDiagnostics().active, 0); assert.equal(view.clock.timers.size, 0); view.manager.stop();
   });
 }
+
+test("R22 absent-member churn preserves initial occupancy work and fixed-boundary authority renewal", async () => {
+  const view = fixture();
+  view.lookup(async (room, candidates) => {
+    const snapshot = await view.normal(room, candidates);
+    await new Promise<void>(resolve => { view.clock.setTimeout(resolve, 150); }); return snapshot;
+  });
+  const alice = view.add("Alice"), watcher = view.add("Watcher", { share: false });
+  for (let index = 0; index < 100; index++) { view.manager.invalidateMembership(view.roomId, `absent-initial-member-${index}`); await view.clock.advance(100); }
+  assert.equal(view.latest(watcher).onlineCount, 1); assert(view.summaries(watcher).length > 0);
+  const initialDeadline = view.latest(watcher).validUntil, initialEvents = view.events.length;
+  await view.clock.advance(19_900);
+  for (let index = 0; index < 100; index++) { view.manager.invalidateMembership(view.roomId, `absent-renewal-member-${index}`); await view.clock.advance(100); }
+  assert(view.latest(watcher).validUntil > initialDeadline, "Unrelated member churn cannot replace every in-flight 150ms authority renewal.");
+  assert.equal(view.manager.getDiagnostics().queries, 2, "Only initial and fixed-boundary renewal queries are necessary.");
+  assert(!view.events.slice(initialEvents).some(event => event.event === "chat:room:occupancy-unavailable"));
+  view.remove(alice); view.remove(watcher); await view.clock.advance(40); view.manager.stop();
+  assert.equal(view.clock.timers.size, 0); assert.equal(view.manager.getDiagnostics().active, 0);
+});
+
+test("R22 captured initial candidates remain security subjects after their live source disappears", async () => {
+  const view = fixture(), alice = view.add("Alice"), watcher = view.add("Watcher", { share: false }), held = deferred<RoomOccupancySnapshot | null>();
+  let snapshot: RoomOccupancySnapshot | null = null;
+  view.lookup(async (room, candidates) => { snapshot = await view.normal(room, candidates); return held.promise; });
+  await view.clock.advance(40); assert.equal(view.manager.getDiagnostics().active, 1);
+  // There is no cached grant yet. The old query nevertheless captured Alice;
+  // the exact membership fence must remember that subject until it finishes.
+  view.sources.delete(alice.socketId); view.manager.invalidateMembership(view.roomId, alice.userId);
+  held.resolve(snapshot); await flush();
+  assert(view.summaries(watcher).every(summary => summary.onlineCount === 0), "Neither the retired result nor a follow-up may restore the withdrawn participant.");
+  view.lookup(view.normal); await view.clock.advance(40);
+  assert.equal(view.latest(watcher).onlineCount, 0);
+  const page = view.participants(watcher); assert(page.ok); assert.equal(page.participants.length, 0);
+  view.remove(watcher); await view.clock.advance(40); view.manager.stop(); assert.equal(view.clock.timers.size, 0);
+});

@@ -15,7 +15,7 @@ export type RoomOccupancyPayloads = { "chat:room:occupancy": RoomOccupancySummar
 type Grace = RoomOccupancyCandidate & { kind: "grace"; key: string; roomId: string; deadline: number };
 type Cache = { members: Map<string, RoomOccupancyMember>; grants: Map<string, RoomOccupancyGrant>; blocks: Map<string, Set<string>>; freshUntil: number; expiresAt: number | null };
 type Room = { kind: "room"; id: string; epoch: number; needsLookup: boolean; cache?: Cache; graces: Map<string, Grace>; renewAt: number; renewalDue: boolean };
-type Work = { kind: "work"; room: Room; epoch: number; expired: boolean; startedAt: number; renewal: boolean; views: ReadonlyMap<RoomOccupancyStamp, string> };
+type Work = { kind: "work"; room: Room; epoch: number; expired: boolean; startedAt: number; renewal: boolean; views: ReadonlyMap<RoomOccupancyStamp, string>; candidates: readonly RoomOccupancyCandidate[] };
 type PopulationMember = { userId: string; value: Omit<RoomParticipant, "isSelf">; digest: Buffer };
 type Population = { members: Map<string, PopulationMember>; digest: Buffer };
 const keyFor = (value: Pick<RoomOccupancyCandidate, "userId" | "sessionId" | "fence">) => JSON.stringify([value.userId, value.sessionId, value.fence]);
@@ -177,7 +177,7 @@ export function createRoomOccupancyManager(options: {
       if (cache && !entry.needsLookup && current.every(source => grant(cache, source)) && live(entry.id).every(source => !source.visible || source.stamp.authorized === true)) { publish(entry); scheduleRoom(entry); arm(); continue; }
       entry.needsLookup = false;
       const work: Work = { kind: "work", room: entry, epoch: entry.epoch, expired: false, startedAt: now(), renewal: entry.renewalDue,
-        views: new Map(live(entry.id).filter(source => source.visible).map(source => [source.stamp, keyFor(source)])) };
+        views: new Map(live(entry.id).filter(source => source.visible).map(source => [source.stamp, keyFor(source)])), candidates: current };
       running.set(entry.id, work); counts.queries++; counts.maximumActive = Math.max(counts.maximumActive, running.size);
       expiries.set(work, now() + 2_500); arm();
       void Promise.resolve().then(() => options.lookup(entry.id, current)).then(snapshot => {
@@ -256,6 +256,17 @@ export function createRoomOccupancyManager(options: {
     refresh,
     invalidateRoom,
     invalidateAll() { for (const entry of [...rooms.values()]) invalidateRoom(entry.id); },
+    invalidateMembership(roomId: string, userId: string) {
+      const entry = rooms.get(roomId); if (!entry) return;
+      const affected = (value: Pick<RoomOccupancyCandidate, "userId">) => value.userId === userId;
+      // A member without any local proof cannot occur in this snapshot. Do
+      // not abandon safe authority renewal merely because someone else joins
+      // or leaves the durable room. Include captured candidates: a departing
+      // initial view may have no cached grant or live source left to inspect.
+      if (!live(roomId).some(affected) && ![...entry.cache?.grants.values() ?? []].some(affected)
+        && ![...entry.graces.values()].some(affected) && !running.get(roomId)?.candidates.some(affected)) return;
+      retire(roomId, affected);
+    },
     invalidateUser(userId: string, affectedRooms: readonly string[] = []) {
       const roomIds = new Set([...affectedRooms, ...[...graceByUser.get(userId) ?? []].map(grace => grace.roomId)]);
       for (const roomId of roomIds) retire(roomId, value => value.userId === userId);
