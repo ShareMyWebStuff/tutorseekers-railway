@@ -262,3 +262,62 @@ test("actual workspace stays mounted across the real shared controller's authent
   assert.equal(view.dom.window.document.querySelector("h1")?.textContent, room.name);
   assert(view.dom.window.document.body.textContent?.includes("Live updates connected"));
 });
+
+test("posting mute keeps readable messages and the draft while disabling keyboard sends and retries; unmute never sends automatically", async t => {
+  const view = await fixture(t); await view.type("Preserved posting draft"); view.send(async () => { throw new TypeError("Controlled uncertain delivery"); }); await view.key({});
+  assert.equal(view.sends.length, 1);
+  const mutedRoom = { ...room, canSend: false, postingMute: { muted: true, expiresAt: null, serverNow: "2026-12-20T12:00:00.000Z" } };
+  view.authority(async () => Response.json({ ok: true, result: { room: mutedRoom, allowedIds: [item.id], visibilityKey: page.visibilityKey } }));
+  const incoming = { ...item, id: "33333333-3333-4333-8333-333333333333", body: "Incoming while posting muted" };
+  view.page(async () => Response.json({ ok: true, page: { ...page, room: mutedRoom, direction: "newer", items: [incoming] } }));
+  await act(async () => { view.button("Refresh messages").click(); await flush(); });
+  assert.equal(view.editor().id, "room-readonly-draft"); assert.equal(view.editor().readOnly, true); assert.equal(view.editor().value, "Preserved posting draft");
+  assert.equal(view.button("Retry message").disabled, true); assert.equal(view.dom.window.document.querySelector("#room-message"), null);
+  assert(view.dom.window.document.body.textContent?.includes(item.body)); assert(view.dom.window.document.body.textContent?.includes(incoming.body));
+  assert.match(view.dom.window.document.querySelector("[data-room-posting-status]")?.textContent ?? "", /You can still read messages/); await view.key({}); assert.equal(view.sends.length, 1);
+  const allowed = { ...room, postingMute: { muted: false, expiresAt: null, serverNow: "2026-12-20T12:01:00.000Z" } };
+  view.authority(async () => Response.json({ ok: true, result: { room: allowed, allowedIds: [item.id, incoming.id], visibilityKey: page.visibilityKey } }));
+  view.page(async () => Response.json({ ok: true, page: { ...page, room: allowed, direction: "newer", items: [] } }));
+  await act(async () => { view.button("Refresh messages").click(); await flush(); });
+  assert.equal(view.editor().id, "room-message"); assert.equal(view.editor().value, "Preserved posting draft"); assert.equal(view.sends.length, 1);
+  assert.match(view.dom.window.document.querySelector("[data-room-posting-status]")?.textContent ?? "", /Posting is available/);
+});
+
+test("authoritative posting expiry without a navigation capture preserves the reader's viewport", async t => {
+  const view = await fixture(t); await view.type("Draft retained at the reader's position");
+  const history = view.dom.window.document.querySelector<HTMLElement>('[aria-label="Room message history"]')!;
+  Object.defineProperties(history, { offsetHeight: { configurable: true, value: 300 }, clientHeight: { configurable: true, value: 300 }, scrollHeight: { configurable: true, value: 3000 } });
+  history.getBoundingClientRect = () => ({ top: 100, bottom: 400, height: 300, left: 0, right: 500, width: 500, x: 0, y: 100, toJSON: () => ({}) });
+  const article = history.querySelector<HTMLElement>("article[data-message-id]")!;
+  article.getBoundingClientRect = () => ({ top: 100 - history.scrollTop, bottom: 300 - history.scrollTop, height: 200, left: 0, right: 500, width: 500, x: 0, y: 100 - history.scrollTop, toJSON: () => ({}) });
+  history.scrollTop = 80;
+  const serverNow = "2026-12-20T12:00:00.000Z";
+  let current: RoomChatRoom = { ...room, canSend: false, postingMute: { muted: true, expiresAt: "2026-12-20T12:00:00.500Z", serverNow } };
+  view.authority(async () => Response.json({ ok: true, result: { room: current, allowedIds: [item.id], visibilityKey: page.visibilityKey } }));
+  view.page(async () => Response.json({ ok: true, page: { ...page, room: current, direction: "newer", items: [] } }));
+  await act(async () => { view.button("Refresh messages").click(); await flush(); });
+  assert.equal(view.editor().id, "room-readonly-draft"); assert.equal(history.scrollTop, 80);
+  current = { ...room, postingMute: { muted: false, expiresAt: null, serverNow: "2026-12-20T12:00:01.000Z" } };
+  const reads = view.historyReads;
+  await act(async () => { for (let turn = 0; turn < 100 && !view.dom.window.document.querySelector("#room-message"); turn++) await flush(); });
+  assert(view.historyReads > reads, "Expiry must perform an authoritative request."); assert.equal(view.editor().id, "room-message");
+  assert.equal(history.scrollTop, 80, "A permission-only update must not be treated as initial navigation to the bottom.");
+  assert.equal(view.editor().value, "Draft retained at the reader's position"); assert.equal(view.sends.length, 0);
+});
+test("posting layout changes preserve the article position relative to the history viewport", async t => {
+  const view = await fixture(t); await view.type("Retained layout draft");
+  const history = view.dom.window.document.querySelector<HTMLElement>('[aria-label="Room message history"]')!;
+  Object.defineProperties(history, { offsetHeight: { configurable: true, value: 300 }, clientHeight: { configurable: true, value: 300 }, scrollHeight: { configurable: true, value: 3000 } });
+  const top = () => view.dom.window.document.querySelector("[data-room-posting-status]") ? 140 : 100;
+  history.getBoundingClientRect = () => ({ top: top(), bottom: top() + 300, height: 300, left: 0, right: 500, width: 500, x: 0, y: top(), toJSON: () => ({}) });
+  const article = history.querySelector<HTMLElement>("article[data-message-id]")!;
+  article.getBoundingClientRect = () => ({ top: top() - history.scrollTop, bottom: top() + 200 - history.scrollTop, height: 200, left: 0, right: 500, width: 500, x: 0, y: top() - history.scrollTop, toJSON: () => ({}) });
+  history.scrollTop = 80;
+  const beforeOffset = article.getBoundingClientRect().top - history.getBoundingClientRect().top;
+  const muted = { ...room, canSend: false, postingMute: { muted: true, expiresAt: null, serverNow: "2026-12-20T12:00:00.000Z" } };
+  view.authority(async () => Response.json({ ok: true, result: { room: muted, allowedIds: [item.id], visibilityKey: page.visibilityKey } }));
+  view.page(async () => Response.json({ ok: true, page: { ...page, room: muted, direction: "newer", items: [] } }));
+  await act(async () => { view.button("Refresh messages").click(); await flush(); });
+  assert.equal(article.getBoundingClientRect().top - history.getBoundingClientRect().top, beforeOffset, "Moving the history container must not move the reader's relative article anchor.");
+  assert.equal(history.scrollTop, 80);
+});

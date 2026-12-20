@@ -53,7 +53,9 @@ export async function memberManagementBrowserFixture(t: TestContext) {
   await mkdir(evidence, { recursive: true });
   const database = await chatFixture(undefined, { maxConnections: 8 });
   const resources: { browser?: Browser; web?: ChildProcess; realtime?: ReturnType<typeof createRealtimeServer> } = {};
-  const diagnostics = { browserErrors: 0, webErrorChunks: 0, sessionQuotaRetries: 0, maximumSessionRetryAfterSeconds: 0, cleanupComplete: false };
+  const diagnostics = { browserErrors: 0, browserCrashes: 0, webErrorChunks: 0, sessionQuotaRetries: 0, maximumSessionRetryAfterSeconds: 0, cleanupComplete: false,
+    authenticationFailures: [] as { status: number; retryAfter: string | null }[],
+    rendererExitDetails: [] as { status: string; errorCode: number }[] };
   t.after(async () => {
     await cleanupBrowserFixture([
       { name: "member-management-browser", run: () => resources.browser?.close() },
@@ -125,7 +127,7 @@ export async function memberManagementBrowserFixture(t: TestContext) {
   const child = resources.web = spawn(process.execPath, ["node_modules/next/dist/bin/next", "start", "--hostname", "127.0.0.1", "--port", web.port], {
     cwd: workspace,
     env: { ...process.env, NODE_ENV: "production", DATABASE_URL: database.connectionString, BETTER_AUTH_URL: web.origin, BETTER_AUTH_SECRET: secret,
-      GOOGLE_CLIENT_ID: "", GOOGLE_CLIENT_SECRET: "", WEB_PUSH_ENABLED: "false", EMAIL_NOTIFICATIONS_ENABLED: "false", EMAIL_PROVIDER: "log", RESEND_API_KEY: "" },
+      GOOGLE_CLIENT_ID: "", GOOGLE_CLIENT_SECRET: "", WEB_PUSH_ENABLED: "false", EMAIL_NOTIFICATIONS_ENABLED: "false", EMAIL_PROVIDER: "log", RESEND_API_KEY: "", CHAT_ROOM_POSTING_MUTES_ENABLED: "true" },
     stdio: ["ignore", "pipe", "pipe"],
   });
   const observeOutput = (chunk: Buffer) => { if (/error|exception/i.test(chunk.toString("utf8"))) diagnostics.webErrorChunks++; };
@@ -136,6 +138,11 @@ export async function memberManagementBrowserFixture(t: TestContext) {
     catch { return false; }
   }, "The owned member management web process did not become ready.");
   const browser = resources.browser = await chromium.launch({ executablePath: process.env.CHAT_MEMBER_MANAGEMENT_BROWSER_EXECUTABLE ?? process.env.CHAT_TUTOR_BROWSER_EXECUTABLE ?? "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe", headless: true });
+  const browserDiagnostics = await browser.newBrowserCDPSession();
+  await browserDiagnostics.send("Target.setDiscoverTargets", { discover: true });
+  browserDiagnostics.on("Target.targetCrashed", event => {
+    if (diagnostics.rendererExitDetails.length < 16) diagnostics.rendererExitDetails.push({ status: event.status, errorCode: event.errorCode });
+  });
   const signed = new Map<MemberManagementPersona, { context: BrowserContext; page: Page }>();
   const authenticate = async (page: Page, key: MemberManagementPersona) => {
     const form = await waitForManagementAccountReady(page, web);
@@ -156,6 +163,11 @@ export async function memberManagementBrowserFixture(t: TestContext) {
     const context = await browser.newContext({ viewport: { width: 1440, height: 1000 } }), page = await context.newPage();
     page.setDefaultTimeout(20_000); page.setDefaultNavigationTimeout(25_000);
     page.on("pageerror", () => diagnostics.browserErrors++);
+    page.on("crash", () => diagnostics.browserCrashes++);
+    page.on("response", response => {
+      if (new URL(response.url()).pathname === "/api/auth/get-session" && response.status() >= 400 && diagnostics.authenticationFailures.length < 64)
+        diagnostics.authenticationFailures.push({ status: response.status(), retryAfter: response.headers()["retry-after"] ?? response.headers()["x-retry-after"] ?? null });
+    });
     await authenticate(page, key); const result = { context, page }; signed.set(key, result); return result;
   };
   const request = async (context: BrowserContext, path: string, headers: Record<string, string> = {}) => {

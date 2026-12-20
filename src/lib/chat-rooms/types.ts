@@ -1,4 +1,5 @@
 import type { AccountRole } from "../../../shared/account-roles";
+import type { PostingMuteStatus } from "../../../shared/chat-room-posting-mutes";
 import type { AgeCategory, MessagingStatus, TutorVerificationStatus } from "../messaging/types";
 
 export const roomOwnershipTypes = ["platform", "tutor"] as const;
@@ -64,7 +65,7 @@ export type ChatRoomRestriction = Readonly<{
 }>;
 export const roomAuditEventTypes = ["room_created", "room_updated", "room_status_changed", "member_added", "member_status_changed", "member_role_changed",
   "restriction_imposed", "restriction_strengthened", "restriction_cleared", "membership_restored", "moderator_assigned", "moderator_removed", "membership_removed", "voluntary_departure", "membership_integrity_corrected",
-  "membership_requested", "membership_request_cancelled", "membership_request_approved", "membership_request_declined", "invitation_created", "invitation_accepted", "invitation_declined", "invitation_revoked", "invitation_expired", "membership_workflow_resolved", "membership_workflow_invalidated"] as const;
+  "membership_requested", "membership_request_cancelled", "membership_request_approved", "membership_request_declined", "invitation_created", "invitation_accepted", "invitation_declined", "invitation_revoked", "invitation_expired", "membership_workflow_resolved", "membership_workflow_invalidated", "posting_mute_applied", "posting_mute_extended", "posting_mute_revoked"] as const;
 export type RoomAuditEventType = typeof roomAuditEventTypes[number];
 export type ChatRoomAuditEvent = Readonly<{
   id: string; roomId: string; actorIdentityId: string | null; eventType: RoomAuditEventType; targetIdentityId: string | null;
@@ -96,6 +97,8 @@ export type RoomPolicyContext = Readonly<{
   /** Only the requesting actor's bilateral block with the tutor owner. Blocks
    * involving other members are filtered from content/projections in SQL. */
   membership: ChatRoomMember | null; now: number; blockConflict: boolean; expectedGeneration?: string;
+  /** Current database posting-only state; ordinary read decisions ignore it. */
+  postingMute?: PostingMuteStatus;
 }>;
 
 export type RoomDenialReason = "AUTHENTICATION_REQUIRED" | "ACCOUNT_RESTRICTED" | "AGE_NOT_CONFIRMED" |

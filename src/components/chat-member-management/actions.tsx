@@ -7,7 +7,7 @@ import { Button } from "../ui/button";
 import { ManagedMemberDetails, ManagedMemberRestrictionDetails } from "./presentation";
 
 export const memberActionLabels: Record<ManagedMemberAction, string> = { remove: "Remove member", restrict: "Restrict member", ban: "Ban member", clear: "Clear restriction", reinstate: "Reinstate member" };
-const reasonLabels: Record<ManagedMemberReasonCode, string> = { harassment: "Harassment or bullying", abusive_behaviour: "Abusive behaviour", inappropriate_content: "Inappropriate content", spam: "Spam or advertising", disruptive_behaviour: "Disruptive behaviour", repeated_rule_violations: "Repeated rule violations", safeguarding_concern: "Safeguarding concern", administrative_correction: "Administrative correction", other: "Other" };
+export const reasonLabels: Record<ManagedMemberReasonCode, string> = { harassment: "Harassment or bullying", abusive_behaviour: "Abusive behaviour", inappropriate_content: "Inappropriate content", spam: "Spam or advertising", disruptive_behaviour: "Disruptive behaviour", repeated_rule_violations: "Repeated rule violations", safeguarding_concern: "Safeguarding concern", administrative_correction: "Administrative correction", other: "Other" };
 const authorityLabels = { room_moderator: "Room moderator", room_owner: "Room owner", platform_admin: "Platform administrator" };
 function explanation(capability: ManagedMemberActionCapability) {
   if (capability.action === "remove") return "This member will lose access to this chat room and will not be able to rejoin until the applicable restriction has been cleared. Original messages and protected records are preserved.";

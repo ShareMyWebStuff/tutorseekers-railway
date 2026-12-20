@@ -26,6 +26,7 @@ import { useRoomUnreadProgress } from "./use-room-unread-progress";
 import { useActiveNotificationRoom } from "../chat-notifications/notification-provider";
 import { RoomNotificationSettings } from "../chat-notifications/room-notification-settings";
 import { MessageReportAction } from "../chat-moderation/report-message";
+import { participantPostingMuteNotice } from "../../lib/chat-rooms/client/posting-mutes";
 
 async function sessionScope(userId: string, sessionId: string) {
   const bytes = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(["chat-directory-v1", userId, sessionId])));
@@ -73,7 +74,7 @@ export function RoomChatWorkspace({ roomId, shell, scope, query }: { roomId: str
   const history = useRef<HTMLDivElement>(null), textarea = useRef<HTMLTextAreaElement>(null), protectedContent = useRef<HTMLDivElement>(null);
   const suspended = useRef(false), validated = useRef<string | null>(null), mountEpoch = useRef(0);
   const verification = useRef({ running: false, pending: false, mounted: true, abort: null as AbortController | null, timeout: null as ReturnType<typeof setTimeout> | null });
-  const authEpoch = useRef(0), composing = useRef(false), scroll = useRef<ScrollPosition | null>(null);
+  const authEpoch = useRef(0), composing = useRef(false), scroll = useRef<ScrollPosition | null>(null), positioned = useRef(false);
   const focusedComposer = useRef(false);
   const userId = session.data?.user.id, sessionId = session.data?.session.id;
   const pending = session.isPending, errorStatus = session.error?.status, failedSession = !!session.error;
@@ -87,7 +88,7 @@ export function RoomChatWorkspace({ roomId, shell, scope, query }: { roomId: str
     if (!element || element.offsetHeight === 0) return false;
     const bounds = element.getBoundingClientRect();
     const anchor = [...element.querySelectorAll<HTMLElement>("article[data-message-id]")].find(item => item.getBoundingClientRect().bottom > bounds.top + 3);
-    scroll.current = { id: anchor?.dataset.messageId ?? null, top: anchor?.getBoundingClientRect().top ?? 0, scrollTop: element.scrollTop, nearBottom: element.scrollHeight - element.scrollTop - element.clientHeight < 90, kind };
+    scroll.current = { id: anchor?.dataset.messageId ?? null, top: anchor ? anchor.getBoundingClientRect().top - bounds.top : 0, scrollTop: element.scrollTop, nearBottom: element.scrollHeight - element.scrollTop - element.clientHeight < 90, kind };
     // Incoming work never restores focus: the mounted editor already retains
     // it, and the reader may deliberately focus another control during fetch.
     focusedComposer.current = !background && document.activeElement === textarea.current;
@@ -244,14 +245,18 @@ export function RoomChatWorkspace({ roomId, shell, scope, query }: { roomId: str
       const anchor = divider ?? [...element.querySelectorAll<HTMLElement>("article[data-message-id]")].find(item => item.dataset.messageId === unreadPositionMessage.current);
       element.scrollTop = anchor ? element.scrollTop + anchor.getBoundingClientRect().top - element.getBoundingClientRect().top - 12 : 0;
       unreadPositionPending.current = false;
-    } else if (!saved || saved.kind === "initial" || saved.kind === "sent" || (saved.kind === "newer" && saved.nearBottom)) {
+    } else if (!saved && !positioned.current || saved?.kind === "initial" || saved?.kind === "sent" || saved?.kind === "newer" && saved.nearBottom) {
       element.scrollTop = element.scrollHeight;
-    } else {
+    } else if (saved) {
       const anchor = saved.id ? [...element.querySelectorAll<HTMLElement>("article[data-message-id]")].find(item => item.dataset.messageId === saved.id) : null;
-      element.scrollTop = anchor ? element.scrollTop + anchor.getBoundingClientRect().top - saved.top : saved.scrollTop;
+      element.scrollTop = anchor ? element.scrollTop + anchor.getBoundingClientRect().top - element.getBoundingClientRect().top - saved.top : saved.scrollTop;
     }
+    // Expiry checks and coalesced permission responses can update the same
+    // window after its one navigation capture was consumed. They retain the
+    // native viewport rather than treating that missing capture as first load.
+    positioned.current = true;
     setJump(element.scrollHeight - element.scrollTop - element.clientHeight > 90);
-    if (focusedComposer.current) textarea.current?.focus({ preventScroll: true });
+    if (saved && focusedComposer.current) textarea.current?.focus({ preventScroll: true });
     scroll.current = null;
   }, [state.access, state.revision]);
 
@@ -295,7 +300,7 @@ export function RoomChatWorkspace({ roomId, shell, scope, query }: { roomId: str
     if (!canAct() || !token) return;
     if (await unreadController.markAll(token) && canAct()) controller.announce("Messages up to the agreed snapshot were marked as read. Newer messages stay unread.");
   };
-  const send = () => { typing.stop(); if (controller.getSnapshot().sendCooldownUntil === null) run("sent", controller.send); };
+  const send = () => { typing.stop(); if (controller.getSnapshot().room?.canSend && controller.getSnapshot().sendCooldownUntil === null) run("sent", controller.send); };
   const count = [...state.draft].length;
   const sendCoolingDown = state.sendCooldownUntil !== null;
   const rejectedLimitReached = state.rejected.length >= maximumRejectedMessages && !state.failed.some(attempt => attempt.body === state.draft);
@@ -344,7 +349,8 @@ export function RoomChatWorkspace({ roomId, shell, scope, query }: { roomId: str
           <RejectedMessageRecovery attempts={state.rejected} limit={maximumRejectedMessages} restore={id => { if (canAct() && controller.restoreRejected(id)) textarea.current?.focus({ preventScroll: true }); }} copy={id => { void copyRejected(id); }} dismiss={id => { if (canAct()) controller.dismissRejected(id); }} />
           {state.failed.length > 0 && <div role="group" aria-label="Unconfirmed messages" aria-describedby="room-unconfirmed-help" className="max-h-40 space-y-2 overflow-y-auto"><p id="room-unconfirmed-help" className="text-xs text-muted-foreground">These messages may already have been saved. Dismiss reminder removes the reminder only and does not delete a saved message.</p>{state.failed.map(attempt => <div key={attempt.id} className="flex min-w-0 flex-wrap items-center gap-2 rounded-lg border border-border p-2"><p className="min-w-0 flex-1 truncate text-xs">{attempt.body}</p><Button type="button" variant="outline" className="min-h-11 shrink-0" disabled={state.sending || state.historyLoading || sendCoolingDown || !room.canSend} onClick={() => { typing.stop(); run("sent", () => controller.retry(attempt.id)); }}>Retry message</Button><Button type="button" variant="ghost" className="min-h-11 shrink-0" onClick={() => controller.dismissFailed(attempt.id)}>Dismiss reminder</Button></div>)}</div>}
           <RoomTypingIndicator wording={typing.wording} announcement={typing.announcement} />
-          {room.canSend ? <form onSubmit={event => { event.preventDefault(); send(); }}><label htmlFor="room-message" className="mb-1.5 block text-sm font-semibold">Message</label><div className="flex items-end gap-2"><textarea id="room-message" ref={textarea} rows={2} maxLength={20000} value={state.draft} onChange={event => changeDraft(event.target.value)} onCompositionStart={() => { composing.current = true; }} onCompositionEnd={event => { const value = event.currentTarget.value; const changed = composing.current && value !== controller.getSnapshot().draft; composing.current = false; if (changed) changeDraft(value); }} onKeyDown={event => { if (event.key === "Enter" && !event.shiftKey && !composing.current && !event.nativeEvent.isComposing && event.keyCode !== 229) { event.preventDefault(); send(); } }} placeholder="Write a message…" className="min-h-12 min-w-0 flex-1 resize-none rounded-xl border border-input bg-background px-3 py-2.5 text-base leading-relaxed focus-visible:outline-2 focus-visible:outline-offset-2" aria-describedby="room-message-help" /><Button type="submit" aria-label={state.sending ? "Sending…" : "Send message"} aria-busy={state.sending} className="min-h-12 min-w-12 shrink-0 px-3 sm:px-5" disabled={state.sending || state.historyLoading || sendCoolingDown || rejectedLimitReached || !state.draft.trim() || count > 10000}><Send className="size-4" aria-hidden="true" /><span className="hidden min-[375px]:inline">{state.sending ? "Sending…" : "Send message"}</span></Button></div><p id="room-message-help" className="mt-2 flex flex-wrap justify-between gap-1 text-[11px] text-muted-foreground"><span>Enter to send · Shift + Enter for a new line</span><span>{count.toLocaleString("en-GB")}/10,000</span></p></form> : <div className="space-y-2"><p role="status" className="rounded-xl bg-secondary p-3 text-sm leading-relaxed">{room.readOnlyMessage || "This room is read only."}</p>{state.draft && <div><label htmlFor="room-readonly-draft" className="block text-sm font-semibold">Unsent draft</label><textarea id="room-readonly-draft" ref={textarea} readOnly value={state.draft} rows={2} aria-describedby="room-readonly-draft-help" className="mt-1 w-full resize-y rounded-xl border border-input bg-background px-3 py-2 text-base" /><p id="room-readonly-draft-help" className="mt-1 text-xs text-muted-foreground">Your current draft is kept here for selection and copying. Posting is unavailable.</p></div>}</div>}
+          {room.postingMute && <p data-room-posting-status role="status" aria-live="polite" className="rounded-xl bg-secondary p-3 text-sm leading-relaxed">{room.postingMute.muted ? participantPostingMuteNotice(room.postingMute) : room.canSend ? "Posting is available. Nothing is sent automatically." : "Posting is unavailable under the current room permissions."}</p>}
+          {room.canSend ? <form onSubmit={event => { event.preventDefault(); send(); }}><label htmlFor="room-message" className="mb-1.5 block text-sm font-semibold">Message</label><div className="flex items-end gap-2"><textarea id="room-message" ref={textarea} rows={2} maxLength={20000} value={state.draft} onChange={event => changeDraft(event.target.value)} onCompositionStart={() => { composing.current = true; }} onCompositionEnd={event => { const value = event.currentTarget.value; const changed = composing.current && value !== controller.getSnapshot().draft; composing.current = false; if (changed) changeDraft(value); }} onKeyDown={event => { if (event.key === "Enter" && !event.shiftKey && !composing.current && !event.nativeEvent.isComposing && event.keyCode !== 229) { event.preventDefault(); send(); } }} placeholder="Write a message…" className="min-h-12 min-w-0 flex-1 resize-none rounded-xl border border-input bg-background px-3 py-2.5 text-base leading-relaxed focus-visible:outline-2 focus-visible:outline-offset-2" aria-describedby="room-message-help" /><Button type="submit" aria-label={state.sending ? "Sending…" : "Send message"} aria-busy={state.sending} className="min-h-12 min-w-12 shrink-0 px-3 sm:px-5" disabled={state.sending || state.historyLoading || sendCoolingDown || rejectedLimitReached || !state.draft.trim() || count > 10000}><Send className="size-4" aria-hidden="true" /><span className="hidden min-[375px]:inline">{state.sending ? "Sending…" : "Send message"}</span></Button></div><p id="room-message-help" className="mt-2 flex flex-wrap justify-between gap-1 text-[11px] text-muted-foreground"><span>Enter to send · Shift + Enter for a new line</span><span>{count.toLocaleString("en-GB")}/10,000</span></p></form> : <div className="space-y-2">{!room.postingMute?.muted && <p role="status" className="rounded-xl bg-secondary p-3 text-sm leading-relaxed">{room.readOnlyMessage || "This room is read only."}</p>}{state.draft && <div><label htmlFor="room-readonly-draft" className="block text-sm font-semibold">Unsent draft</label><textarea id="room-readonly-draft" ref={textarea} readOnly value={state.draft} rows={2} aria-describedby="room-readonly-draft-help" className="mt-1 w-full resize-y rounded-xl border border-input bg-background px-3 py-2 text-base" /><p id="room-readonly-draft-help" className="mt-1 text-xs text-muted-foreground">Your current draft is kept here for selection and copying. Posting is unavailable.</p></div>}</div>}
           <p role="status" aria-live="polite" className="text-[10px] text-muted-foreground">{liveStatus}</p>
         </div>
         </div>

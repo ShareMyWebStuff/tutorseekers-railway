@@ -54,7 +54,8 @@ function projectRoom(room: RoomChatRoom): RoomChatRoom {
     expiresAt: room.expiresAt, activeMembers: room.activeMembers, maxMembers: room.maxMembers, canSend: room.canSend,
     readOnlyMessage: room.readOnlyMessage, canLeave: room.canLeave, canManage: room.canManage,
     ...(room.canModerateMessages === undefined ? {} : { canModerateMessages: room.canModerateMessages }),
-    ...(room.canManageMembers === undefined ? {} : { canManageMembers: room.canManageMembers }) };
+    ...(room.canManageMembers === undefined ? {} : { canManageMembers: room.canManageMembers }),
+    ...(room.postingMute === undefined ? {} : { postingMute: { muted: room.postingMute.muted, expiresAt: room.postingMute.expiresAt, serverNow: room.postingMute.serverNow } }) };
 }
 function projectMessage(message: RoomChatMessage): RoomChatMessage {
   return { id: message.id, body: message.body, createdAt: message.createdAt, displayName: message.displayName, isOwnMessage: message.isOwnMessage,

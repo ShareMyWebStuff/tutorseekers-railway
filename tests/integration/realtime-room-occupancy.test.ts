@@ -106,12 +106,15 @@ test("batched occupancy policy uses current canonical authority, explicit consen
         GRANT SELECT("userId","ageCategory","tutorVerificationStatus","messagingStatus") ON messaging_profile TO "${role}";
         GRANT SELECT("userId","shareRoomPresence","shareRoomTyping") ON account_presence_preference TO "${role}";
         GRANT SELECT("blockerIdentityId","blockedIdentityId") ON user_block TO "${role}";
+        GRANT SELECT("roomId","identityId","expiresAt","revokedAt") ON chat_room_posting_mute TO "${role}";
         GRANT SELECT(id,"ownershipType","ownerIdentityId","createdByIdentityId",visibility,audience,status,"postingMode","maxMembers","nextMessageSequence",version,"expiresAt") ON chat_room TO "${role}";
         GRANT SELECT("roomId","identityId","membershipRole","membershipStatus","leftAt","joinedAt","membershipGeneration","restrictionRevision","historyStartSequence") ON chat_room_member TO "${role}"`);
       const url = new URL(f.connectionString); url.searchParams.set("options", `-c search_path=${f.schema} -c role=${role}`);
       restricted = new Pool({ connectionString: url.toString(), max: 1, statement_timeout: 5_000 });
       assert.equal((await createRoomNotificationStore(restricted).lookupOccupancy(room.id, initial))!.grants.length, 3);
       for (const query of ['SELECT email FROM "user"', 'SELECT body FROM chat_room_message', 'SELECT "lastReadSequence" FROM chat_room_member', 'UPDATE account_presence_preference SET "shareRoomPresence"=true']) await assert.rejects(restricted.query(query));
+      for (const query of ['SELECT "reasonCode" FROM chat_room_posting_mute', 'SELECT "imposedByIdentityId" FROM chat_room_posting_mute', 'SELECT "protectedNotes" FROM chat_room_member_moderation_operation'])
+        await assert.rejects(restricted.query(query), (error: unknown) => !!error && typeof error === "object" && "code" in error && error.code === "42501");
     } finally { await restricted?.end(); await f.pool.query(`DROP OWNED BY "${role}"; DROP ROLE "${role}"`); }
   });
 });

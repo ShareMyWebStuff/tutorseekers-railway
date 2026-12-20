@@ -1,5 +1,6 @@
 import type { RoomChatBootstrap, RoomChatMessage, RoomChatRoom, RoomMessagePage, RoomMessageReconcileInput, RoomMessageReconciliation, RoomMessageSendResult, RoomMessageVisibility } from "@/lib/chat-rooms/message-types";
 import { roomRetryFallbackMs } from "./retry-after";
+import { createPostingMuteReconciler } from "./posting-mute-reconciler";
 
 export class RoomChatRequestError extends Error {
   constructor(readonly status: number, readonly code = "UNAVAILABLE", readonly retryAfterMs = roomRetryFallbackMs) { super("Room chat request failed."); }
@@ -70,11 +71,13 @@ export function createRoomChatController(initial: RoomChatSeed, transport: ChatT
     error: "", notice: "", revision: 0, movement: "initial", sendFailure: null, sendCooldownUntil: null,
   };
   const listeners = new Set<() => void>(), requests = new Set<AbortController>();
+  const postingExpiry = createPostingMuteReconciler(() => { void verifyHistory("verify", true, true); }, clock);
   const moderation = new Map<string, { revision: bigint; removed: boolean }>();
   let contentEpoch = 0;
   const publish = (patch: Partial<RoomChatState>) => {
     if (stopped) return;
     state = { ...state, ...patch };
+    if (Object.hasOwn(patch, "room") || Object.hasOwn(patch, "access")) postingExpiry.observe(state.access === "ready" ? state.room?.postingMute : null);
     for (const listener of listeners) listener();
   };
   const current = (epoch: number) => !stopped && state.access !== "denied" && generation === epoch;
@@ -130,6 +133,7 @@ export function createRoomChatController(initial: RoomChatSeed, transport: ChatT
     pendingHistory = incoming;
   };
   const clearTimers = () => {
+    postingExpiry.pause();
     if (readTimer !== undefined) clock.clearTimeout(readTimer);
     if (sendTimer !== undefined) clock.clearTimeout(sendTimer);
     readTimer = undefined; sendTimer = undefined;
@@ -493,7 +497,8 @@ export function createRoomChatController(initial: RoomChatSeed, transport: ChatT
       publish({ failed: state.failed.filter(attempt => attempt.id !== id), error: "", sendFailure: null,
         notice: "Unconfirmed attempt dismissed in this tab. It may already have been saved; dismissing it does not delete any saved message." });
     },
-    stop() { deny(); stopped = true; listeners.clear(); },
+    stop() { deny(); postingExpiry.stop(); stopped = true; listeners.clear(); },
+    postingDiagnostics: () => postingExpiry.diagnostics(),
     moderationDiagnostics: () => ({ retained: moderation.size, contentEpoch }),
   });
 }

@@ -1,4 +1,5 @@
 import type { RoomMembershipStatus, RoomModerationAuthority, RoomRestrictionAuthority, RoomRestrictionStatus, RoomStatus } from "../src/lib/chat-rooms/types";
+import type { PostingMuteStatus } from "./chat-room-posting-mutes";
 
 /** Read-only projections. Protected identity IDs and private membership state
  * never form part of this transport contract. Owner is a derived presentation
@@ -21,12 +22,13 @@ export type ManagedMemberSummary = Readonly<{
   roomRole: ManagedMemberRole;
   membershipStatus: RoomMembershipStatus;
   joinedAt: string;
+  postingMute?: PostingMuteStatus;
 }>;
 export type ManagedMemberCounts = Readonly<{
   total: number; active: number; left: number; restricted: number; removed: number; banned: number;
 }>;
 export type MemberManagementRoom = Readonly<{
-  id: string; name: string; status: RoomStatus; maxMembers: number; authority: MemberManagementAuthority;
+  id: string; name: string; status: RoomStatus; maxMembers: number; authority: MemberManagementAuthority; postingMutesEnabled?: boolean;
 }>;
 export type ManagedMemberPage = Readonly<{
   room: MemberManagementRoom;

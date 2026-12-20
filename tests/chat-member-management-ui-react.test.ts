@@ -3,6 +3,7 @@ import { test, type TestContext } from "node:test";
 import { act, createElement, StrictMode } from "react";
 import { JSDOM } from "jsdom";
 import type { ManagedMemberActionResult, ManagedMemberActionReview, ManagedMemberDetail, ManagedMemberPage } from "../shared/chat-room-member-management";
+import { postingMuteDurations, type ManagedPostingMuteReview, type ManagedPostingMuteResult } from "../shared/chat-room-posting-mutes";
 import type { ServerToClientEvents } from "../shared/realtime";
 import { DirectorySessionActionsContext } from "../src/components/chat-directory/membership-context";
 import { RealtimeControllerProvider, type RealtimeReactController } from "../src/components/realtime/realtime-bindings";
@@ -118,4 +119,34 @@ test("security reset clears protected action notes and an already pending confir
   const pending = f.requests.find(request => request.init?.method === "POST"); assert.equal(pending?.init?.signal?.aborted, true);
   await act(async () => { held.resolve(Response.json({ ok: true, result: { detail, review: actionReview, idempotent: false, outcome: "removed", remainingRestrictions: true } })); await flush(); });
   assert.equal(f.document.querySelector('[role="dialog"]'), null); assert(!f.document.body.textContent?.includes("Private moderation note"));
+});
+
+const postingCapability = { action: "mute" as const, token: `v1.${"p".repeat(100)}` };
+const postingReview: ManagedPostingMuteReview = { detail, postingMute: { muted: false, expiresAt: null, serverNow: timestamp }, layers: [], higherAuthorityMute: false, actions: [postingCapability], reasonCodes: ["harassment", "other"], durations: postingMuteDurations };
+async function openPosting(f: Awaited<ReturnType<typeof fixture>>) {
+  await f.click(f.button("Refresh members")); await f.click(f.button("View details")); await f.click(f.button("Mute posting"));
+  assert(f.document.querySelector('[role="dialog"]')?.textContent?.includes("Mute posting?"));
+}
+test("posting dialog requires duration, reason and confirmation and restores focus on cancellation", async t => {
+  const f = await fixture(t);
+  f.response(async path => Response.json(path.endsWith("/posting-mutes") ? { ok: true, review: postingReview }
+    : path.endsWith("/actions") ? { ok: true, review: { detail, actions: [], reasonCodes: [] } }
+      : { ok: true, page: { ...page, room: { ...page.room, postingMutesEnabled: true } } }));
+  await openPosting(f); assert.equal(f.button("Mute posting").disabled, true); assert.equal(f.field("Mute duration").querySelectorAll("option").length, 7);
+  await f.type(f.field("Moderation reason"), "other"); await f.click(f.document.querySelector<HTMLInputElement>('input[type="checkbox"]')!); assert.equal(f.button("Mute posting").disabled, true);
+  await f.type(f.field("Additional information"), "Required explanation"); assert.equal(f.button("Mute posting").disabled, false);
+  await f.click(f.button("Cancel posting action")); assert.equal(f.field("Additional information"), null); assert(f.document.activeElement === f.button("Mute posting"));
+  assert.equal(f.requests.filter(request => request.init?.method === "POST").length, 0);
+});
+test("posting temporary failure retains one operation and successful retry clears protected notes", async t => {
+  const f = await fixture(t); let writes = 0;
+  const muted = { muted: true, expiresAt: null, serverNow: timestamp }, updated = { ...detail, postingMute: muted };
+  const result: ManagedPostingMuteResult = { detail: updated, review: { ...postingReview, detail: updated, postingMute: muted, actions: [] }, idempotent: true, outcome: "muted" };
+  f.response(async (path, init) => init?.method === "POST" ? ++writes === 1 ? Response.json({}, { status: 503 }) : Response.json({ ok: true, result })
+    : Response.json(path.endsWith("/posting-mutes") ? { ok: true, review: postingReview } : path.endsWith("/actions") ? { ok: true, review: { detail, actions: [], reasonCodes: [] } }
+      : { ok: true, page: { ...page, room: { ...page.room, postingMutesEnabled: true } } }));
+  await openPosting(f); await f.type(f.field("Mute duration"), "indefinite"); await f.type(f.field("Moderation reason"), "other"); await f.type(f.field("Additional information"), "Protected posting explanation"); await f.click(f.document.querySelector<HTMLInputElement>('input[type="checkbox"]')!);
+  await f.click(f.button("Mute posting")); assert.equal(f.field("Additional information").value, "Protected posting explanation"); await f.click(f.button("Mute posting"));
+  assert.equal(writes, 2); const inputs = f.requests.filter(request => request.init?.method === "POST").map(request => JSON.parse(String(request.init?.body)));
+  assert.equal(inputs[0].clientActionId, inputs[1].clientActionId); assert.equal(inputs[0].duration, "indefinite"); assert(!f.document.body.textContent?.includes("Protected posting explanation")); assert.match(f.document.body.textContent!, /Muted indefinitely/);
 });

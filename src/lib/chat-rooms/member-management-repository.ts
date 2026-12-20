@@ -7,10 +7,13 @@ import { createRoomWorkflowTokenCodec } from "./invitation-token";
 import { requireMemberManagementAuthority, projectManagedMemberRestrictions } from "./member-management-policy";
 import { managedMemberQueryFingerprint, validateManagedMemberActionInput, validateManagedMemberQuery, validateManagedMemberTarget } from "./member-management-validation";
 import { loadMember, loadRestrictions, unblockedIdentityPredicate, withChatRoomTransaction, type ChatRoomTransaction } from "./transactions";
-import { canChangeMembership, canClearMembershipRestriction } from "./permissions";
+import { canChangeMembership, canClearMembershipRestriction, canManageRoomPostingMute } from "./permissions";
 import { assertMembershipRestorationInTransaction, changeMembershipInTransaction, clearMembershipRestrictionInTransaction, removeDeletedMemberInTransaction } from "./repository";
-import { ChatRoomError, type ChatRoomMember, type ChatRoomRestriction } from "./types";
+import { ChatRoomError, roomModerationAuthorities, roomRestrictionAuthorities, type ChatRoomMember, type ChatRoomRestriction, type RoomRestrictionAuthority } from "./types";
 import { validateRoomFields, validateRoomUuid } from "./validation";
+import { postingMuteDurations, type PostingMuteStatus, type PostingMuteAction, type ManagedPostingMuteCapability, type ManagedPostingMuteReview, type ManagedPostingMuteInput, type ManagedPostingMuteResult } from "../../../shared/chat-room-posting-mutes";
+import { loadPostingMuteStates, loadPostingMuteLayers, mutatePostingMuteInTransaction, postingMuteRevision, type PostingMuteLayer } from "./posting-mutes";
+import { validateManagedPostingMuteInput } from "./member-posting-validation";
 
 const invalid = (): never => { throw new ChatRoomError("INVALID_INPUT"); };
 const unavailable = (): never => { throw new ChatRoomError("NOT_AUTHORIZED", "ROOM_UNAVAILABLE"); };
@@ -45,9 +48,9 @@ export const memberManagementVisibleSql = `SELECT m."identityId",${displayNameSq
     AND ($3::boolean OR (u.role IS DISTINCT FROM 'admin'
       AND ($4::text<>'room_moderator' OR m."identityId" IS DISTINCT FROM r."ownerIdentityId")))`;
 
-function roomProjection(tx: ChatRoomTransaction, authority: MemberManagementAuthority): MemberManagementRoom {
+function roomProjection(tx: ChatRoomTransaction, authority: MemberManagementAuthority, postingMutesEnabled = false): MemberManagementRoom {
   const room = tx.context.room ?? unavailable();
-  return { id: room.id, name: room.name, status: room.status, maxMembers: room.maxMembers, authority };
+  return { id: room.id, name: room.name, status: room.status, maxMembers: room.maxMembers, authority, ...(postingMutesEnabled ? { postingMutesEnabled: true } : {}) };
 }
 
 function authorityScope(tx: ChatRoomTransaction, authority: MemberManagementAuthority): string {
@@ -56,8 +59,10 @@ function authorityScope(tx: ChatRoomTransaction, authority: MemberManagementAuth
     membership?.membershipGeneration ?? null, membership?.version ?? null, tx.context.room!.version]);
 }
 
-export function createMemberManagementRepository(pool: Pick<Pool, "connect">, options: Readonly<{ cursorSecret?: string }> = {}) {
-  validateRoomFields(options, ["cursorSecret"]);
+export function createMemberManagementRepository(pool: Pick<Pool, "connect">, options: Readonly<{ cursorSecret?: string; postingMutesEnabled?: boolean }> = {}) {
+  validateRoomFields(options, ["cursorSecret", "postingMutesEnabled"]);
+  const postingMutesEnabled = options.postingMutesEnabled ?? process.env.CHAT_ROOM_POSTING_MUTES_ENABLED === "true";
+  if (typeof postingMutesEnabled !== "boolean") return invalid();
   const codec = () => createRoomWorkflowTokenCodec(options.cursorSecret ?? process.env.BETTER_AUTH_SECRET ?? "");
   const memberReference = (actor: TrustedMessagingActor, scope: string, row: MemberRow) => codec().encode(actor, scope, "managed-member-reference", {
     identityId: row.identityId, generation: row.membershipGeneration, admission: row.joinedAt, restriction: row.restrictionRevision, version: row.version,
@@ -114,7 +119,7 @@ export function createMemberManagementRepository(pool: Pick<Pool, "connect">, op
           actions.push({ action: "reinstate", token: token("reinstate"), restoresMembership: true, remainingRestrictions: false });
       }
     }
-    return { detail: detailProjection(actor, scope, authority, row, layers, reference), actions,
+    return { detail: await withPostingStatus(tx, row.identityId, detailProjection(actor, scope, authority, row, layers, reference)), actions,
       reasonCodes: managedMemberReasonCodes.filter(reason => authority === "platform_admin" || reason !== "safeguarding_concern") };
   };
   const targetUser = async (identityId: string): Promise<string | null> => {
@@ -129,7 +134,91 @@ export function createMemberManagementRepository(pool: Pick<Pool, "connect">, op
     if (!row || row.userId !== expectedUserId || expectedUserId !== null && tx.account(expectedUserId)?.identityId !== identityId) throw new ChatRoomError("CONFLICT");
     return row.userId;
   };
+  // One indexed set lookup for the bounded page, never one query per member.
+  const postingStatuses = async (tx: ChatRoomTransaction, identities: readonly string[]) => {
+    if (!postingMutesEnabled || !identities.length) return new Map<string, PostingMuteStatus>();
+    return loadPostingMuteStates(tx.client, tx.context.room!.id, identities);
+  };
+  const withPostingStatus = async (tx: ChatRoomTransaction, identityId: string, detail: ManagedMemberDetail): Promise<ManagedMemberDetail> => {
+    const postingMute = (await postingStatuses(tx, [identityId])).get(identityId);
+    return { ...detail, ...(postingMute ? { postingMute } : {}) };
+  };
+  const postingReviewProjection = async (actor: TrustedMessagingActor, tx: ChatRoomTransaction, authority: MemberManagementAuthority,
+    row: MemberRow, member: ChatRoomMember, restrictionLayers: readonly ChatRoomRestriction[], muteLayers: readonly PostingMuteLayer[], targetUserId: string | null, reference?: string): Promise<ManagedPostingMuteReview> => {
+    const scope = authorityScope(tx, authority), rank = roomModerationAuthorities.indexOf(authority), actions: ManagedPostingMuteCapability[] = [];
+    const postingMute = (await postingStatuses(tx, [row.identityId])).get(row.identityId) ?? unavailable();
+    const token = (action: PostingMuteAction, layerAuthority: RoomRestrictionAuthority, layer?: PostingMuteLayer) => codec().encode(actor, tx.context.room!.id, "managed-posting-mute-operation", {
+      identityId: row.identityId, generation: row.membershipGeneration, admission: row.joinedAt, restriction: row.restrictionRevision, version: row.version,
+      managerScope: scope, action, layerAuthority, layerVersion: layer?.version ?? null, muteRevision: postingMuteRevision(muteLayers),
+    });
+    if (targetUserId !== null && tx.account(targetUserId)?.role !== "admin") {
+      const own = muteLayers.find(layer => layer.authority === authority);
+      if (!own?.active && canManageRoomPostingMute(tx.context, member, { action: "mute", authority }).allowed)
+        actions.push({ action: "mute", token: token("mute", authority, own), authority });
+      for (const layer of muteLayers.filter(value => value.active)) {
+        if (layer.expiresAt !== null && canManageRoomPostingMute(tx.context, member, { action: "extend", authority: layer.authority }).allowed)
+          actions.push({ action: "extend", token: token("extend", layer.authority, layer), authority: layer.authority, expiresAt: layer.expiresAt });
+        if (canManageRoomPostingMute(tx.context, member, { action: "revoke", authority: layer.authority }).allowed)
+          actions.push({ action: "revoke", token: token("revoke", layer.authority, layer), authority: layer.authority, expiresAt: layer.expiresAt });
+      }
+    }
+    return { detail: { ...detailProjection(actor, scope, authority, row, restrictionLayers, reference), postingMute }, postingMute,
+      layers: muteLayers.filter(layer => layer.active && roomModerationAuthorities.indexOf(layer.authority) <= rank)
+        .map(layer => ({ authority: layer.authority, imposedAt: layer.imposedAt, expiresAt: layer.expiresAt })),
+      higherAuthorityMute: muteLayers.some(layer => layer.active && roomModerationAuthorities.indexOf(layer.authority) > rank), actions,
+      reasonCodes: managedMemberReasonCodes.filter(reason => authority === "platform_admin" || reason !== "safeguarding_concern"), durations: postingMuteDurations };
+  };
   return Object.freeze({
+    async reviewManagedPostingMute(actor: TrustedMessagingActor, input: Readonly<{ roomId: string; memberRef: string }>): Promise<ManagedPostingMuteReview> {
+      if (!postingMutesEnabled) return unavailable();
+      const target = validateManagedMemberTarget(input);
+      const identityId = await withChatRoomTransaction(pool, actor, { roomId: target.roomId }, async tx => {
+        const authority = requireMemberManagementAuthority(tx.context), reference = decodeReference(actor, authorityScope(tx, authority), target.memberRef);
+        const row = await visibleTarget(tx, authority, reference.identityId!);
+        if (!sameReference(row, reference)) throw new ChatRoomError("CONFLICT");
+        return row.identityId;
+      });
+      const targetUserId = await targetUser(identityId);
+      return withChatRoomTransaction(pool, actor, { roomId: target.roomId, ...(targetUserId ? { targetUserIds: [targetUserId] } : {}) }, async tx => {
+        const authority = requireMemberManagementAuthority(tx.context), reference = decodeReference(actor, authorityScope(tx, authority), target.memberRef);
+        const row = await visibleTarget(tx, authority, identityId);
+        if (!sameReference(row, reference)) throw new ChatRoomError("CONFLICT");
+        await currentTargetUser(tx, identityId, targetUserId);
+        const member = await loadMember(tx.client, target.roomId, identityId) ?? unavailable();
+        return postingReviewProjection(actor, tx, authority, row, member, await loadRestrictions(tx.client, target.roomId, identityId),
+          await loadPostingMuteLayers(tx.client, target.roomId, identityId), targetUserId, target.memberRef);
+      });
+    },
+    async actManagedPostingMute(actor: TrustedMessagingActor, input: Readonly<{ roomId: string; memberRef: string; input: ManagedPostingMuteInput }>): Promise<ManagedPostingMuteResult> {
+      if (!postingMutesEnabled) return unavailable();
+      validateRoomFields(input, ["roomId", "memberRef", "input"]);
+      const target = validateManagedMemberTarget({ roomId: input.roomId, memberRef: input.memberRef }), request = validateManagedPostingMuteInput(input.input);
+      const operation = codec().decode(actor, target.roomId, "managed-posting-mute-operation", request.token);
+      if (Object.keys(operation).sort().join(",") !== "action,admission,generation,identityId,layerAuthority,layerVersion,managerScope,muteRevision,restriction,version"
+        || !["mute", "extend", "revoke"].includes(operation.action ?? "") || !roomRestrictionAuthorities.includes(operation.layerAuthority as RoomRestrictionAuthority)
+        || !operation.identityId || operation.muteRevision === null) throw new ChatRoomError("CONFLICT");
+      const identityId = validateRoomUuid(operation.identityId), action = operation.action as PostingMuteAction, layerAuthority = operation.layerAuthority as RoomRestrictionAuthority;
+      const targetUserId = await targetUser(identityId);
+      const requestFingerprint = createHash("sha256").update(JSON.stringify([target.memberRef, request.token, request.reasonCode, request.notes ?? "", request.duration ?? null])).digest("hex");
+      return withChatRoomTransaction(pool, actor, { roomId: target.roomId, write: true, ...(targetUserId ? { targetUserIds: [targetUserId] } : {}) }, async tx => {
+        const authority = requireMemberManagementAuthority(tx.context), scope = authorityScope(tx, authority);
+        if (scope !== operation.managerScope) throw new ChatRoomError("CONFLICT");
+        const reference = decodeReference(actor, scope, target.memberRef);
+        for (const field of ["identityId", "generation", "admission", "restriction", "version"] as const)
+          if (reference[field] !== operation[field]) throw new ChatRoomError("CONFLICT");
+        await currentTargetUser(tx, identityId, targetUserId);
+        const row = await visibleTarget(tx, authority, identityId);
+        if (!sameReference(row, reference)) throw new ChatRoomError("CONFLICT");
+        const result = await mutatePostingMuteInTransaction(tx, { identityId, action, authority: layerAuthority,
+          expectedMuteVersion: operation.layerVersion, expectedMuteRevision: operation.muteRevision!, expectedGeneration: row.membershipGeneration,
+          expectedVersion: row.version, expectedAdmission: row.joinedAt, clientActionId: request.clientActionId, requestFingerprint,
+          reasonCode: request.reasonCode, ...(request.notes === undefined ? {} : { notes: request.notes }), ...(request.duration === undefined ? {} : { duration: request.duration }) });
+        const member = await loadMember(tx.client, target.roomId, identityId) ?? unavailable();
+        const review = await postingReviewProjection(actor, tx, authority, row, member, await loadRestrictions(tx.client, target.roomId, identityId),
+          await loadPostingMuteLayers(tx.client, target.roomId, identityId), targetUserId, target.memberRef);
+        return { ...result, review, detail: review.detail };
+      });
+    },
     async actManagedMember(actor: TrustedMessagingActor, input: Readonly<{ roomId: string; memberRef: string; input: ManagedMemberActionInput }>): Promise<ManagedMemberActionResult> {
       validateRoomFields(input, ["roomId", "memberRef", "input"]);
       const target = validateManagedMemberTarget({ roomId: input.roomId, memberRef: input.memberRef }), request = validateManagedMemberActionInput(input.input);
@@ -219,7 +308,7 @@ export function createMemberManagementRepository(pool: Pick<Pool, "connect">, op
     getMemberManagementAccess(actor: TrustedMessagingActor, input: Readonly<{ roomId: string }>): Promise<MemberManagementRoom> {
       validateRoomFields(input, ["roomId"]);
       const roomId = validateRoomUuid(input.roomId);
-      return withChatRoomTransaction(pool, actor, { roomId }, async tx => roomProjection(tx, requireMemberManagementAuthority(tx.context)));
+      return withChatRoomTransaction(pool, actor, { roomId }, async tx => roomProjection(tx, requireMemberManagementAuthority(tx.context), postingMutesEnabled));
     },
 
     listManagedMembers(actor: TrustedMessagingActor, input: ManagedMemberQuery): Promise<ManagedMemberPage> {
@@ -259,9 +348,10 @@ export function createMemberManagementRepository(pool: Pick<Pool, "connect">, op
         if (query.cursor && rows[0]?.anchorRevision !== anchorRevision) return invalid();
         const returned = rows.filter((row): row is typeof row & { member: MemberRow; revision: string } => row.member !== null && row.revision !== null);
         const selected = returned.slice(0, query.limit), last = selected.at(-1);
+        const posting = await postingStatuses(tx, selected.map(row => row.member.identityId));
         return {
-          room: roomProjection(tx, authority), summary: rows[0].summary,
-          items: selected.map(row => memberProjection(actor, scope, row.member)),
+          room: roomProjection(tx, authority, postingMutesEnabled), summary: rows[0].summary,
+          items: selected.map(row => ({ ...memberProjection(actor, scope, row.member), ...(posting.has(row.member.identityId) ? { postingMute: posting.get(row.member.identityId)! } : {}) })),
           nextCursor: returned.length > query.limit && last ? codec().encode(actor, scope, "managed-member-page", { criteria: fingerprint, identityId: last.member.identityId, revision: last.revision }) : null,
         };
       });
@@ -280,7 +370,7 @@ export function createMemberManagementRepository(pool: Pick<Pool, "connect">, op
           [target.roomId, tx.actor.identityId, authority === "platform_admin", authority, identityId])).rows[0];
         if (!row || row.membershipGeneration !== reference.generation || row.joinedAt !== reference.admission || row.restrictionRevision !== reference.restriction || row.version !== reference.version) return unavailable();
         const layers = await loadRestrictions(tx.client, target.roomId, row.identityId);
-        return { ...memberProjection(actor, scope, row, target.memberRef), leftAt: row.leftAt, ...projectManagedMemberRestrictions(authority, layers) };
+        return withPostingStatus(tx, identityId, { ...memberProjection(actor, scope, row, target.memberRef), leftAt: row.leftAt, ...projectManagedMemberRestrictions(authority, layers) });
       });
     },
   });

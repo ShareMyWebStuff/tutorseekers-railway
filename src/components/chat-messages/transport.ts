@@ -1,6 +1,7 @@
 import type { RoomChatMessage, RoomChatRoom, RoomMessagePage, RoomMessageReconciliation, RoomMessageSendResult, RoomMessageVisibility } from "@/lib/chat-rooms/message-types";
 import { RoomChatRequestError, removedRoomMessageText, type ChatTransport } from "./controller";
 import { roomRetryAfterMs } from "./retry-after";
+import { isPostingMuteStatus } from "../../lib/chat-rooms/client/posting-mutes";
 
 const record = (value: unknown): value is Record<string, unknown> => !!value && typeof value === "object" && !Array.isArray(value);
 const token = (value: unknown) => value === null || (typeof value === "string" && value.length <= 4096);
@@ -22,6 +23,7 @@ function room(value: unknown): value is RoomChatRoom {
     && typeof value.canSend === "boolean" && typeof value.canLeave === "boolean" && typeof value.canManage === "boolean"
     && (value.canModerateMessages === undefined || typeof value.canModerateMessages === "boolean")
     && (value.canManageMembers === undefined || typeof value.canManageMembers === "boolean")
+    && (value.postingMute === undefined || isPostingMuteStatus(value.postingMute) && (!value.postingMute.muted || value.canSend === false))
     && typeof value.activeMembers === "number" && typeof value.maxMembers === "number"
     && ["active", "locked", "archived"].includes(String(value.status))
     && (value.readOnlyMessage === null || typeof value.readOnlyMessage === "string");

@@ -111,6 +111,7 @@ export async function liveRoomBrowserFixture(t: TestContext) {
     'EXECUTE ON FUNCTION messaging_cleanup_sync_changes(text,integer)',
     'SELECT (id,name,"ownershipType","ownerIdentityId","createdByIdentityId",visibility,audience,status,"postingMode","maxMembers","nextMessageSequence",version,"expiresAt") ON chat_room',
     'SELECT ("roomId","identityId","membershipRole","membershipStatus","leftAt","joinedAt","membershipGeneration","restrictionRevision","historyStartSequence") ON chat_room_member',
+    'SELECT ("roomId","identityId","expiresAt","revokedAt") ON chat_room_posting_mute',
     'SELECT (id,"roomId","senderIdentityId","messageSequence","createdAt") ON chat_room_message',
     'SELECT ("userId",enabled,sound,content,revision,"updatedAt") ON account_group_notification_preference',
     'SELECT ("roomId","identityId","admissionAt",mode,"muteUntil",revision,"updatedAt") ON chat_room_notification_preference',

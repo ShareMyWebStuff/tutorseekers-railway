@@ -2,6 +2,7 @@ import type { Pool, PoolClient } from "pg";
 import { publishRealtimeEvent } from "../../../shared/server/realtime-event-publisher";
 import { roomMessageNotRemovedSql, safeRoomMessageColumns } from "../../../shared/server/room-message-visibility-sql";
 import type { TrustedMessagingActor } from "../messaging/actor";
+import { loadPostingMuteStates } from "./posting-mutes";
 import { validateUserId } from "../messaging/validation";
 import {
   canApproveMembership,
@@ -588,7 +589,9 @@ export async function persistRoomMessageInTransaction(tx: ChatRoomTransaction, i
   /** Only a verified continuous-admission context may supply this replay floor.
    * Public canonical operations keep their existing exact-generation rule. */
   replayGenerationFloor?: string }>) {
-  allow(canSendRoomMessage({ ...tx.context, expectedGeneration: undefined }));
+  // A safely readable, previously committed acknowledgement does not create
+  // new content or notification. Preserve its original admission/body fences.
+  allow(canSendRoomMessage({ ...tx.context, postingMute: undefined, expectedGeneration: undefined }));
   currentGeneration(currentMember(tx.context), input.generation);
   if (input.key) {
     const existing = (await tx.client.query<ChatRoomMessage & { matchesBody: boolean }>(`SELECT ${safeRoomMessageColumns()},message.body=$3 AS "matchesBody"
@@ -603,6 +606,8 @@ export async function persistRoomMessageInTransaction(tx: ChatRoomTransaction, i
       return { message, idempotent: true };
     }
   }
+  const postingMute = (await loadPostingMuteStates(tx.client, input.roomId, [tx.actor.identityId!])).get(tx.actor.identityId!)!;
+  allow(canSendRoomMessage({ ...tx.context, postingMute, expectedGeneration: undefined }));
   try {
     const result = await tx.client.query<ChatRoomMessage>(`INSERT INTO chat_room_message ("roomId","senderIdentityId","senderMembershipGeneration",body,"clientMessageId") VALUES ($1,$2,$3,$4,$5) RETURNING ${messageColumns}`, [input.roomId, tx.actor.identityId, input.generation, input.body, input.key]);
     return { message: { ...result.rows[0], removed: false, moderationRevision: "0" }, idempotent: false };

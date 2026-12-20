@@ -61,8 +61,10 @@ async function roomProjection(tx: ChatRoomTransaction): Promise<RoomChatRoom> {
   return { id: room.id, name: room.name, description: room.description, subject: room.subject, educationLevel: room.educationLevel,
     rules: room.rules, visibility: room.visibility, audience: room.audience, status: room.status as RoomChatRoom["status"], postingMode: room.postingMode,
     expiresAt: room.expiresAt, activeMembers, maxMembers: room.maxMembers, canSend,
+    ...(tx.context.postingMute ? { postingMute: tx.context.postingMute } : {}),
     readOnlyMessage: canSend ? null : room.status === "locked" ? "This room is locked. You can still read available messages."
       : room.status === "archived" ? "This room is archived. You can still read permitted history."
+        : tx.context.postingMute?.muted ? "You have been muted in this room. You can still read messages."
         : room.postingMode === "owner_only" ? "Only the room tutor can post messages." : "Only the room tutor and moderators can post messages.",
     canLeave: canLeaveRoom(tx.context).allowed, canManage: canManageRoom(tx.context).allowed,
     canManageMembers: canModerateRoom(tx.context).allowed,
@@ -133,11 +135,11 @@ export function createRoomMessageRepository(pool: Pick<Pool, "connect">, options
   return Object.freeze({
     openShell(actor: TrustedMessagingActor, input: Readonly<{ roomId: string }>): Promise<RoomChatShell> {
       validateRoomFields(input, ["roomId"]); const roomId = validateRoomUuid(input.roomId);
-      return withChatRoomTransaction(pool, actor, { roomId }, async tx => shell(actor, roomId, tx));
+      return withChatRoomTransaction(pool, actor, { roomId, postingMute: true }, async tx => shell(actor, roomId, tx));
     },
     open(actor: TrustedMessagingActor, input: Readonly<{ roomId: string }>): Promise<RoomChatBootstrap> {
       validateRoomFields(input, ["roomId"]); const roomId = validateRoomUuid(input.roomId);
-      return withChatRoomTransaction(pool, actor, { roomId }, async tx => {
+      return withChatRoomTransaction(pool, actor, { roomId, postingMute: true }, async tx => {
         readable(tx); const credentials = shell(actor, roomId, tx), initial = await page(actor, roomId, tx, {});
         return { room: initial.room, ...credentials, page: initial };
       });
@@ -145,7 +147,7 @@ export function createRoomMessageRepository(pool: Pick<Pool, "connect">, options
     read(actor: TrustedMessagingActor, input: RoomMessageReadInput): Promise<RoomMessagePage> {
       validateRoomFields(input, ["roomId", "context", "before", "after", "limit"]); const roomId = validateRoomUuid(input.roomId); pageLimit(input.limit);
       if (input.before !== undefined && input.after !== undefined) throw new ChatRoomError("INVALID_INPUT");
-      return withChatRoomTransaction(pool, actor, { roomId }, async tx => { context(actor, roomId, tx, input.context); return page(actor, roomId, tx, input); });
+      return withChatRoomTransaction(pool, actor, { roomId, postingMute: true }, async tx => { context(actor, roomId, tx, input.context); return page(actor, roomId, tx, input); });
     },
     reconcile(actor: TrustedMessagingActor, input: RoomMessageReconcileInput): Promise<RoomMessageReconciliation> {
       validateRoomFields(input, ["roomId", "context", "ids", "before", "after", "limit", "visibilityKey"]);
@@ -157,7 +159,7 @@ export function createRoomMessageRepository(pool: Pick<Pool, "connect">, options
       // Canonical actor, session, identity, room and admission locks also fence
       // block writes. Retained-ID authority and paging share that transaction;
       // a changed visibility stamp replaces the window without a second read.
-      return withChatRoomTransaction(pool, actor, { roomId }, async tx => {
+      return withChatRoomTransaction(pool, actor, { roomId, postingMute: true }, async tx => {
         const original = context(actor, roomId, tx, input.context), key = await visibilityKey(actor, roomId, tx);
         const reset = input.visibilityKey !== undefined && input.visibilityKey !== key;
         if (reset && (input.before !== undefined || input.after !== undefined)) {
@@ -174,11 +176,22 @@ export function createRoomMessageRepository(pool: Pick<Pool, "connect">, options
     },
     send(actor: TrustedMessagingActor, input: Readonly<{ roomId: string; context: string; body: string; clientMessageId: string }>): Promise<RoomMessageSendResult> {
       validateRoomFields(input, ["roomId", "context", "body", "clientMessageId"]); const roomId = validateRoomUuid(input.roomId), body = validateRoomMessageBody(input.body), key = validateRoomUuid(input.clientMessageId);
-      return withChatRoomTransaction(pool, actor, { roomId, write: true }, async tx => {
+      return withChatRoomTransaction(pool, actor, { roomId, write: true, postingMute: true }, async tx => {
         const original = context(actor, roomId, tx, input.context);
-        if (!canSendRoomMessage(tx.context).allowed) throw new ChatRoomError("NOT_AUTHORIZED", "POSTING_RESTRICTED");
-        const saved = await persistRoomMessageInTransaction(tx, { roomId, generation: fence(tx).generation, body, key,
-          ...(original.admission === undefined ? {} : { replayGenerationFloor: original.generation }) });
+        let saved: Awaited<ReturnType<typeof persistRoomMessageInTransaction>>;
+        try {
+          saved = await persistRoomMessageInTransaction(tx, { roomId, generation: fence(tx).generation, body, key,
+            ...(original.admission === undefined ? {} : { replayGenerationFloor: original.generation }) });
+        } catch (error) {
+          // Canonical persistence retains its internal policy-denial contract.
+          // Preserve the existing web send response while allowing safe,
+          // already-committed replay to reach the canonical acknowledgement.
+          if (error instanceof ChatRoomError && error.code === "UNAVAILABLE"
+            && (error.reason === "POSTING_RESTRICTED" || error.reason === "ROOM_NOT_ACTIVE")) {
+            throw new ChatRoomError("NOT_AUTHORIZED", "POSTING_RESTRICTED");
+          }
+          throw error;
+        }
         return { message: (await projectMessages(tx, [saved.message]))[0], idempotent: saved.idempotent };
       });
     },
@@ -186,7 +199,7 @@ export function createRoomMessageRepository(pool: Pick<Pool, "connect">, options
       validateRoomFields(input, ["roomId", "context", "ids"]); const roomId = validateRoomUuid(input.roomId);
       if (!Array.isArray(input.ids) || input.ids.length > roomMessageLimits.visibleIds) throw new ChatRoomError("INVALID_INPUT");
       const ids = [...new Set(input.ids.map(validateRoomUuid))];
-      return withChatRoomTransaction(pool, actor, { roomId }, async tx => {
+      return withChatRoomTransaction(pool, actor, { roomId, postingMute: true }, async tx => {
         const original = context(actor, roomId, tx, input.context);
         const updatedMessages = await retainedMessages(tx, roomId, original.history, ids);
         return { allowedIds: updatedMessages.map(row => row.id), updatedMessages, visibilityKey: await visibilityKey(actor, roomId, tx), room: await roomProjection(tx) };

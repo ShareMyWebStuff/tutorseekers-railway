@@ -1,6 +1,8 @@
 import { managedMemberReasonCodes, type ManagedMemberActionInput, type ManagedMemberActionResult, type ManagedMemberActionReview, type ManagedMemberDetail, type ManagedMemberPage, type ManagedMemberQuery, type ManagedMemberSummary } from "../../../../shared/chat-room-member-management";
 import { MessagingClientError } from "../../messaging/client/errors";
 import { parseRetryAfterMs } from "../../realtime/retry";
+import { postingMuteDurations, type ManagedPostingMuteInput, type ManagedPostingMuteResult, type ManagedPostingMuteReview } from "../../../../shared/chat-room-posting-mutes";
+import { isPostingMuteStatus } from "./posting-mutes";
 
 const object = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === "object" && !Array.isArray(value);
 const fields = (value: Record<string, unknown>, keys: readonly string[]) => Reflect.ownKeys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
@@ -15,18 +17,19 @@ export class MemberManagementClientError extends MessagingClientError {
 }
 function member(value: unknown): value is ManagedMemberSummary {
   return object(value) && reference(value.memberRef) && text(value.displayName, 200) && ["owner", "moderator", "member"].includes(String(value.roomRole))
-    && statuses.includes(String(value.membershipStatus)) && date(value.joinedAt);
+    && statuses.includes(String(value.membershipStatus)) && date(value.joinedAt) && (value.postingMute === undefined || isPostingMuteStatus(value.postingMute));
 }
 export function isManagedMemberPage(value: unknown): value is ManagedMemberPage {
   return object(value) && fields(value, ["room", "summary", "items", "nextCursor"]) && object(value.room)
-    && fields(value.room, ["id", "name", "status", "maxMembers", "authority"]) && text(value.room.id, 36) && text(value.room.name, 200)
+    && fields(value.room, ["id", "name", "status", "maxMembers", "authority", ...(value.room.postingMutesEnabled === undefined ? [] : ["postingMutesEnabled"])])
+    && (value.room.postingMutesEnabled === undefined || value.room.postingMutesEnabled === true) && text(value.room.id, 36) && text(value.room.name, 200)
     && ["draft", "active", "locked", "archived", "suspended"].includes(String(value.room.status)) && integer(value.room.maxMembers) && authorities.includes(String(value.room.authority))
     && object(value.summary) && fields(value.summary, ["total", "active", "left", "restricted", "removed", "banned"]) && Object.values(value.summary).every(integer)
-    && Array.isArray(value.items) && value.items.length <= 100 && value.items.every(row => member(row) && fields(row as unknown as Record<string, unknown>, ["memberRef", "displayName", "roomRole", "membershipStatus", "joinedAt"]))
+    && Array.isArray(value.items) && value.items.length <= 100 && value.items.every(row => member(row) && fields(row as unknown as Record<string, unknown>, ["memberRef", "displayName", "roomRole", "membershipStatus", "joinedAt", ...(row.postingMute === undefined ? [] : ["postingMute"])]))
     && new Set(value.items.map(row => row.memberRef)).size === value.items.length && (value.nextCursor === null || reference(value.nextCursor));
 }
 export function isManagedMemberDetail(value: unknown): value is ManagedMemberDetail {
-  return object(value) && fields(value, ["memberRef", "displayName", "roomRole", "membershipStatus", "joinedAt", "leftAt", "effectiveRestrictionStatus", "higherAuthorityRestriction", "restrictions"])
+  return object(value) && fields(value, ["memberRef", "displayName", "roomRole", "membershipStatus", "joinedAt", "leftAt", "effectiveRestrictionStatus", "higherAuthorityRestriction", "restrictions", ...(value.postingMute === undefined ? [] : ["postingMute"])])
     && (value.leftAt === null || date(value.leftAt)) && (value.effectiveRestrictionStatus === null || ["restricted", "removed", "banned"].includes(String(value.effectiveRestrictionStatus)))
     && typeof value.higherAuthorityRestriction === "boolean" && Array.isArray(value.restrictions) && value.restrictions.length <= 3
     && value.restrictions.every(row => object(row) && fields(row, ["authority", "restrictionStatus", "imposedAt"]) && authorities.includes(String(row.authority))
@@ -53,9 +56,31 @@ export function isManagedMemberActionResult(value: unknown): value is ManagedMem
     && (value.review === null || value.detail !== null && value.review.detail.memberRef === value.detail.memberRef);
 }
 
+export function isManagedPostingMuteReview(value: unknown): value is ManagedPostingMuteReview {
+  if (!object(value) || !fields(value, ["detail", "postingMute", "layers", "higherAuthorityMute", "actions", "reasonCodes", "durations"])
+    || !isManagedMemberDetail(value.detail) || !isPostingMuteStatus(value.postingMute) || typeof value.higherAuthorityMute !== "boolean"
+    || !Array.isArray(value.layers) || value.layers.length > 3 || !value.layers.every(layer => object(layer)
+      && fields(layer, ["authority", "imposedAt", "expiresAt"]) && authorities.includes(String(layer.authority)) && date(layer.imposedAt)
+      && (layer.expiresAt === null || date(layer.expiresAt))) || new Set(value.layers.map(layer => layer.authority)).size !== value.layers.length
+    || !Array.isArray(value.actions) || value.actions.length > 7
+    || !Array.isArray(value.reasonCodes) || value.reasonCodes.length > managedMemberReasonCodes.length
+    || !value.reasonCodes.every(code => managedMemberReasonCodes.includes(code)) || new Set(value.reasonCodes).size !== value.reasonCodes.length
+    || !Array.isArray(value.durations) || value.durations.length > postingMuteDurations.length || !value.durations.every(duration => postingMuteDurations.includes(duration))
+    || new Set(value.durations).size !== value.durations.length) return false;
+  return value.actions.every(action => object(action) && fields(action, ["action", "token", ...(action.authority === undefined ? [] : ["authority"]), ...(action.expiresAt === undefined ? [] : ["expiresAt"])])
+    && ["mute", "extend", "revoke"].includes(String(action.action)) && reference(action.token)
+    && (action.authority === undefined || authorities.includes(String(action.authority))) && (action.expiresAt === undefined || action.expiresAt === null || date(action.expiresAt)))
+    && new Set(value.actions.map(action => action.token)).size === value.actions.length;
+}
+export function isManagedPostingMuteResult(value: unknown): value is ManagedPostingMuteResult {
+  return object(value) && fields(value, ["review", "detail", "idempotent", "outcome"]) && isManagedPostingMuteReview(value.review)
+    && isManagedMemberDetail(value.detail) && value.review.detail.memberRef === value.detail.memberRef && typeof value.idempotent === "boolean"
+    && ["muted", "extended", "revoked"].includes(String(value.outcome));
+}
+
 export function createMemberManagementApi(options: { roomId: string; scope: string }, fetcher: typeof fetch = fetch) {
   const base = `/api/chat-rooms/${encodeURIComponent(options.roomId)}/members/manage`;
-  async function request(path: string, signal: AbortSignal, body?: ManagedMemberActionInput) {
+  async function request(path: string, signal: AbortSignal, body?: ManagedMemberActionInput | ManagedPostingMuteInput) {
     if (signal.aborted) throw new DOMException("Request cancelled", "AbortError");
     const abort = new AbortController(); let rejectCancelled: (error: Error) => void = () => undefined;
     const cancellation = new Promise<never>((_resolve, reject) => { rejectCancelled = reject; });
@@ -103,6 +128,16 @@ export function createMemberManagementApi(options: { roomId: string; scope: stri
       const value = (await request(`${base}/${encodeURIComponent(memberRef)}/actions`, signal, input)).result;
       if (!isManagedMemberActionResult(value)) throw new MessagingClientError(503); return value;
     },
+    async postingReview(memberRef: string, signal: AbortSignal) {
+      if (!reference(memberRef)) throw new MessagingClientError(400);
+      const value = (await request(`${base}/${encodeURIComponent(memberRef)}/posting-mutes`, signal)).review;
+      if (!isManagedPostingMuteReview(value) || value.detail.memberRef !== memberRef) throw new MessagingClientError(503); return value;
+    },
+    async postingAct(memberRef: string, input: ManagedPostingMuteInput, signal: AbortSignal) {
+      if (!reference(memberRef)) throw new MessagingClientError(400);
+      const value = (await request(`${base}/${encodeURIComponent(memberRef)}/posting-mutes`, signal, input)).result;
+      if (!isManagedPostingMuteResult(value)) throw new MessagingClientError(503); return value;
+    },
   });
 }
-export type MemberManagementApi = Pick<ReturnType<typeof createMemberManagementApi>, "list" | "detail"> & Partial<Pick<ReturnType<typeof createMemberManagementApi>, "review" | "act">>;
+export type MemberManagementApi = Pick<ReturnType<typeof createMemberManagementApi>, "list" | "detail"> & Partial<Pick<ReturnType<typeof createMemberManagementApi>, "review" | "act" | "postingReview" | "postingAct">>;

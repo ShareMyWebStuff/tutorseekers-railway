@@ -7,13 +7,15 @@ import type { createMemberManagementRepository } from "./member-management-repos
 import { parseManagedMemberSearchParams, validateManagedMemberActionInput, validateManagedMemberTarget } from "./member-management-validation";
 import { ChatRoomError } from "./types";
 import { validateRoomUuid } from "./validation";
+import type { ManagedPostingMuteReview, ManagedPostingMuteResult, PostingMuteStatus } from "../../../shared/chat-room-posting-mutes";
+import { validateManagedPostingMuteInput } from "./member-posting-validation";
 
 export const memberManagementScopeHeader = "X-Chat-Member-Management-Scope";
 export type MemberManagementApiService = Readonly<{
   actor: TrustedMessagingActor;
   scope: string;
   repository: Pick<ReturnType<typeof createMemberManagementRepository>, "listManagedMembers" | "getManagedMember">
-    & Partial<Pick<ReturnType<typeof createMemberManagementRepository>, "reviewManagedMember" | "actManagedMember">>;
+    & Partial<Pick<ReturnType<typeof createMemberManagementRepository>, "reviewManagedMember" | "actManagedMember" | "reviewManagedPostingMute" | "actManagedPostingMute">>;
   rateLimit(write?: boolean): Promise<Readonly<{ allowed: boolean; retryAfter: number }>>;
 }>;
 const messages = {
@@ -50,11 +52,16 @@ function roomTarget(value: string) {
 const projectMember = (value: ManagedMemberSummary): ManagedMemberSummary => ({
   memberRef: value.memberRef, displayName: value.displayName, roomRole: value.roomRole,
   membershipStatus: value.membershipStatus, joinedAt: value.joinedAt,
+  ...(value.postingMute === undefined ? {} : { postingMute: projectPostingStatus(value.postingMute) }),
 });
+function projectPostingStatus(value: PostingMuteStatus): PostingMuteStatus {
+  return { muted: value.muted, expiresAt: value.expiresAt, serverNow: value.serverNow };
+}
 function projectPage(value: ManagedMemberPage): ManagedMemberPage {
   if (!Array.isArray(value.items) || value.items.length > 100) throw new MemberManagementHttpError(503, "UNAVAILABLE");
   return {
-    room: { id: value.room.id, name: value.room.name, status: value.room.status, maxMembers: value.room.maxMembers, authority: value.room.authority },
+    room: { id: value.room.id, name: value.room.name, status: value.room.status, maxMembers: value.room.maxMembers, authority: value.room.authority,
+      ...(value.room.postingMutesEnabled === undefined ? {} : { postingMutesEnabled: value.room.postingMutesEnabled }) },
     summary: { total: value.summary.total, active: value.summary.active, left: value.summary.left,
       restricted: value.summary.restricted, removed: value.summary.removed, banned: value.summary.banned },
     items: value.items.map(projectMember), nextCursor: value.nextCursor,
@@ -80,6 +87,20 @@ function projectResult(value: ManagedMemberActionResult): ManagedMemberActionRes
   return { detail: value.detail === null ? null : projectDetail(value.detail),
     review: value.review === null ? null : projectReview(value.review), idempotent: value.idempotent,
     outcome: value.outcome, remainingRestrictions: value.remainingRestrictions };
+}
+function projectPostingReview(value: ManagedPostingMuteReview): ManagedPostingMuteReview {
+  if (!Array.isArray(value.layers) || value.layers.length > 3 || !Array.isArray(value.actions) || value.actions.length > 8
+    || !Array.isArray(value.reasonCodes) || value.reasonCodes.length > 9 || !Array.isArray(value.durations) || value.durations.length > 7)
+    throw new MemberManagementHttpError(503, "UNAVAILABLE");
+  return { detail: projectDetail(value.detail), postingMute: projectPostingStatus(value.postingMute), higherAuthorityMute: value.higherAuthorityMute,
+    layers: value.layers.map(layer => ({ authority: layer.authority, imposedAt: layer.imposedAt, expiresAt: layer.expiresAt })),
+    actions: value.actions.map(capability => ({ action: capability.action, token: capability.token,
+      ...(capability.authority === undefined ? {} : { authority: capability.authority }),
+      ...(capability.expiresAt === undefined ? {} : { expiresAt: capability.expiresAt }) })),
+    reasonCodes: [...value.reasonCodes], durations: [...value.durations] };
+}
+function projectPostingResult(value: ManagedPostingMuteResult): ManagedPostingMuteResult {
+  return { detail: projectDetail(value.detail), review: projectPostingReview(value.review), idempotent: value.idempotent, outcome: value.outcome };
 }
 function memberTarget(roomId: string, memberRef: string) {
   try { return validateManagedMemberTarget({ roomId: roomTarget(roomId), memberRef }); }
@@ -113,6 +134,18 @@ export function createMemberManagementApi(dependencies: Readonly<{
     }
   };
   return Object.freeze({
+    postingReview: (request: Request, roomId: string, memberRef: string) => execute(request, async service => {
+      managementSearchParameters(request, []);
+      const target = memberTarget(roomId, memberRef);
+      if (!service.repository.reviewManagedPostingMute) throw new MemberManagementHttpError(503, "UNAVAILABLE");
+      return json({ ok: true, review: projectPostingReview(await service.repository.reviewManagedPostingMute(service.actor, target)) });
+    }),
+    postingAct: (request: Request, roomId: string, memberRef: string) => execute(request, async service => {
+      managementSearchParameters(request, []);
+      const target = memberTarget(roomId, memberRef), input = validateManagedPostingMuteInput(await readManagementJson(request));
+      if (!service.repository.actManagedPostingMute) throw new MemberManagementHttpError(503, "UNAVAILABLE");
+      return json({ ok: true, result: projectPostingResult(await service.repository.actManagedPostingMute(service.actor, { ...target, input })) });
+    }, "POST"),
     list: (request: Request, roomId: string) => execute(request, async service => {
       const query = managementSearchParameters(request, ["search", "status", "role", "sort", "limit", "cursor"]);
       const input = parseManagedMemberSearchParams(roomTarget(roomId), query);

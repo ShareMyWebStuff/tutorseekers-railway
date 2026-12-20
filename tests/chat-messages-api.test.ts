@@ -13,18 +13,19 @@ const room = { id: roomId, name: "Fictional classroom", description: "A safe des
   visibility: "private", audience: "adults", status: "active", postingMode: "all_members", expiresAt: null, activeMembers: 3, maxMembers: 30,
   canSend: true, readOnlyMessage: null, canLeave: true, canManage: false, ...hidden };
 const message = { id: messageId, body: "A persisted multiline message\nwith Unicode ∑ 🙂", createdAt: "2026-12-17T12:00:00.000Z", displayName: "Fictional member", isOwnMessage: true, ...hidden, messageSequence: "102" };
-async function fixture() {
+async function fixture(postingMute?: Readonly<{ muted: boolean; expiresAt: string | null; serverNow: string; protectedNotes?: string; authority?: string }>) {
   const actor = await createMessagingActorResolver(async () => ({ user: { id: "fixture-user" }, session: { id: "fixture-session" } }))(new Headers());
   const calls: { name: string; input?: unknown }[] = [];
   let boundaryError: unknown, operationError: unknown, idempotent = false, extraAllowedId = false;
   let rate = { allowed: true, retryAfter: 0 };
+  const scopedRoom = postingMute === undefined ? room : { ...room, canSend: !postingMute.muted, postingMute };
   const record = (name: string, current: TrustedMessagingActor, input: unknown) => { assert.equal(current, actor); calls.push({ name, input }); if (operationError) throw operationError; };
   const repository = {
     async rateLimit(current: TrustedMessagingActor, input: unknown) { assert.equal(current, actor); calls.push({ name: "rate", input }); return rate; },
-    async read(current: TrustedMessagingActor, input: unknown) { record("read", current, input); return { direction: "initial", items: [message], olderCursor: cursor, newerCursor: cursor, rangeBeforeCursor: cursor, rangeAfterCursor: cursor, hasMoreNewer: false, visibilityKey: "safe-visibility-key", room, ...hidden }; },
+    async read(current: TrustedMessagingActor, input: unknown) { record("read", current, input); return { direction: "initial", items: [message], olderCursor: cursor, newerCursor: cursor, rangeBeforeCursor: cursor, rangeAfterCursor: cursor, hasMoreNewer: false, visibilityKey: "safe-visibility-key", room: scopedRoom, ...hidden }; },
     async send(current: TrustedMessagingActor, input: unknown) { record("send", current, input); return { message, idempotent, newerCursor: "must-not-advance-the-frontier", ...hidden }; },
-    async validateVisible(current: TrustedMessagingActor, input: { ids: string[] }) { record("authority", current, input); return { allowedIds: extraAllowedId ? [randomUUID()] : input.ids, visibilityKey: "safe-visibility-key", room, ...hidden }; },
-    async reconcile(current: TrustedMessagingActor, input: { ids: string[] }) { record("reconcile", current, input); return { allowedIds: extraAllowedId ? [randomUUID()] : input.ids, reset: false, page: { direction: "newer", items: [message], olderCursor: null, newerCursor: cursor, rangeBeforeCursor: cursor, rangeAfterCursor: cursor, hasMoreNewer: false, visibilityKey: "safe-visibility-key", room, ...hidden }, ...hidden }; },
+    async validateVisible(current: TrustedMessagingActor, input: { ids: string[] }) { record("authority", current, input); return { allowedIds: extraAllowedId ? [randomUUID()] : input.ids, visibilityKey: "safe-visibility-key", room: scopedRoom, ...hidden }; },
+    async reconcile(current: TrustedMessagingActor, input: { ids: string[] }) { record("reconcile", current, input); return { allowedIds: extraAllowedId ? [randomUUID()] : input.ids, reset: false, page: { direction: "newer", items: [message], olderCursor: null, newerCursor: cursor, rangeBeforeCursor: cursor, rangeAfterCursor: cursor, hasMoreNewer: false, visibilityKey: "safe-visibility-key", room: scopedRoom, ...hidden }, ...hidden }; },
   } as unknown as RoomMessageApiService["repository"];
   const api = createRoomMessageApi({ trustedOrigins: () => [origin], async getService() { calls.push({ name: "authenticate" }); if (boundaryError) throw boundaryError; return { actor, repository }; } });
   const get = (query = "", headers: Record<string, string> = {}) => new Request(`${origin}/api/chat-rooms/${roomId}/messages${query}`, { headers: { "X-Chat-Context": context, ...headers } });
@@ -38,6 +39,18 @@ function safeProjection(value: unknown) {
   const text = JSON.stringify(value);
   for (const field of ["protected-", "hidden@example", "fixture-user", "fixture-session", "membershipGeneration", "lastReadSequence", "messageSequence", "senderIdentityId"]) assert(!text.includes(field), field);
 }
+
+test("muted readers retain history with only effective posting availability and authenticated server timing", async () => {
+  const status = { muted: true, expiresAt: "2026-12-20T12:15:00.000001Z", serverNow: "2026-12-20T12:00:00.000001Z", protectedNotes: "protected-reason", authority: "protected-moderator" };
+  const f = await fixture(status);
+  const read = await f.api.read(f.get(), roomId), authority = await f.api.authority(f.post({ ids: [messageId] }), roomId);
+  for (const response of [read, authority]) {
+    assert.equal(response.status, 200); privateResponse(response); const body = await response.json(); safeProjection(body);
+    const current = body.page?.room ?? body.result.room;
+    assert.equal(current.canSend, false); assert.deepEqual(current.postingMute, { muted: true, expiresAt: status.expiresAt, serverNow: status.serverNow });
+  }
+  assert.equal((await (await f.api.read(f.get(), roomId)).json()).page.items[0].body, message.body);
+});
 
 test("message HTTP uses current server actor and original context without exposing sender/account/counter records", async () => {
   const f = await fixture(), response = await f.api.read(f.get(), roomId); assert.equal(response.status, 200); privateResponse(response);

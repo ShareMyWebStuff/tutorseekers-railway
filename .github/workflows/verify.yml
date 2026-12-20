@@ -73,6 +73,7 @@ jobs:
       - run: node --import tsx --test --test-concurrency=1 tests/integration/chat-message-moderation.test.ts tests/integration/chat-moderation-visibility.test.ts tests/integration/chat-moderation-realtime.test.ts
       - run: node --import tsx --test --test-concurrency=1 tests/integration/chat-member-management.test.ts
       - run: node --import tsx --test --test-concurrency=1 tests/integration/chat-member-management-actions.test.ts
+      - run: node --import tsx --test --test-concurrency=1 tests/integration/chat-posting-mutes.test.ts tests/integration/chat-posting-mutes-measurement.test.ts
       - run: node --import tsx --test --test-concurrency=1 tests/integration/messaging-*.test.ts
       - run: npm run realtime:test:db
       - run: npm run build

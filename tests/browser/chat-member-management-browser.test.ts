@@ -5,7 +5,11 @@ import { performance } from "node:perf_hooks";
 import { test } from "node:test";
 import type { Page } from "playwright-core";
 import { memberManagementBrowserFixture } from "./chat-member-management-browser-fixture";
-import { untilTutor } from "./chat-tutor-browser-fixture";
+import { honourTutorRetryAfter, untilTutor } from "./chat-tutor-browser-fixture";
+import { randomUUID } from "node:crypto";
+import { createAccountPrivacyRepository } from "../../src/lib/account-privacy/repository";
+import { isRoomTypingChanged, type RoomTypingChanged } from "../../shared/realtime/room-typing-events";
+import type { PostingMuteDuration, PostingMuteStatus } from "../../shared/chat-room-posting-mutes";
 
 test("TS-CHAT-015A focused real-browser member management", { timeout: 300_000 }, async t => {
   const f = await memberManagementBrowserFixture(t);
@@ -265,6 +269,174 @@ test("TS-CHAT-015A focused real-browser member management", { timeout: 300_000 }
     const admin = await openActions("admin"); await confirmAction(admin, "Reinstate member");
     await page.setViewportSize({ width: 1440, height: 1000 });
   });
+  const typingFrames = new Map<Page, RoomTypingChanged>(), postingStates = new Map<Page, PostingMuteStatus>(), messageContexts = new Map<Page, string>();
+  const observedPages = new Set<Page>();
+  const observePosting = (page: Page) => {
+    if (observedPages.has(page)) return; observedPages.add(page);
+    page.on("websocket", socket => socket.on("framereceived", frame => {
+      if (typeof frame.payload !== "string" || !frame.payload.startsWith("42[")) return;
+      try { const event: unknown = JSON.parse(frame.payload.slice(2)); if (Array.isArray(event) && event[0] === "chat:room:typing-changed" && isRoomTypingChanged(event[1])) typingFrames.set(page, event[1]); }
+      catch { /* Unrelated protocol frames are not activity evidence. */ }
+    }));
+    page.on("request", request => {
+      const path = new URL(request.url()).pathname, base = `/api/chat-rooms/${f.actionRoom.id}/messages`;
+      if (path === base || path.startsWith(base + "/")) {
+        const context = request.headers()["x-chat-context"]; if (context) messageContexts.set(page, context);
+      }
+    });
+    page.on("response", response => {
+      if (!new URL(response.url()).pathname.startsWith(`/api/chat-rooms/${f.actionRoom.id}/messages`) || response.status() !== 200) return;
+      void response.json().then(body => {
+        const room = body.page?.room ?? body.result?.room ?? body.result?.page?.room;
+        if (room?.postingMute) postingStates.set(page, room.postingMute);
+      }).catch(() => undefined);
+    });
+  };
+  const history = (page: Page) => page.getByRole("region", { name: "Room message history", exact: true });
+  const readingPosition = (page: Page) => history(page).evaluate(element => {
+    const bounds = element.getBoundingClientRect(), anchor = [...element.querySelectorAll<HTMLElement>("article[data-message-id]")].find(item => item.getBoundingClientRect().bottom > bounds.top + 3);
+    return { scrollTop: element.scrollTop, height: bounds.height, anchorId: anchor?.dataset.messageId ?? null, anchorTop: anchor ? anchor.getBoundingClientRect().top - bounds.top : null };
+  });
+  const openConversation = async (page: Page) => {
+    observePosting(page); await page.bringToFront(); await page.goto(f.web.origin + `/chat-rooms/${f.actionRoom.id}/chat`);
+    await history(page).waitFor(); await page.getByText("Live updates connected", { exact: true }).waitFor();
+    await untilTutor(() => typingFrames.get(page)?.roomId === f.actionRoom.id, "The current conversation did not receive authoritative typing permission.");
+  };
+  const postingAction = async (page: Page, label: "Mute posting" | "Extend posting mute" | "Unmute posting", duration?: PostingMuteDuration, authority?: string) => {
+    const button = page.getByRole("button", { name: authority ? new RegExp(`^${label}.*${authority}`) : new RegExp(`^${label}(?:$| )`) }).first();
+    await button.click(); await page.getByRole("dialog", { name: `${label}?`, exact: true }).waitFor();
+    if (duration) await page.getByRole("combobox", { name: "Mute duration", exact: true }).selectOption(duration);
+    await page.getByRole("combobox", { name: "Moderation reason", exact: true }).selectOption("administrative_correction");
+    await page.getByRole("textbox", { name: "Additional information", exact: true }).fill("Fictional protected posting reason, never participant content.");
+    await page.getByRole("checkbox", { name: "I confirm this posting action", exact: true }).check();
+    const saved = page.waitForResponse(value => new URL(value.url()).pathname.startsWith(actionApi + "/") && new URL(value.url()).pathname.endsWith("/posting-mutes") && value.request().method() === "POST");
+    await page.getByRole("button", { name: label, exact: true }).click();
+    const response = await saved; assert.equal(response.status(), 200); const body = await response.json(); assert.equal(body.ok, true);
+    assert(!JSON.stringify(body).includes("Fictional protected posting reason"));
+    await page.getByRole("dialog", { name: "Member details", exact: true }).waitFor(); return body.result;
+  };
+  const reloadIndefinitelyMutedParticipant = async (page: Page) => {
+    const notice = page.locator("[data-room-posting-status]").filter({ hasText: /until a moderator restores/ });
+    for (let attempt = 0; attempt < 3; attempt++) {
+      let rateLimited: import("playwright-core").Response | undefined;
+      const observed = (response: import("playwright-core").Response) => {
+        if (new URL(response.url()).pathname === "/api/auth/get-session" && response.status() === 429) rateLimited ??= response;
+      };
+      page.on("response", observed);
+      try {
+        await page.reload();
+        await untilTutor(async () => !!rateLimited || await notice.isVisible(), "The refreshed participant did not establish current muted authority.");
+        if (await notice.isVisible()) return;
+        assert(rateLimited && attempt < 2, "The bounded observed session rate-limit recovery budget was exhausted.");
+        const retryAfter = Number(rateLimited.headers()["retry-after"] ?? rateLimited.headers()["x-retry-after"]);
+        await honourTutorRetryAfter(rateLimited);
+        f.diagnostics.sessionQuotaRetries++; f.diagnostics.maximumSessionRetryAfterSeconds = Math.max(f.diagnostics.maximumSessionRetryAfterSeconds, retryAfter);
+      } finally { page.off("response", observed); }
+    }
+    assert.fail("Indefinite posting authority was not restored after the bounded authenticated reload checks.");
+  };
+  let secondTab: Page, ownerConversation: Page;
+  const preservedDraft = "A fictional draft preserved through posting restriction and recovery.";
+  await scenario("P temporary posting mute preserves reading, drafts, occupancy and incoming delivery across two authenticated tabs", async () => {
+    const privacy = createAccountPrivacyRepository(f.pool);
+    for (const key of ["owner", "member"] as const) {
+      const current = await privacy.getV4(f.members[key].actor);
+      await privacy.updateV4(f.members[key].actor, { version: current.version, shareRoomPresence: true, shareRoomTyping: true });
+    }
+    const ownerMembership = await f.repository.getMembershipForManagement(f.members.admin.actor, { roomId: f.actionRoom.id, userId: f.members.owner.userId });
+    for (let index = 0; index < 12; index++) await f.repository.persistMessage(f.members.owner.actor, { roomId: f.actionRoom.id, expectedGeneration: ownerMembership.membershipGeneration,
+      body: `Preserved posting history ${index}: ${"Fictional lesson material. ".repeat(10)}` });
+    secondTab = await signed.member.context.newPage(); ownerConversation = await signed.owner.context.newPage();
+    for (const page of [secondTab, ownerConversation]) { page.on("pageerror", () => f.diagnostics.browserErrors++); page.on("crash", () => f.diagnostics.browserCrashes++); }
+    await openConversation(ownerConversation); await openConversation(secondTab); const member = signed.member.page; await openConversation(member);
+    await untilTutor(() => typingFrames.get(member)?.canPublish === true, "The member did not receive legitimate typing consent and posting authority.");
+    await member.getByRole("textbox", { name: "Message", exact: true }).fill(preservedDraft);
+    await untilTutor(() => typingFrames.get(ownerConversation)?.displayNames.includes(actionTarget) === true, "The member's actual typing activity did not reach the owner.");
+    // Establish a stable read boundary through the existing authenticated UI
+    // before measuring the separate posting-permission viewport transition.
+    const markAll = member.getByRole("button", { name: "Mark all as read", exact: true });
+    if (await markAll.isEnabled()) {
+      const marked = member.waitForResponse(response => new URL(response.url()).pathname === `/api/chat-rooms/${f.actionRoom.id}/unread` && response.request().method() === "POST" && response.status() === 200);
+      await markAll.click(); await marked;
+    }
+    await untilTutor(async () => await markAll.isDisabled() && await member.getByRole("separator", { name: "New messages", exact: true }).count() === 0, "The initial explicit read boundary did not settle before the viewport measurement.");
+    await history(member).evaluate(element => { element.scrollTop = 80; element.dispatchEvent(new Event("scroll")); });
+    const beforeScroll = await readingPosition(member), before = await actionMembership();
+    const page = await openActions("owner"), muted = await postingAction(page, "Mute posting", "15_minutes"); assert.equal(muted.outcome, "muted");
+    assert.deepEqual(await actionMembership(), before, "Posting mutes must not change membership status, role or generation.");
+    for (const participant of [member, secondTab]) {
+      await participant.bringToFront(); await participant.locator("[data-room-posting-status]").filter({ hasText: /You have been muted/ }).waitFor();
+      assert.equal(await participant.getByRole("textbox", { name: "Message", exact: true }).count(), 0);
+      assert.equal(await participant.getByRole("button", { name: "Send message", exact: true }).count(), 0);
+      await history(participant).getByText(/^Preserved posting history 0:/).waitFor();
+      assert(!await participant.locator("body").textContent().then(text => text?.includes("Fictional protected posting reason")));
+    }
+    await member.bringToFront(); const draft = member.getByRole("textbox", { name: "Unsent draft", exact: true }); await draft.waitFor(); assert.equal(await draft.inputValue(), preservedDraft);
+    const afterScroll = await readingPosition(member);
+    await writeFile(resolve(f.evidence, "P-reading-position.json"), JSON.stringify({ before: beforeScroll, after: afterScroll }, null, 2) + "\n");
+    assert(Math.abs(afterScroll.scrollTop - beforeScroll.scrollTop) <= 2, `Posting permission refresh moved the reading position: ${JSON.stringify({ before: beforeScroll, after: afterScroll })}`);
+    assert.equal(afterScroll.anchorId, beforeScroll.anchorId, "A posting-only permission update replaced the reader's current article.");
+    assert(beforeScroll.anchorTop !== null && afterScroll.anchorTop !== null && Math.abs(afterScroll.anchorTop - beforeScroll.anchorTop) <= 2, "A posting-only permission update moved the reader's article within the history viewport.");
+    await untilTutor(() => typingFrames.get(member)?.canPublish === false && !typingFrames.get(ownerConversation)?.displayNames.includes(actionTarget), "A committed mute failed to withdraw target typing.");
+    await ownerConversation.bringToFront(); await ownerConversation.getByRole("button", { name: /^2 online$/ }).waitFor();
+    const countBefore = Number((await f.pool.query<{ count: string }>('SELECT count(*)::text AS count FROM chat_room_message WHERE "roomId"=$1', [f.actionRoom.id])).rows[0].count);
+    await member.bringToFront(); await draft.press("Enter");
+    const originalContext = messageContexts.get(member); assert(typeof originalContext === "string" && originalContext.startsWith("v1."), "Capture the actual authorised reconciliation context before probing direct submission.");
+    const readable = await signed.member.context.request.get(f.web.origin + `/api/chat-rooms/${f.actionRoom.id}/messages`, {
+      headers: { Origin: f.web.origin, "X-Chat-Context": originalContext },
+    });
+    assert.equal(readable.status(), 200, "The direct probe must have a currently authorised reading context.");
+    assert.equal((await readable.json()).page.room.postingMute.muted, true);
+    const direct = await signed.member.context.request.post(f.web.origin + `/api/chat-rooms/${f.actionRoom.id}/messages`, {
+      headers: { Origin: f.web.origin, "X-Chat-Context": originalContext }, data: { body: "A forbidden direct API posting attempt.", clientMessageId: randomUUID() },
+    });
+    assert.equal(direct.status(), 403); assert.equal(Number((await f.pool.query<{ count: string }>('SELECT count(*)::text AS count FROM chat_room_message WHERE "roomId"=$1', [f.actionRoom.id])).rows[0].count), countBefore);
+    const incoming = "An incoming lesson message remains available during the posting mute.";
+    await f.repository.persistMessage(f.members.owner.actor, { roomId: f.actionRoom.id, expectedGeneration: ownerMembership.membershipGeneration, body: incoming });
+    await history(member).getByText(incoming, { exact: true }).waitFor(); await secondTab.bringToFront(); await history(secondTab).getByText(incoming, { exact: true }).waitFor();
+    const manager = await openActions("owner"); await postingAction(manager, "Unmute posting");
+    await member.bringToFront(); const restored = member.getByRole("textbox", { name: "Message", exact: true }); await restored.waitFor(); assert.equal(await restored.inputValue(), preservedDraft);
+    assert.equal(Number((await f.pool.query<{ count: string }>('SELECT count(*)::text AS count FROM chat_room_message WHERE "roomId"=$1', [f.actionRoom.id])).rows[0].count), countBefore + 1, "Recovery must not automatically submit the preserved draft.");
+  });
+  await scenario("Q authoritative temporary expiry restores posting while an obsolete deadline cannot undo an extension", async () => {
+    const member = signed.member.page, manager = await openActions("owner"); await postingAction(manager, "Mute posting", "5_minutes");
+    await member.bringToFront(); await member.locator("[data-room-posting-status]").filter({ hasText: /You have been muted/ }).waitFor();
+    // Controlled timestamps are confined to this disposable fixture. The real
+    // migration guard, notification, expiry lookup and browser scheduler run.
+    const old = (await f.pool.query<{ expiresAt: string }>(`UPDATE chat_room_posting_mute SET "expiresAt"=clock_timestamp()+interval '5 seconds'
+      WHERE "roomId"=$1 AND "identityId"=$2 AND authority='room_owner' RETURNING "expiresAt"::text`, [f.actionRoom.id, f.members.member.identityId])).rows[0];
+    await untilTutor(() => { const state = postingStates.get(member); return !!state?.expiresAt && Math.abs(Date.parse(state.expiresAt) - Date.parse(old.expiresAt)) < 2; }, "The browser did not receive the controlled authoritative expiry.");
+    const extended = await openActions("owner"); await postingAction(extended, "Extend posting mute", "15_minutes");
+    await member.bringToFront();
+    await untilTutor(async () => (await f.pool.query<{ passed: boolean }>('SELECT clock_timestamp()>$1::timestamptz AS passed', [old.expiresAt])).rows[0].passed, "The obsolete test deadline was never reached.");
+    assert.equal(await member.getByRole("textbox", { name: "Message", exact: true }).count(), 0);
+    const effective = (await f.pool.query<{ active: boolean }>(`SELECT "expiresAt">clock_timestamp()+interval '10 minutes' AS active FROM chat_room_posting_mute WHERE "roomId"=$1 AND "identityId"=$2 AND authority='room_owner'`, [f.actionRoom.id, f.members.member.identityId])).rows[0]; assert(effective.active);
+    await f.pool.query(`UPDATE chat_room_posting_mute SET "expiresAt"=clock_timestamp()+interval '2 seconds' WHERE "roomId"=$1 AND "identityId"=$2 AND authority='room_owner'`, [f.actionRoom.id, f.members.member.identityId]);
+    await member.getByRole("textbox", { name: "Message", exact: true }).waitFor();
+    assert.equal(await member.getByRole("textbox", { name: "Message", exact: true }).inputValue(), preservedDraft);
+    assert.equal((await f.pool.query<{ active: boolean }>(`SELECT "expiresAt">clock_timestamp() AS active FROM chat_room_posting_mute WHERE "roomId"=$1 AND "identityId"=$2 AND authority='room_owner'`, [f.actionRoom.id, f.members.member.identityId])).rows[0].active, false);
+  });
+  await scenario("R indefinite and higher-authority mutes survive refresh, individual clearing and accessible mobile management", async () => {
+    const owner = await openActions("owner"); await owner.setViewportSize({ width: 375, height: 812 });
+    await owner.getByRole("button", { name: /^Mute posting/ }).click(); const dialog = owner.getByRole("dialog", { name: "Mute posting?", exact: true }); await dialog.waitFor();
+    assert(await dialog.evaluate(node => node.getBoundingClientRect().left >= -1 && node.getBoundingClientRect().right <= innerWidth + 1));
+    for (let index = 0; index < 4; index++) { await owner.keyboard.press("Tab"); assert(await dialog.evaluate(node => node.contains(document.activeElement))); }
+    await owner.getByRole("button", { name: "Cancel posting action", exact: true }).click();
+    assert(await owner.getByRole("button", { name: /^Mute posting/ }).evaluate(node => node === document.activeElement));
+    await postingAction(owner, "Mute posting", "indefinite"); await owner.setViewportSize({ width: 1440, height: 1000 });
+    const member = signed.member.page; await member.bringToFront(); await reloadIndefinitelyMutedParticipant(member);
+    await member.locator("[data-room-posting-status]").filter({ hasText: /until a moderator restores/ }).waitFor(); assert.equal(await member.getByRole("textbox", { name: "Message", exact: true }).count(), 0);
+    const admin = await openActions("admin"); await postingAction(admin, "Mute posting", "indefinite");
+    const lower = await openActions("owner"); await lower.getByRole("button", { name: "Review posting restrictions", exact: true }).click();
+    await lower.getByText(/A higher-authority posting mute applies/).waitFor();
+    assert.equal(await lower.getByRole("button", { name: /^Unmute posting.*Platform administrator/ }).count(), 0);
+    await postingAction(lower, "Unmute posting", undefined, "Room owner"); await member.bringToFront();
+    await member.locator("[data-room-posting-status]").filter({ hasText: /until a moderator restores/ }).waitFor();
+    assert.equal(await member.getByRole("textbox", { name: "Message", exact: true }).count(), 0);
+    const higher = await openActions("admin"); await postingAction(higher, "Unmute posting", undefined, "Platform administrator");
+    await member.bringToFront(); await member.getByRole("textbox", { name: "Message", exact: true }).waitFor();
+    await secondTab.close(); await ownerConversation.close();
+  });
   await scenario("H loss of moderator authority clears retained member details through existing security delivery", async () => {
     const page = signed.moderator.page; await open(page, `/chat-rooms/${f.room.id}/members/manage`);
     const trigger = page.getByRole("button", { name: "View details for Avery Active Member", exact: true }); await trigger.click();
@@ -293,7 +465,8 @@ test("TS-CHAT-015A focused real-browser member management", { timeout: 300_000 }
     } finally { await switchPage.close(); }
   });
   assert.equal(f.diagnostics.browserErrors, 0);
+  assert.equal(f.diagnostics.browserCrashes, 0);
   await writeFile(resolve(f.evidence, "results.json"), JSON.stringify({ status: "PASS", scenarios: results,
-    realAuthenticatedPersonas: Object.keys(signed), privacyAssertions: true, initialReadOnlyRegression: true, membershipModerationActions: true, browserErrors: f.diagnostics.browserErrors,
+    realAuthenticatedPersonas: Object.keys(signed), privacyAssertions: true, initialReadOnlyRegression: true, membershipModerationActions: true, postingMutes: true, browserErrors: f.diagnostics.browserErrors,
     resourceCleanup: "Recorded after actual browser/web/realtime/schema shutdown in cleanup.json" }, null, 2) + "\n");
 });

@@ -13,7 +13,7 @@ import type { RoomModerationDeliveryContext } from "../notifications/room-modera
 
 type Identity = Readonly<{ socketId: string; userId: string; sessionId: string; role: AccountRole; isCurrent(): boolean }>;
 type Acknowledge = (value: RoomSubscriptionAcknowledgement) => void;
-type View = { roomId: string; subscriptionId: string; revision: number; state?: RoomPermissionState; joined: boolean; unavailable: boolean; visible: boolean; noGrace: boolean; occupancy: RoomOccupancyStamp; typing: RoomTypingStamp };
+type View = { roomId: string; subscriptionId: string; revision: number; state?: RoomPermissionState; postingRenewAt?: number; joined: boolean; unavailable: boolean; visible: boolean; noGrace: boolean; occupancy: RoomOccupancyStamp; typing: RoomTypingStamp };
 type Source = { identity: Identity; view?: View; tokens: number; tokenAt: number; visibilityTokens: number; visibilityTokenAt: number };
 type Entry = { view: View; revision: number; force: boolean; acknowledgements: Acknowledge[] };
 type Work = { key: string; roomId: string; userId: string; sessionId: string; entries: Map<Source, Entry> };
@@ -105,7 +105,7 @@ export function createRoomSubscriptionManager(options: {
     const view = source.view;
     if (!view || stopped) return;
     const state = view.state;
-    expiries.set(source, Math.max(now() + 10, Math.min(now() + delay, state?.sessionExpiresAt ?? Infinity, state?.expiresAt ?? Infinity)));
+    expiries.set(source, Math.max(now() + 10, Math.min(now() + delay, state?.sessionExpiresAt ?? Infinity, state?.expiresAt ?? Infinity, view.postingRenewAt ?? Infinity)));
     arm();
   }
   function arm() {
@@ -145,6 +145,7 @@ export function createRoomSubscriptionManager(options: {
     const valid = () => [...work.entries].some(([source, entry]) => current(source, entry.view, entry.revision));
     if (!valid()) return;
     const expectedAdmissionRevision = admissionRevision;
+    const lookupStartedAt = now();
     let state: RoomPermissionState | null;
     try { counts.queries++; state = await options.lookup(work.roomId, work.userId, work.sessionId); }
     catch {
@@ -183,7 +184,13 @@ export function createRoomSubscriptionManager(options: {
         for (const callback of entry.acknowledgements) acknowledge(callback, { ok: false, code: "NOT_AVAILABLE" });
         unavailable(source, view, "access"); continue;
       }
+      const postingChanged = old?.postingMute?.muted !== state.postingMute?.muted || old?.postingMute?.expiresAt !== state.postingMute?.expiresAt;
       unrelate(source, view); view.state = state; view.unavailable = false;
+      // Reuse the single bounded permission-expiry heap. A database-derived
+      // duration triggers a fresh check; a local deadline never grants posting.
+      const postingRemaining = state.postingMute?.muted && state.postingMute.expiresAt !== null
+        ? Date.parse(state.postingMute.expiresAt) - Date.parse(state.postingMute.serverNow) : NaN;
+      view.postingRenewAt = Number.isFinite(postingRemaining) ? lookupStartedAt + Math.max(0, postingRemaining) : undefined;
       // Unchanged message permission checks and longer leases preserve safe
       // publication work. Restrictive policy or shorter authority still fences
       // every yielded calculation before the replacement becomes observable.
@@ -194,9 +201,9 @@ export function createRoomSubscriptionManager(options: {
       schedule(source);
       // Occupancy owns a fixed renewal deadline. Message-triggered permission
       // checks must neither postpone it nor mint a new viewer lease.
-      occupancy?.refresh(view.roomId, !old || recovered);
+      occupancy?.refresh(view.roomId, !old || recovered || postingChanged);
       for (const callback of entry.acknowledgements) acknowledge(callback, { ok: true, roomId: view.roomId, subscriptionId: view.subscriptionId });
-      if (old && (old.visibilityKey !== state.visibilityKey || old.canSend !== state.canSend) || recovered) emit(source, view, "chat:room:access-changed", payload(view));
+      if (old && (old.visibilityKey !== state.visibilityKey || old.canSend !== state.canSend || postingChanged) || recovered) emit(source, view, "chat:room:access-changed", payload(view));
       // The independent initial hint also closes the HTTP/subscription gap if
       // an otherwise successful acknowledgement times out or is discarded.
       if (!old || entry.force || recovered || BigInt(state.visibleSequence) > BigInt(old.visibleSequence)) emit(source, view, "chat:room:changed", payload(view));
@@ -327,6 +334,19 @@ export function createRoomSubscriptionManager(options: {
     typingStart(socketId: string, input: unknown, callback?: unknown) { roomTyping.start(socketId, input, callback); },
     typingStop(socketId: string, input: unknown) { roomTyping.stopSource(socketId, input); },
     invalidateRoom(roomId: string) { admissionRevision++; roomTyping.invalidateRoom(roomId); occupancy?.invalidateRoom(roomId); invalidate(byRoom.get(roomId) ?? [], true, true); },
+    invalidatePosting(roomId: string, userId: string) {
+      // A posting restriction is not membership/access loss. Retain reading,
+      // occupancy and notification authority while fencing every old send fact.
+      roomTyping.invalidatePosting(roomId, userId);
+      for (const source of byRoom.get(roomId) ?? []) {
+        const view = source.view;
+        if (source.identity.userId !== userId || !view || !current(source, view)) continue;
+        view.revision++; view.postingRenewAt = undefined;
+        if (view.state) { view.state = { ...view.state, canSend: false }; emit(source, view, "chat:room:access-changed", payload(view)); }
+        enqueue(source, true);
+      }
+      occupancy?.refresh(roomId, true);
+    },
     invalidateMembership(roomId: string, userId: string) {
       // The trusted subject is exact: fence its running admission/typing/
       // occupancy immediately, while unrelated viewers keep their valid
