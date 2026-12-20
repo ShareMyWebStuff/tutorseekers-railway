@@ -45,7 +45,7 @@ export async function liveRoomBrowserFixture(t: TestContext) {
   function shutdownState(instance: Service) {
     return { sockets: instance.io.sockets.sockets.size, transports: instance.io.engine.clientsCount, listening: instance.httpServer.listening,
       occupancy: instance.rooms.getOccupancyDiagnostics(), typing: instance.rooms.getTypingDiagnostics(), roomAuthority: instance.rooms.getDiagnostics(),
-      unread: instance.notifications.unread.diagnostics(), pool: serviceStores.get(instance)?.getPoolDiagnostics?.(),
+      unread: instance.notifications.unread.diagnostics(), groupNotifications: instance.notifications.group.diagnostics(), pool: serviceStores.get(instance)?.getPoolDiagnostics?.(),
       listener: instance.notifications.listener.getDiagnostics(), dispatcher: instance.notifications.dispatcher.getDiagnostics() };
   }
   function closeService(instance: Service) {
@@ -109,16 +109,18 @@ export async function liveRoomBrowserFixture(t: TestContext) {
     'UPDATE ("retainedThrough") ON messaging_sync_state',
     'DELETE ON messaging_sync_change',
     'EXECUTE ON FUNCTION messaging_cleanup_sync_changes(text,integer)',
-    'SELECT (id,"ownershipType","ownerIdentityId","createdByIdentityId",visibility,audience,status,"postingMode","maxMembers","nextMessageSequence",version,"expiresAt") ON chat_room',
+    'SELECT (id,name,"ownershipType","ownerIdentityId","createdByIdentityId",visibility,audience,status,"postingMode","maxMembers","nextMessageSequence",version,"expiresAt") ON chat_room',
     'SELECT ("roomId","identityId","membershipRole","membershipStatus","leftAt","joinedAt","membershipGeneration","restrictionRevision","historyStartSequence") ON chat_room_member',
-    'SELECT (id,"roomId","senderIdentityId","messageSequence") ON chat_room_message',
+    'SELECT (id,"roomId","senderIdentityId","messageSequence","createdAt") ON chat_room_message',
+    'SELECT ("userId",enabled,sound,content,revision,"updatedAt") ON account_group_notification_preference',
+    'SELECT ("roomId","identityId","admissionAt",mode,"muteUntil",revision,"updatedAt") ON chat_room_notification_preference',
   ];
   for (const grant of grants) await fixture.pool.query(`GRANT ${grant} TO "${role}"`);
   const restrictedUrl = new URL(fixture.connectionString); restrictedUrl.username = role; restrictedUrl.password = password;
   const restricted = new Pool({ connectionString: restrictedUrl.toString(), max: 1, connectionTimeoutMillis: 2_000 });
   try {
     assert.equal((await restricted.query('SELECT current_user AS principal')).rows[0].principal, role);
-    for (const sql of ['SELECT body FROM chat_room_message LIMIT 1', 'SELECT name FROM chat_room LIMIT 1', 'SELECT body FROM message LIMIT 1', 'SELECT email FROM "user" LIMIT 1', 'SELECT token FROM session LIMIT 1', 'UPDATE chat_room SET version=version WHERE false']) await assert.rejects(restricted.query(sql), { code: "42501" });
+    for (const sql of ['SELECT body FROM chat_room_message LIMIT 1', 'SELECT rules FROM chat_room LIMIT 1', 'SELECT body FROM message LIMIT 1', 'SELECT email FROM "user" LIMIT 1', 'SELECT token FROM session LIMIT 1', 'SELECT "lastReadSequence" FROM chat_room_member LIMIT 1', 'UPDATE account_group_notification_preference SET enabled=false WHERE false', 'UPDATE chat_room SET version=version WHERE false']) await assert.rejects(restricted.query(sql), { code: "42501" });
   } finally { await restricted.end(); }
   const wire = { cookieFree: true, minimalEvents: true, roomEvents: 0, occupancyEvents: 0, typingEvents: 0, roomMessageNotifications: 0, roomAccessNotifications: 0 };
   const observedRooms = new Set(Object.values(fixture.messageRooms).map(room => room.id));
@@ -139,7 +141,7 @@ export async function liveRoomBrowserFixture(t: TestContext) {
     service = createRealtimeServer(config, quiet, { store, notificationListenerFactory: options => createNotificationListener({ ...options,
       onNotification(notification) {
         const parsed = parseDatabaseRealtimeNotification(notification.channel, notification.payload);
-        if (parsed.ok && "roomId" in parsed.event && observedRooms.has(parsed.event.roomId)) {
+        if (parsed.ok && "roomId" in parsed.event && typeof parsed.event.roomId === "string" && observedRooms.has(parsed.event.roomId)) {
           if (parsed.event.type === "chat.room.message_created") wire.roomMessageNotifications++;
           if (parsed.event.type === "chat.room.access_changed") wire.roomAccessNotifications++;
         }

@@ -184,3 +184,20 @@ In `dist/ts-chat-012a/reconciliation-native-final.json`, continuous input ran fo
 Three actual occupancy authority queries completed and both visible viewers renewed at the fixed boundary during input. Genuine own-membership withdrawal concealed old admission state during continued activity; the renewed membership generation, listener recovery and a final in-flight invalidation reconciled correctly. Maximum controller concurrency and pending follow-up were one. Final diagnostics recorded zero retained request, timer, interest, queue, activity, grace and room/index resources; the owned schema and pools were cleaned. Seven supplementary typing publication passes completed and none were abandoned. Event-loop p95/maximum were 21.086/25.772ms, with final Node RSS 125,157,376 bytes.
 
 A subsequent metrics-only change records actual membership commit interval minimum/median/p95/maximum and accepted changes per second, using monotonic timestamps immediately after each PostgreSQL autocommit UPDATE. The permanent [integration regression](../tests/integration/chat-unread-reconciliation.test.ts), run by `npm run chat:test:db`, collects that final cadence evidence. See the [corrective handover](ts-chat-012a-handover.md) for its full validation result and the separate authenticated browser executions. The configured 100ms cadence in the earlier isolated artifact is not presented as an independently measured distribution of commit intervals.
+
+## TS-CHAT-013 regression observation
+
+The unchanged unread benchmark was rerun separately after the group-notification implementation, using the same local Xeon W-2135 / Node 24.10 / PostgreSQL 17.12 environment documented in the [TS-CHAT-013 handover](ts-chat-013-handover.md). This single later run is a regression observation rather than a controlled before/after improvement comparison. It completed in 390.523s, with normal triggers, zero incorrect counts or lost final updates, and independently verified schema/pool cleanup. The full ignored report is `dist/ts-chat-013/final-unread-benchmark/report.json`; the independent audit recomputes targets from actual samples instead of relying on exit status.
+
+| Current measurement | Result |
+| --- | ---: |
+| 50 rooms x 10,000 messages, summary p95 / p99 / maximum | 169.108 / 187.334 / 194.745ms |
+| Half-blocked summary p95 / p99 / maximum | 194.719 / 232.191 / 332.028ms |
+| Individual read advancement p95 / maximum | 31.251 / 101.070ms |
+| 100,105-message room summary p95 / maximum | 49.051 / 94.557ms |
+| Zero-unread indexed-tail summary p95 / maximum | 15.867 / 16.929ms |
+| SQL statements per summary request, all 18 cells | 11 |
+
+Both primary p95 targets pass; they are not maximum-latency guarantees. Six participant cohorts (10/50/100/250/500/1000), exact 1006 accounts / 106 rooms / 2296 memberships / 595730 messages, 105 monotone read operations, 25 concurrent snapshot cycles and captured bilateral-block scans with at most one execution each pass.
+
+The separate short native reconciliation workload covered 82 of 100 required updates during input and 18 afterward. Delivery p95/maximum was 521.838/541.045ms; the final update took 469.755ms. One thousand reconnect signals caused one request, and five offline messages recovered in 356.500ms. Maximum active request / pending follow-up / timer remained 1/1/1. All controller resources were zero/false after shutdown; independent schema and named-pool connection checks were zero. Sampled RSS was 128.863 MiB and whole-process event-loop p95/maximum was 16.105/25.690ms. Simulated-controller timings do not establish browser or production network capacity.

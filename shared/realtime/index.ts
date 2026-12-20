@@ -14,3 +14,6 @@ export type { RoomOccupancyVisibility, RoomVisibilityAcknowledgement, RoomPartic
 export { roomOccupancyLimits, isRoomOccupancyVisibility, isRoomVisibilityAcknowledgement, isRoomParticipant, isRoomOccupancySummary, isRoomOccupancyUnavailableEvent, isRoomParticipantsInput, isRoomParticipantsAcknowledgement } from "./room-occupancy-events";
 export type { RoomTypingInput, RoomTypingChanged, RoomTypingAcknowledgement } from "./room-typing-events";
 export { roomTypingTiming, roomTypingLimits, isRoomTypingInput, isRoomTypingChanged, isRoomTypingAcknowledgement } from "./room-typing-events";
+
+export type { RoomNotificationEvent, RoomNotificationsReset } from "./room-notification-events";
+export { isRoomNotificationEvent, isRoomNotificationsReset } from "./room-notification-events";

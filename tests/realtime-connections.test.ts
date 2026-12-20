@@ -379,3 +379,31 @@ test("one throwing socket disconnect cannot block other recipients' cleanup or l
   assert.equal(service.connections.emitToUser("member-a", "test:private", { value: "too-late" }), 0);
   await protocolBarrier([unrelated]);
 });
+
+test("notification baseline excludes older messages from new tabs and retains current exact-session delivery", { timeout }, async t => {
+  const { service, client } = await startConnectionHarness(t);
+  const connection = client({ userId: "notification-reader", sessionId: "notification-session" });
+  await connectClient(connection);
+  const socket = trustedSocket(service,connection), received: unknown[] = [];
+  connection.on("test:private",value=>received.push(value));
+  assert.deepEqual(service.connections.getConnectedSessionIds(),["notification-session"]);
+  assert.equal(service.connections.emitToSessionAfterBaseline("notification-session",socket.data.authenticatedAt-1,"test:private",{value:"historical"}),0);
+  assert.equal(service.connections.emitToSessionAfterBaseline("another-session",socket.data.authenticatedAt+1,"test:private",{value:"wrong session"}),0);
+  assert.equal(service.connections.getConnectedSessionUserId("notification-session"), "notification-reader");
+  assert.equal(service.connections.getConnectedSessionUserId("another-session"), undefined);
+  assert.equal(service.connections.emitToSessionAfterBaseline("notification-session",Date.now(),"test:private",{value:"new committed message"}),1);
+  await protocolBarrier([connection]);
+  assert.deepEqual(received,[{value:"new committed message"}]);
+});
+
+test("a reconnect baseline starts when ready rather than at an earlier authentication operation", { timeout }, async t => {
+  const store = new TestAuthenticationStore(), consume = store.consumeTicket.bind(store);
+  store.consumeTicket = async hash => { const identity = await consume(hash); return identity ? { ...identity, authenticatedAt: Date.now() - 1_000 } : identity; };
+  const { service, client } = await startConnectionHarness(t, { store });
+  const connection = client({ userId: "baseline-reader", sessionId: "baseline-session" }); await connectClient(connection);
+  const socket = trustedSocket(service, connection), received: unknown[] = [];
+  connection.on("test:private", value => received.push(value));
+  assert.equal(service.connections.emitToSessionAfterBaseline("baseline-session", socket.data.authenticatedAt + 100, "test:private", { value: "before ready" }), 0);
+  assert.equal(service.connections.emitToSessionAfterBaseline("baseline-session", Date.now(), "test:private", { value: "after ready" }), 1);
+  await protocolBarrier([connection]); assert.deepEqual(received, [{ value: "after ready" }]);
+});

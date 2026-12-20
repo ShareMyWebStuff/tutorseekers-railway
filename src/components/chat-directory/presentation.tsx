@@ -11,6 +11,7 @@ import { DirectoryMembershipNotice } from "./membership-context";
 import type { RoomRequestActions } from "@/lib/chat-rooms/invitation-types";
 import { RoomRequestControls } from "./workflow-presentation";
 import { RoomUnreadBadge } from "../chat-unread/unread-provider";
+import { RoomMutedIndicator } from "../chat-notifications/room-notification-settings";
 
 export const sectionLabels: Readonly<Record<DirectorySection, string>> = {
   "my-rooms": "My Rooms", community: "Community Rooms", tutors: "Tutor Rooms",
@@ -65,6 +66,7 @@ export function RoomBadges({ room }: { room: DirectoryRoomSummary }) {
   return <div className="flex flex-wrap gap-2">
     {room.joined && <Badge joined><Check className="size-3.5" aria-hidden="true" />Joined</Badge>}
     {room.joined && <RoomUnreadBadge roomId={room.id} />}
+    {room.joined && <RoomMutedIndicator roomId={room.id} />}
     <Badge>{visibilityLabels[room.visibility]}</Badge>
     {room.status === "locked" && <Badge><LockKeyhole className="size-3.5" aria-hidden="true" />Locked</Badge>}
     {room.activeMembers >= room.maxMembers && <Badge>Full</Badge>}

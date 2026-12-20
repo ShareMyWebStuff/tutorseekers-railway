@@ -1,5 +1,9 @@
 # Chat room architecture and management
 
+## Group in-app notifications (TS-CHAT-013)
+
+Account settings and joined-room workspace controls now offer independent global notification, optional sound, privacy content and persistent room mute preferences. Muting preserves all message, unread, occupancy and typing behaviour. Only newly committed authorised incoming messages can produce a bounded in-app alert; the unread invalidation is unchanged. Apply additive migration 030 and reviewed grants, update compatible realtime consumers, then web. See [group notification architecture](chat-room-notifications.md) and [handover](ts-chat-013-handover.md).
+
 ## Unread corrections (TS-CHAT-012A)
 
 Normal automatic reads require at least 60% of the message's own rendered height and width within the usable conversation, browser and ancestor clips. Oversized messages require a meaningful viewport and contiguous observed coverage from their top through their bottom; a clipped first strip is insufficient. Small/unsupported presentations retain explicit read controls. The New messages divider follows the current authoritative loaded peer boundary and disappears at zero; its entry scroll anchor is separate.

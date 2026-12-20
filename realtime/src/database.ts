@@ -1,3 +1,4 @@
+import { createRoomGroupNotificationStore } from "./notifications/room-group-store";
 import { Pool, type Client } from "pg";
 import type { RealtimeConfig } from "./config";
 import type { Logger } from "./logger";
@@ -19,7 +20,13 @@ const readinessQuery = `
           ('chat_room','chat_room_live_configuration_changed'),
           ('chat_room_member','chat_room_live_membership_changed'),
           ('user_block','chat_room_live_block_changed'),
-          ('messaging_identity','chat_room_live_identity_changed')
+          ('messaging_identity','chat_room_live_identity_changed'),
+          ('account_group_notification_preference','account_group_notification_preference_changed'),
+          ('chat_room_notification_preference','chat_room_notification_preference_changed'),
+          ('account_group_notification_preference','account_group_notification_preference_guard'),
+          ('chat_room_notification_preference','chat_room_notification_preference_guard'),
+          ('chat_room_member','chat_notification_membership_admission_changed'),
+          ('messaging_identity','chat_notification_identity_retired')
         ) required(relation,trigger_name)
         WHERE NOT EXISTS (SELECT 1 FROM pg_catalog.pg_trigger WHERE tgrelid=to_regclass(required.relation) AND tgname=required.trigger_name AND tgenabled IN ('O','A'))
       ) AND NOT EXISTS (
@@ -30,6 +37,13 @@ const readinessQuery = `
           ('chat_room_member','roomId'),('chat_room_member','identityId'),('chat_room_member','membershipRole'),
           ('chat_room_member','membershipStatus'),('chat_room_member','leftAt'),('chat_room_member','joinedAt'),('chat_room_member','membershipGeneration'),
           ('chat_room_member','restrictionRevision'),('chat_room_member','historyStartSequence'),
+          ('chat_room','name'),('chat_room_message','createdAt'),
+          ('account_group_notification_preference','userId'),('account_group_notification_preference','enabled'),
+          ('account_group_notification_preference','sound'),('account_group_notification_preference','content'),
+          ('account_group_notification_preference','revision'),('account_group_notification_preference','updatedAt'),
+          ('chat_room_notification_preference','roomId'),('chat_room_notification_preference','identityId'),
+          ('chat_room_notification_preference','admissionAt'),('chat_room_notification_preference','mode'),('chat_room_notification_preference','muteUntil'),
+          ('chat_room_notification_preference','revision'),('chat_room_notification_preference','updatedAt'),
           ('chat_room_message','id'),('chat_room_message','roomId'),('chat_room_message','senderIdentityId'),('chat_room_message','messageSequence'),
           ('account_presence_preference','shareRoomPresence'),('account_presence_preference','shareRoomTyping'),('"user"','name')
         ) required(relation,column_name)
@@ -138,6 +152,7 @@ export function createAuthenticationStore(config: RealtimeConfig, logger: Logger
     getPoolDiagnostics: () => Object.freeze({ total: pool.totalCount, idle: pool.idleCount, waiting: pool.waitingCount, max: config.dbPoolMax }),
     messaging: createMessagingNotificationStore(pool),
     rooms: createRoomNotificationStore(pool),
+    groupNotifications: createRoomGroupNotificationStore(pool),
     consumeTicket: (ticketHash) => consumeTicket(pool, ticketHash),
     validateSessions: (sessionIds) => validateSessions(pool, sessionIds),
     cleanupExpiredTickets: (batchSize) => cleanupExpiredTickets(pool, batchSize),

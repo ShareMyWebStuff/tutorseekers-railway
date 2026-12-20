@@ -3,6 +3,7 @@ import type { DatabaseEventParseResult, DatabaseRealtimeEvent } from "./database
 export const realtimeNotificationChannel = "tutorseekers_realtime";
 export const maximumDatabaseEventBytes = 2_048;
 export const databaseEventFields = Object.freeze({
+  "chat.notifications.preference_changed": ["userId", "roomId"],
   "chat.room.read_changed": ["userId"],
   "chat.room.message_created": ["roomId", "messageId"],
   "chat.room.access_changed": ["roomId"],
@@ -56,6 +57,8 @@ export function validateDatabaseRealtimeEvent(value: unknown): DatabaseRealtimeE
   // Copy only allowlisted primitive fields. Inherited fields, custom toJSON
   // behavior and later caller mutations cannot change a validated event.
   switch (value.type) {
+    case "chat.notifications.preference_changed": return isIdentifier(value.userId) && (value.roomId === null || typeof value.roomId === "string" && uuid.test(value.roomId))
+      ? Object.freeze({ ...envelope, type: "chat.notifications.preference_changed", userId: value.userId, roomId: value.roomId }) : null;
     case "chat.room.read_changed": return isIdentifier(value.userId)
       ? Object.freeze({ ...envelope, type: "chat.room.read_changed", userId: value.userId }) : null;
     case "chat.room.message_created": return typeof value.roomId === "string" && uuid.test(value.roomId) && typeof value.messageId === "string" && uuid.test(value.messageId)
