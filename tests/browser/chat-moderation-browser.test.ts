@@ -4,24 +4,55 @@ import { mkdir, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute, relative, resolve } from "node:path";
 import { performance } from "node:perf_hooks";
 import test from "node:test";
-import type { BrowserContext, Page } from "playwright-core";
+import type { APIResponse, BrowserContext, Page } from "playwright-core";
 import type { RoomModerationCaseSummary } from "../../shared/chat-room-moderation";
 import { isRoomMessageModerated, isRoomModerationChanged, isRoomNotificationWithdrawn } from "../../shared/realtime/room-moderation-events";
 import { isRoomNotificationEvent, type RoomNotificationEvent } from "../../shared/realtime/room-notification-events";
 import { moderationBrowserFixture, moderationPersonas, moderationPlaceholder, roomHistory } from "./chat-moderation-browser-fixture";
 import { untilTutor } from "./chat-tutor-browser-fixture";
 
+/** Failure evidence is deliberately restricted to known codes and shape/size;
+ * never retain response bodies, cookies, expected-identity headers or tokens. */
+async function moderationResponseDiagnostic(response: APIResponse) {
+  const status = response.status(), endpoint = new URL(response.url()).pathname;
+  const endpointKind = endpoint === "/api/chat-rooms/moderation/cases" ? "moderation-cases" : endpoint === "/api/auth/get-session" ? "session" : "other";
+  if (!(response.headers()["content-type"] ?? "").includes("application/json")) return { status, endpointKind, bodyKind: "non-json" };
+  try {
+    const bytes = await response.body();
+    if (bytes.length > 16_384) return { status, endpointKind, bodyKind: "oversized-json" };
+    const payload: unknown = JSON.parse(bytes.toString("utf8"));
+    if (!payload || typeof payload !== "object" || Array.isArray(payload)) return { status, endpointKind, bodyKind: "non-object-json" };
+    const record = payload as Record<string, unknown>, error = record.error;
+    const code = error && typeof error === "object" && "code" in error ? error.code : undefined;
+    const safeCode = typeof code === "string" && ["AUTHENTICATION_REQUIRED", "FORBIDDEN", "NOT_AVAILABLE", "INVALID_INPUT", "CONFLICT", "RATE_LIMITED", "PAYLOAD_TOO_LARGE", "UNAVAILABLE"].includes(code) ? code : null;
+    const queue = record.queue;
+    return { status, endpointKind, bodyKind: "object-json", code: safeCode, ok: typeof record.ok === "boolean" ? record.ok : null,
+      queuePresent: Boolean(queue && typeof queue === "object" && "items" in queue && Array.isArray(queue.items)) };
+  } catch { return { status, endpointKind, bodyKind: "unreadable-json" }; }
+}
+
 /** Full production web, real BetterAuth sessions, immutable originals and real
  * PostgreSQL/Socket.IO delivery. Only explicit transient failures and held
  * response races intercept transport; no policy or content response is faked. */
 test("TS-CHAT-014 secure reports, audited investigation and live message moderation", { timeout: 900_000 }, async t => {
+  // This suite exercises enabled moderation, including its real denial paths.
+  // Scope the feature precondition to this test process/owned child web server;
+  // never change the common runner or another browser fixture's environment.
+  const previousModerationFlag = process.env.CHAT_ROOM_MODERATION_ENABLED;
+  process.env.CHAT_ROOM_MODERATION_ENABLED = "true";
+  t.after(() => {
+    if (previousModerationFlag === undefined) delete process.env.CHAT_ROOM_MODERATION_ENABLED;
+    else process.env.CHAT_ROOM_MODERATION_ENABLED = previousModerationFlag;
+    console.log("Moderation fixture flag restored:", JSON.stringify({ restored: true }));
+  });
+  console.log("Moderation fixture feature:", JSON.stringify({ moderationEnabled: true, scope: "owned-moderation-test-process" }));
   const f = await moderationBrowserFixture(t), room = f.moderationRooms.ordinary;
   const signed = {
     admin: await f.signInPersona("admin"), owner: await f.signInPersona("owner"), moderator: await f.signInPersona("moderator"),
     student: await f.signInPersona("student"), guardian: await f.signInPersona("guardian"), unrelated: await f.signInPersona("unrelated"), reported: await f.signInPersona("reported"),
   };
   const extraContexts = new Set<BrowserContext>(), pages = new Set<Page>(Object.values(signed).map(value => value.page));
-  const measurements: Record<string, unknown> = { version: 1, realAuthenticatedPersonas: Object.keys(signed), scenarios: [], moderationDeliveryMs: [], unauthorizedBodyDisclosures: 0, duplicateCommittedActions: 0 };
+  const measurements: Record<string, unknown> = { version: 1, featureConfiguration: { moderationEnabled: true, previousParentFlag: previousModerationFlag === "true" ? "enabled" : previousModerationFlag === "false" ? "disabled" : "unset-or-invalid" }, realAuthenticatedPersonas: Object.keys(signed), scenarios: [], moderationDeliveryMs: [], unauthorizedBodyDisclosures: 0, duplicateCommittedActions: 0 };
   const privateBefore = await f.privateFingerprint(), messages: Record<string, { id: string; body: string; clientMessageId: string }> = {};
   let ordinaryCase!: RoomModerationCaseSummary, protectedCase!: RoomModerationCaseSummary, authorityCase!: RoomModerationCaseSummary, ownerCase!: RoomModerationCaseSummary;
   let wireFailures = 0, browserErrors = 0;
@@ -115,6 +146,31 @@ test("TS-CHAT-014 secure reports, audited investigation and live message moderat
   await scenario("A ordinary members and unrelated tutors have no moderation authority; admin metadata does not grant history", async () => {
     for (const persona of ["student", "guardian", "reported", "unrelated"] as const) {
       const response = await f.request(signed[persona].context, "GET", `/api/chat-rooms/moderation/cases?roomId=${room.id}`);
+      if (![403, 404].includes(response.status())) {
+        const current = signed[persona], diagnostic: Record<string, unknown> = { scenario: "A", operation: "denied-moderation-queue", persona,
+          expectedRole: persona === "guardian" ? "parent_guardian" : persona === "student" ? "student" : "tutor",
+          parentModerationFlag: process.env.CHAT_ROOM_MODERATION_ENABLED === "true" ? "enabled" : process.env.CHAT_ROOM_MODERATION_ENABLED === "false" ? "disabled" : "unset-or-invalid",
+          response: await moderationResponseDiagnostic(response) };
+        let navigationTimer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          diagnostic.navigation = await Promise.race([current.page.evaluate(() => {
+            const entry = globalThis.performance.getEntriesByType("navigation")[0] as PerformanceNavigationTiming | undefined;
+            const first = location.pathname.split("/")[1];
+            return { epoch: globalThis.performance.timeOrigin, kind: entry?.type ?? "unknown", routeKind: ["account", "student", "tutor", "parent", "admin", "chat-rooms"].includes(first) ? first : "other" };
+          }).catch(() => ({ unavailable: true })), new Promise(resolve => { navigationTimer = setTimeout(() => resolve({ deadline: true }), 2_000); })]);
+        } finally { if (navigationTimer) clearTimeout(navigationTimer); }
+        try {
+          const session = await current.context.request.get(f.web.origin + "/api/auth/get-session?disableCookieCache=true", { timeout: 4_000, maxRedirects: 0 });
+          diagnostic.sessionResponse = await moderationResponseDiagnostic(session);
+          const payload = await session.json();
+          diagnostic.session = { authenticated: typeof payload.user?.id === "string" && typeof payload.session?.id === "string",
+            expectedPersonaMatches: payload.user?.id === f.members[moderationPersonas[persona]].userId,
+            role: ["admin", "tutor", "student", "parent_guardian"].includes(payload.user?.role) ? payload.user.role : "unknown" };
+        } catch { diagnostic.session = { unavailable: true }; }
+        console.error("Sanitized moderation denied-request failure:", JSON.stringify(diagnostic));
+        await writeFile(resolve(f.screenshots, "failure-moderation-A-denied-queue.json"), JSON.stringify(diagnostic, null, 2) + "\n", { flag: "wx" })
+          .catch(() => console.error("Sanitized moderation denied-request diagnostic file was not written; the original assertion still applies."));
+      }
       assert([403, 404].includes(response.status()));
     }
     await f.navigate(signed.admin.page, `/admin/chat-rooms/${room.id}`);

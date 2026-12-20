@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -509,6 +509,7 @@ test("real live messaging across authenticated tabs, devices, notifications and 
   const trustedSend = async (id: string, body: string) => (await repository.sendMessage(tutorActor, { conversationId: id, body, clientMessageId: randomUUID() })).message;
   const metrics: Record<string, unknown>[] = [];
   const liveSubject = "GCSE live mathematics";
+  const multilineDraft = "A multiline draft stays here.\nThe selected working remains unchanged: x² + 2x + 1.";
   let liveId = "";
   let otherId = "";
 
@@ -655,7 +656,7 @@ test("real live messaging across authenticated tabs, devices, notifications and 
 
   await t.test("live incoming replies preserve a multiline draft, focus, caret and selected URL", async () => {
     await bottom(student.page);
-    const keepDraft = await draftSelection(student.page, "A multiline draft stays here.\nThe selected working remains unchanged: x² + 2x + 1.");
+    const keepDraft = await draftSelection(student.page, multilineDraft);
     const previousUrl = student.page.url();
     const body = "The next live explanation arrives while the student is writing a draft.";
     await environment.send(tutor.context, body, liveId); await historyList(student.page).getByText(body, { exact: true }).waitFor({ state: "attached" });
@@ -664,14 +665,16 @@ test("real live messaging across authenticated tabs, devices, notifications and 
   });
 
   await t.test("live previews and ordering use authoritative summaries while preserving the active search", async () => {
-    const previousUrl = student.page.url(); const draft = await student.page.getByRole("textbox", { name: "Write a reply", exact: true }).inputValue();
+    await authorizedDraft(student.page, multilineDraft);
+    const previousUrl = student.page.url(), draft = multilineDraft;
     otherId = await environment.create(student.context, "Physics live practice", "A separate physics enquiry for checking inbox order.");
     await conversationRow(student.page, otherId).waitFor();
     const body = "This algebra preview becomes the latest conversation without changing selection.";
     await environment.send(tutor.context, body, liveId);
     await conversationRow(student.page, liveId).getByText(body, { exact: true }).waitFor();
     await until(async () => await student.page.getByRole("list", { name: "Conversations", exact: true }).locator("button[data-conversation-id]").first().getAttribute("data-conversation-id") === liveId, "The updated conversation did not move to its authoritative latest position.");
-    assert.equal(student.page.url(), previousUrl); assert.equal(await student.page.getByRole("textbox", { name: "Write a reply", exact: true }).inputValue(), draft);
+    // Preview ordering and draft authority complete independently.
+    assert.equal(student.page.url(), previousUrl); await authorizedDraft(student.page, draft);
     await student.page.getByRole("searchbox", { name: "Search messages", exact: true }).fill("GCSE live");
     await until(async () => await conversationRow(student.page, otherId).count() === 0, "The active search was not applied.");
     const before = student.statistics.summaryRequests;
@@ -1626,23 +1629,59 @@ test("retained drafts follow authoritative read access independently of inbox an
     await reset(student.page); const current = await make("temporary batch recovery"); await choose(student.page, current.id, current.subject);
     const body = "Keep this private draft in memory through a temporary permission request failure."; const keepDraft = await retainDraftState(student.page, body);
     const summary = await holdResponses(student.page, `**/api/messaging/conversations/${current.id}/summary`, 200);
-    const probe = await observeDraftResponses(student.page, { failFirst: true, holdFirst: true }); const sends = student.statistics.sendRequests; const firstUnread = student.statistics.unreadRequests;
+    const started = performance.now(), trace: unknown[] = [], active = new Set<BrowserRequest>(), decisions: unknown[] = [], ordinals = new WeakMap<BrowserRequest, number>();
+    let phase = "prepared", summaryHeld = false, summaryReleased = false, batchReleased = false, passed = false, nextOrdinal = 0, preparedDom: unknown;
+    const kind = (request: BrowserRequest) => {
+      const path = new URL(request.url()).pathname;
+      return path === `/api/messaging/conversations/${current.id}/summary` ? "selected-summary"
+        : path === "/api/messaging/draft-access" ? "draft-access" : path === "/api/messaging/sync" ? "sync"
+          : path === "/api/messaging/unread-count" ? "unread" : path === "/api/auth/get-session" ? "session" : undefined;
+    };
+    const record = (value: Record<string, unknown>) => { if (trace.length === 80) trace.shift(); trace.push({ afterMs: Math.round(performance.now() - started), phase, ...value }); };
+    const requested = (request: BrowserRequest) => { const category = kind(request); if (category) { ordinals.set(request, ++nextOrdinal); active.add(request); record({ event: "request", ordinal: nextOrdinal, category, method: request.method(), hasSyncCursor: !!request.headers()["x-messaging-sync-cursor"] }); } };
+    const responded = (response: import("playwright-core").Response) => { const category = kind(response.request()); if (category) record({ event: "response", ordinal: ordinals.get(response.request()) ?? 0, category, status: response.status() }); };
+    const finished = (request: BrowserRequest) => { if (active.delete(request)) record({ event: "finished", ordinal: ordinals.get(request), category: kind(request) }); };
+    const failed = (request: BrowserRequest) => { if (active.delete(request)) record({ event: "failed", ordinal: ordinals.get(request), category: kind(request), cancelled: /abort|cancel/i.test(request.failure()?.errorText ?? "") }); };
+    student.page.on("request", requested); student.page.on("response", responded); student.page.on("requestfinished", finished); student.page.on("requestfailed", failed);
+    const probe = await observeDraftResponses(student.page, { failFirst: true, holdFirst: true, onResult(result) {
+      if (decisions.length === 8) decisions.shift(); const decision = result.items.find(item => item.conversationId === current.id);
+      decisions.push({ afterMs: Math.round(performance.now() - started), phase, containsCurrent: !!decision, canRead: decision?.canRead, generation: decision?.readAccessGeneration });
+    } }); const sends = student.statistics.sendRequests; const firstUnread = student.statistics.unreadRequests;
+    const snapshot = () => bounded(student.page.evaluate(({ expectedBody, selectedId }) => ({ selectedMatches: new URL(location.href).searchParams.get("conversation") === selectedId,
+      visible: document.visibilityState, focused: document.hasFocus(), checkingDraft: document.body.innerText.includes("Checking draft access"), checkingAccess: document.body.innerText.includes("Checking conversation access"),
+      historyRegions: [...document.querySelectorAll('[aria-label="Message history"]')].map(node => ({ painted: node.getClientRects().length > 0, masked: !!node.closest("[inert],[hidden],[aria-hidden='true']"), rows: node.querySelectorAll("li[data-message-id]").length })),
+      fields: [...document.querySelectorAll("textarea")].map(input => ({ valueLength: input.value.length, expectedValue: input.value === expectedBody, disabled: input.disabled, readOnly: input.readOnly,
+        selectionStart: input.selectionStart, selectionEnd: input.selectionEnd, active: document.activeElement === input, painted: input.getClientRects().length > 0, inertAncestor: !!input.closest("[inert],[hidden],[aria-hidden='true']") })) }), { expectedBody: body, selectedId: current.id }), "The passive pending-draft diagnostic did not finish.", 2_000).catch(() => ({ unavailable: true }));
     await withBrowserCleanup(async () => {
-      await invalidate(); await probe.wait(); assert.equal(probe.failures(), 1);
+      preparedDom = await snapshot(); phase = "first-invalidation"; await invalidate(); await probe.wait(); assert.equal(probe.failures(), 1);
       await student.page.getByRole("status").filter({ hasText: "Checking draft access…" }).waitFor();
       const editor = student.page.getByRole("textbox", { name: "Write a reply", exact: true });
       assert(await editor.isVisible() && !await editor.isEditable()); await draftAbsent(student.page, [body]);
       assert(await student.page.getByRole("button", { name: "Send reply", exact: true }).isDisabled());
       await student.page.screenshot({ path: resolve(screenshots, "draft-access-pending-desktop.png") });
-      probe.release(); await until(() => probe.delivered() > 0, "The first authorized batch did not finish while the selected summary remained held."); await summary.wait();
+      phase = "first-batch-release"; batchReleased = true; probe.release(); await until(() => probe.delivered() > 0, "The first authorized batch did not finish while the selected summary remained held."); await summary.wait(); summaryHeld = true;
       await until(() => student.statistics.unreadRequests > firstUnread && student.statistics.active === 0, "The first actual generic access signal did not finish its independent unread reconciliation.");
       assert(!await editor.isEditable()); await draftAbsent(student.page, [body]);
-      const secondUnread = student.statistics.unreadRequests; await invalidate();
+      const secondUnread = student.statistics.unreadRequests; phase = "second-invalidation"; await invalidate();
       await until(() => student.statistics.unreadRequests > secondUnread, "The second actual generic access signal did not reach the browser while its selected summary remained held.");
-      summary.release(); await authorizedDraft(student.page, body); await keepDraft();
+      phase = "summary-release"; summaryReleased = true; summary.release(); await authorizedDraft(student.page, body); await keepDraft(); phase = "authorized-draft-recovered";
       await until(() => probe.requested() >= 3 && student.statistics.draftActive === 0, "The newer access invalidation lost its trailing authoritative draft batch.");
       assert.equal(student.statistics.sendRequests, sends); assert(probe.requested() <= 4, "A temporary batch failure created unbounded retries.");
+      passed = true;
     }, [
+      { name: "passive pending-draft qualification diagnostics", run: async () => {
+        try {
+          if (!passed) {
+            const dom = await snapshot();
+            const evidence = { phase, elapsedMs: Math.round(performance.now() - started), expectedBodyHash: createHash("sha256").update(body).digest("hex"), summaryHeld, summaryReleased, batchReleased,
+              probe: { requested: probe.requested(), attemptedDelivered: probe.delivered(), failures: probe.failures(), held: probe.isHeld() }, preparedDom, dom, statistics: student.statistics,
+              active: [...active].map(request => ({ ordinal: ordinals.get(request), category: kind(request) })), decisions, trace };
+            console.log("Sanitized pending-draft recovery failure:", JSON.stringify(evidence));
+            await writeFile(resolve(screenshots, "pending-draft-recovery-failure.json"), JSON.stringify(evidence, null, 2) + "\n");
+          } else console.log("Sanitized pending-draft recovery success:", JSON.stringify({ elapsedMs: Math.round(performance.now() - started), requested: probe.requested(), attemptedDelivered: probe.delivered(), failures: probe.failures(), preparedDom }));
+        } catch { console.log("Sanitized pending-draft diagnostic unavailable:", { phase }); }
+        finally { student.page.off("request", requested); student.page.off("response", responded); student.page.off("requestfinished", finished); student.page.off("requestfailed", failed); active.clear(); }
+      } },
       { name: "temporary draft permission route", run: () => probe.dispose() },
       { name: "temporary selected summary route", run: () => summary.dispose() },
     ]);

@@ -55,7 +55,9 @@ export async function memberManagementBrowserFixture(t: TestContext) {
   const resources: { browser?: Browser; web?: ChildProcess; realtime?: ReturnType<typeof createRealtimeServer> } = {};
   const diagnostics = { browserErrors: 0, browserCrashes: 0, webErrorChunks: 0, sessionQuotaRetries: 0, maximumSessionRetryAfterSeconds: 0, cleanupComplete: false,
     authenticationFailures: [] as { status: number; retryAfter: string | null }[],
-    rendererExitDetails: [] as { status: string; errorCode: number }[] };
+    rendererExitDetails: [] as { status: string; errorCode: number }[],
+    consoleErrors: 0, applicationConsoleErrors: 0, webRestarts: 0, requestCounts: {} as Record<string, number>,
+    runtimeSamples: [] as { label: string; at: string; available: boolean; metrics?: Record<string, number>; processes?: { type: string; cpuTime: number }[] }[] };
   t.after(async () => {
     await cleanupBrowserFixture([
       { name: "member-management-browser", run: () => resources.browser?.close() },
@@ -124,19 +126,26 @@ export async function memberManagementBrowserFixture(t: TestContext) {
   resources.realtime = createRealtimeServer(config, quiet, { store });
   await resources.realtime.listen();
   await untilTutor(() => resources.realtime!.notifications.listener.isListening(), "The existing realtime listener did not subscribe.");
-  const child = resources.web = spawn(process.execPath, ["node_modules/next/dist/bin/next", "start", "--hostname", "127.0.0.1", "--port", web.port], {
+  const launchWeb = () => {
+    const child = spawn(process.execPath, ["node_modules/next/dist/bin/next", "start", "--hostname", "127.0.0.1", "--port", web.port], {
     cwd: workspace,
     env: { ...process.env, NODE_ENV: "production", DATABASE_URL: database.connectionString, BETTER_AUTH_URL: web.origin, BETTER_AUTH_SECRET: secret,
       GOOGLE_CLIENT_ID: "", GOOGLE_CLIENT_SECRET: "", WEB_PUSH_ENABLED: "false", EMAIL_NOTIFICATIONS_ENABLED: "false", EMAIL_PROVIDER: "log", RESEND_API_KEY: "", CHAT_ROOM_POSTING_MUTES_ENABLED: "true" },
     stdio: ["ignore", "pipe", "pipe"],
-  });
-  const observeOutput = (chunk: Buffer) => { if (/error|exception/i.test(chunk.toString("utf8"))) diagnostics.webErrorChunks++; };
-  child.stdout?.on("data", observeOutput); child.stderr?.on("data", observeOutput);
-  await untilTutor(async () => {
-    assert.equal(child.exitCode, null, "The owned web process exited before readiness.");
+    });
+    const observeOutput = (chunk: Buffer) => { if (/error|exception/i.test(chunk.toString("utf8"))) diagnostics.webErrorChunks++; };
+    child.stdout?.on("data", observeOutput); child.stderr?.on("data", observeOutput);
+    return child;
+  };
+  const waitForWeb = () => untilTutor(async () => {
+    assert.equal(resources.web?.exitCode, null, "The owned web process exited before readiness.");
     try { const response = await fetch(web.origin + "/help", { signal: AbortSignal.timeout(1_000) }); await response.arrayBuffer(); return response.ok; }
     catch { return false; }
   }, "The owned member management web process did not become ready.");
+  resources.web = launchWeb(); await waitForWeb();
+  const restartWeb = async () => {
+    await stopOwnedWeb(resources.web); resources.web = launchWeb(); await waitForWeb(); diagnostics.webRestarts++;
+  };
   const browser = resources.browser = await chromium.launch({ executablePath: process.env.CHAT_MEMBER_MANAGEMENT_BROWSER_EXECUTABLE ?? process.env.CHAT_TUTOR_BROWSER_EXECUTABLE ?? "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe", headless: true });
   const browserDiagnostics = await browser.newBrowserCDPSession();
   await browserDiagnostics.send("Target.setDiscoverTargets", { discover: true });
@@ -164,7 +173,15 @@ export async function memberManagementBrowserFixture(t: TestContext) {
     page.setDefaultTimeout(20_000); page.setDefaultNavigationTimeout(25_000);
     page.on("pageerror", () => diagnostics.browserErrors++);
     page.on("crash", () => diagnostics.browserCrashes++);
+    page.on("console", message => {
+      if (message.type() !== "error") return;
+      diagnostics.consoleErrors++;
+      if (!/^Failed to load resource:/.test(message.text())) diagnostics.applicationConsoleErrors++;
+    });
     page.on("response", response => {
+      const path = new URL(response.url()).pathname;
+      const bucket = path.startsWith("/api/auth/") ? `auth:${response.status()}` : path.startsWith("/api/chat-rooms/") ? `chat:${response.status()}` : `other:${response.status()}`;
+      diagnostics.requestCounts[bucket] = (diagnostics.requestCounts[bucket] ?? 0) + 1;
       if (new URL(response.url()).pathname === "/api/auth/get-session" && response.status() >= 400 && diagnostics.authenticationFailures.length < 64)
         diagnostics.authenticationFailures.push({ status: response.status(), retryAfter: response.headers()["retry-after"] ?? response.headers()["x-retry-after"] ?? null });
     });
@@ -190,7 +207,26 @@ export async function memberManagementBrowserFixture(t: TestContext) {
     for (const [key, { page }] of signed) await page.screenshot({ path: resolve(evidence, `${name}-${key}.png`), fullPage: true }).catch(() => undefined);
     await writeFile(resolve(evidence, `${name}-diagnostics.json`), JSON.stringify(diagnostics, null, 2) + "\n");
   };
+  const sampleRuntime = async (label: string, page: Page) => {
+    assert(/^[a-z0-9-]{1,64}$/.test(label));
+    if (diagnostics.runtimeSamples.length >= 12) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const sample = { label, at: new Date().toISOString(), available: false } as typeof diagnostics.runtimeSamples[number];
+    try {
+      const metrics = await Promise.race([(async () => {
+        const session = await page.context().newCDPSession(page);
+        try {
+          await session.send("Performance.enable");
+          const [values, processes] = await Promise.all([session.send("Performance.getMetrics"), browserDiagnostics.send("SystemInfo.getProcessInfo")]);
+          return { metrics: Object.fromEntries(values.metrics.filter(value => ["JSHeapUsedSize", "Nodes", "Documents", "JSEventListeners", "LayoutCount", "RecalcStyleCount", "TaskDuration"].includes(value.name)).map(value => [value.name, value.value])),
+            processes: processes.processInfo.map(value => ({ type: value.type, cpuTime: value.cpuTime })) };
+        } finally { void session.detach().catch(() => undefined); }
+      })(), new Promise<never>((_resolve, reject) => { timer = setTimeout(() => reject(new Error("Runtime diagnostic deadline exceeded.")), 1_000); })]);
+      Object.assign(sample, metrics, { available: true });
+    } catch { /* A diagnostic failure is retained and cannot turn a crash into a pass. */ }
+    finally { clearTimeout(timer); diagnostics.runtimeSamples.push(sample); }
+  };
   console.log("Member management browser runtime:", JSON.stringify({ browser: browser.version(), accounts: Object.keys(personas), isolatedSchema: true, existingRealtimeService: true }));
   const messageContext = async (key: MemberManagementPersona, roomId: string) => (await createRoomMessageRepository(database.pool, { secret }).openShell(members[key].actor, { roomId })).context;
-  return { ...database, web, browser, repository, members, room, unrelatedRoom, actionRoom, retainedActionMessage, fixtureMembers, signIn, authenticate, request, messageContext, diagnose, evidence, diagnostics };
+  return { ...database, web, browser, repository, members, room, unrelatedRoom, actionRoom, retainedActionMessage, fixtureMembers, signIn, authenticate, request, messageContext, diagnose, sampleRuntime, restartWeb, evidence, diagnostics };
 }

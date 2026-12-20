@@ -5,6 +5,7 @@ import type { APIResponse, BrowserContext, Page, Response as BrowserResponse } f
 import { ChatRoomError } from "../../src/lib/chat-rooms/types.js";
 import { honourTutorRetryAfter, tutorBrowserFixture, tutorPrivateBody, untilTutor } from "./chat-tutor-browser-fixture.js";
 import { recoverManagementAuthority } from "./chat-management-recovery.js";
+import { runTutorNavigation, tutorHeadingOrRateLimit, tutorNavigationResponses } from "./chat-tutor-navigation.js";
 
 const overview = "/tutor/chat-rooms";
 const api = "/api/tutor/chat-rooms";
@@ -32,31 +33,34 @@ test("TS-CHAT-003 tutor workflows A–S use real Next.js, Better Auth and Postgr
   await scope(tutor.context);
   const goto = async (page: Page, path: string, kind: "owned" | "denied" = "owned") => {
     const current = new URL(path, fixture.web);
-    for (let attempt = 0; attempt < 3; attempt++) {
-      let authority: BrowserResponse | undefined, sessionRateLimit: BrowserResponse | undefined;
-      const received = (response: BrowserResponse) => {
-        const pathname = new URL(response.url()).pathname;
-        if (pathname === `${api}/authority` && response.request().method() === "GET") authority = response;
-        if (pathname === "/api/auth/get-session" && response.status() === 429) sessionRateLimit = response;
+    let recovery: Readonly<{ attempt: number; phase: string; source?: string }> | undefined;
+    return runTutorNavigation<BrowserResponse>(async attempt => {
+      const observed = tutorNavigationResponses<BrowserResponse>(fixture.web.origin, `${api}/authority`);
+      const received = (response: BrowserResponse) => { observed.receive(response); };
+      const rateLimited = (response: BrowserResponse, phase: string) => {
+        recovery = { attempt: attempt + 1, phase, source: observed.limitSource }; return response;
       };
       page.on("response", received);
       try {
         await page.goto(current.href);
         await page.waitForURL(url => url.pathname === current.pathname && url.search === current.search);
-        if (kind === "denied") { await page.getByRole("heading", { level: 1, name: /unavailable|not found|access/i }).waitFor(); return; }
-        const heading = current.pathname === overview ? "My Teaching Rooms" : current.pathname.endsWith("/new") ? "Create a teaching room" : current.pathname.endsWith("/edit") ? "Edit teaching room" : (await fixture.room(current.pathname.split("/").at(-1)!)).name;
-        await page.getByRole("heading", { level: 1, name: heading, exact: true }).waitFor();
+        const heading = kind === "denied" ? page.getByRole("heading", { level: 1, name: /unavailable|not found|access/i })
+          : page.getByRole("heading", { level: 1, name: current.pathname === overview ? "My Teaching Rooms" : current.pathname.endsWith("/new") ? "Create a teaching room" : current.pathname.endsWith("/edit") ? "Edit teaching room" : (await fixture.room(current.pathname.split("/").at(-1)!)).name, exact: true });
+        const earlyLimit = await tutorHeadingOrRateLimit(() => heading.isVisible(), () => observed.limited, untilTutor);
+        if (earlyLimit) return rateLimited(earlyLimit, "heading");
+        if (kind === "denied") { await heading.waitFor(); return undefined; }
         const desktopSignOut = page.getByRole("button", { name: "Sign Out", exact: true });
         const mobileAccountMenu = page.getByRole("button", { name: "Open account menu", exact: true });
-        await untilTutor(async () => Boolean(sessionRateLimit) || Boolean(authority && (authority.status() !== 200 || await desktopSignOut.isVisible() || await mobileAccountMenu.isVisible())), "Tutor navigation did not establish current authority and an authenticated navbar.");
-        const limited = sessionRateLimit ?? (authority?.status() === 429 ? authority : undefined);
+        await untilTutor(async () => Boolean(observed.limited) || Boolean(observed.authority && (observed.authority.status() !== 200 || await desktopSignOut.isVisible() || await mobileAccountMenu.isVisible())), "Tutor navigation did not establish current authority and an authenticated navbar.");
+        const limited = observed.limited;
         if (limited) {
           // This fresh GET has no entered form values to lose. Only its actual
           // server deadline permits another bounded navigation attempt.
-          await honourTutorRetryAfter(limited);
-          continue;
+          return rateLimited(limited, "authority");
         }
+        const authority = observed.authority;
         assert(authority); assert.equal(authority.status(), 200);
+        await heading.waitFor();
         if (await mobileAccountMenu.isVisible()) {
           // The narrow authenticated navbar keeps Sign Out inside its menu.
           // Verify the real action without ending this retained session.
@@ -68,10 +72,14 @@ test("TS-CHAT-003 tutor workflows A–S use real Next.js, Better Auth and Postgr
           await untilTutor(() => mobileAccountMenu.evaluate(node => node === document.activeElement), "The mobile account menu did not return keyboard focus to its trigger.");
         }
         if (current.pathname.endsWith("/new") || current.pathname.endsWith("/edit")) await untilTutor(() => page.getByLabel("Description", { exact: false }).isEditable(), "Tutor form did not become usable.");
-        return;
+        return undefined;
       } finally { page.off("response", received); }
-    }
-    throw new Error("Observed session retry deadlines exceeded the bounded safe navigation budget.");
+    }, async response => {
+      const retryAfterSeconds = Number(response.headers()["retry-after"] ?? response.headers()["x-retry-after"]);
+      assert(Number.isFinite(retryAfterSeconds) && retryAfterSeconds >= 0 && retryAfterSeconds <= 61);
+      console.log("Tutor navigation observed quota recovery:", JSON.stringify({ ...recovery, status: response.status(), retryAfterSeconds }));
+      await honourTutorRetryAfter(response);
+    });
   };
   const detail = (page: Page, id: string) => goto(page, `${overview}/${id}`);
   const mutate = async (page: Page, path: string, method: string, press: () => Promise<void>) => {

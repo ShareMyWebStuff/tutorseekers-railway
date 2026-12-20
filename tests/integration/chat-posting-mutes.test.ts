@@ -46,13 +46,16 @@ test("TS-CHAT-015C posting mute authority, durable expiry, canonical message gua
   const act=async(r:State,manager:Manager,action:PostingMuteAction,duration?:PostingMuteDuration,authority?:RoomRestrictionAuthority)=>management.actManagedPostingMute(r.actors[manager],await prepare(r,manager,action,duration,authority));
   const state=async(r:State)=>{const client=await f.pool.connect();try{return(await loadPostingMuteStates(client,r.room.id,[r.people.target.identityId])).get(r.people.target.identityId)!;}finally{client.release();}};
   const layers=async(r:State)=>{const client=await f.pool.connect();try{return await loadPostingMuteLayers(client,r.room.id,r.people.target.identityId);}finally{client.release();}};
-  // Only this disposable schema's fictional timestamp fixture is adjusted.
-  // The real message enforcement and effective-state queries stay enabled.
+  // Shorten only this fictional fixture to a future database deadline, then
+  // wait for the actual PostgreSQL clock. Every production guard remains on.
   async function expire(r:State){
     assert.match(f.schema,/^chat_test_[a-f0-9]{32}$/);
-    await f.pool.query('ALTER TABLE chat_room_posting_mute DISABLE TRIGGER chat_room_posting_mute_guard');
-    try{await f.pool.query('UPDATE chat_room_posting_mute SET "imposedAt"=clock_timestamp()-interval \'10 seconds\',"expiresAt"=clock_timestamp()-interval \'1 microsecond\' WHERE "roomId"=$1 AND "identityId"=$2',[r.room.id,r.people.target.identityId]);}
-    finally{await f.pool.query('ALTER TABLE chat_room_posting_mute ENABLE TRIGGER chat_room_posting_mute_guard');}
+    const guardEnabled=async()=>assert.equal((await f.pool.query<{enabled:string}>("SELECT tgenabled AS enabled FROM pg_trigger WHERE tgrelid='chat_room_posting_mute'::regclass AND tgname='chat_room_posting_mute_guard'")).rows[0].enabled,"O");
+    await guardEnabled();
+    const deadlines=(await f.pool.query<{expiresAt:string}>('UPDATE chat_room_posting_mute SET "expiresAt"=clock_timestamp()+interval \'1 second\' WHERE "roomId"=$1 AND "identityId"=$2 RETURNING "expiresAt"::text',[r.room.id,r.people.target.identityId])).rows.map(row=>row.expiresAt);
+    assert(deadlines.length>0);
+    await waitForChatCondition(async()=>(await f.pool.query<{expired:boolean}>('SELECT clock_timestamp()>=max(expiry::timestamptz) AS expired FROM unnest($1::text[]) AS deadlines(expiry)',[deadlines])).rows[0].expired,"The real database clock did not reach the controlled future mute deadline.");
+    await guardEnabled();
   }
   for(const duration of postingMuteDurations)await t.test(`supported ${duration} uses the PostgreSQL clock without changing active admission`,async()=>{
     const r=await setup(),before=await r.current(),result=await act(r,"owner","mute",duration),after=await r.current(),status=await state(r);

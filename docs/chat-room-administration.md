@@ -1,8 +1,8 @@
 # Chat room administration
 
-## Member management dashboard (TS-CHAT-015A)
+## Member management dashboard (TS-CHAT-015A/B/C)
 
-**Manage members** on an authorised room management page opens `/admin/chat-rooms/[roomId]/members`. The read-only dashboard provides permitted member search, status/role filters, bounded pagination and membership details. Its filtered counts exclude concealed members; administrative metadata access does not grant conversation bodies or private settings. Removal, banning and muting controls remain deferred. See the [015A handover](ts-chat-015a-handover.md) for current permissions, validation and the stacked delivery dependency.
+**Manage members** on an authorised room management page opens `/admin/chat-rooms/[roomId]/members`. The dashboard provides permitted member search, status/role filters, bounded pagination and membership details, plus currently authorised removal, restriction, banning, reinstatement and independent posting-mute actions. Reasons and confirmation are required; filtered counts exclude concealed members, and administrative metadata access does not grant conversation bodies or private settings. See the [combined member-management guide](chat-room-member-management.md) for authority, action layers and deployment requirements, and the [015D handover](ts-chat-015d-handover.md) for current qualification. The [015A handover](ts-chat-015a-handover.md) retains its original read-only delivery evidence.
 
 ## Message reports (TS-CHAT-014)
 

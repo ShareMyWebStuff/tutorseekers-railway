@@ -74,6 +74,8 @@ jobs:
       - run: node --import tsx --test --test-concurrency=1 tests/integration/chat-member-management.test.ts
       - run: node --import tsx --test --test-concurrency=1 tests/integration/chat-member-management-actions.test.ts
       - run: node --import tsx --test --test-concurrency=1 tests/integration/chat-posting-mutes.test.ts tests/integration/chat-posting-mutes-measurement.test.ts
+      - name: Qualify combined member lifecycle and historical restricted-role fixtures
+        run: node --import tsx --test --test-concurrency=1 tests/integration/chat-member-management-qualification.test.ts tests/integration/chat-member-management-reliability.test.ts tests/integration/chat-lifecycle-audit-corrections.test.ts tests/integration/chat-live-notifications.test.ts tests/integration/chat-membership.test.ts
       - run: node --import tsx --test --test-concurrency=1 tests/integration/messaging-*.test.ts
       - run: npm run realtime:test:db
       - run: npm run build

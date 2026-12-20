@@ -136,11 +136,13 @@ test("committed room notifications and SELECT-only realtime authority preserve c
         GRANT SELECT(id,"ownershipType","ownerIdentityId","createdByIdentityId",visibility,audience,status,"postingMode","maxMembers","nextMessageSequence",version,"expiresAt") ON chat_room TO "${role}";
         GRANT SELECT("roomId","identityId","membershipRole","membershipStatus","leftAt","joinedAt","membershipGeneration","restrictionRevision","historyStartSequence") ON chat_room_member TO "${role}";
         GRANT SELECT(id,"roomId","senderIdentityId","messageSequence") ON chat_room_message TO "${role}";
+        GRANT SELECT("roomId","identityId","expiresAt","revokedAt") ON chat_room_posting_mute TO "${role}";
         GRANT SELECT("messageId",removed) ON chat_room_message_moderation TO "${role}"`);
       const url = new URL(f.connectionString); url.searchParams.set("options", `-c search_path=${f.schema} -c role=${role}`);
       restricted = new Pool({ connectionString: url.toString(), max: 2, statement_timeout: 5000 });
       assert(await createRoomNotificationStore(restricted).lookup(room.id, guardianCredentials.userId, guardianCredentials.sessionId));
-      for (const sql of ['SELECT body FROM chat_room_message','SELECT name FROM chat_room','SELECT "lastReadSequence" FROM chat_room_member','SELECT email FROM "user"','SELECT token FROM session','DELETE FROM chat_room_member']) {
+      for (const sql of ['SELECT body FROM chat_room_message','SELECT name FROM chat_room','SELECT "lastReadSequence" FROM chat_room_member','SELECT email FROM "user"','SELECT token FROM session','DELETE FROM chat_room_member',
+        'SELECT authority FROM chat_room_posting_mute','SELECT "reasonCode" FROM chat_room_posting_mute','SELECT "imposedByIdentityId" FROM chat_room_posting_mute','SELECT "protectedNotes" FROM chat_room_member_moderation_operation']) {
         await assert.rejects(restricted.query(sql), error => !!error && typeof error === "object" && "code" in error && error.code === "42501");
       }
     } finally { await restricted?.end(); await f.pool.query(`DROP OWNED BY "${role}"`); await f.pool.query(`DROP ROLE "${role}"`); }

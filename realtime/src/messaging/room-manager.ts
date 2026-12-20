@@ -13,9 +13,11 @@ import type { RoomModerationDeliveryContext } from "../notifications/room-modera
 
 type Identity = Readonly<{ socketId: string; userId: string; sessionId: string; role: AccountRole; isCurrent(): boolean }>;
 type Acknowledge = (value: RoomSubscriptionAcknowledgement) => void;
-type View = { roomId: string; subscriptionId: string; revision: number; state?: RoomPermissionState; postingRenewAt?: number; joined: boolean; unavailable: boolean; visible: boolean; noGrace: boolean; occupancy: RoomOccupancyStamp; typing: RoomTypingStamp };
+type PendingAcknowledgement = Readonly<{ callback: Acknowledge; sequence: bigint }>;
+type DeferredCheck = { at: number; force: boolean };
+type View = { roomId: string; subscriptionId: string; revision: number; acknowledgements: Set<PendingAcknowledgement>; acknowledgementSequence: bigint; deferred?: DeferredCheck; state?: RoomPermissionState; postingRenewAt?: number; joined: boolean; unavailable: boolean; visible: boolean; noGrace: boolean; occupancy: RoomOccupancyStamp; typing: RoomTypingStamp };
 type Source = { identity: Identity; view?: View; tokens: number; tokenAt: number; visibilityTokens: number; visibilityTokenAt: number };
-type Entry = { view: View; revision: number; force: boolean; acknowledgements: Acknowledge[] };
+type Entry = { view: View; revision: number; force: boolean; acknowledgementCeiling: bigint };
 type Work = { key: string; roomId: string; userId: string; sessionId: string; entries: Map<Source, Entry> };
 type Payloads = { "chat:room:changed": RoomChangedEvent; "chat:room:access-changed": RoomChangedEvent; "chat:room:unavailable": RoomUnavailableEvent; "chat:room-message-moderated": RoomMessageModerated } & RoomOccupancyPayloads & RoomTypingPayloads;
 
@@ -40,7 +42,7 @@ export function createRoomSubscriptionManager(options: {
   if (![concurrency, queueMax, maxSources, lease].every(value => Number.isSafeInteger(value) && value > 0) || concurrency > 8 || queueMax > 10_000 || maxSources > 20_000 || lease > 30_000) throw new Error("Invalid room subscription limits.");
   const sources = new Map<string, Source>(), byRoom = new Map<string, Set<Source>>(), byUser = new Map<string, Set<Source>>(), bySession = new Map<string, Set<Source>>();
   const pending = new Map<string, Work>(), running = new Set<string>(), expiries = new ExpiryQueue<Source>();
-  let stopped = false, active = 0, admissionRevision = 0, timer: ReturnType<typeof setTimeout> | undefined, coalesce: ReturnType<typeof setTimeout> | undefined;
+  let stopped = false, active = 0, admissionRevision = 0, urgentStarts = 0, timer: ReturnType<typeof setTimeout> | undefined, coalesce: ReturnType<typeof setTimeout> | undefined;
   let contentRecoveryActive: Promise<void> | undefined, contentRecoveryRequested = false;
   const counts = { received: 0, rejected: 0, queries: 0, outgoing: 0, maximumActive: 0, maximumPending: 0 };
   const visibilityCounts = { received: 0, accepted: 0, rateLimited: 0, rejected: 0 };
@@ -81,11 +83,16 @@ export function createRoomSubscriptionManager(options: {
     try { options.emit(source.identity.socketId, event, value); counts.outgoing++; return true; } catch { return false; /* HTTP remains authoritative. */ }
   };
   const acknowledge = (callback: Acknowledge, response: RoomSubscriptionAcknowledgement) => { try { callback(response); } catch { /* Untrusted acknowledgement handlers cannot break the queue. */ } };
+  const rejectAcknowledgements = (view: View, code: "NOT_AVAILABLE" | "UNAVAILABLE", requests: readonly PendingAcknowledgement[] = [...view.acknowledgements]) => {
+    const owned = requests.filter(request => view.acknowledgements.delete(request));
+    for (const request of owned) acknowledge(request.callback, { ok: false, code });
+  };
+  const entryAcknowledgements = (entry: Entry) => [...entry.view.acknowledgements].filter(request => request.sequence <= entry.acknowledgementCeiling);
   const unrelate = (source: Source, view: View) => { for (const userId of view.state?.relatedUserIds ?? []) if (userId !== source.identity.userId) unindex(byUser, userId, source); };
   const leave = (source: Source, view: View, grace = false) => {
     const typingProjection = typingSource(source); if (typingProjection) roomTyping.forget(typingProjection);
     const projection = occupancySource(source); if (projection && !grace) occupancy?.hide(projection);
-    view.revision++; unrelate(source, view); unindex(byRoom, view.roomId, source); expiries.delete(source);
+    view.revision++; view.deferred = undefined; unrelate(source, view); unindex(byRoom, view.roomId, source); expiries.delete(source);
     const key = JSON.stringify([view.roomId, source.identity.userId, source.identity.sessionId]), waiting = pending.get(key);
     waiting?.entries.delete(source); if (waiting?.entries.size === 0) pending.delete(key);
     if (pending.size === 0 && coalesce) { clearTimeout(coalesce); coalesce = undefined; }
@@ -93,95 +100,149 @@ export function createRoomSubscriptionManager(options: {
     occupancy?.refresh(view.roomId);
     void options.leave(source.identity.socketId, view.roomId).catch(() => undefined);
     arm();
+    // Retire all old indexes and the view before callbacks can subscribe again.
+    rejectAcknowledgements(view, "NOT_AVAILABLE");
   };
-  const unavailable = (source: Source, view: View, reason: "access" | "temporary") => {
+  const unavailable = (source: Source, view: View, reason: "access" | "temporary", requests?: readonly PendingAcknowledgement[]) => {
     if (!current(source, view)) return;
     if (reason === "access" || !view.unavailable) emit(source, view, "chat:room:unavailable", { ...payload(view), reason });
     const typingProjection = typingSource(source); if (typingProjection) roomTyping.hide(typingProjection);
     view.unavailable = true;
-    if (reason === "access") leave(source, view);
+    if (reason === "access") leave(source, view); else rejectAcknowledgements(view, "UNAVAILABLE", requests);
   };
   function schedule(source: Source, delay = lease) {
     const view = source.view;
     if (!view || stopped) return;
     const state = view.state;
-    expiries.set(source, Math.max(now() + 10, Math.min(now() + delay, state?.sessionExpiresAt ?? Infinity, state?.expiresAt ?? Infinity, view.postingRenewAt ?? Infinity)));
+    const deadline = Math.min(now() + delay, state?.sessionExpiresAt ?? Infinity, state?.expiresAt ?? Infinity, view.postingRenewAt ?? Infinity);
+    expiries.set(source, view.deferred ? Math.min(view.deferred.at, deadline) : Math.max(now() + 10, deadline));
     arm();
+  }
+  function drainDue(budget: number, availableSlotsOnly = false) {
+    const blocked: { source: Source; view: View; deferred: DeferredCheck; deadline: number }[] = [];
+    let processed = 0;
+    for (; processed < budget; processed++) {
+      if (availableSlotsOnly && pending.size >= queueMax) break;
+      const next = expiries.peek(); if (!next || next.deadline > now()) break;
+      expiries.delete(next.key);
+      const view = next.key.view;
+      if (current(next.key, view)) {
+        enqueue(next.key, false);
+        if (view && current(next.key, view) && view.deferred && pending.size >= queueMax) {
+          // Do not revisit one rejected anchor within this bounded turn.
+          expiries.delete(next.key); blocked.push({ source: next.key, view, deferred: view.deferred, deadline: Math.min(next.deadline, view.deferred.at) });
+        }
+      } else if (view) leave(next.key, view);
+    }
+    for (const item of blocked) if (current(item.source, item.view) && item.view.deferred === item.deferred) expiries.set(item.source, item.deadline);
+    return processed;
   }
   function arm() {
     if (timer) clearTimeout(timer); timer = undefined;
     if (stopped || !expiries.peek()) return;
     timer = setTimeout(() => {
       timer = undefined;
-      for (let count = 0; count < 500; count++) {
-        const next = expiries.peek(); if (!next || next.deadline > now()) break;
-        expiries.delete(next.key);
-        if (current(next.key)) enqueue(next.key, false); else if (next.key.view) leave(next.key, next.key.view);
-      }
+      drainDue(50);
       arm();
-    }, Math.max(0, expiries.peek()!.deadline - now()));
+    }, pending.size >= queueMax && expiries.peek()!.deadline <= now() && expiries.peek()!.key.view?.deferred ? 1_000 : Math.max(0, expiries.peek()!.deadline - now()));
     timer.unref?.();
   }
   function enqueue(source: Source, force: boolean, callback?: Acknowledge) {
     const view = source.view;
     if (!current(source, view)) { if (callback) acknowledge(callback, { ok: false, code: "NOT_AVAILABLE" }); return; }
+    force ||= view!.deferred?.force === true;
+    let acknowledgement: PendingAcknowledgement | undefined;
+    if (callback) {
+      if (view!.acknowledgements.size >= 12) { acknowledge(callback, { ok: false, code: "UNAVAILABLE" }); return; }
+      // Each accepted request owns a distinct record, even for one callback.
+      acknowledgement = { callback, sequence: ++view!.acknowledgementSequence }; view!.acknowledgements.add(acknowledgement);
+    }
     if (!options.isHealthy()) {
-      unavailable(source, view!, "temporary"); if (callback) acknowledge(callback, { ok: false, code: "UNAVAILABLE" }); schedule(source); return;
+      if (force) { view!.deferred ??= { at: now() + 1_000, force: true }; view!.deferred.force = true; }
+      unavailable(source, view!, "temporary");
+      if (current(source, view)) {
+        const state = view!.state, at = now();
+        if (state && (state.sessionExpiresAt <= at || state.expiresAt !== null && state.expiresAt <= at)) unavailable(source, view!, "access");
+        else {
+          // An outage suspends eligibility, not force debt. Keep the fairness
+          // anchor but wake later; an overdue anchor must not create a spin.
+          expiries.set(source, Math.min(at + lease, state?.sessionExpiresAt ?? Infinity, state?.expiresAt ?? Infinity)); arm();
+        }
+      }
+      return;
     }
     const key = JSON.stringify([view!.roomId, source.identity.userId, source.identity.sessionId]);
     let work = pending.get(key);
-    if (!work && pending.size >= queueMax) { unavailable(source, view!, "temporary"); if (callback) acknowledge(callback, { ok: false, code: "UNAVAILABLE" }); schedule(source, 1_000); return; }
+    if (!work && pending.size >= queueMax) {
+      const deferred = view!.deferred ?? { at: now() + 1_000, force: false }; deferred.force ||= force; view!.deferred = deferred;
+      const state = view!.state, at = now();
+      const preserve = !force && !callback && view!.acknowledgements.size === 0 && view!.joined && !view!.unavailable && !view!.noGrace
+        && state && state.sessionExpiresAt > at && (state.expiresAt === null || state.expiresAt > at)
+        && (view!.postingRenewAt === undefined || view!.postingRenewAt > at);
+      if (!preserve) unavailable(source, view!, "temporary", acknowledgement ? [acknowledgement] : []);
+      if (current(source, view)) schedule(source, 1_000);
+      return;
+    }
     if (!work) { work = { key, roomId: view!.roomId, userId: source.identity.userId, sessionId: source.identity.sessionId, entries: new Map() }; pending.set(key, work); }
     const previous = work.entries.get(source);
     if (previous && previous.view === view && previous.revision === view!.revision) {
       previous.force ||= force;
-      if (callback) { if (previous.acknowledgements.length < 12) previous.acknowledgements.push(callback); else acknowledge(callback, { ok: false, code: "UNAVAILABLE" }); }
+      previous.acknowledgementCeiling = view!.acknowledgementSequence;
     }
-    else work.entries.set(source, { view: view!, revision: view!.revision, force, acknowledgements: callback ? [callback] : [] });
+    else work.entries.set(source, { view: view!, revision: view!.revision, force: force || previous?.view === view && previous?.force === true, acknowledgementCeiling: view!.acknowledgementSequence });
+    if (view!.deferred) { view!.deferred = undefined; schedule(source); }
     counts.maximumPending = Math.max(counts.maximumPending, pending.size);
     if (!coalesce) { coalesce = setTimeout(() => { coalesce = undefined; pump(); }, roomRealtimeTiming.coalesceMs); coalesce.unref?.(); }
   }
+  function retryCurrent(source: Source, entry: Entry) {
+    const view = entry.view;
+    if (!current(source, view)) {
+      if (sources.get(source.identity.socketId) === source && source.view === view) leave(source, view);
+      else rejectAcknowledgements(view, "NOT_AVAILABLE");
+      return;
+    }
+    if (!options.isHealthy()) { unavailable(source, view, "temporary"); schedule(source); return; }
+    const key = JSON.stringify([view.roomId, source.identity.userId, source.identity.sessionId]), queued = pending.get(key)?.entries.get(source);
+    if (queued?.view === view && queued.revision === view.revision) { queued.force ||= entry.force; return; }
+    enqueue(source, entry.force);
+  }
   async function execute(work: Work) {
     const valid = () => [...work.entries].some(([source, entry]) => current(source, entry.view, entry.revision));
-    if (!valid()) return;
+    if (!valid()) { for (const [source, entry] of work.entries) retryCurrent(source, entry); return; }
     const expectedAdmissionRevision = admissionRevision;
     const lookupStartedAt = now();
     let state: RoomPermissionState | null;
     try { counts.queries++; state = await options.lookup(work.roomId, work.userId, work.sessionId); }
     catch {
-      for (const [source, entry] of work.entries) if (current(source, entry.view, entry.revision)) {
-        unavailable(source, entry.view, "temporary"); schedule(source);
-        for (const callback of entry.acknowledgements) acknowledge(callback, { ok: false, code: "UNAVAILABLE" });
-      }
+      for (const [source, entry] of work.entries) if (current(source, entry.view, entry.revision)) { unavailable(source, entry.view, "temporary", entryAcknowledgements(entry)); schedule(source); }
+      else retryCurrent(source, entry);
       return;
     }
     for (const [source, entry] of work.entries) {
       const view = entry.view;
-      if (!current(source, view, entry.revision) || !options.isHealthy()) continue;
+      if (!current(source, view, entry.revision)) { retryCurrent(source, entry); continue; }
+      if (!options.isHealthy()) { unavailable(source, view, "temporary"); schedule(source); continue; }
       // Before the first lookup discovers its owner dependencies, an owner
       // invalidation cannot find this view in byUser. Fence that first grant
       // against all access hints and retry in the existing bounded queue.
       const retryInitial = () => {
         if (view.state || expectedAdmissionRevision === admissionRevision) return false;
-        if (entry.acknowledgements.length) for (const callback of entry.acknowledgements) enqueue(source, entry.force, callback);
-        else enqueue(source, entry.force);
+        retryCurrent(source, entry);
         return true;
       };
       if (retryInitial()) continue;
       if (!state || state.role !== source.identity.role || state.sessionExpiresAt <= now() || state.expiresAt !== null && state.expiresAt <= now() || view.state && view.state.fence !== state.fence) {
-        for (const callback of entry.acknowledgements) acknowledge(callback, { ok: false, code: "NOT_AVAILABLE" });
         unavailable(source, view, "access"); continue;
       }
       const old = view.state, recovered = view.unavailable;
       if (!view.joined) {
         try { await options.join(source.identity.socketId, view.roomId); }
-        catch { unavailable(source, view, "temporary"); schedule(source); for (const callback of entry.acknowledgements) acknowledge(callback, { ok: false, code: "UNAVAILABLE" }); continue; }
-        if (!current(source, view, entry.revision)) { if (source.view?.roomId !== view.roomId) void options.leave(source.identity.socketId, view.roomId).catch(() => undefined); continue; }
+        catch { if (current(source, view, entry.revision)) { unavailable(source, view, "temporary", entryAcknowledgements(entry)); schedule(source); } else retryCurrent(source, entry); continue; }
+        if (!current(source, view, entry.revision)) { if (source.view?.roomId !== view.roomId) void options.leave(source.identity.socketId, view.roomId).catch(() => undefined); retryCurrent(source, entry); continue; }
         view.joined = true;
       }
       if (retryInitial()) continue;
       if (state.sessionExpiresAt <= now() || state.expiresAt !== null && state.expiresAt <= now()) {
-        for (const callback of entry.acknowledgements) acknowledge(callback, { ok: false, code: "NOT_AVAILABLE" });
         unavailable(source, view, "access"); continue;
       }
       const postingChanged = old?.postingMute?.muted !== state.postingMute?.muted || old?.postingMute?.expiresAt !== state.postingMute?.expiresAt;
@@ -202,19 +263,51 @@ export function createRoomSubscriptionManager(options: {
       // Occupancy owns a fixed renewal deadline. Message-triggered permission
       // checks must neither postpone it nor mint a new viewer lease.
       occupancy?.refresh(view.roomId, !old || recovered || postingChanged);
-      for (const callback of entry.acknowledgements) acknowledge(callback, { ok: true, roomId: view.roomId, subscriptionId: view.subscriptionId });
+      // A callback may synchronously invalidate or replace this view. Remove
+      // each request before invocation and recheck authority before the next.
+      for (const request of [...view.acknowledgements]) {
+        if (request.sequence > entry.acknowledgementCeiling) continue;
+        if (!current(source, view, entry.revision) || !options.isHealthy() || state.sessionExpiresAt <= now() || state.expiresAt !== null && state.expiresAt <= now()) break;
+        if (view.acknowledgements.delete(request)) acknowledge(request.callback, { ok: true, roomId: view.roomId, subscriptionId: view.subscriptionId });
+      }
+      if (current(source, view, entry.revision) && (state.sessionExpiresAt <= now() || state.expiresAt !== null && state.expiresAt <= now())) { unavailable(source, view, "access"); continue; }
+      if (!current(source, view, entry.revision) || !options.isHealthy()) { retryCurrent(source, entry); continue; }
+      if (view.acknowledgements.size) retryCurrent(source, entry);
       if (old && (old.visibilityKey !== state.visibilityKey || old.canSend !== state.canSend || postingChanged) || recovered) emit(source, view, "chat:room:access-changed", payload(view));
       // The independent initial hint also closes the HTTP/subscription gap if
       // an otherwise successful acknowledgement times out or is discarded.
       if (!old || entry.force || recovered || BigInt(state.visibleSequence) > BigInt(old.visibleSequence)) emit(source, view, "chat:room:changed", payload(view));
     }
   }
+  const urgent = (work: Work) => {
+    const at = now();
+    for (const [source, entry] of work.entries) {
+      if (!current(source, entry.view, entry.revision)) continue;
+      if (entry.force || entry.view.postingRenewAt !== undefined && entry.view.postingRenewAt <= at) return true;
+      for (const request of entry.view.acknowledgements) if (request.sequence <= entry.acknowledgementCeiling) return true;
+    }
+    return false;
+  };
   function pump() {
     if (stopped) return;
+    let dueBudget = 50;
     while (active < concurrency) {
-      const next = [...pending].find(([key]) => !running.has(key)); if (!next) return;
+      let firstUrgent: [string, Work] | undefined, firstOrdinary: [string, Work] | undefined;
+      for (const item of pending) {
+        if (running.has(item[0])) continue;
+        if (urgent(item[1])) firstUrgent ??= item; else firstOrdinary ??= item;
+        if (firstUrgent && firstOrdinary) break;
+      }
+      // Current security/admission deadlines must pass message fan-out. Keep
+      // an ordinary FIFO opportunity after at most three urgent worker starts.
+      const next = firstUrgent && (urgentStarts < 3 || !firstOrdinary) ? firstUrgent : firstOrdinary;
+      if (!next) return;
+      urgentStarts = next === firstUrgent ? Math.min(3, urgentStarts + 1) : 0;
       pending.delete(next[0]); running.add(next[0]); active++; counts.maximumActive = Math.max(counts.maximumActive, active);
-      void execute(next[1]).catch(() => { for (const [source, entry] of next[1].entries) if (current(source, entry.view, entry.revision)) { unavailable(source, entry.view, "temporary"); schedule(source); } })
+      // Reserve newly freed queue space for anchored due work before another
+      // fixed-order message fan-out can claim it. The existing heap owns it.
+      if (dueBudget > 0) dueBudget -= drainDue(dueBudget, true);
+      void execute(next[1]).catch(() => { for (const [source, entry] of next[1].entries) if (current(source, entry.view, entry.revision)) { unavailable(source, entry.view, "temporary", entryAcknowledgements(entry)); schedule(source); } else retryCurrent(source, entry); })
         .finally(() => { running.delete(next[0]); active--; pump(); });
     }
   }
@@ -238,13 +331,15 @@ export function createRoomSubscriptionManager(options: {
       // socket index: the same cleanup also removes a later lazy admission.
       return (unexpectedDisconnect = false) => { const source = sources.get(identity.socketId); if (source?.identity !== identity) return;
         const projection = occupancySource(source); if (projection) occupancy?.disconnect(projection, unexpectedDisconnect);
-        if (source.view) leave(source, source.view, unexpectedDisconnect); sources.delete(identity.socketId); unindex(byUser, identity.userId, source); unindex(bySession, identity.sessionId, source); };
+        sources.delete(identity.socketId);
+        if (source.view) leave(source, source.view, unexpectedDisconnect); unindex(byUser, identity.userId, source); unindex(bySession, identity.sessionId, source); };
     },
     subscribe(socketId: string, input: unknown, callback: unknown, identity?: Identity) {
       counts.received++;
       if (typeof callback !== "function") { counts.rejected++; return; }
       const ack = callback as Acknowledge;
       if (!isRoomSubscriptionInput(input)) { counts.rejected++; acknowledge(ack, { ok: false, code: "INVALID_INPUT" }); return; }
+      if (stopped) { counts.rejected++; acknowledge(ack, { ok: false, code: "NOT_AVAILABLE" }); return; }
       // This optional identity is supplied by socket.ts, never by a packet.
       // A capacity rejection is temporary; retry can admit this healthy socket
       // when another socket releases its source slot.
@@ -257,8 +352,11 @@ export function createRoomSubscriptionManager(options: {
       source.tokens = Math.min(12, source.tokens + Math.max(0, now() - source.tokenAt) / 2_000); source.tokenAt = now();
       if (source.tokens < 1) { counts.rejected++; acknowledge(ack, { ok: false, code: "RATE_LIMITED" }); return; } source.tokens--;
       if (!source.view || source.view.roomId !== input.roomId || source.view.subscriptionId !== input.subscriptionId) {
-        if (source.view) leave(source, source.view);
-        source.view = { ...input, revision: 0, joined: false, unavailable: false, visible: false, noGrace: false, occupancy: { revision: BigInt(0), fingerprint: "" }, typing: { revision: BigInt(0) } }; index(byRoom, input.roomId, source);
+        if (source.view) {
+          leave(source, source.view);
+          if (stopped || sources.get(socketId) !== source || !source.identity.isCurrent() || source.view) { acknowledge(ack, { ok: false, code: "NOT_AVAILABLE" }); return; }
+        }
+        source.view = { ...input, revision: 0, acknowledgements: new Set(), acknowledgementSequence: BigInt(0), joined: false, unavailable: false, visible: false, noGrace: false, occupancy: { revision: BigInt(0), fingerprint: "" }, typing: { revision: BigInt(0) } }; index(byRoom, input.roomId, source);
       }
       enqueue(source, false, ack);
     },
@@ -379,9 +477,9 @@ export function createRoomSubscriptionManager(options: {
     unavailable() { roomTyping.invalidateAll(); occupancy?.invalidateAll(); for (const source of sources.values()) if (source.view && current(source)) { source.view.noGrace = true; source.view.revision++; unavailable(source, source.view, "temporary"); schedule(source); } },
     getTypingDiagnostics: roomTyping.getDiagnostics,
     getVisibilityDiagnostics: () => Object.freeze({ ...visibilityCounts }),
-    getDiagnostics: () => Object.freeze({ ...counts, sources: sources.size, subscriptions: [...sources.values()].filter(source => source.view).length, pending: pending.size, pendingSources: [...pending.values()].reduce((count, work) => count + work.entries.size, 0), active, timerCount: Number(!!timer) + Number(!!coalesce), expiryEntries: expiries.size }),
+    getDiagnostics: () => Object.freeze({ ...counts, sources: sources.size, subscriptions: [...sources.values()].filter(source => source.view).length, pending: pending.size, pendingSources: [...pending.values()].reduce((count, work) => count + work.entries.size, 0), pendingAcknowledgements: [...sources.values()].reduce((count, source) => count + (source.view?.acknowledgements.size ?? 0), 0), active, timerCount: Number(!!timer) + Number(!!coalesce), expiryEntries: expiries.size }),
     getOccupancyDiagnostics: () => occupancy?.getDiagnostics() ?? { rooms: 0, pending: 0, active: 0, graces: 0, subscriptions: 0, timerCount: 0, expiryEntries: 0, queries: 0, outgoing: 0, rejected: 0, maximumActive: 0, maximumPending: 0 },
-    stop() { if (stopped) return contentRecoveryActive; roomTyping.stop(); occupancy?.stop(); for (const source of sources.values()) if (source.view) leave(source, source.view); stopped = true; contentRecoveryRequested = false; if (timer) clearTimeout(timer); if (coalesce) clearTimeout(coalesce); timer = coalesce = undefined; sources.clear(); byRoom.clear(); byUser.clear(); bySession.clear(); pending.clear(); expiries.clear(); return contentRecoveryActive; },
+    stop() { if (stopped) return contentRecoveryActive; stopped = true; roomTyping.stop(); occupancy?.stop(); for (const source of sources.values()) if (source.view) leave(source, source.view); contentRecoveryRequested = false; if (timer) clearTimeout(timer); if (coalesce) clearTimeout(coalesce); timer = coalesce = undefined; sources.clear(); byRoom.clear(); byUser.clear(); bySession.clear(); pending.clear(); expiries.clear(); return contentRecoveryActive; },
   };
 }
 

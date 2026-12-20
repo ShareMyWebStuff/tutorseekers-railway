@@ -12,13 +12,9 @@ import { parseDatabaseRealtimeNotification } from "../shared/realtime/database-e
 import { isRoomNotificationEvent } from "../shared/realtime/room-notification-events";
 import { chatActorFor, chatFixture, chatTestDatabaseURL, waitForChatCondition } from "../tests/chat-test-helpers";
 import { chatBenchmarkOutputPath, ensureChatBenchmarkOutput } from "./chat-rooms";
+import { notificationBenchmarkDistribution as distribution, notificationBenchmarkMaximum } from "./performance/notification-statistics";
 
 const cardinalities = [10, 50, 100, 250, 500, 1_000];
-const percentile = (values: readonly number[], q: number) => {
-  const ordered = [...values].sort((a, b) => a - b);
-  return ordered.length ? ordered[Math.min(ordered.length - 1, Math.ceil(ordered.length * q) - 1)] : null;
-};
-const distribution = (values: readonly number[]) => ({ samples: values.length, medianMs: percentile(values, .5), p95Ms: percentile(values, .95), p99Ms: percentile(values, .99), maximumMs: values.length ? Math.max(...values) : null });
 type Account = { n: number; userId: string; identityId: string; sessionId: string };
 type Room = { n: number; id: string };
 type Required = { at: number; roomId: string; expected: Set<string>; delivered: Set<string> };
@@ -207,7 +203,8 @@ export async function runChatNotificationBenchmark(output: string) {
       databaseEligibilityQueryCount: databaseQueries, eligibilityFailures, acceptedEligibleEvents: accepted, suppressedRepeatedEvents: suppressed, duplicateDelivery, incorrectlyDelivered: incorrect, firstPresentation: distribution(firstPresentationMs),
       aggregatedEvents: presentation.reduce((sum, v) => sum + v.aggregated, 0), visiblePresentations: presentation.reduce((sum, v) => sum + v.presented, 0), maximumPendingPerClient: Math.max(...presentation.map(v => v.maximumPending)) };
     assert.equal(incorrect, 0); assert.equal(duplicateDelivery, 0); assert.equal(eligibilityFailures, 0);
-    assert(firstPresentationMs.length > 0 && Math.max(...firstPresentationMs) < 1000, "Controlled immediate first presentation exceeded one second.");
+    const firstPresentationMaximum = notificationBenchmarkMaximum(firstPresentationMs);
+    assert(firstPresentationMs.length > 0 && firstPresentationMaximum !== null && firstPresentationMaximum < 1000, "Controlled immediate first presentation exceeded one second.");
     assert((report.continuous as { delivery: { p95Ms: number } }).delivery.p95Ms < 1000, "Normal controlled notification p95 exceeded one second.");
     successful = true;
   } finally {

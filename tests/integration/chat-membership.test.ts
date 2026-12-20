@@ -275,7 +275,10 @@ test("additive member-budget upgrade preserves populated021 chat/history and exi
   for (const name of ["017_chat_room_foundations.sql", "018_chat_room_permission_corrections.sql", "019_chat_room_administrator_requests.sql", "020_chat_room_tutor_requests.sql", "021_chat_room_lifecycle_and_audit_corrections.sql"]) await f.applyMigration(name);
   const core = createChatRoomRepository(f.pool), owner = await seedChatMember(f.pool, { role: "tutor", tutorVerificationStatus: "verified" }), student = await seedChatMember(f.pool);
   const o = await chatActorFor(owner), s = await chatActorFor(student), room = await core.createTutorRoom(o, config("Preserved021 membership and audit"));
-  await core.joinRoom(s, { roomId: room.id }); await core.persistMessage(o, { roomId: room.id, expectedGeneration: "0", body: "Preserved existing group authorship" });
+  await core.joinRoom(s, { roomId: room.id });
+  // Keep this fixture at021: the current writer needs033, while this ordinary
+  // INSERT retains021's generation, sequence-allocation and immutable guard.
+  await f.pool.query('INSERT INTO chat_room_message ("roomId","senderIdentityId","senderMembershipGeneration",body) VALUES ($1,$2,0,$3)', [room.id, owner.identityId, "Preserved existing group authorship"]);
   const tables = (await f.pool.query<{ name: string }>('SELECT tablename AS name FROM pg_tables WHERE schemaname=current_schema() ORDER BY tablename')).rows.map(row => row.name);
   const snapshot = async () => Promise.all(tables.map(async name => {
     assert.match(name, /^[A-Za-z_][A-Za-z0-9_]*$/);

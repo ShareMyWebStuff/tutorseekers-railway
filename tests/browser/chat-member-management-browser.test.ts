@@ -437,6 +437,24 @@ test("TS-CHAT-015A focused real-browser member management", { timeout: 300_000 }
     await member.bringToFront(); await member.getByRole("textbox", { name: "Message", exact: true }).waitFor();
     await secondTab.close(); await ownerConversation.close();
   });
+  await scenario("S actual web restart retains the active posting mute, receipts and authenticated recovery", async () => {
+    await postingAction(await openActions("admin"), "Mute posting", "indefinite");
+    const member = signed.member.page;
+    await member.bringToFront(); await member.locator("[data-room-posting-status]").filter({ hasText: /until a moderator restores/ }).waitFor();
+    const persisted = async () => (await f.pool.query(`SELECT
+      (SELECT count(*)::int FROM chat_room_member_moderation_operation WHERE "roomId"=$1) AS receipts,
+      (SELECT count(*)::int FROM chat_room_message WHERE "roomId"=$1) AS messages,
+      (SELECT jsonb_agg(jsonb_build_array(authority,version::text,"expiresAt","revokedAt") ORDER BY authority)
+        FROM chat_room_posting_mute WHERE "roomId"=$1 AND "identityId"=$2) AS mutes`, [f.actionRoom.id, f.members.member.identityId])).rows[0];
+    const before = await persisted();
+    await f.restartWeb(); await reloadIndefinitelyMutedParticipant(member);
+    await member.locator("[data-room-posting-status]").filter({ hasText: /until a moderator restores/ }).waitFor();
+    assert.equal(await member.getByRole("textbox", { name: "Message", exact: true }).count(), 0);
+    assert.deepEqual(await persisted(), before, "Restart must retain mute/evidence and cannot auto-send the preserved draft.");
+    await postingAction(await openActions("admin"), "Unmute posting", undefined, "Platform administrator");
+    await member.bringToFront(); await member.getByRole("textbox", { name: "Message", exact: true }).waitFor();
+    assert.equal(f.diagnostics.webRestarts, 1);
+  });
   await scenario("H loss of moderator authority clears retained member details through existing security delivery", async () => {
     const page = signed.moderator.page; await open(page, `/chat-rooms/${f.room.id}/members/manage`);
     const trigger = page.getByRole("button", { name: "View details for Avery Active Member", exact: true }); await trigger.click();
@@ -452,20 +470,24 @@ test("TS-CHAT-015A focused real-browser member management", { timeout: 300_000 }
     const page = signed.owner.page; await open(page);
     await page.getByRole("button", { name: "View details for Avery Active Member", exact: true }).click();
     const dialog = page.getByRole("dialog", { name: "Member details", exact: true }); await dialog.getByText("Avery Active Member", { exact: true }).waitFor();
+    await f.sampleRuntime("before-account-switch", page);
     const switchPage = await signed.owner.context.newPage();
     try {
       await switchPage.goto(f.web.origin + "/dashboard");
       await switchPage.getByRole("button", { name: "Sign Out", exact: true }).click();
       await switchPage.waitForURL(value => value.pathname === "/account");
+      await f.sampleRuntime("after-sign-out", page);
       await f.authenticate(switchPage, "member");
       await page.bringToFront(); await dialog.waitFor({ state: "hidden" });
       await untilTutor(async () => await rows(page).count() === 0 && await page.getByText("Avery Active Member", { exact: true }).count() === 0,
         "The previous account's member metadata remained after real sign-out/account switching.");
       const response = await f.request(signed.owner.context, api); assert([403, 404].includes(response.status()));
+      await f.sampleRuntime("after-account-switch", page);
     } finally { await switchPage.close(); }
   });
   assert.equal(f.diagnostics.browserErrors, 0);
   assert.equal(f.diagnostics.browserCrashes, 0);
+  assert.equal(f.diagnostics.applicationConsoleErrors, 0);
   await writeFile(resolve(f.evidence, "results.json"), JSON.stringify({ status: "PASS", scenarios: results,
     realAuthenticatedPersonas: Object.keys(signed), privacyAssertions: true, initialReadOnlyRegression: true, membershipModerationActions: true, postingMutes: true, browserErrors: f.diagnostics.browserErrors,
     resourceCleanup: "Recorded after actual browser/web/realtime/schema shutdown in cleanup.json" }, null, 2) + "\n");
