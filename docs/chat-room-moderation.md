@@ -164,6 +164,101 @@ ignored dist output. Focused unit/React and PostgreSQL tests cover filters, tota
 beyond the first page, tied timestamps, cursor scope, privacy and request ownership.
 No production data, permissions, feature flag or Railway setting is modified.
 
+## Administrator alerts and case-age reminders (TS-CHAT-018)
+
+The authenticated administrator navigation shows an outstanding protected workload
+count, not an unread count. Opening investigations never clears it. Zero hides
+only the numeric badge; unknown/unavailable state is never presented as zero.
+The existing notification owner shares one summary controller across consumers,
+uses the existing authenticated socket and generic moderation invalidations, and
+reconciles on focus/reconnection or explicit refresh. No polling or new transport
+is introduced. The optional room-scoped attention section has its own bounded
+summary controller; list filters never redefine its room-wide totals.
+
+`GET /api/chat-rooms/moderation/safeguarding` accepts only an optional `roomId`.
+It repeats canonical session/account and administrator checks, rate limiting and
+case access/conflict rules before one native aggregate statement. It returns exact
+decimal counts, database `asOf`, the next future threshold and an opaque change
+fingerprint. It hydrates no case/room names, evidence, reporter details or notes.
+The fingerprint covers authorised protected case IDs/revisions (including resolved
+history), so simultaneous creation/resolution with unchanged totals can still
+produce accurate generic change awareness. It is an invalidation fingerprint,
+not a durable delivery cursor or proof of a newly created investigation.
+
+Alerts therefore say **Safeguarding investigations have changed** or that urgent
+investigations require attention; they do not infer a new case from a count.
+Initial loads establish a silent baseline. The dashboard always shows current
+eligible conditions. Offline/inactive users reconcile when next eligible; there
+is no guaranteed offline alert, inbox or external delivery.
+
+### Reminder configuration and meaning
+
+`SAFEGUARDING_REMINDERS_ENABLED` defaults to `false`. Explicit `true` requires all
+three whole-minute settings in the inclusive range **1..525600**:
+
+| Setting | Example development value | Condition |
+| --- | --- | --- |
+| `SAFEGUARDING_URGENT_UNASSIGNED_MINUTES` | 15 | Outstanding protected, urgent, unassigned |
+| `SAFEGUARDING_HIGH_UNASSIGNED_MINUTES` | 60 | Outstanding protected, high, unassigned |
+| `SAFEGUARDING_OUTSTANDING_MINUTES` | 1440 | Any outstanding protected case |
+
+These are case-age reminders using immutable **case creation** and database time,
+not elapsed continuous-unassigned time, time since protection/escalation, SLAs or
+legal requirements. The schema lacks reliable continuous assignment/protection
+timestamps; no historical values are invented. Notes never reset eligibility.
+Newly protected old cases and reopened old cases can qualify immediately. Assignment
+removes unassigned conditions but preserves the overall condition. Priority changes
+select the corresponding age threshold. Resolved/duplicate cases never qualify.
+Categories may overlap; `attention` counts each investigation once. Card actions
+use validated server-side reminder filters, preserving room and other filters,
+bounded pagination and cursor scope/revision checks.
+
+Invalid enabled settings fail reminders safely with a sanitised configuration
+status; investigation access and the ordinary outstanding badge remain available.
+No production configuration is enabled automatically. See `.env.example`.
+
+The server supplies only the earliest **future** applicable threshold. A controller
+has one cancellable deadline/debounce/retry timer, one current request and one
+coalesced follow-up, with two automatic failure retries respecting Retry-After.
+Timers use relative server timestamps and a monotonic browser clock, not the device
+wall clock for eligibility. The same already-attempted deadline cannot loop.
+Existing authentication expiry guards have their separate bounded security timer.
+Manual refresh remains available after automatic recovery is exhausted.
+
+### Notification ownership and confidentiality
+
+Within a mounted account/session owner, a single opaque baseline and one visible
+card bound memory. Duplicate invalidations, subscriptions, Strict Mode and unchanged
+reconciliation do not replay alerts. Related changes coalesce, with a ten-second
+presentation throttle (an empty-to-active workload or urgency upgrade may break
+that throttle). Dismissal retires in-flight presentation. The existing account
+Web Locks/BroadcastChannel coordinator chooses one foreground presenting tab and
+retains bounded opaque claims for 60 seconds. Only the opaque change fingerprint
+crosses that channel: no counts, case IDs or alert text. Reminder bursts sharing
+the same case fingerprint can coalesce within that window. Without coordination
+support, the badge/attention section works and supplementary alerts are suppressed.
+
+Logout, owner/session replacement, uncertainty, expiry, security withdrawal,
+disconnect, suspension and unmount clear counts/cards and cancel work. Generation
+checks fence transports ignoring cancellation. Protected state is never persisted
+in browser storage or public caches. Nothing automatically inspects evidence,
+changes an investigation, marks it read, or replays a mutation.
+
+CHAT-R31: client pagination notices retain progress wording during recovery, change
+to completed wording after success, and clear on subsequent manual refresh/filter
+application. Unrelated investigation success notices are preserved. Existing
+server-side bounded recovery and its accessible notice remain intact.
+
+No migrations, indexes, deployment manifest changes or realtime grants are required.
+The summary uses existing native keys, access joins and indexes; aggregation cost
+grows with authorised protected history, not evidence hydration. This ticket does
+not qualify production-scale capacity. Run `npm run chat:test:safeguarding-alerts`
+with the existing isolated fictional browser fixtures for the targeted alert,
+reminder, lifecycle, desktop/mobile and account-concealment scenarios.
+
+Email/push/SMS delivery, automatic assignment/resolution, legal deadlines and
+TS-CHAT-019 content controls remain out of scope.
+
 ## Validation
 
 `npm run chat:test:moderation` exercises the production web build, authenticated fictional personas, native Chromium and the actual realtime service against disposable PostgreSQL/PostGIS. `npm run chat:benchmark:moderation` measures production repositories, normal triggers, queue/detail/action latency, query plans, visibility density, concurrency and sustained connected publication. Large controlled recipients are distinguished from native rendering browsers. Existing unread/notifications benchmarks retain their independent thresholds.

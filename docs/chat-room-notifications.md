@@ -1,5 +1,11 @@
 # Group chat notifications
 
+Administrator safeguarding awareness now reuses this owner, foreground tab
+coordination and viewport. Its workload badge and case-age reminders are independent
+of ordinary group unread/preferences and never mark messages read. Only opaque
+change claims use the existing tab channel; protected counts remain inside the
+authenticated summary/controller. See [safeguarding alerts and configuration](chat-room-moderation.md#administrator-alerts-and-case-age-reminders-ts-chat-018).
+
 TS-CHAT-013 adds account-private in-app alerts, optional original Web Audio tones and persistent global/room preferences. Private messages, external browser push and email keep their independent settings and delivery. There is no notification inbox, external provider, recipient outbox or additional socket.
 
 ## Message moderation integration (TS-CHAT-014)

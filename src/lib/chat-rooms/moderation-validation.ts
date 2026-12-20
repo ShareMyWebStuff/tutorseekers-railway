@@ -3,6 +3,7 @@ import {
   type RoomModerationActionInput, type RoomModerationInspectionInput, type RoomModerationQueueInput, type RoomReportInput,
 } from "../../../shared/chat-room-moderation";
 import { ChatRoomError } from "./types";
+import { safeguardingReminderFilters } from "../../../shared/chat-safeguarding-alerts";
 import { validateRoomEnum, validateRoomFields, validateRoomUuid, validateRoomVersion } from "./validation";
 
 export const invalidModerationInput = (): never => { throw new ChatRoomError("INVALID_INPUT"); };
@@ -31,11 +32,12 @@ export function validateModerationAction(value: unknown): RoomModerationActionIn
     ...(action === "close_duplicate" ? { duplicateOfCaseId: validateRoomUuid(body.duplicateOfCaseId) } : {}) };
 }
 export function validateModerationQueue(value: unknown): RoomModerationQueueInput {
-  const fields = validateRoomFields(value, ["view", "roomId", "status", "assignment", "category", "priority", "sort", "cursor"]);
+  const fields = validateRoomFields(value, ["view", "roomId", "status", "assignment", "category", "priority", "sort", "cursor", "reminder"]);
   const safeguarding = fields.view === "safeguarding";
-  if (fields.view !== undefined && !safeguarding || !safeguarding && fields.assignment !== undefined) return invalidModerationInput();
+  if (fields.view !== undefined && !safeguarding || !safeguarding && (fields.assignment !== undefined || fields.reminder !== undefined)) return invalidModerationInput();
   if (fields.cursor !== undefined && (typeof fields.cursor !== "string" || !/^v1\.[A-Za-z0-9_-]{40,1500}$/.test(fields.cursor))) return invalidModerationInput();
   return { ...(safeguarding ? { view: "safeguarding" as const } : {}), ...(fields.roomId === undefined ? {} : { roomId: validateRoomUuid(fields.roomId) }),
+    ...(fields.reminder === undefined ? {} : { reminder: validateRoomEnum(fields.reminder, safeguardingReminderFilters) }),
     ...(safeguarding ? { status: validateRoomEnum(fields.status ?? "outstanding", safeguardingStatuses), assignment: validateRoomEnum(fields.assignment ?? "all", safeguardingAssignments) }
       : fields.status === undefined ? {} : { status: validateRoomEnum(fields.status, roomModerationStatuses) }),
     ...(fields.category === undefined ? {} : { category: validateRoomEnum(fields.category, roomReportCategories) }),

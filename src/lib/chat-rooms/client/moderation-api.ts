@@ -3,6 +3,7 @@ import { roomModerationActions, roomModerationPriorities, roomModerationStatuses
 import { messagingExpectedSessionHeader, messagingExpectedUserHeader } from "../../../../shared/messaging";
 import { MessagingClientError } from "../../messaging/client/errors";
 import { parseRetryAfterMs } from "../../realtime/retry";
+import { isSafeguardingAlertSummary } from "../../../../shared/chat-safeguarding-alerts";
 
 export class StaleModerationCursorClientError extends MessagingClientError {
   constructor() { super(400); }
@@ -51,7 +52,7 @@ function reporters(value: unknown): value is RoomModerationReporterDetails {
       && uuid(row.id) && uuid(row.reporterIdentityId) && roomReportCategories.includes(row.category as never) && text(row.information, 2000) && nullableName(row.reporterLabel) && date(row.createdAt));
 }
 
-export function createModerationApi(identity: { userId: string; sessionId: string }, fetcher: typeof fetch = fetch) {
+function createModerationRequester(identity: { userId: string; sessionId: string }, fetcher: typeof fetch) {
   async function request(path: string, signal: AbortSignal, input?: object, context?: string): Promise<Record<string, unknown>> {
     if (signal.aborted) throw new DOMException("Request cancelled", "AbortError");
     const abort = new AbortController(); let rejectCancellation: (error: Error) => void = () => undefined;
@@ -76,6 +77,20 @@ export function createModerationApi(identity: { userId: string; sessionId: strin
     catch (error) { if (signal.aborted) throw new DOMException("Request cancelled", "AbortError"); if (error instanceof MessagingClientError) throw error; throw new MessagingClientError(503); }
     finally { globalThis.clearTimeout(timer); signal.removeEventListener("abort", cancel); }
   }
+  return request;
+}
+
+export function createSafeguardingSummaryApi(identity: { userId: string; sessionId: string }, fetcher: typeof fetch = fetch) {
+  const request = createModerationRequester(identity, fetcher);
+  return async (signal: AbortSignal, roomId?: string) => {
+    const result = (await request(`/api/chat-rooms/moderation/safeguarding${roomId ? `?roomId=${encodeURIComponent(roomId)}` : ""}`, signal)).summary;
+    if (!isSafeguardingAlertSummary(result)) throw new MessagingClientError(503);
+    return result;
+  };
+}
+
+export function createModerationApi(identity: { userId: string; sessionId: string }, fetcher: typeof fetch = fetch) {
+  const request = createModerationRequester(identity, fetcher);
   const base = "/api/chat-rooms/moderation/cases";
   const target = (id: string) => { if (!uuid(id)) throw new MessagingClientError(400); return `${base}/${id}`; };
   return Object.freeze({

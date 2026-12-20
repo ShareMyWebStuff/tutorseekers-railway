@@ -13,6 +13,7 @@ import { createNotificationHandoff } from "../../lib/chat-rooms/client/notificat
 import { createGroupNotificationPresentation, type GroupNotificationCard, type GroupNotificationPresentation } from "../../lib/chat-rooms/client/notification-presentation";
 import { createNotificationTabCoordinator, type NotificationTabCoordinator } from "../../lib/chat-rooms/client/notification-tabs";
 import { Button } from "../ui/button";
+import { SafeguardingContext, SafeguardingNotificationViewport, useSafeguardingOwner } from "./safeguarding-alerts";
 
 type ActiveRoom = { roomId: string; ready: boolean; latest: boolean };
 type NotificationContext = { active(value: ActiveRoom | null): void; watch(roomId: string): () => void; rooms: Readonly<Record<string, RoomNotificationPreference>>; refresh(): void };
@@ -34,13 +35,14 @@ export function GroupNotificationsProvider({ children }: { children: ReactNode }
   const owner = uncertain ? freshOwner ?? confirmed.owner : freshOwner;
   const expiry = uncertain ? freshExpiry || confirmed.expiry : freshExpiry;
   if (!uncertain && (confirmed.owner !== freshOwner || confirmed.expiry !== freshExpiry)) setConfirmed({ owner: freshOwner, expiry: freshExpiry });
-  return <GroupNotificationOwner key={owner ?? "anonymous"} owner={owner} expiresAt={expiry} uncertain={uncertain}>{children}</GroupNotificationOwner>;
+  return <GroupNotificationOwner key={owner ?? "anonymous"} owner={owner} expiresAt={expiry} uncertain={uncertain} administratorHint={session.data?.user.role === "admin"}>{children}</GroupNotificationOwner>;
 }
 
-function GroupNotificationOwner({ owner, expiresAt, uncertain, children }: { owner: string | null; expiresAt: number; uncertain: boolean; children: ReactNode }) {
+function GroupNotificationOwner({ owner, expiresAt, uncertain, administratorHint, children }: { owner: string | null; expiresAt: number; uncertain: boolean; administratorHint: boolean; children: ReactNode }) {
   const identity = useMemo(() => owner ? JSON.parse(owner) as [string, string] : null, [owner]);
   const api = useMemo(() => identity ? createGroupNotificationApi({ userId: identity[0], sessionId: identity[1] }) : null, [identity]);
   const coordinator = useRef<NotificationTabCoordinator | null>(null), activeRoom = useRef<ActiveRoom | null>(null), suspended = useRef(false), connected = useRef(false);
+  const safeguarding = useSafeguardingOwner(owner, administratorHint, uncertain, id => coordinator.current?.isOwner() === true && coordinator.current.claim(id), undefined, expiresAt);
   const [serverClock] = useState(() => createNotificationServerClock());
   const audio = useRef<AudioContext | null>(null);
   const sound = useCallback(() => {
@@ -135,7 +137,7 @@ function GroupNotificationOwner({ owner, expiresAt, uncertain, children }: { own
     return () => { const count = watched.get(roomId) ?? 0; if (count <= 1) watched.delete(roomId); else watched.set(roomId, count - 1); };
   }, [fresh]);
   const value = useMemo<NotificationContext>(() => ({ rooms, refresh: fresh, active, watch }), [rooms, fresh, active, watch]);
-  return <Context.Provider value={value}><PresentationContext.Provider value={presentation}>{children}</PresentationContext.Provider></Context.Provider>;
+  return <SafeguardingContext.Provider value={safeguarding}><Context.Provider value={value}><PresentationContext.Provider value={presentation}>{children}</PresentationContext.Provider></Context.Provider></SafeguardingContext.Provider>;
 }
 
 /** The root layout reserves document space between navigation and main. A
@@ -144,7 +146,7 @@ export function GroupNotificationViewport() {
   const presentation = useContext(PresentationContext);
   const cards = useSyncExternalStore(presentation?.subscribe ?? noSubscription, presentation?.getSnapshot ?? emptySnapshot, presentation?.getServerSnapshot ?? emptySnapshot);
   if (!presentation) return null;
-  return <GroupNotificationStack cards={cards} dismiss={presentation.dismiss} pause={presentation.pause} resume={presentation.resume} />;
+  return <><GroupNotificationStack cards={cards} dismiss={presentation.dismiss} pause={presentation.pause} resume={presentation.resume} /><SafeguardingNotificationViewport /></>;
 }
 
 function GroupNotificationStack({ cards, dismiss, pause, resume }: { cards: readonly GroupNotificationCard[]; dismiss(id: string): void; pause(id: string): void; resume(id: string): void }) {

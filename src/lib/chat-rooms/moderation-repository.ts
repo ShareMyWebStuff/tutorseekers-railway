@@ -12,6 +12,8 @@ import { publishRealtimeEvent } from "../../../shared/server/realtime-event-publ
 import { getMessagingActorIdentity, type TrustedMessagingActor } from "../messaging/actor";
 import { createDirectoryCursorCodec } from "./directory-cursor";
 import { StaleModerationCursorError } from "./moderation-pagination";
+import type { SafeguardingAlertSummary } from "../../../shared/chat-safeguarding-alerts";
+import { safeguardingReminderSettings, safeguardingDeadlineSql, safeguardingLongDeadlineSql, safeguardingOutstandingSql, type SafeguardingReminderConfig } from "./safeguarding-reminders";
 import { roomMessageFence, sameRoomMessageFence } from "./message-repository";
 import { createRoomMessageTokenCodec } from "./message-token";
 import { messageModerationAuthorityRank, moderationCaseAccessSql, roomCaseActions } from "./moderation-policy";
@@ -53,11 +55,13 @@ export class ModerationRateLimitError extends ChatRoomError {
 export type RoomModerationRepositoryOptions = Readonly<{
   secret?: string; enabled?: boolean; ordinaryTenMinuteLimit?: number; ordinaryHourlyLimit?: number;
   safeguardingTenMinuteLimit?: number; safeguardingHourlyLimit?: number;
+  reminderConfig?: () => SafeguardingReminderConfig;
 }>;
 
 export function createRoomModerationRepository(pool: Pick<Pool, "connect">, options: RoomModerationRepositoryOptions = {}) {
-  validateRoomFields(options, ["secret", "enabled", "ordinaryTenMinuteLimit", "ordinaryHourlyLimit", "safeguardingTenMinuteLimit", "safeguardingHourlyLimit"]);
+  validateRoomFields(options, ["secret", "enabled", "ordinaryTenMinuteLimit", "ordinaryHourlyLimit", "safeguardingTenMinuteLimit", "safeguardingHourlyLimit", "reminderConfig"]);
   if (options.enabled !== undefined && typeof options.enabled !== "boolean") invalidModerationInput();
+  if (options.reminderConfig !== undefined && typeof options.reminderConfig !== "function") invalidModerationInput();
   const enabled = options.enabled ?? process.env.CHAT_ROOM_MODERATION_ENABLED === "true";
   const setting = (value: unknown, env: string, fallback: number) => {
     const result = value ?? (process.env[env] === undefined ? fallback : Number(process.env[env]));
@@ -134,6 +138,30 @@ export function createRoomModerationRepository(pool: Pick<Pool, "connect">, opti
     WHERE c.id=$1 AND ${moderationCaseAccessSql} AND ($2::boolean OR me.role<>'admin') AND ($4::uuid IS NULL OR viewer.id=$4) ORDER BY me.name,viewer.id LIMIT $3`, [row.id, row.authority === "platform_admin", identityId ? 1 : roomModerationLimits.candidates, identityId ?? null])).rows;
 
   return Object.freeze({
+    async safeguardingSummary(actor: TrustedMessagingActor, roomId?: string): Promise<SafeguardingAlertSummary> {
+      assertEnabled(); if (roomId !== undefined) validateRoomUuid(roomId);
+      return withChatRoomTransaction(pool, actor, roomId ? { roomId } : {}, async tx => {
+        if (!canCreatePlatformRoom(tx.actor).allowed) throw new ChatRoomError("NOT_AUTHORIZED", "ADMINISTRATION_REQUIRED");
+        const { config, status } = safeguardingReminderSettings(options.reminderConfig);
+        const rows = await tx.client.query<SafeguardingAlertSummary>(`WITH permitted AS MATERIALIZED (
+          SELECT c.id,c.revision,c.status,c.priority,c."assignedIdentityId",c."createdAt" ${caseAuthorityJoins}
+          WHERE c.protected AND ($2::uuid IS NULL OR c."roomId"=$2) AND ${moderationCaseAccessSql}
+        ), deadlines AS MATERIALIZED (SELECT *,${safeguardingDeadlineSql} AS "unassignedAt",${safeguardingLongDeadlineSql} AS "longAt"
+          FROM permitted WHERE ${safeguardingOutstandingSql}), moment AS MATERIALIZED (SELECT statement_timestamp() AS now)
+        SELECT count(*)::text AS outstanding,count(*) FILTER(WHERE priority='urgent')::text AS urgent,
+          count(*) FILTER(WHERE "assignedIdentityId" IS NULL)::text AS unassigned,
+          count(*) FILTER(WHERE priority='urgent' AND "unassignedAt"<=moment.now)::text AS "urgentUnassigned",
+          count(*) FILTER(WHERE priority='high' AND "unassignedAt"<=moment.now)::text AS "highUnassigned",
+          count(*) FILTER(WHERE "longAt"<=moment.now)::text AS "longRunning",
+          count(*) FILTER(WHERE "unassignedAt"<=moment.now OR "longAt"<=moment.now)::text AS attention,
+          $7::text AS "reminderStatus",${utc('min(LEAST(CASE WHEN "unassignedAt">moment.now THEN "unassignedAt" END,CASE WHEN "longAt">moment.now THEN "longAt" END))')} AS "nextReminderAt",
+          ${utc('(SELECT now FROM moment)')} AS "asOf",
+          (SELECT md5(COALESCE(string_agg(id::text||':'||revision::text,',' ORDER BY id),'')) FROM permitted) AS change
+          FROM deadlines CROSS JOIN moment`, [tx.actor.identityId, roomId ?? null, config.enabled, config.enabled ? config.urgentMinutes : null,
+          config.enabled ? config.highMinutes : null, config.enabled ? config.outstandingMinutes : null, status]);
+        return rows.rows[0];
+      });
+    },
     async rateLimit(actor: TrustedMessagingActor, write = false) {
       assertEnabled();
       return withChatRoomTransaction(pool, actor, { write: true }, async tx => {
@@ -192,6 +220,8 @@ export function createRoomModerationRepository(pool: Pick<Pool, "connect">, opti
       assertEnabled(); const input = validateModerationQueue(raw), { cursor: token, ...filters } = input;
       return withChatRoomTransaction(pool, actor, input.roomId ? { roomId: input.roomId } : {}, async tx => {
         if (input.view === "safeguarding" && !canCreatePlatformRoom(tx.actor).allowed) throw new ChatRoomError("NOT_AUTHORIZED", "ADMINISTRATION_REQUIRED");
+        const { config: reminderConfig } = safeguardingReminderSettings(options.reminderConfig);
+        if (input.reminder && !reminderConfig.enabled) invalidModerationInput();
         if (tx.actor.role !== "admin") {
           const eligibility = canAccessRoomDirectory(tx.actor); if (!eligibility.allowed) throw new ChatRoomError("NOT_AUTHORIZED", eligibility.reason);
           if (input.roomId) { const authority = resolveRoomModerationAuthority(tx.context); if (!authority.allowed || authority.authority === "room_member") unavailable(); }
@@ -223,6 +253,12 @@ export function createRoomModerationRepository(pool: Pick<Pool, "connect">, opti
             ${utc('min("createdAt")')} AS "oldestCreatedAt",${utc('statement_timestamp()')} AS "asOf"
           FROM permitted WHERE protected AND status IN ('open','under_review','escalated')
         ), selected AS MATERIALIZED (SELECT * FROM permitted WHERE ($3::text[] IS NULL OR status=ANY($3))
+          AND ($10::text IS NULL OR ($11::boolean AND ${safeguardingOutstandingSql} AND CASE $10
+            WHEN 'urgent_unassigned' THEN priority='urgent' AND "assignedIdentityId" IS NULL AND "createdAt"<=statement_timestamp()-$12::integer*interval '1 minute'
+            WHEN 'high_unassigned' THEN priority='high' AND "assignedIdentityId" IS NULL AND "createdAt"<=statement_timestamp()-$13::integer*interval '1 minute'
+            WHEN 'long_running' THEN "createdAt"<=statement_timestamp()-$14::integer*interval '1 minute'
+            WHEN 'attention' THEN "createdAt"<=statement_timestamp()-$14::integer*interval '1 minute' OR "assignedIdentityId" IS NULL AND
+              (priority='urgent' AND "createdAt"<=statement_timestamp()-$12::integer*interval '1 minute' OR priority='high' AND "createdAt"<=statement_timestamp()-$13::integer*interval '1 minute') END))
           AND ($8::text IS NULL OR $8='all' OR $8='unassigned' AND "assignedIdentityId" IS NULL OR $8='assigned' AND "assignedIdentityId" IS NOT NULL OR $8='mine' AND "assignedIdentityId"=$1)
           AND ($4::text IS NULL OR EXISTS(SELECT 1 FROM chat_room_message_report category_report WHERE category_report."caseId"=permitted.id AND category_report.category=$4))
           AND ($5::text IS NULL OR priority=$5)), page AS (
@@ -234,7 +270,8 @@ export function createRoomModerationRepository(pool: Pick<Pool, "connect">, opti
           LEFT JOIN messaging_identity ai ON ai.id=c."assignedIdentityId" LEFT JOIN "user" assignee ON assignee.id=ai."userId"
         ) SELECT (SELECT count(*)::text FROM selected) AS total,(SELECT count(*)::text FROM permitted WHERE status IN ('open','under_review','escalated')) AS outstanding,
           (SELECT md5(id::text||':'||revision::text) FROM selected WHERE id=$6) AS "anchorRevision",(SELECT row_to_json(safeguarding_totals) FROM safeguarding_totals) AS safeguarding,row_to_json(projected) AS item FROM (SELECT 1) base LEFT JOIN projected ON true ORDER BY ${prioritySort ? 'projected."priorityRank" ASC,' : ""}projected."createdAt" ${direction},projected.id ${direction}`,
-        [tx.actor.identityId, input.roomId ?? null, statuses, input.category ?? null, input.priority ?? null, cursor?.id ?? null, roomModerationLimits.page + 1, input.assignment ?? null, safeguarding])).rows;
+        [tx.actor.identityId, input.roomId ?? null, statuses, input.category ?? null, input.priority ?? null, cursor?.id ?? null, roomModerationLimits.page + 1, input.assignment ?? null, safeguarding,
+          input.reminder ?? null, reminderConfig.enabled, reminderConfig.enabled ? reminderConfig.urgentMinutes : null, reminderConfig.enabled ? reminderConfig.highMinutes : null, reminderConfig.enabled ? reminderConfig.outstandingMinutes : null])).rows;
         if (cursor && rows[0]?.anchorRevision !== cursor.revision) throw new StaleModerationCursorError();
         const items = rows.flatMap(row => row.item ? [row.item] : []), page = items.slice(0, roomModerationLimits.page), last = page.at(-1);
         return { items: page.map(summary), total: rows[0]?.total ?? "0", outstanding: rows[0]?.outstanding ?? "0", ...(safeguarding ? { safeguarding: rows[0].safeguarding } : {}), nextCursor: items.length > roomModerationLimits.page && last ? codec.encode(scope, "my-rooms", { id: last.id, revision: last.cursorRevision }, criteria) : null };

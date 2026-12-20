@@ -54,6 +54,7 @@ export type RoomModerationActionInput = Readonly<{
 }>;
 export type RoomModerationActionResult = Readonly<{ detail: RoomModerationCaseDetail | null; withdrawn: boolean }>;
 export type RoomModerationQueueInput = Readonly<{
+  reminder?: import("./chat-safeguarding-alerts").SafeguardingReminderFilter;
   view?: "safeguarding"; roomId?: string; status?: RoomModerationStatus | "outstanding" | "resolved" | "all"; category?: RoomReportCategory; priority?: RoomModerationPriority;
   assignment?: typeof safeguardingAssignments[number]; sort?: "newest" | "oldest" | "priority"; cursor?: string;
 }>;

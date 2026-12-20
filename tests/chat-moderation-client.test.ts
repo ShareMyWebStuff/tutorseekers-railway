@@ -200,3 +200,22 @@ test("queue client recognises only the explicit safe first-page recovery signal"
     await assert.rejects(api.queue({ cursor: "value" }, new AbortController().signal), error => error instanceof MessagingClientError && (error instanceof StaleModerationCursorClientError) === (retryFirstPage === true));
   }
 });
+
+for (const interaction of ["refresh", "query"] as const) test(`CHAT-R31 completed recovery notice clears on ${interaction}`, async () => {
+  const f = fixture(null), held = deferred<RoomModerationQueue>();
+  f.api.queue = async query => { if (query.cursor) throw new StaleModerationCursorClientError(); return held.promise; };
+  f.controller.query({ view: "safeguarding", cursor: "stale" }); await f.start();
+  assert.match(f.controller.getSnapshot().notice, /Returning to the first/);
+  f.advance(); await flush(); held.resolve(safeQueue()); await flush();
+  assert.equal(f.controller.getSnapshot().notice, "The investigation list has changed. You have been returned to the first matching page.");
+  if (interaction === "refresh") f.controller.refresh(); else f.controller.query({ view: "safeguarding", priority: "urgent" });
+  assert.equal(f.controller.getSnapshot().notice, ""); f.advance(); await flush();
+  f.controller.invalidate(); f.advance(); await flush(); assert.equal(f.controller.getSnapshot().notice, ""); f.controller.stop();
+});
+
+test("CHAT-R31 preserves unrelated moderation success notices and clears notices on owner concealment", async () => {
+  const f = fixture(); await f.start(); await f.controller.inspect("Fictional authorised inspection");
+  assert.equal(f.controller.getSnapshot().notice, "Protected inspection recorded.");
+  f.controller.refresh(); f.advance(); await flush(); assert.equal(f.controller.getSnapshot().notice, "Protected inspection recorded.");
+  f.controller.deny(); assert.equal(f.controller.getSnapshot().notice, ""); f.controller.stop();
+});
