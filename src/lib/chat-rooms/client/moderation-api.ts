@@ -29,7 +29,11 @@ export function isModerationDetail(value: unknown): value is RoomModerationCaseD
     && new Set(value.capabilities.actions).size === value.capabilities.actions.length && value.capabilities.actions.every(action => roomModerationActions.includes(action as never));
 }
 export function isModerationQueue(value: unknown): value is RoomModerationQueue {
-  return object(value) && fields(value, ["items", "nextCursor", "total", "outstanding"]) && Array.isArray(value.items) && value.items.length <= 25 && value.items.every(summary)
+  return object(value) && fields(value, ["items", "nextCursor", "total", "outstanding", ...(Object.hasOwn(value, "safeguarding") ? ["safeguarding"] : [])])
+    && (!Object.hasOwn(value, "safeguarding") || object(value.safeguarding) && fields(value.safeguarding, ["outstanding", "unassigned", "urgent", "underReview", "oldestCreatedAt", "asOf"])
+      && [value.safeguarding.outstanding, value.safeguarding.unassigned, value.safeguarding.urgent, value.safeguarding.underReview].every(counter)
+      && (value.safeguarding.oldestCreatedAt === null || date(value.safeguarding.oldestCreatedAt)) && date(value.safeguarding.asOf))
+    && Array.isArray(value.items) && value.items.length <= 25 && value.items.every(summary)
     && new Set(value.items.map(item => item.id)).size === value.items.length && (value.nextCursor === null || text(value.nextCursor, 4096)) && counter(value.total) && counter(value.outstanding);
 }
 function evidence(value: unknown): value is RoomModerationEvidence {
@@ -71,7 +75,7 @@ export function createModerationApi(identity: { userId: string; sessionId: strin
       if (!object(value) || !fields(value, ["id", "createdAt", "idempotent"]) || !uuid(value.id) || !date(value.createdAt) || typeof value.idempotent !== "boolean") throw new MessagingClientError(503);
       return value as RoomReportAcknowledgement;
     },
-    async queue(query: RoomModerationQueueInput, signal: AbortSignal) { const search = new URLSearchParams(); for (const [key, value] of Object.entries(query)) if (value) search.set(key, value); const result = (await request(`${base}${search.size ? `?${search}` : ""}`, signal)).queue; if (!isModerationQueue(result)) throw new MessagingClientError(503); return result; },
+    async queue(query: RoomModerationQueueInput, signal: AbortSignal) { const search = new URLSearchParams(); for (const [key, value] of Object.entries(query)) if (value) search.set(key, value); const result = (await request(`${base}${search.size ? `?${search}` : ""}`, signal)).queue; if (!isModerationQueue(result) || (query.view === "safeguarding") !== (result.safeguarding !== undefined)) throw new MessagingClientError(503); return result; },
     async detail(id: string, signal: AbortSignal, roomId?: string) { const result = (await request(target(id) + (roomId ? `?roomId=${encodeURIComponent(roomId)}` : ""), signal)).detail; if (!isModerationDetail(result) || result.case.id !== id || roomId && result.case.roomId !== roomId) throw new MessagingClientError(503); return result; },
     async inspect(id: string, input: RoomModerationInspectionInput, signal: AbortSignal) { const result = (await request(`${target(id)}/inspect`, signal, input)).evidence; if (!evidence(result) || result.caseId !== id || result.revision !== input.revision) throw new MessagingClientError(503); return result; },
     async reporters(id: string, input: RoomModerationInspectionInput, signal: AbortSignal) { const result = (await request(`${target(id)}/reporter-details`, signal, input)).reporterDetails; if (!reporters(result) || result.caseId !== id || result.revision !== input.revision) throw new MessagingClientError(503); return result; },

@@ -67,9 +67,12 @@ export function createRoomModerationApi(dependencies: Readonly<{ getService(head
       return json({ ok: true, report: { id: receipt.id, createdAt: receipt.createdAt, idempotent: receipt.idempotent } });
     }),
     queue: (request: Request) => execute(request, "GET", async service => {
-      const query = managementSearchParameters(request, ["roomId", "status", "category", "priority", "sort", "cursor"]);
-      const result = await service.repository.queue(service.actor, validateModerationQueue(Object.fromEntries(query)));
-      return json({ ok: true, queue: { items: result.items.map(projectCase), total: result.total, outstanding: result.outstanding, nextCursor: result.nextCursor } });
+      const query = managementSearchParameters(request, ["view", "roomId", "status", "assignment", "category", "priority", "sort", "cursor"]);
+      const input = validateModerationQueue(Object.fromEntries(query)), result = await service.repository.queue(service.actor, input);
+      const dashboard = result.safeguarding;
+      return json({ ok: true, queue: { items: result.items.map(projectCase), total: result.total, outstanding: result.outstanding, nextCursor: result.nextCursor,
+        ...(input.view === "safeguarding" && dashboard ? { safeguarding: { outstanding: dashboard.outstanding, unassigned: dashboard.unassigned, urgent: dashboard.urgent,
+          underReview: dashboard.underReview, oldestCreatedAt: dashboard.oldestCreatedAt, asOf: dashboard.asOf } } : {}) } });
     }),
     getCase: (request: Request, caseId: string) => execute(request, "GET", async service => {
       const roomId = managementSearchParameters(request, ["roomId"]).get("roomId");

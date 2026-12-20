@@ -24,6 +24,7 @@ export async function ModerationPageShell({ administrator = false, roomId, caseI
     // These metadata-only reads establish route authority. No evidence, report
     // explanation or internal free text enters HTML, RSC props or prefetch.
       if (query) {
+        if (query.view === "safeguarding" && !administrator) throw new ChatRoomError("NOT_AUTHORIZED");
         if (caseId) await repository.getCase(actor, { caseId, ...(roomId ? { roomId } : {}) });
         else await repository.queue(actor, query);
         owner = identity;

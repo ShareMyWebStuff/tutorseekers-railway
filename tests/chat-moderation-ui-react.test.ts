@@ -17,7 +17,7 @@ const flush = async () => { for (let n = 0; n < 30; n++) await Promise.resolve()
 const deferred = <T>() => { let resolve!: (value: T) => void; const promise = new Promise<T>(yes => { resolve = yes; }); return { promise, resolve }; };
 let authFetch: () => Promise<Response>;
 
-async function fixture(t: TestContext, mode: "report" | "detail" = "detail", reporterPermission = true) {
+async function fixture(t: TestContext, mode: "report" | "detail" | "queue" = "detail", reporterPermission = true) {
   const dom = new JSDOM("<html><body><div id='root'></div></body></html>", { url: "http://localhost:3000/admin/chat-rooms/reports", pretendToBeVisual: true });
   const globals = { window: dom.window, self: dom.window, document: dom.window.document, navigator: dom.window.navigator, HTMLElement: dom.window.HTMLElement, HTMLInputElement: dom.window.HTMLInputElement, HTMLTextAreaElement: dom.window.HTMLTextAreaElement, HTMLButtonElement: dom.window.HTMLButtonElement, HTMLSelectElement: dom.window.HTMLSelectElement, Element: dom.window.Element, DocumentFragment: dom.window.DocumentFragment, Node: dom.window.Node, NodeFilter: dom.window.NodeFilter, Event: dom.window.Event, CustomEvent: dom.window.CustomEvent, MutationObserver: dom.window.MutationObserver, getComputedStyle: dom.window.getComputedStyle, IS_REACT_ACT_ENVIRONMENT: true };
   const previous = new Map(Object.keys(globals).map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
@@ -28,8 +28,10 @@ async function fixture(t: TestContext, mode: "report" | "detail" = "detail", rep
   const data = { user: { id: userId, name: "Investigator", email: "moderation@example.test", emailVerified: true, createdAt: new Date(), updatedAt: new Date() }, session: { id: sessionId, userId, token: "fictional-token", expiresAt: new Date(Date.now() + 3600000), createdAt: new Date(), updatedAt: new Date() } };
   authFetch = async () => Response.json(data);
   const requests: { path: string; method: string; body: Record<string, unknown> | null; signal: AbortSignal | null | undefined }[] = [];
+  const queue = { items: [{ ...initialDetail.case, protected: true, priority: "urgent", status: "under_review" }], total: "35", outstanding: "35", nextCursor: "v1." + "x".repeat(80), safeguarding: { outstanding: "35", unassigned: "12", urgent: "9", underReview: "7", oldestCreatedAt: timestamp, asOf: "2026-12-20T16:00:00.000Z" } };
   let detail = { ...initialDetail, capabilities: { ...initialDetail.capabilities, reporterDetails: reporterPermission } };
   let respond = async (path: string, init?: RequestInit): Promise<Response> => {
+    if (mode === "queue" && new URL(path, "http://localhost:3000").pathname === "/api/chat-rooms/moderation/cases") return Response.json({ ok: true, queue });
     if (path.endsWith("/inspect")) return Response.json({ ok: true, evidence: initialEvidence });
     if (path.endsWith("/reporter-details")) return Response.json({ ok: true, reporterDetails: { caseId: id(1), revision: "1", reports: [{ id: id(9), category: "harassment", information: "Private reporter explanation", reporterIdentityId: id(10), reporterLabel: "Protected reporter", createdAt: timestamp }], nextCursor: null } });
     if (path.endsWith("/reports")) return Response.json({ ok: true, report: { id: id(9), createdAt: timestamp, idempotent: false } });
@@ -50,12 +52,13 @@ async function fixture(t: TestContext, mode: "report" | "detail" = "detail", rep
   const root = createRoot(dom.window.document.getElementById("root")!); let unmounted = false, currentMessage = originalMessage, ready = true;
   const pauses: boolean[] = [];
   const reporting = (_messageId: string, active: boolean) => { pauses.push(active); };
-  const render = () => root.render(createElement(StrictMode, null, createElement(RealtimeControllerProvider, { controller: realtime, authentication: { status: "authenticated", userId, sessionId, expiresAt: data.session.expiresAt.getTime() } }, mode === "detail" ? createElement(ModerationWorkspace, { userId, sessionId, caseId: id(1), administrator: true }) : createElement(MessageReportAction, { roomId: id(2), roomName: "Fictional study room", message: currentMessage, ready, context: "original-context", userId, sessionId, reporting }))));
+  const render = () => root.render(createElement(StrictMode, null, createElement(RealtimeControllerProvider, { controller: realtime, authentication: { status: "authenticated", userId, sessionId, expiresAt: data.session.expiresAt.getTime() } }, mode !== "report" ? createElement(ModerationWorkspace, { userId, sessionId, ...(mode === "detail" ? { caseId: id(1) } : { query: { view: "safeguarding" } }), administrator: true }) : createElement(MessageReportAction, { roomId: id(2), roomName: "Fictional study room", message: currentMessage, ready, context: "original-context", userId, sessionId, reporting }))));
   await act(async () => { render(); await flush(); });
   const unmount = async () => { if (!unmounted) { unmounted = true; await act(async () => { root.unmount(); await flush(); }); } };
   t.after(async () => { await unmount(); dom.window.close(); for (const [key, descriptor] of previous) if (descriptor) Object.defineProperty(globalThis, key, descriptor); else Reflect.deleteProperty(globalThis, key); });
   const document = dom.window.document;
   const eventually = async (check: () => boolean) => { const end = Date.now() + 3000; while (!check() && Date.now() < end) await act(async () => { await new Promise(resolve => setTimeout(resolve, 10)); await flush(); }); assert(check(), document.body.textContent ?? "UI did not become ready"); };
+  if (mode === "queue") await eventually(() => !!document.querySelector('[aria-label="Safeguarding summary"]'));
   if (mode === "detail") await eventually(() => !!document.querySelector("[data-case-id]"));
   const button = (label: string) => [...document.querySelectorAll("button")].find(button => button.textContent === label || button.getAttribute("aria-label") === label)!;
   const field = (label: string) => [...document.querySelectorAll("label")].find(element => element.querySelector("span")?.textContent === label)!.querySelector<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>("input,textarea,select")!;
@@ -172,4 +175,30 @@ test("report conflict preserves the draft and explains how to recheck current co
   const alert = f.document.querySelector('[role="alert"]')?.textContent ?? "";
   assert.match(alert, /Room access or this report has changed/); assert.match(alert, /Your details are kept here/); assert.match(alert, /Reopen the conversation to check current access before trying again/);
   assert.equal(f.requests.length, 1); assert.equal(f.dom.window.location.href, location); assert.equal(f.document.querySelectorAll('[role="dialog"]').length, 1);
+});
+
+
+test("safeguarding cards are accessible; draft edits do not rewrite applied pagination or return context", async t => {
+  const f = await fixture(t, "queue"), summary = f.document.querySelector('[aria-label="Safeguarding summary"]'); assert(summary);
+  assert.match(summary.textContent!, /Counts overlap/); assert.match(summary.textContent!, /1 day, 4 hours/);
+  assert.equal(summary.querySelectorAll("button").length, 4);
+  const next = () => f.document.querySelector<HTMLAnchorElement>('a[href*="cursor="]')!;
+  const review = () => [...f.document.querySelectorAll<HTMLAnchorElement>("a")].find(link => link.textContent === "Review case")!;
+  await f.type(f.field("Report priority"), "urgent"); assert(!next().href.includes("priority=urgent"));
+  assert(review().href.includes("view=safeguarding")); assert(!review().href.includes("cursor="));
+  await f.click(f.button("Apply report filters")); await f.eventually(() => f.requests.some(request => request.path.includes("priority=urgent")) && !!f.document.querySelector('[aria-label="Safeguarding summary"]'));
+  assert(next().href.includes("priority=urgent")); assert(f.dom.window.location.search.includes("priority=urgent"));
+  const assignment = f.field("Assignment"); assert.equal(assignment.tagName, "SELECT");
+  const urgent = [...f.document.querySelectorAll<HTMLButtonElement>('[aria-label="Safeguarding summary"] button')].find(button => button.textContent?.includes("Urgent outstanding"))!;
+  await f.click(urgent); await f.eventually(() => f.requests.some(request => new URL(request.path, "http://localhost:3000").searchParams.get("status") === "outstanding") && !!f.document.querySelector('[aria-label="Safeguarding summary"]'));
+  const applied = new URL(f.requests.at(-1)!.path, "http://localhost:3000").searchParams;
+  assert.equal(applied.get("priority"), "urgent"); assert.equal(applied.get("assignment"), "all"); assert.equal(applied.get("sort"), "priority");
+  assert(f.requests.every(request => !request.path.includes("/inspect") && !request.path.includes("/reporter-details")));
+});
+test("safeguarding reset and account switching conceal cards and fence late summary responses", async t => {
+  const f = await fixture(t, "queue"), held = deferred<Response>(); f.response(async () => held.promise);
+  await f.emit("chat:moderation-changed", { version: 1, reset: true });
+  assert.equal(f.document.querySelector('[aria-label="Safeguarding summary"]'), null);
+  await f.auth("switch"); held.resolve(Response.json({ ok: true, queue: { items: [], total: "999", outstanding: "999", nextCursor: null, safeguarding: { outstanding: "999", unassigned: "999", urgent: "999", underReview: "999", oldestCreatedAt: null, asOf: timestamp } } }));
+  await act(flush); assert.equal(f.document.querySelector('[aria-label="Safeguarding summary"]'), null); assert(!f.document.body.textContent?.includes("999"));
 });

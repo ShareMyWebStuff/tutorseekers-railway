@@ -1,5 +1,5 @@
 import {
-  roomModerationActions, roomModerationPriorities, roomModerationStatuses, roomReportCategories,
+  roomModerationActions, roomModerationPriorities, roomModerationStatuses, roomReportCategories, safeguardingStatuses, safeguardingAssignments,
   type RoomModerationActionInput, type RoomModerationInspectionInput, type RoomModerationQueueInput, type RoomReportInput,
 } from "../../../shared/chat-room-moderation";
 import { ChatRoomError } from "./types";
@@ -31,12 +31,15 @@ export function validateModerationAction(value: unknown): RoomModerationActionIn
     ...(action === "close_duplicate" ? { duplicateOfCaseId: validateRoomUuid(body.duplicateOfCaseId) } : {}) };
 }
 export function validateModerationQueue(value: unknown): RoomModerationQueueInput {
-  const fields = validateRoomFields(value, ["roomId", "status", "category", "priority", "sort", "cursor"]);
+  const fields = validateRoomFields(value, ["view", "roomId", "status", "assignment", "category", "priority", "sort", "cursor"]);
+  const safeguarding = fields.view === "safeguarding";
+  if (fields.view !== undefined && !safeguarding || !safeguarding && fields.assignment !== undefined) return invalidModerationInput();
   if (fields.cursor !== undefined && (typeof fields.cursor !== "string" || !/^v1\.[A-Za-z0-9_-]{40,1500}$/.test(fields.cursor))) return invalidModerationInput();
-  return { ...(fields.roomId === undefined ? {} : { roomId: validateRoomUuid(fields.roomId) }),
-    ...(fields.status === undefined ? {} : { status: validateRoomEnum(fields.status, roomModerationStatuses) }),
+  return { ...(safeguarding ? { view: "safeguarding" as const } : {}), ...(fields.roomId === undefined ? {} : { roomId: validateRoomUuid(fields.roomId) }),
+    ...(safeguarding ? { status: validateRoomEnum(fields.status ?? "outstanding", safeguardingStatuses), assignment: validateRoomEnum(fields.assignment ?? "all", safeguardingAssignments) }
+      : fields.status === undefined ? {} : { status: validateRoomEnum(fields.status, roomModerationStatuses) }),
     ...(fields.category === undefined ? {} : { category: validateRoomEnum(fields.category, roomReportCategories) }),
     ...(fields.priority === undefined ? {} : { priority: validateRoomEnum(fields.priority, roomModerationPriorities) }),
-    ...(fields.sort === undefined ? {} : { sort: validateRoomEnum(fields.sort, ["newest", "oldest"] as const) }),
+    ...(safeguarding ? { sort: validateRoomEnum(fields.sort ?? "priority", ["priority", "newest", "oldest"] as const) } : fields.sort === undefined ? {} : { sort: validateRoomEnum(fields.sort, ["newest", "oldest"] as const) }),
     ...(fields.cursor === undefined ? {} : { cursor: fields.cursor as string }) };
 }

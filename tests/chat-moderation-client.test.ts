@@ -14,6 +14,7 @@ const detail = (revision = "1"): RoomModerationCaseDetail => ({
 });
 const evidence = (revision = "1"): RoomModerationEvidence => ({ caseId: id(1), revision, message: { id: id(3), body: "Immutable target evidence", authorLabel: "Member", createdAt: now, removed: false }, actions: [], nextCursor: null });
 const queue = (): RoomModerationQueue => ({ items: [detail().case], nextCursor: null, total: "1", outstanding: "1" });
+const safeQueue = (count = "1"): RoomModerationQueue => ({ ...queue(), safeguarding: { outstanding: count, unassigned: count, urgent: "0", underReview: "0", oldestCreatedAt: now, asOf: now } });
 const deferred = <T>() => { let resolve!: (value: T) => void, reject!: (error: unknown) => void; const promise = new Promise<T>((yes, no) => { resolve = yes; reject = no; }); return { promise, resolve, reject }; };
 const flush = async () => { for (let n = 0; n < 20; n++) await Promise.resolve(); };
 function fakeClock() {
@@ -160,4 +161,27 @@ test("aborting a transport which ignores cancellation still rejects and cannot s
   const result = api.detail(id(1), abort.signal); abort.abort();
   await assert.rejects(result, (error: unknown) => error instanceof Error && error.name === "AbortError");
   held.resolve(Response.json({ ok: true, detail: detail() })); await flush();
+});
+
+
+test("safeguarding filter ownership fences late rows and summary counts even with ignored cancellation", async () => {
+  const f = fixture(null), held = deferred<RoomModerationQueue>(); let first = true;
+  f.api.queue = async () => { if (first) { first = false; return held.promise; } return safeQueue("12"); };
+  f.controller.query({ view: "safeguarding", priority: "high" }); await f.start();
+  f.controller.query({ view: "safeguarding", priority: "urgent" }); f.advance(); await flush();
+  assert.equal(f.controller.getSnapshot().queue?.safeguarding?.outstanding, "12");
+  held.resolve(safeQueue("999")); await flush(); assert.equal(f.controller.getSnapshot().queue?.safeguarding?.outstanding, "12");
+  assert.equal(f.controller.getQuery().priority, "urgent");
+  f.controller.deny(); assert.equal(f.controller.getSnapshot().queue, null); f.controller.stop(); assert.equal(f.timers.size, 0);
+});
+test("stale safeguarding cursors recover once to the first applied page without replaying mutations", async () => {
+  const f = fixture(null); let calls = 0;
+  f.api.queue = async query => { calls++; if (query.cursor) throw new MessagingClientError(400); return safeQueue(); };
+  f.controller.query({ view: "safeguarding", cursor: "stale" }); await f.start(); f.advance(); await flush();
+  assert.equal(calls, 2); assert.equal(f.controller.getQuery().cursor, undefined); assert.equal(f.controller.getSnapshot().access, "ready");
+  assert.equal(f.calls.action, 0); f.controller.suspend(); assert.equal(f.controller.getSnapshot().queue, null); f.controller.stop();
+});
+test("safeguarding client projections reject malformed or hidden summary metadata", () => {
+  assert(isModerationQueue(safeQueue()));
+  for (const patch of [{ outstanding: "-1" }, { asOf: "invalid" }, { information: "private" }, { oldestCreatedAt: 42 }]) assert.equal(isModerationQueue({ ...safeQueue(), safeguarding: { ...safeQueue().safeguarding, ...patch } }), false);
 });
