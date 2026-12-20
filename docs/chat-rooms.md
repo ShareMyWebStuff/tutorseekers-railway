@@ -1,5 +1,15 @@
 # Chat room architecture and management
 
+## Message reporting and moderation (TS-CHAT-014)
+
+An authorised incoming message offers **Message actions → Report message**. The responsive dialog shows only a limited current preview, category and optional plain-text information (required for Other). Submission uses the original room context and a retry UUID; acknowledgement stays open until dismissed. Opening the menu/dialog pauses automatic read observation while preserving the conversation, draft and scroll anchor. Reporting does not block an author or publish anything into chat.
+
+Eligible investigators use `/chat-rooms/[roomId]/moderation`; administrators use `/admin/chat-rooms/reports`. Queue filters, bounded case pages and outstanding **case** counts are independent of group unread counts. Metadata contains no message bodies or report explanations. Reading one target requires an explicit audited inspection; reporter identities and potentially identifying explanations require a separate administrator inspection. Author/reporter conflicts and current hierarchy, safeguarding, membership, blocking and session policy remain authoritative.
+
+Soft removal preserves migration 017's immutable original message and records separate moderation state. Ordinary history, pagination, reconciliation and send retries return a safe placeholder; monotone per-message revisions fence delayed browser responses. Reconciliation repairs retained older history without resetting room admission, typing, occupancy or the reading window. Removal excludes the target from unread eligibility and withdraws its optional notification contribution; restoration neither rewinds a cursor nor sends a new-message alert.
+
+Apply additive migration 031 and reviewed grants, then update **every** message-reading web/realtime path before setting `CHAT_ROOM_MODERATION_ENABLED=true`. Keep that write gate off during a mixed-version rollout. A rollback must retain moderation/audit records and compatible visibility filtering; disabling the gate does not make an old reader safe. See [message moderation](chat-room-moderation.md), [administrator navigation](chat-room-administration.md) and [tutor navigation](tutor-room-management.md) for operational details. Earlier ticket sections retain their original scope and evidence.
+
 ## Group in-app notifications (TS-CHAT-013)
 
 Account settings and joined-room workspace controls now offer independent global notification, optional sound, privacy content and persistent room mute preferences. Muting preserves all message, unread, occupancy and typing behaviour. Only newly committed authorised incoming messages can produce a bounded in-app alert; the unread invalidation is unchanged. Apply additive migration 030 and reviewed grants, update compatible realtime consumers, then web. See [group notification architecture](chat-room-notifications.md) and [handover](ts-chat-013-handover.md).

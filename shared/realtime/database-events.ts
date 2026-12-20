@@ -3,6 +3,9 @@ import type { DatabaseEventParseResult, DatabaseRealtimeEvent } from "./database
 export const realtimeNotificationChannel = "tutorseekers_realtime";
 export const maximumDatabaseEventBytes = 2_048;
 export const databaseEventFields = Object.freeze({
+  "chat.room.message_moderated": ["roomId", "messageId", "revision", "removed"],
+  "chat.moderation.case_changed": ["caseId", "roomId", "protected", "wasProtected"],
+  "chat.moderation.investigator_withdrawn": ["userId"],
   "chat.notifications.preference_changed": ["userId", "roomId"],
   "chat.room.read_changed": ["userId"],
   "chat.room.message_created": ["roomId", "messageId"],
@@ -57,6 +60,14 @@ export function validateDatabaseRealtimeEvent(value: unknown): DatabaseRealtimeE
   // Copy only allowlisted primitive fields. Inherited fields, custom toJSON
   // behavior and later caller mutations cannot change a validated event.
   switch (value.type) {
+    case "chat.room.message_moderated": return typeof value.roomId === "string" && uuid.test(value.roomId) && typeof value.messageId === "string" && uuid.test(value.messageId)
+      && typeof value.removed === "boolean" && typeof value.revision === "string" && /^[1-9][0-9]{0,18}$/.test(value.revision) && BigInt(value.revision) <= BigInt("9223372036854775807")
+      ? Object.freeze({ ...envelope, type: "chat.room.message_moderated", roomId: value.roomId, messageId: value.messageId, revision: value.revision, removed: value.removed }) : null;
+    case "chat.moderation.case_changed": return typeof value.caseId === "string" && uuid.test(value.caseId) && typeof value.roomId === "string" && uuid.test(value.roomId)
+      && typeof value.protected === "boolean" && typeof value.wasProtected === "boolean"
+      ? Object.freeze({ ...envelope, type: "chat.moderation.case_changed", caseId: value.caseId, roomId: value.roomId, protected: value.protected, wasProtected: value.wasProtected }) : null;
+    case "chat.moderation.investigator_withdrawn": return isIdentifier(value.userId)
+      ? Object.freeze({ ...envelope, type: "chat.moderation.investigator_withdrawn", userId: value.userId }) : null;
     case "chat.notifications.preference_changed": return isIdentifier(value.userId) && (value.roomId === null || typeof value.roomId === "string" && uuid.test(value.roomId))
       ? Object.freeze({ ...envelope, type: "chat.notifications.preference_changed", userId: value.userId, roomId: value.roomId }) : null;
     case "chat.room.read_changed": return isIdentifier(value.userId)

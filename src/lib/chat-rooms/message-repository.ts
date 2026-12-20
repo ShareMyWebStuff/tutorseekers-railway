@@ -1,11 +1,12 @@
 import { createHmac } from "node:crypto";
 import type { Pool } from "pg";
+import { safeRoomMessageColumns } from "../../../shared/server/room-message-visibility-sql";
 import { getMessagingActorIdentity, type TrustedMessagingActor } from "../messaging/actor";
 import { createRoomMemberActionCodec } from "./member-action-token";
 import { roomMessageLimits } from "./message-config";
 import { createRoomMessageTokenCodec, type RoomMessageFence } from "./message-token";
 import type { RoomChatBootstrap, RoomChatMessage, RoomChatRoom, RoomChatShell, RoomMessagePage, RoomMessageRateAction, RoomMessageReadInput, RoomMessageReconcileInput, RoomMessageReconciliation, RoomMessageSendResult, RoomMessageVisibility } from "./message-types";
-import { canLeaveRoom, canManageRoom, canReadRoomMessages, canSendRoomMessage } from "./permissions";
+import { canLeaveRoom, canManageRoom, canModerateRoom, canReadRoomMessages, canSendRoomMessage } from "./permissions";
 import { listRoomMessagesInTransaction, persistRoomMessageInTransaction } from "./repository";
 import { unblockedIdentityPredicate, withChatRoomTransaction, type ChatRoomTransaction } from "./transactions";
 import { ChatRoomError, type ChatRoomMessage } from "./types";
@@ -39,7 +40,19 @@ async function projectMessages(tx: ChatRoomTransaction, messages: readonly ChatR
     COALESCE(NULLIF(left(btrim(u.name),100),''),'Former member') AS "displayName"
     FROM messaging_identity i LEFT JOIN "user" u ON u.id=i."userId" WHERE i.id=ANY($1::uuid[])`, [[...new Set(messages.map(message => message.senderIdentityId))]])).rows;
   return messages.map(message => ({ id: message.id, body: message.body, createdAt: message.createdAt,
-    displayName: authors.find(author => author.id === message.senderIdentityId)?.displayName ?? "Former member", isOwnMessage: message.senderIdentityId === tx.actor.identityId }));
+    displayName: message.removed ? "Participant" : authors.find(author => author.id === message.senderIdentityId)?.displayName ?? "Former member",
+    isOwnMessage: message.senderIdentityId === tx.actor.identityId, removed: message.removed === true, moderationRevision: message.moderationRevision ?? "0" }));
+}
+
+/** A retained ID can stay readable while its original body is removed. Always
+ * replace its projection, including targets outside the newly fetched page. */
+async function retainedMessages(tx: ChatRoomTransaction, roomId: string, history: string, ids: readonly string[]): Promise<readonly RoomChatMessage[]> {
+  if (!ids.length) return [];
+  const rows = (await tx.client.query<ChatRoomMessage>(`SELECT ${safeRoomMessageColumns()} FROM chat_room_message message
+    LEFT JOIN chat_room_message_moderation moderation ON moderation."messageId"=message.id
+    WHERE message."roomId"=$1 AND message.id=ANY($2::uuid[]) AND message."messageSequence">=$3::bigint
+      AND ${unblockedIdentityPredicate('message."senderIdentityId"', '$4::uuid')}`, [roomId, ids, history, tx.actor.identityId])).rows;
+  return projectMessages(tx, rows);
 }
 
 async function roomProjection(tx: ChatRoomTransaction): Promise<RoomChatRoom> {
@@ -51,15 +64,27 @@ async function roomProjection(tx: ChatRoomTransaction): Promise<RoomChatRoom> {
     readOnlyMessage: canSend ? null : room.status === "locked" ? "This room is locked. You can still read available messages."
       : room.status === "archived" ? "This room is archived. You can still read permitted history."
         : room.postingMode === "owner_only" ? "Only the room tutor can post messages." : "Only the room tutor and moderators can post messages.",
-    canLeave: canLeaveRoom(tx.context).allowed, canManage: canManageRoom(tx.context).allowed };
+    canLeave: canLeaveRoom(tx.context).allowed, canManage: canManageRoom(tx.context).allowed,
+    canModerateMessages: process.env.CHAT_ROOM_MODERATION_ENABLED === "true" && canModerateRoom(tx.context).allowed };
 }
 
-export async function roomMessageVisibilityKey(actor: TrustedMessagingActor, roomId: string, tx: ChatRoomTransaction, secret: string): Promise<string> {
+export async function roomMessageVisibilityKey(actor: TrustedMessagingActor, roomId: string, tx: ChatRoomTransaction, secret: string, includeModeration = false): Promise<string> {
   const { digest } = (await tx.client.query<{ digest: string }>(`SELECT md5(COALESCE(string_agg("blockerIdentityId"::text||':'||"blockedIdentityId"::text,','
     ORDER BY "blockerIdentityId","blockedIdentityId"),'')) AS digest FROM user_block WHERE "blockerIdentityId"=$1 OR "blockedIdentityId"=$1`, [tx.actor.identityId])).rows[0];
   const current = fence(tx);
-  return createHmac("sha256", secret).update(JSON.stringify(["room-message-visibility-v1", getMessagingActorIdentity(actor), roomId,
-    { admission: current.admission, history: current.history, revision: current.revision }, digest])).digest("base64url");
+  const values: unknown[] = ["room-message-visibility-v1", getMessagingActorIdentity(actor), roomId,
+    { admission: current.admission, history: current.history, revision: current.revision }, digest];
+  if (includeModeration) {
+    // Only the requesting viewer's visible peer targets affect this opaque
+    // snapshot stamp. A room-global counter would reveal hidden activity.
+    const content = (await tx.client.query<{ change: string }>(`SELECT COALESCE((SELECT moderation."changeSequence" FROM chat_room_message_moderation moderation
+      JOIN chat_room_message message ON message.id=moderation."messageId" WHERE moderation."roomId"=$1
+        AND message."messageSequence">=$2::bigint AND message."senderIdentityId"<>$3::uuid
+        AND ${unblockedIdentityPredicate('message."senderIdentityId"', '$3::uuid')}
+      ORDER BY moderation."changeSequence" DESC LIMIT 1),0)::text AS change`, [roomId, current.history, tx.actor.identityId])).rows[0].change;
+    values.push("visible-moderation-v1", content);
+  }
+  return createHmac("sha256", secret).update(JSON.stringify(values)).digest("base64url");
 }
 
 export function createRoomMessageRepository(pool: Pick<Pool, "connect">, options: Readonly<{ secret?: string; readLimit?: number; sendLimit?: number }> = {}) {
@@ -142,9 +167,8 @@ export function createRoomMessageRepository(pool: Pick<Pool, "connect">, options
           if (!sameFence(cursor, current) || BigInt(cursor.position!) < BigInt(current.history) - BigInt(1)
             || BigInt(cursor.position!) >= BigInt(tx.context.room!.nextMessageSequence)) conflict();
         }
-        const allowed = ids.length ? (await tx.client.query<{ id: string }>(`SELECT id FROM chat_room_message WHERE "roomId"=$1 AND id=ANY($2::uuid[])
-          AND "messageSequence">=$3::bigint AND ${unblockedIdentityPredicate('chat_room_message."senderIdentityId"', '$4::uuid')}`, [roomId, ids, original.history, tx.actor.identityId])).rows : [];
-        return { allowedIds: allowed.map(row => row.id), reset, page: await page(actor, roomId, tx, reset ? {} : input, key) };
+        const updatedMessages = await retainedMessages(tx, roomId, original.history, ids);
+        return { allowedIds: updatedMessages.map(row => row.id), updatedMessages, reset, page: await page(actor, roomId, tx, reset ? {} : input, key) };
       });
     },
     send(actor: TrustedMessagingActor, input: Readonly<{ roomId: string; context: string; body: string; clientMessageId: string }>): Promise<RoomMessageSendResult> {
@@ -163,9 +187,8 @@ export function createRoomMessageRepository(pool: Pick<Pool, "connect">, options
       const ids = [...new Set(input.ids.map(validateRoomUuid))];
       return withChatRoomTransaction(pool, actor, { roomId }, async tx => {
         const original = context(actor, roomId, tx, input.context);
-        const allowed = (await tx.client.query<{ id: string }>(`SELECT id FROM chat_room_message WHERE "roomId"=$1 AND id=ANY($2::uuid[])
-          AND "messageSequence">=$3::bigint AND ${unblockedIdentityPredicate('chat_room_message."senderIdentityId"', '$4::uuid')}`, [roomId, ids, original.history, tx.actor.identityId])).rows;
-        return { allowedIds: allowed.map(row => row.id), visibilityKey: await visibilityKey(actor, roomId, tx), room: await roomProjection(tx) };
+        const updatedMessages = await retainedMessages(tx, roomId, original.history, ids);
+        return { allowedIds: updatedMessages.map(row => row.id), updatedMessages, visibilityKey: await visibilityKey(actor, roomId, tx), room: await roomProjection(tx) };
       });
     },
     rateLimit(actor: TrustedMessagingActor, input: Readonly<{ action: RoomMessageRateAction }>): Promise<Readonly<{ allowed: boolean; retryAfter: number }>> {

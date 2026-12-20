@@ -43,7 +43,7 @@ export type ChatRoomMember = Readonly<{
 
 export type ChatRoomMessage = Readonly<{
   id: string; roomId: string; senderIdentityId: string; senderMembershipGeneration: string;
-  messageSequence: string; body: string; clientMessageId: string | null; createdAt: string;
+  messageSequence: string; body: string; clientMessageId: string | null; createdAt: string; removed?: boolean; moderationRevision?: string;
 }>;
 /** One durable row per authority layer. Cleared rows remain to preserve their
  * protected provenance and version; a later imposition increments that version. */

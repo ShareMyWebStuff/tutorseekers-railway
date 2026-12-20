@@ -45,7 +45,7 @@ export async function liveRoomBrowserFixture(t: TestContext) {
   function shutdownState(instance: Service) {
     return { sockets: instance.io.sockets.sockets.size, transports: instance.io.engine.clientsCount, listening: instance.httpServer.listening,
       occupancy: instance.rooms.getOccupancyDiagnostics(), typing: instance.rooms.getTypingDiagnostics(), roomAuthority: instance.rooms.getDiagnostics(),
-      unread: instance.notifications.unread.diagnostics(), groupNotifications: instance.notifications.group.diagnostics(), pool: serviceStores.get(instance)?.getPoolDiagnostics?.(),
+      unread: instance.notifications.unread.diagnostics(), groupNotifications: instance.notifications.group.diagnostics(), moderation: instance.notifications.moderation.diagnostics(), pool: serviceStores.get(instance)?.getPoolDiagnostics?.(),
       listener: instance.notifications.listener.getDiagnostics(), dispatcher: instance.notifications.dispatcher.getDiagnostics() };
   }
   function closeService(instance: Service) {
@@ -114,12 +114,17 @@ export async function liveRoomBrowserFixture(t: TestContext) {
     'SELECT (id,"roomId","senderIdentityId","messageSequence","createdAt") ON chat_room_message',
     'SELECT ("userId",enabled,sound,content,revision,"updatedAt") ON account_group_notification_preference',
     'SELECT ("roomId","identityId","admissionAt",mode,"muteUntil",revision,"updatedAt") ON chat_room_notification_preference',
+    'SELECT ("messageId","roomId",removed,revision,"changeSequence") ON chat_room_message_moderation',
+    'SELECT (id,"roomId","messageId",protected,"authorAuthority") ON chat_room_moderation_case',
+    'SELECT ("caseId","reporterIdentityId") ON chat_room_message_report',
+    'SELECT ("caseId","actorIdentityId",kind) ON chat_room_moderation_action',
   ];
   for (const grant of grants) await fixture.pool.query(`GRANT ${grant} TO "${role}"`);
   const restrictedUrl = new URL(fixture.connectionString); restrictedUrl.username = role; restrictedUrl.password = password;
   const restricted = new Pool({ connectionString: restrictedUrl.toString(), max: 1, connectionTimeoutMillis: 2_000 });
   try {
     assert.equal((await restricted.query('SELECT current_user AS principal')).rows[0].principal, role);
+    for (const sql of ['SELECT information FROM chat_room_message_report LIMIT 1', 'SELECT "protectedText" FROM chat_room_moderation_action LIMIT 1', 'SELECT category FROM chat_room_moderation_case LIMIT 1']) await assert.rejects(restricted.query(sql), { code: "42501" });
     for (const sql of ['SELECT body FROM chat_room_message LIMIT 1', 'SELECT rules FROM chat_room LIMIT 1', 'SELECT body FROM message LIMIT 1', 'SELECT email FROM "user" LIMIT 1', 'SELECT token FROM session LIMIT 1', 'SELECT "lastReadSequence" FROM chat_room_member LIMIT 1', 'UPDATE account_group_notification_preference SET enabled=false WHERE false', 'UPDATE chat_room SET version=version WHERE false']) await assert.rejects(restricted.query(sql), { code: "42501" });
   } finally { await restricted.end(); }
   const wire = { cookieFree: true, minimalEvents: true, roomEvents: 0, occupancyEvents: 0, typingEvents: 0, roomMessageNotifications: 0, roomAccessNotifications: 0 };

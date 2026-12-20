@@ -46,7 +46,9 @@ test("TS-CHAT-003 tutor workflows A–S use real Next.js, Better Auth and Postgr
         if (kind === "denied") { await page.getByRole("heading", { level: 1, name: /unavailable|not found|access/i }).waitFor(); return; }
         const heading = current.pathname === overview ? "My Teaching Rooms" : current.pathname.endsWith("/new") ? "Create a teaching room" : current.pathname.endsWith("/edit") ? "Edit teaching room" : (await fixture.room(current.pathname.split("/").at(-1)!)).name;
         await page.getByRole("heading", { level: 1, name: heading, exact: true }).waitFor();
-        await untilTutor(async () => Boolean(sessionRateLimit) || Boolean(authority && (authority.status() !== 200 || await page.getByRole("button", { name: "Sign Out", exact: true }).isVisible())), "Tutor navigation did not establish current authority and an authenticated navbar.");
+        const desktopSignOut = page.getByRole("button", { name: "Sign Out", exact: true });
+        const mobileAccountMenu = page.getByRole("button", { name: "Open account menu", exact: true });
+        await untilTutor(async () => Boolean(sessionRateLimit) || Boolean(authority && (authority.status() !== 200 || await desktopSignOut.isVisible() || await mobileAccountMenu.isVisible())), "Tutor navigation did not establish current authority and an authenticated navbar.");
         const limited = sessionRateLimit ?? (authority?.status() === 429 ? authority : undefined);
         if (limited) {
           // This fresh GET has no entered form values to lose. Only its actual
@@ -55,6 +57,16 @@ test("TS-CHAT-003 tutor workflows A–S use real Next.js, Better Auth and Postgr
           continue;
         }
         assert(authority); assert.equal(authority.status(), 200);
+        if (await mobileAccountMenu.isVisible()) {
+          // The narrow authenticated navbar keeps Sign Out inside its menu.
+          // Verify the real action without ending this retained session.
+          await mobileAccountMenu.click();
+          const mobileSignOut = page.getByRole("menuitem", { name: "Sign Out", exact: true });
+          await mobileSignOut.waitFor();
+          await page.keyboard.press("Escape");
+          await mobileSignOut.waitFor({ state: "hidden" });
+          await untilTutor(() => mobileAccountMenu.evaluate(node => node === document.activeElement), "The mobile account menu did not return keyboard focus to its trigger.");
+        }
         if (current.pathname.endsWith("/new") || current.pathname.endsWith("/edit")) await untilTutor(() => page.getByLabel("Description", { exact: false }).isEditable(), "Tutor form did not become usable.");
         return;
       } finally { page.off("response", received); }

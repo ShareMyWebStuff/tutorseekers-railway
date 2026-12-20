@@ -56,11 +56,11 @@ export function createRoomUnreadTransport(roomId: string, context: string): Room
  * PostgreSQL independently checks the same coverage against current policy. */
 export function visibleRoomUnreadPrefix(messages: readonly RoomChatMessage[], firstUnreadId: string | null, seen: ReadonlySet<string>): readonly string[] {
   if (!firstUnreadId) return [];
-  const first = messages.findIndex(message => message.id === firstUnreadId && !message.isOwnMessage);
+  const first = messages.findIndex(message => message.id === firstUnreadId && !message.isOwnMessage && !message.removed);
   if (first < 0) return [];
   const ids: string[] = [];
   for (const message of messages.slice(first)) {
-    if (message.isOwnMessage) continue;
+    if (message.isOwnMessage || message.removed) continue;
     if (!seen.has(message.id)) break;
     ids.push(message.id);
     if (ids.length === 100) break;

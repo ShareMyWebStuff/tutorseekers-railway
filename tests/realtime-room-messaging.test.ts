@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { test, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { createRoomSubscriptionManager, roomSocketName } from "../realtime/src/messaging/room-manager";
+import { createRoomModerationDeliveryTracker } from "../realtime/src/notifications/room-moderation-delivery";
 import type { RoomPermissionState } from "../realtime/src/notifications/room-store";
 import type { RoomSubscriptionAcknowledgement } from "../shared/realtime";
 import { isRoomChangedEvent, isRoomSubscriptionInput, isRoomSubscriptionAcknowledgement, isRoomUnavailableEvent } from "../shared/realtime";
@@ -263,4 +264,75 @@ test("real authenticated Socket.IO packets use server-controlled room names and 
   await client.timeout(2_000).emitWithAck("chat:room:subscribe", input()); store.sessions.delete("trusted-session");
   await service.connections.revalidateSession("trusted-session"); await until(() => !client.connected);
   assert.equal(service.rooms.getDiagnostics().sources, 0); assert.equal(service.rooms.getDiagnostics().subscriptions, 0);
+});
+
+test("content recovery yields, preserves admission work and fences a disconnected later viewer", async t => {
+  const h = harness(t), releases = Array.from({ length: 120 }, (_, i) => h.register(`viewer-${i}`));
+  await Promise.all(releases.map((_, i) => h.subscribe(`viewer-${i}`)));
+  h.events.length = 0;
+  const before = h.manager.getDiagnostics(), typing = h.manager.getTypingDiagnostics();
+  const recovery = h.manager.contentRecovery();
+  assert.equal(h.events.length, 50, "Recovery must yield before the later viewers.");
+  releases[119]();
+  for (let i = 0; i < 100; i++) h.manager.contentRecovery();
+  await recovery;
+  assert(h.events.some(event => event.socketId === "viewer-0"));
+  assert(h.events.some(event => event.socketId === "viewer-60"));
+  assert(h.events.some(event => event.socketId === "viewer-118"));
+  assert(!h.events.some(event => event.socketId === "viewer-119"));
+  assert(h.events.every(event => event.name === "chat:room:access-changed"));
+  assert(h.events.length <= 239, "Repeated requests must coalesce into one follow-up pass.");
+  assert.equal(h.manager.getDiagnostics().queries, before.queries);
+  assert.equal(h.manager.getDiagnostics().subscriptions, 119);
+  assert.equal(h.manager.getTypingDiagnostics().abandonedPublicationPasses, typing.abandonedPublicationPasses);
+});
+
+test("shutdown awaits yielded content recovery and emits no remaining targets", async t => {
+  const h = harness(t); for (let i = 0; i < 120; i++) h.register(`viewer-${i}`);
+  await Promise.all(Array.from({ length: 120 }, (_, i) => h.subscribe(`viewer-${i}`)));
+  h.events.length = 0;
+  const recovery = h.manager.contentRecovery(); assert.equal(h.events.length, 50);
+  await h.manager.stop(); await recovery;
+  assert.equal(h.events.length, 50);
+  const after = h.manager.getDiagnostics();
+  assert.equal(after.sources, 0); assert.equal(after.subscriptions, 0); assert.equal(after.pending, 0); assert.equal(after.timerCount, 0); assert.equal(after.expiryEntries, 0);
+});
+
+test("moderation routes exact sessions without scanning an owner's unrelated dependent viewers", async t => {
+  let identityReads = 0;
+  const events: { socketId: string; name: string; payload: unknown }[] = [];
+  const manager = createRoomSubscriptionManager({ lookup: async () => state(), isHealthy: () => true,
+    emit(socketId, name, payload) { events.push({ socketId, name, payload }); }, async join() {}, async leave() {} });
+  t.after(() => manager.stop());
+  const requests = Array.from({ length: 251 }, () => input());
+  for (let n = 0; n < requests.length; n++) {
+    const id = n === 0 ? "owner" : `viewer-${n}`;
+    manager.register({ socketId: id, get userId() { identityReads++; return id; }, sessionId: id, role: "tutor", isCurrent: () => true });
+  }
+  await Promise.all(requests.map((request, n) => new Promise<RoomSubscriptionAcknowledgement>(resolve => manager.subscribe(n === 0 ? "owner" : `viewer-${n}`, request, resolve))));
+  events.length = 0; identityReads = 0;
+  const target = { userId: "owner", role: "tutor" as const, sessionIds: ["owner", "owner"], roomId, messageId: randomUUID(), revision: "1", removed: true, own: true, fence: "1:1:1", expiresAt: Date.now() + 30000, ownerUserId: "owner" };
+  const tracker = createRoomModerationDeliveryTracker({ onOverflow() { assert.fail("Unexpected capacity recovery."); } });
+  t.after(() => tracker.clear()); const delivery = tracker.createJob()!.context("1");
+  manager.moderated(target, delivery);
+  assert.deepEqual(events, [{ socketId: "owner", name: "chat:room-message-moderated", payload: { version: 1, ...requests[0], messageId: target.messageId, revision: "1", removed: true } }]);
+  assert(identityReads < 10, "Targeted content delivery scanned unrelated owner dependencies.");
+  manager.moderated({ ...target, fence: "old-admission" }, delivery);
+  manager.moderated({ ...target, sessionIds: ["viewer-1"] }, delivery);
+  assert.equal(events.length, 1);
+});
+
+test("an expired device cannot receive moderation or suppress another valid session for its account", async t => {
+  let now = 1000;
+  const events: string[] = [];
+  const manager = createRoomSubscriptionManager({ now: () => now, lookup: async (_room, _user, session) => state({ sessionExpiresAt: session === "short" ? 1100 : 10000 }),
+    isHealthy: () => true, emit(socketId, name) { if (name === "chat:room-message-moderated") events.push(socketId); }, async join() {}, async leave() {} });
+  t.after(() => manager.stop());
+  for (const session of ["short", "long"]) manager.register({ socketId: session, userId: "account", sessionId: session, role: "tutor", isCurrent: () => true });
+  await Promise.all(["short", "long"].map(session => new Promise<RoomSubscriptionAcknowledgement>(resolve => manager.subscribe(session, input(), resolve))));
+  now = 1200;
+  const tracker = createRoomModerationDeliveryTracker({ onOverflow() { assert.fail("Unexpected capacity recovery."); } });
+  t.after(() => tracker.clear());
+  manager.moderated({ userId: "account", role: "tutor", sessionIds: ["short", "long"], roomId, messageId: randomUUID(), revision: "1", removed: true, own: false, fence: "1:1:1", expiresAt: 5000, ownerUserId: null }, tracker.createJob()!.context("1"));
+  assert.deepEqual(events, ["long"]);
 });

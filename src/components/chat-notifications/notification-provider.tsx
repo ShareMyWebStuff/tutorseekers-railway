@@ -5,6 +5,7 @@ import { authClient } from "../../lib/auth-client";
 import { useRealtimeEvent, useRealtimeStatus } from "../realtime/realtime-bindings";
 import { subscribeLocalAuthInvalidation } from "../realtime/auth-invalidation";
 import { isRoomNotificationEvent, isRoomNotificationsReset, type RoomNotificationEvent } from "../../../shared/realtime/room-notification-events";
+import { isRoomNotificationWithdrawn } from "../../../shared/realtime/room-moderation-events";
 import type { RoomNotificationPreference } from "../../../shared/chat-room-notification-preferences";
 import { createGroupNotificationApi } from "../../lib/chat-rooms/client/notification-api";
 import { createNotificationServerClock } from "../../lib/chat-rooms/client/notification-clock";
@@ -126,6 +127,7 @@ function GroupNotificationOwner({ owner, expiresAt, uncertain, children }: { own
     else if (coordinator.current.diagnostics().supported) handoff.push(event);
   });
   useRealtimeEvent("chat:notifications-reset", event => { if (isRoomNotificationsReset(event)) { epoch.current++; request.current?.abort(); request.current = null; handoff.clear(event.roomId); presentation.clear(event.roomId); fresh(); } });
+  useRealtimeEvent("chat:notification-withdrawn", event => { if (isRoomNotificationWithdrawn(event)) { handoff.withdraw(event.roomId, event.messageId); presentation.withdraw(event.roomId, event.messageId); } });
   const active = useCallback((room: ActiveRoom | null) => { activeRoom.current = room; if (room?.ready) presentation.clear(room.roomId); }, [presentation]);
   const watch = useCallback((roomId: string) => {
     const watched = interests.current; if (!watched.has(roomId) && watched.size >= 100) return () => undefined;

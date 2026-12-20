@@ -23,6 +23,7 @@ export function createNotificationHandoff(clock: NotificationPresentationClock =
     },
     drain() { const values = clock.now() < deadline ? [...events.values()] : []; clear(); return values; },
     clear,
+    withdraw(roomId: string, messageId: string) { events.delete(`${roomId}:${messageId}`); if (!events.size) clear(); },
     diagnostics: () => ({ pending: events.size, timer: timer === null ? 0 : 1, deadline }),
   });
 }

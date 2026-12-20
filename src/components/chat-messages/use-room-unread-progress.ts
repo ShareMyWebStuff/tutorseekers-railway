@@ -74,18 +74,20 @@ export function useRoomUnreadProgress(options: Options) {
     // Browsers without intersection support retain explicit mark-all and
     // unread navigation. Missing visibility evidence never clears a backlog.
     if (!options.ready || !history || !workspace || typeof IntersectionObserver === "undefined") return;
-    const canonical = new Set(messages.map(message => message.id));
+    const canonical = new Set(messages.filter(message => !message.removed).map(message => message.id));
     seen.current = new Set([...seen.current].filter(id => canonical.has(id)));
     for (const id of longMessages.current.keys()) if (!canonical.has(id)) longMessages.current.delete(id);
     const focused = () => {
       const owner = latest.current;
       return owner.ready && owner.chat.getSnapshot().access === "ready" && !owner.chat.getSnapshot().historyLoading
         && document.visibilityState === "visible" && document.hasFocus()
-        && !!document.activeElement && workspace.contains(document.activeElement);
+        // Restoring focus after reporting is not deliberate conversation
+        // reading. History/composer focus still supplies normal evidence.
+        && !!document.activeElement && !document.activeElement.closest("[data-message-report-action]") && workspace.contains(document.activeElement);
     };
     const active = () => focused() && conversationReadViewport(history) !== null;
     options.controller.setReadEligibility(active);
-    const articles = [...history.querySelectorAll<HTMLElement>('article[data-message-id][data-own="false"]')];
+    const articles = [...history.querySelectorAll<HTMLElement>('article[data-message-id][data-own="false"]:not([data-removed="true"])')];
     let frame: number | null = null, disposed = false;
     const retire = () => { seen.current.clear(); longMessages.current.clear(); options.controller.cancelObserved(); };
     const measure = () => {

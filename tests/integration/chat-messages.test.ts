@@ -43,7 +43,10 @@ test("persistent room message workspace preserves permissions, safe projections,
     const reloaded = await messages.open(s, { roomId: room.id });
     assert.deepEqual(reloaded.page.items.map(message => message.id), posts.map(post => post.message.id));
     assert.deepEqual(reloaded.page.items.map(message => message.isOwnMessage), [false, true, false]); assert.equal(reloaded.page.items[0].displayName, "Tutor Host");
-    for (const message of reloaded.page.items) assert.deepEqual(Object.keys(message).sort(), ["id", "body", "createdAt", "displayName", "isOwnMessage"].sort());
+    for (const message of reloaded.page.items) {
+      assert.deepEqual(Object.keys(message).sort(), ["id", "body", "createdAt", "displayName", "isOwnMessage", "removed", "moderationRevision"].sort());
+      assert.equal(message.removed, false); assert.equal(message.moderationRevision, "0");
+    }
     const serialized = JSON.stringify(reloaded); for (const hidden of [owner.identityId, student.identityId, peer.identityId, owner.userId, student.userId, "@example.test", "messageSequence", "nextMessageSequence", "membershipGeneration", "historyStartSequence", "lastReadSequence"]) assert(!serialized.includes(hidden));
     await assert.rejects(messages.open(stranger, { roomId: room.id }), denied("UNAVAILABLE")); await assert.rejects(messages.open(a, { roomId: room.id }), denied("UNAVAILABLE"));
   });

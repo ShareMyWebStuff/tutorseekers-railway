@@ -97,10 +97,16 @@ test("the browser controller reconnects to a real authenticated Socket.IO server
   service.connections.emitToSession("browser-session-a", "test:notice", { value: "after-interruption" });
   await waitFor(() => received.length === 2, "The subscription did not survive a legitimate transport reconnection");
 
+  const replacedServerSocket = service.io.sockets.sockets.get(sockets[1].id!);
+  assert(replacedServerSocket);
   authentication = { status: "authenticated", userId: "browser-member-b", sessionId: "browser-session-b", expiresAt: Date.now() + 120_000 };
   controller.setAuthentication(authentication);
+  assert.equal(sockets[1].connected, false, "Account replacement must immediately disconnect its obsolete client transport.");
   await waitFor(() => sockets.length === 3 && controller.getSnapshot().isConnected, "The replacement account did not connect");
   controller.subscribeEvent("test:notice", (payload) => received.push(payload.value));
+  // Separate sockets can finish their server handshakes in either order.
+  // Observe the obsolete transport closing before checking its remote indexes.
+  await waitFor(() => replacedServerSocket.disconnected, "The server did not finish the replaced account's transport disconnection");
   assert.equal(service.connections.getUserConnectionCount("browser-member-a"), 0);
   assert.equal(service.connections.getSessionConnectionCount("browser-session-a"), 0);
   assert.equal(service.connections.getUserConnectionCount("browser-member-b"), 1);

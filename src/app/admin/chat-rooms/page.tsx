@@ -25,6 +25,7 @@ async function RoomOverview({ searchParams }: { searchParams: SearchParams }) {
     invalid ? Promise.resolve(null) : repository.listRoomsForAdministration(actor, query),
   ]);
   return <AdminSessionBoundary scope={scope}><AdminPage>
+    <Link href="/admin/chat-rooms/reports" prefetch={false} className="inline-flex min-h-11 items-center rounded-md text-sm font-medium underline underline-offset-4">Review message reports</Link>
     <div><AdminBackLink href="/dashboard">Back to dashboard</AdminBackLink><div className="mt-3 flex flex-col justify-between gap-5 sm:flex-row sm:items-start"><div className="min-w-0 space-y-2"><p className="text-xs font-semibold uppercase tracking-widest text-muted-foreground">Administration</p><h1 className="text-3xl font-semibold tracking-tight sm:text-4xl">Chat room management</h1><p className="max-w-2xl text-sm leading-relaxed text-muted-foreground sm:text-base">Create and manage community rooms, oversee tutor rooms and review room activity.</p></div><Button asChild className="min-h-11 self-start"><Link href="/admin/chat-rooms/new" prefetch={false}><Plus className="size-4" aria-hidden="true" />Create room</Link></Button></div></div>
     <RoomStatistics statistics={statistics} />
     <RoomFilters query={query} invalid={invalid} />

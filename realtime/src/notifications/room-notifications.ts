@@ -9,25 +9,25 @@ export function createRoomNotificationPublisher(options: {
   connectedUsers(): readonly string[];
   sessionUser?(sessionId: string): string | undefined;
   recipients(messageIds: readonly string[], users: readonly string[]): Promise<readonly RoomNotificationTarget[]>;
-  emit(userId: string, payload: RoomNotificationTarget["payload"], target: RoomNotificationTarget): void;
+  emit(userId: string, payload: RoomNotificationTarget["payload"], target: RoomNotificationTarget): unknown;
   reset(userId: string, roomId: string | null): void;
   onError(): void;
   delayMs?: number; now?: () => number; capacity?: number;
 }) {
   const now = options.now ?? Date.now, capacity = options.capacity ?? 512;
   type Pending = { occurred: number; securitySerial: number };
-  type Authority = { key: string; userId: string; roomId: string; ownerUserId: string | null; expires: number };
+  type Authority = { key: string; userId: string; roomId: string; ownerUserId: string | null; expires: number; messages: Map<string, ReadonlySet<string>> };
   const pending = new Map<string, Pending>(), seen = new Map<string, number>();
   const accountChanges = new Map<string, number>(), sessionChanges = new Map<string, number>();
   const roomChanges = new Map<string, number>(), membershipChanges = new Map<string, number>();
   const authorities = new Map<string, Authority>(), owners = new Map<string, Set<string>>(), viewers = new Map<string, Set<string>>(), rooms = new Map<string, Set<string>>();
   let securitySerial = 0, overflowSerial = 0;
   let active: Promise<void> | undefined, timer: ReturnType<typeof setTimeout> | undefined, dedupeTimer: ReturnType<typeof setTimeout> | undefined, authorityTimer: ReturnType<typeof setTimeout> | undefined, stopped = false;
-  type Fence = { all: boolean; users: Set<string>; rooms: Set<string>; memberships: Set<string> };
+  type Fence = { all: boolean; users: Set<string>; rooms: Set<string>; memberships: Set<string>; messages: Set<string> };
   let fence: Fence | undefined;
   const invalidate = (kind: "users" | "rooms" | "memberships", key: string) => {
     if (!fence || fence[kind].has(key)) return;
-    if (fence.users.size + fence.rooms.size + fence.memberships.size >= 512) fence.all = true;
+    if (fence.users.size + fence.rooms.size + fence.memberships.size + fence.messages.size >= 512) fence.all = true;
     else fence[kind].add(key);
   };
   const counts = { accepted: 0, duplicates: 0, stale: 0, overflows: 0, batches: 0, completed: 0, abandoned: 0, emitted: 0, failures: 0, maximumPending: 0, maxSynchronousMs: 0, authorityEvictions: 0, maximumAuthorities: 0 };
@@ -63,6 +63,10 @@ export function createRoomNotificationPublisher(options: {
   }
   const retainAuthority = (target: RoomNotificationTarget) => {
     const key = JSON.stringify([target.userId, target.payload.roomId]), previous = authorities.get(key);
+    const contributions = previous && previous.expires > now() ? new Map(previous.messages) : new Map<string, ReadonlySet<string>>();
+    if (!contributions.has(target.payload.messageId) && contributions.size >= 128) {
+      reset(target.userId, target.payload.roomId); contributions.clear();
+    }
     if (previous) forget(previous);
     if (authorities.size >= 4_096) {
       const oldest = authorities.values().next().value!;
@@ -71,10 +75,12 @@ export function createRoomNotificationPublisher(options: {
       counts.authorityEvictions++;
     }
     const authority: Authority = { key, userId: target.userId, roomId: target.payload.roomId,
-      ownerUserId: target.ownerUserId ?? null, expires: Math.min(target.payload.authorityExpiresAt, now() + 30_000) };
+      ownerUserId: target.ownerUserId ?? null, expires: Math.min(target.payload.authorityExpiresAt, now() + 30_000), messages: contributions };
+    contributions.set(target.payload.messageId, new Set(target.sessionIds));
     authorities.set(key, authority); addIndex(viewers, authority.userId, key); addIndex(rooms, authority.roomId, key);
     if (authority.ownerUserId) addIndex(owners, authority.ownerUserId, key);
     counts.maximumAuthorities = Math.max(counts.maximumAuthorities, authorities.size); scheduleAuthorityExpiry();
+    return authority;
   };
   const recordSecurityChange = (index: Map<string, number>, id: string) => {
     securitySerial++;
@@ -101,7 +107,7 @@ export function createRoomNotificationPublisher(options: {
     timer.unref?.();
   }
   async function run() {
-    const captured: Fence = { all: false, users: new Set(), rooms: new Set(), memberships: new Set() }; fence = captured;
+    const captured: Fence = { all: false, users: new Set(), rooms: new Set(), memberships: new Set(), messages: new Set() }; fence = captured;
     const users = options.connectedUsers(), entries = [...pending].slice(0, 32); for (const [id] of entries) pending.delete(id);
     const current = new Map(entries.filter(([, entry]) => now() - entry.occurred <= 10_000)), messages = [...current.keys()];
     counts.stale += entries.length - messages.length;
@@ -117,7 +123,7 @@ export function createRoomNotificationPublisher(options: {
           const target = targets[i], entry = current.get(target.payload.messageId);
           const accountChanged = entry && ((accountChanges.get(target.userId) ?? 0) > entry.securitySerial
             || target.ownerUserId && (accountChanges.get(target.ownerUserId) ?? 0) > entry.securitySerial);
-          if (entry && entry.securitySerial >= overflowSerial && !accountChanged
+          if (entry && entry.securitySerial >= overflowSerial && !accountChanged && !captured.messages.has(target.payload.messageId)
             && (roomChanges.get(target.payload.roomId) ?? 0) <= entry.securitySerial
             && (membershipChanges.get(JSON.stringify([target.userId, target.payload.roomId])) ?? 0) <= entry.securitySerial
             && !captured.users.has(target.userId) && !captured.rooms.has(target.payload.roomId)
@@ -125,7 +131,13 @@ export function createRoomNotificationPublisher(options: {
             && target.payload.expiresAt > now() && target.payload.authorityExpiresAt > now()) {
             const sessionIds = target.sessionIds.filter(id => (sessionChanges.get(id) ?? 0) <= entry.securitySerial);
             if (sessionIds.length) { const safe = sessionIds.length === target.sessionIds.length ? target : { ...target, sessionIds };
-              retainAuthority(safe); options.emit(safe.userId, safe.payload, safe); counts.emitted++;
+              const authority = retainAuthority(safe), result = options.emit(safe.userId, safe.payload, safe);
+              const emitted: readonly string[] | undefined = Array.isArray(result) && result.every(id => typeof id === "string" && safe.sessionIds.includes(id)) ? result : undefined;
+              if (emitted !== undefined && authorities.get(authority.key) === authority) {
+                if (emitted.length) authority.messages.set(safe.payload.messageId, new Set(emitted));
+                else { authority.messages.delete(safe.payload.messageId); if (!authority.messages.size) forget(authority); }
+              }
+              if (emitted === undefined || emitted.length) counts.emitted++;
             }
           }
           if (i % 50 === 49 || performance.now() - batchStarted >= 8) {
@@ -141,7 +153,14 @@ export function createRoomNotificationPublisher(options: {
   return {
     receive(event: DatabaseRealtimeEvent) {
       if (stopped) return;
-      if (event.type === "chat.room.message_created") {
+      if (event.type === "chat.room.message_moderated") {
+        // A commit may arrive while a pre-removal SELECT yields. Retire only
+        // this message's captured/pending contribution; unrelated work lives.
+        if (fence) { if (fence.messages.size >= 512) fence.all = true; else fence.messages.add(event.messageId); }
+        pending.delete(event.messageId);
+        if (seen.size >= 4_096) seen.delete(seen.keys().next().value!);
+        seen.set(event.messageId, now() + 60_000); expireDedupe(); releaseSecurityChanges();
+      } else if (event.type === "chat.room.message_created") {
         const time = now(), occurred = Date.parse(event.occurredAt);
         if (!Number.isFinite(occurred) || time - occurred > 10_000 || occurred > time + 1_000) { counts.stale++; return; }
         for (const [id, expires] of seen) if (expires <= time) seen.delete(id);
@@ -167,6 +186,14 @@ export function createRoomNotificationPublisher(options: {
       }
     },
     recover() { if (stopped) return; if (fence) fence.all = true; pending.clear(); resetAll(); releaseSecurityChanges(); },
+    withdrawSessions(userId: string, roomId: string, messageId: string): readonly string[] {
+      const authority = authorities.get(JSON.stringify([userId, roomId]));
+      if (!authority || authority.expires <= now()) return [];
+      const sessions = authority.messages.get(messageId); authority.messages.delete(messageId);
+      if (!authority.messages.size) forget(authority);
+      if (!authorities.size && authorityTimer) { clearTimeout(authorityTimer); authorityTimer = undefined; }
+      return sessions ? [...sessions] : [];
+    },
     diagnostics: () => ({ ...counts, pending: pending.size, retained: seen.size, authorities: authorities.size, ownerIndex: owners.size, viewerIndex: viewers.size, roomIndex: rooms.size, securityAccounts: accountChanges.size, securitySessions: sessionChanges.size, securityRooms: roomChanges.size, securityMemberships: membershipChanges.size,
       timer: !!timer, dedupeTimer: !!dedupeTimer, authorityTimer: !!authorityTimer, active: !!active, stopped }),
     async stop() {

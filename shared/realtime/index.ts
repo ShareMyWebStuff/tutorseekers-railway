@@ -17,3 +17,5 @@ export { roomTypingTiming, roomTypingLimits, isRoomTypingInput, isRoomTypingChan
 
 export type { RoomNotificationEvent, RoomNotificationsReset } from "./room-notification-events";
 export { isRoomNotificationEvent, isRoomNotificationsReset } from "./room-notification-events";
+export type { RoomMessageModerated, RoomNotificationWithdrawn, RoomModerationChanged } from "./room-moderation-events";
+export { isRoomMessageModerated, isRoomNotificationWithdrawn, isRoomModerationChanged } from "./room-moderation-events";

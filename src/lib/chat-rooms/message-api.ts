@@ -52,10 +52,18 @@ function projectRoom(room: RoomChatRoom): RoomChatRoom {
   return { id: room.id, name: room.name, description: room.description, subject: room.subject, educationLevel: room.educationLevel,
     rules: room.rules, visibility: room.visibility, audience: room.audience, status: room.status, postingMode: room.postingMode,
     expiresAt: room.expiresAt, activeMembers: room.activeMembers, maxMembers: room.maxMembers, canSend: room.canSend,
-    readOnlyMessage: room.readOnlyMessage, canLeave: room.canLeave, canManage: room.canManage };
+    readOnlyMessage: room.readOnlyMessage, canLeave: room.canLeave, canManage: room.canManage,
+    ...(room.canModerateMessages === undefined ? {} : { canModerateMessages: room.canModerateMessages }) };
 }
 function projectMessage(message: RoomChatMessage): RoomChatMessage {
-  return { id: message.id, body: message.body, createdAt: message.createdAt, displayName: message.displayName, isOwnMessage: message.isOwnMessage };
+  return { id: message.id, body: message.body, createdAt: message.createdAt, displayName: message.displayName, isOwnMessage: message.isOwnMessage,
+    ...(message.removed === undefined ? {} : { removed: message.removed }),
+    ...(message.moderationRevision === undefined ? {} : { moderationRevision: message.moderationRevision }) };
+}
+function projectReplacements(items: readonly RoomChatMessage[] | undefined, requested: ReadonlySet<string>): readonly RoomChatMessage[] | undefined {
+  if (items === undefined) return undefined;
+  if (!Array.isArray(items) || items.length > requested.size || items.some(item => !requested.has(item.id)) || new Set(items.map(item => item.id)).size !== items.length) throw new MessageHttpError(503, "UNAVAILABLE");
+  return items.map(projectMessage);
 }
 function projectPage(page: RoomMessagePage): RoomMessagePage {
   if (!Array.isArray(page.items) || page.items.length > roomMessageLimits.maximumPage || !["initial", "older", "newer"].includes(page.direction)) throw new MessageHttpError(503, "UNAVAILABLE");
@@ -106,7 +114,8 @@ export function createRoomMessageApi(dependencies: Dependencies) {
         ...(body.before === undefined ? {} : { before: opaque(body.before) }), ...(body.after === undefined ? {} : { after: opaque(body.after) }),
         ...(body.limit === undefined ? {} : { limit: body.limit as number }), ...(body.visibilityKey === undefined ? {} : { visibilityKey: body.visibilityKey as string }) });
       if (typeof result.reset !== "boolean" || !Array.isArray(result.allowedIds) || result.allowedIds.length > ids.length || result.allowedIds.some(value => !requested.has(value))) throw new MessageHttpError(503, "UNAVAILABLE");
-      return json({ ok: true, result: { allowedIds: result.allowedIds, reset: result.reset, page: projectPage(result.page) } });
+      return json({ ok: true, result: { allowedIds: result.allowedIds, reset: result.reset, page: projectPage(result.page),
+        ...(result.updatedMessages === undefined ? {} : { updatedMessages: projectReplacements(result.updatedMessages, new Set(result.allowedIds)) }) } });
     }),
     read: (request: Request, id: string) => execute(request, "GET", false, async (service, context) => {
       const query = managementSearchParameters(request, ["before", "after", "limit"]);
@@ -134,7 +143,8 @@ export function createRoomMessageApi(dependencies: Dependencies) {
       if (allowed.size !== ids.length) throw new MessageHttpError(400, "INVALID_INPUT");
       const result = await service.repository.validateVisible(service.actor, { roomId: roomId(id), context, ids });
       if (!Array.isArray(result.allowedIds) || result.allowedIds.length > ids.length || result.allowedIds.some(value => !allowed.has(value))) throw new MessageHttpError(503, "UNAVAILABLE");
-      return json({ ok: true, result: { allowedIds: result.allowedIds, visibilityKey: result.visibilityKey, room: projectRoom(result.room) } });
+      return json({ ok: true, result: { allowedIds: result.allowedIds, visibilityKey: result.visibilityKey, room: projectRoom(result.room),
+        ...(result.updatedMessages === undefined ? {} : { updatedMessages: projectReplacements(result.updatedMessages, new Set(result.allowedIds)) }) } });
     }),
   });
 }

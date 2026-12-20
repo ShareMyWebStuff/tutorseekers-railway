@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import test from "node:test";
 import { createRoomUnreadInvalidator, type RoomUnreadBatch } from "../realtime/src/notifications/room-unread";
 
@@ -13,6 +14,25 @@ test("all message IDs survive batch coalescing, with one query and one generic h
   await complete; await manager.stop();
   assert.deepEqual(batches.map(batch => batch.messages), [["visible-message", "hidden-last-message"]]);
   assert.deepEqual(emitted, [{ userId: "reader", reset: false }]);
+  assert.equal(manager.diagnostics().pending, 0); assert.equal(manager.diagnostics().active, false); assert.equal(manager.diagnostics().timer, false);
+});
+
+test("a burst of moderation changes batches one unread reconciliation per eligible viewer", { timeout: 5000 }, async () => {
+  const users = Array.from({ length: 1000 }, (_, i) => `viewer-${i}`), ids = Array.from({ length: 32 }, () => randomUUID());
+  const batches: RoomUnreadBatch[] = [], emitted = new Set<string>(); let complete!: () => void;
+  const done = new Promise<void>(resolve => { complete = resolve; });
+  const manager = createRoomUnreadInvalidator({ delayMs: 0, connectedUsers: () => users,
+    recipients: async (batch, viewers) => { batches.push(batch); return viewers.map(userId => ({ userId, reset: false })); },
+    emit(user, reset) { assert.equal(reset, false); assert(!emitted.has(user), "Moderation burst repeated an unnecessary unread frame."); emitted.add(user); if (emitted.size === users.length) complete(); },
+    onError() { assert.fail(); } });
+  try {
+    for (const id of ids) {
+      const event = { version: 1 as const, eventId: randomUUID(), occurredAt: new Date().toISOString(), type: "chat.room.message_moderated" as const, roomId: randomUUID(), messageId: id, revision: "1", removed: true };
+      manager.receive(event); manager.receive(event);
+    }
+    assert.equal(manager.diagnostics().pending, 32); await done;
+    assert.equal(batches.length, 1); assert.deepEqual(batches[0].messages, ids); assert.equal(emitted.size, 1000); assert.equal(manager.diagnostics().overflows, 0);
+  } finally { await manager.stop(); }
   assert.equal(manager.diagnostics().pending, 0); assert.equal(manager.diagnostics().active, false); assert.equal(manager.diagnostics().timer, false);
 });
 test("signals arriving while a batch query runs produce a bounded follow-up and no overlapping query", async () => {

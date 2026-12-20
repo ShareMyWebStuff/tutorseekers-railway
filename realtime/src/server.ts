@@ -1,4 +1,5 @@
 import { createRoomNotificationPublisher } from "./notifications/room-notifications";
+import { createRoomModerationPublisher } from "./notifications/room-moderation";
 import { createServer } from "node:http";
 import type { Socket as NetworkSocket } from "node:net";
 import type { Duplex } from "node:stream";
@@ -132,9 +133,9 @@ export function createRealtimeServer<Events extends EventContract<Events> = Serv
     sessionUser: sessionId => connectionManager.getConnectedSessionUserId(sessionId),
     recipients: (ids, users) => store.groupNotifications?.recipients(ids, users, connectionManager.getConnectedSessionIds()) ?? Promise.resolve([]),
     emit(_userId, payload, target) {
-      if (shuttingDown || !store.groupNotifications) return;
+      if (shuttingDown || !store.groupNotifications) return [];
       const emit = connectionManager.emitToSessionAfterBaseline as ConnectionManager<ServerToClientEvents>["emitToSessionAfterBaseline"];
-      for (const sessionId of target.sessionIds) emit(sessionId, target.committedAt, "chat:notification", payload);
+      return target.sessionIds.filter(sessionId => emit(sessionId, target.committedAt, "chat:notification", payload) > 0);
     },
     reset(userId, roomId) {
       if (shuttingDown || !store.groupNotifications) return;
@@ -143,9 +144,31 @@ export function createRealtimeServer<Events extends EventContract<Events> = Serv
     },
     onError: () => logger.warn("chat_notification_delivery_failed"),
   });
+  const moderation = createRoomModerationPublisher({
+    connectedUsers: () => connectionManager.getConnectedUserIds(), sessionIds: () => connectionManager.getConnectedSessionIds(),
+    targets: (batch, users, sessions) => store.moderation?.targets(batch, users, sessions) ?? Promise.resolve({ messages: [], investigators: [] }),
+    isHealthy: () => !shuttingDown && listener.isListening(),
+    emit(target, delivery) {
+      if (shuttingDown || !store.moderation) return;
+      rooms.moderated(target, delivery);
+      const emit = connectionManager.emitToSession as ConnectionManager<ServerToClientEvents>["emitToSession"];
+      const known = new Set(groupNotifications.withdrawSessions(target.userId, target.roomId, target.messageId));
+      for (const session of target.sessionIds) if (known.has(session)) emit(session, "chat:notification-withdrawn", { version: 1, roomId: target.roomId, messageId: target.messageId });
+    },
+    investigator(_userId, reset, sessionIds) {
+      if (shuttingDown || !store.moderation) return;
+      const emit = connectionManager.emitToSession as ConnectionManager<ServerToClientEvents>["emitToSession"];
+      for (const sessionId of sessionIds) emit(sessionId, "chat:moderation-changed", { version: 1, reset });
+    },
+    recover() { rooms.contentRecovery(); groupUnread.recover(); groupNotifications.recover(); },
+    onError: () => logger.warn("chat_moderation_invalidation_failed"),
+  });
   const dispatcher = createEventDispatcher({
     handlers: {
       ...createDatabaseEventHandlers(connectionManager, store.messaging),
+      "chat.room.message_moderated": async () => { /* Captured before coalescing below. */ },
+      "chat.moderation.case_changed": async () => { /* Protected audience batch below. */ },
+      "chat.moderation.investigator_withdrawn": async () => { /* Exact own investigator cache batch below. */ },
       "chat.notifications.preference_changed": async () => { /* Fenced before bounded dispatcher admission. */ },
       "chat.room.message_created": async event => { rooms.changed(event.roomId); },
       "chat.room.access_changed": async () => { /* Fenced before bounded dispatch below. */ },
@@ -159,6 +182,7 @@ export function createRealtimeServer<Events extends EventContract<Events> = Serv
     reconcile: async () => {
       groupUnread.recover();
       groupNotifications.recover();
+      moderation.recover(false);
       typing.invalidateAll();
       presence.invalidateAll();
       await rooms.reconcile();
@@ -179,6 +203,7 @@ export function createRealtimeServer<Events extends EventContract<Events> = Serv
       if (parsed.ok) {
         const event = parsed.event;
         groupNotifications.receive(event);
+        moderation.receive(event);
         // Read-cursor events retain their dispatcher ordering above. Access
         // fences run before queue admission, including an exact member subject.
         if (event.type !== "chat.room.read_changed") groupUnread.receive(event);
@@ -193,7 +218,7 @@ export function createRealtimeServer<Events extends EventContract<Events> = Serv
       dispatcher.receive(notification.channel, notification.payload);
     },
     onSubscribed: () => { typing.invalidateAll(); presence.invalidateAll(); dispatcher.reconcile(); },
-    onUnavailable: () => { typing.invalidateAll(); presence.invalidateAll(); rooms.unavailable(); groupUnread.recover(); groupNotifications.recover(); },
+    onUnavailable: () => { typing.invalidateAll(); presence.invalidateAll(); rooms.unavailable(); groupUnread.recover(); groupNotifications.recover(); moderation.recover(false); },
   });
   const observability = createRealtimeObservability(logger, {
     network: () => ({ sockets: io.sockets.sockets.size, transports: io.engine.clientsCount, tcpConnections: connections.size }),
@@ -225,7 +250,7 @@ export function createRealtimeServer<Events extends EventContract<Events> = Serv
       const stopped = Promise.allSettled([
         attempt(() => observability.stop()), attempt(() => listener.stop()),
         attempt(() => dispatcher.stop()), attempt(() => monitor.stop()),
-        attempt(() => groupUnread.stop()), attempt(() => groupNotifications.stop()),
+        attempt(() => groupUnread.stop()), attempt(() => groupNotifications.stop()), attempt(() => moderation.stop()),
         attempt(() => typing.stop()), attempt(() => presence.stop()),
         attempt(() => rooms.stop()), attempt(() => connectionManager.stop()),
         attempt(() => authenticator.stop()), attempt(() => cleanup.stop()),
@@ -265,7 +290,7 @@ export function createRealtimeServer<Events extends EventContract<Events> = Serv
     typing,
     presence,
     rooms,
-    notifications: { listener, dispatcher, unread: groupUnread, group: groupNotifications },
+    notifications: { listener, dispatcher, unread: groupUnread, group: groupNotifications, moderation },
     push,
     email,
     observability,

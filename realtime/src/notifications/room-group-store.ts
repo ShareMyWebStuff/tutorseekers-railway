@@ -1,6 +1,7 @@
 import type { Pool } from "pg";
 import { roomReadAccessSql, unblockedRoomIdentitySql } from "../../../shared/server/room-read-access-sql";
 import type { RoomNotificationEvent } from "../../../shared/realtime/room-notification-events";
+import { roomMessageNotRemovedSql } from "../../../shared/server/room-message-visibility-sql";
 
 export type RoomNotificationTarget = Readonly<{ userId: string; sessionIds: readonly string[]; ownerUserId?: string | null; committedAt: number; payload: RoomNotificationEvent }>;
 /** SELECT-only, one statement per bounded batch. No preference cache or fanout writes. */
@@ -35,6 +36,10 @@ export function createRoomGroupNotificationStore(pool: Pick<Pool, "connect">) {
         LEFT JOIN account_group_notification_preference gp ON gp."userId"=me.id
         LEFT JOIN chat_room_notification_preference rp ON rp."roomId"=r.id AND rp."identityId"=mine."identityId" AND rp."admissionAt"=mine."joinedAt"
         WHERE message.id=ANY($1::uuid[]) AND message."createdAt">clock_timestamp()-interval '10 seconds'
+          AND ${roomMessageNotRemovedSql("message")}
+          -- A restored original is never a new incoming message, even if a
+          -- delayed creation hint arrives after removal/restoration commits.
+          AND NOT EXISTS (SELECT 1 FROM chat_room_message_moderation previous_moderation WHERE previous_moderation."messageId"=message.id)
           AND message."createdAt"<=clock_timestamp() AND message."createdAt">=mine."joinedAt"
           AND message."messageSequence">=mine."historyStartSequence" AND message."senderIdentityId"<>mine."identityId"
           AND COALESCE(gp.enabled,true)

@@ -1,5 +1,15 @@
 # Chat room administration
 
+## Message reports (TS-CHAT-014)
+
+**Manage chat rooms → Review message reports** opens `/admin/chat-rooms/reports`; **Review case** opens `/admin/chat-rooms/reports/[caseId]`. The protected queue offers status, category, priority, room and date-order filters, bounded pagination and a separate outstanding-case count. It does not include message bodies, identifying report explanations or reporter identities, and is independent of ordinary message unread counts.
+
+**Inspect reported message** requires a reason and records an audit before returning one authorised target and bounded protected activity. **Older investigation activity** is another audited request, retaining at most 90 deduplicated inspected entries in this tab. **Inspect reporter details** is a separate administrator-only, reasoned inspection. Administrative role alone never grants conversation history or neighbouring messages, and an investigator cannot review a case concerning their own message or report. Safeguarding cases use platform-only review; current authority is checked on every operation.
+
+Permitted decisions use the observed case revision and a deliberate confirmation; removal, restoration, escalation and reopening require reasons. A conflict refreshes metadata without automatically repeating the decision. Session/account uncertainty, permission withdrawal, realtime disconnection and hidden/background presentation clear protected evidence; fresh metadata never automatically reopens it. No protected content is persisted in browser storage or server-rendered props.
+
+Before enabling writes, apply migration 031 and reviewed grants, deploy compatible readers across web and realtime, then set `CHAT_ROOM_MODERATION_ENABLED=true`. Retain immutable originals, cases and audits during rollback, and keep compatible removal filtering active even with the gate disabled. See the [moderation guide](chat-room-moderation.md) for the authority model, rollout and retention limitations.
+
 TS-CHAT-002 adds administrator management of platform and tutor-owned rooms. Apply every pending migration before starting the web application. The administrative interface manages configuration and lifecycle metadata; chat participation, public room navigation and full message/member moderation belong to later tickets.
 
 TS-CHAT-007 adds **Membership requests** and **Invitations** to authorised active room details. Administrators can review bounded applications, approve subject to current applicant/owner eligibility and capacity, confirm a decline, and inspect/revoke pending invitations. Approval requires the member's existing request; an invitation requires explicit recipient acceptance. Safe recipient search uses current authorised direct-messaging relationships and does not give administrators arbitrary account-directory access. No email/contact data or room message content is displayed. Suspension/expiry/blocks/restrictions prevent admission. See the [workflow guide](chat-rooms.md#room-invitations-and-membership-approval-ts-chat-007) and [current handover](ts-chat-007-handover.md) for local instructions, migration 023 and actual validation.

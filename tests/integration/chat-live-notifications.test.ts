@@ -135,7 +135,8 @@ test("committed room notifications and SELECT-only realtime authority preserve c
         GRANT SELECT("blockerIdentityId","blockedIdentityId") ON user_block TO "${role}";
         GRANT SELECT(id,"ownershipType","ownerIdentityId","createdByIdentityId",visibility,audience,status,"postingMode","maxMembers","nextMessageSequence",version,"expiresAt") ON chat_room TO "${role}";
         GRANT SELECT("roomId","identityId","membershipRole","membershipStatus","leftAt","joinedAt","membershipGeneration","restrictionRevision","historyStartSequence") ON chat_room_member TO "${role}";
-        GRANT SELECT(id,"roomId","senderIdentityId","messageSequence") ON chat_room_message TO "${role}"`);
+        GRANT SELECT(id,"roomId","senderIdentityId","messageSequence") ON chat_room_message TO "${role}";
+        GRANT SELECT("messageId",removed) ON chat_room_message_moderation TO "${role}"`);
       const url = new URL(f.connectionString); url.searchParams.set("options", `-c search_path=${f.schema} -c role=${role}`);
       restricted = new Pool({ connectionString: url.toString(), max: 2, statement_timeout: 5000 });
       assert(await createRoomNotificationStore(restricted).lookup(room.id, guardianCredentials.userId, guardianCredentials.sessionId));
