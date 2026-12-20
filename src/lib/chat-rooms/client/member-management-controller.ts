@@ -39,6 +39,13 @@ export function createMemberManagementController(options: { api: MemberManagemen
   let retryTimer: RecoveryTimer | null = null, retryGeneration = 0, rateLimitGeneration = 0, automaticRetries = 0, recoveryNeeded = false;
   const publish = (patch: Partial<MemberManagementState>) => { if (!active) return; state = { ...state, ...patch }; for (const listener of listeners) listener(); };
   const cancelRetry = () => { retryGeneration++; if (retryTimer !== null) clock.clearTimeout(retryTimer); retryTimer = null; };
+  // A mutation acknowledgement/conflict requires a newer authoritative page.
+  // Retire prior list ownership even if its transport ignores abort; keep the
+  // current cooldown and retry budget for the replacement read.
+  const retireList = (): Partial<MemberManagementState> => {
+    epoch++; request?.abort(); request = null; cancelRetry();
+    return { page: null, access: "checking", loading: false, recovery: "none", error: "" };
+  };
   const clearDetail = () => { detailAuthority = null; detailPostingMutesEnabled = false; detailEpoch++; detailRequest?.abort(); detailRequest = null; actionRequest?.abort(); actionRequest = null; publish({ detail: null, selectedRef: null, detailLoading: false, review: null, postingReview: null, postingConfirmation: null, confirmation: null, actionPending: false, actionError: "" }); };
   const conceal = (denied = false) => {
     cancelRetry();
@@ -176,7 +183,7 @@ export function createMemberManagementController(options: { api: MemberManagemen
         const outsideFilter = detail && (query.status && query.status !== detail.membershipStatus || query.role && query.role !== detail.roomRole);
         const notice = `${outcome}${result.outcome === "cleared" && result.remainingRestrictions ? " Another active restriction continues to prevent room access." : ""}${outsideFilter ? " This member no longer matches your current filters." : ""}`;
         actionRequest = null;
-        publish({ detail, review: result.review, postingReview: null, postingConfirmation: null, selectedRef: detail?.memberRef ?? null, confirmation: null, actionPending: false, notice, actionError: "" });
+        publish({ ...retireList(), detail, review: result.review, postingReview: null, postingConfirmation: null, selectedRef: detail?.memberRef ?? null, confirmation: null, actionPending: false, notice, actionError: "" });
         await load(true); return true;
       } catch (error) {
         if (!active || suspended || abort.signal.aborted || ownEpoch !== epoch || ownDetailEpoch !== detailEpoch || isAbort(error)) return false;
@@ -185,7 +192,7 @@ export function createMemberManagementController(options: { api: MemberManagemen
           const message = error instanceof MemberManagementClientError && error.code === "CAPACITY_EXCEEDED"
             ? "The room has no available membership capacity. The restriction was not cleared. Review current members before trying again."
             : "This membership has changed since you opened it. Review the latest information before continuing. The action was not repeated.";
-          publish({ confirmation: null, review: null, postingReview: null, postingConfirmation: null, detail: null, selectedRef: null, actionPending: false, notice: message, actionError: "" });
+          publish({ ...retireList(), confirmation: null, review: null, postingReview: null, postingConfirmation: null, detail: null, selectedRef: null, actionPending: false, notice: message, actionError: "" });
           actionRequest = null; await load(true); return false;
         }
         if (error instanceof MessagingClientError && error.status === 429) rateLimited(error);
@@ -226,13 +233,13 @@ export function createMemberManagementController(options: { api: MemberManagemen
         if (!active || suspended || abort.signal.aborted || actionRequest !== abort || ownEpoch !== epoch || ownDetailEpoch !== detailEpoch) return false;
         actionRequest = null;
         const notice = `${{ muted: "Posting mute applied.", extended: "Posting mute extended.", revoked: "Posting mute cleared." }[result.outcome]}${result.outcome === "revoked" && result.review.postingMute.muted ? " Another active posting mute remains." : ""}`;
-        publish({ detail: result.detail, postingReview: result.review, selectedRef: result.detail.memberRef, postingConfirmation: null, actionPending: false, notice, actionError: "" });
+        publish({ ...retireList(), detail: result.detail, postingReview: result.review, selectedRef: result.detail.memberRef, postingConfirmation: null, actionPending: false, notice, actionError: "" });
         await load(true); return true;
       } catch (error) {
         if (!active || suspended || abort.signal.aborted || ownEpoch !== epoch || ownDetailEpoch !== detailEpoch || isAbort(error)) return false;
         if (confirmed(error)) { conceal(true); return false; }
         if (error instanceof MessagingClientError && error.status === 409) {
-          publish({ confirmation: null, postingConfirmation: null, review: null, postingReview: null, detail: null, selectedRef: null, actionPending: false,
+          publish({ ...retireList(), confirmation: null, postingConfirmation: null, review: null, postingReview: null, detail: null, selectedRef: null, actionPending: false,
             notice: "This membership or posting mute has changed. Review current information before continuing. The action was not repeated.", actionError: "" });
           actionRequest = null; await load(true); return false;
         }

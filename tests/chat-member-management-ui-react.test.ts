@@ -248,3 +248,91 @@ test("a filter submit during a pending moderation write leaves the applied URL a
   await f.unmount(); assert.equal(f.requests.find(request => request.init?.method === "POST")!.init?.signal?.aborted, true);
   await act(async () => { held.resolve(Response.json({}, { status: 503 })); await flush(); }); assert.equal(f.document.querySelector('[role="dialog"]'), null);
 });
+
+for (const operation of ["removal", "posting mute"] as const) for (const arrival of ["before", "after"] as const) test(`R26 successful ${operation} keeps the dashboard current when the stale recovery read arrives ${arrival} its fresh replacement`, async t => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.parse(timestamp) });
+  t.mock.method(performance, "now", () => Date.now());
+  const noMute = { muted: false, expiresAt: null, serverNow: timestamp }, muted = { muted: true, expiresAt: null, serverNow: timestamp };
+  const original: ManagedMemberPage = operation === "removal" ? { ...page, nextCursor: "previous-page" } : { ...page, nextCursor: "previous-page", room: { ...page.room, postingMutesEnabled: true }, items: [{ ...page.items[0], postingMute: noMute }] };
+  const changedDetail: ManagedMemberDetail = operation === "removal" ? { ...detail, membershipStatus: "removed", effectiveRestrictionStatus: "removed" } : { ...detail, postingMute: muted };
+  const membershipResult: ManagedMemberActionResult = { detail: changedDetail, review: { ...actionReview, detail: changedDetail, actions: [] }, idempotent: false, outcome: "removed", remainingRestrictions: true };
+  const beforePosting: ManagedPostingMuteReview = { ...postingReview, detail: { ...detail, postingMute: noMute } };
+  const postingResult: ManagedPostingMuteResult = { detail: changedDetail, review: { ...beforePosting, detail: changedDetail, postingMute: muted, actions: [] }, idempotent: false, outcome: "muted" };
+  const current: ManagedMemberPage = operation === "removal" ? { ...page, items: [], summary: { ...page.summary, total: 0, active: 0 } }
+    : { ...original, nextCursor: null, items: [{ ...original.items[0], postingMute: muted }] };
+  const f = await fixture(t, async () => Response.json({ ok: true, page: original }));
+  await f.type(f.field("Membership status"), "active"); await f.click(f.button("Apply filters"));
+  const oldRead = deferred<Response>(), freshRead = deferred<Response>(); let writes = 0, reads = 0;
+  f.response(async (path, init) => {
+    if (init?.method === "POST") return ++writes === 1 ? Response.json({}, { status: 429, headers: { "Retry-After": "5" } }) : Response.json({ ok: true, result: operation === "removal" ? membershipResult : postingResult });
+    if (path.endsWith("/posting-mutes")) return Response.json({ ok: true, review: beforePosting });
+    if (path.endsWith("/actions")) return Response.json({ ok: true, review: operation === "removal" ? actionReview : { detail: beforePosting.detail, actions: [], reasonCodes: [] } });
+    reads++; return reads === 1 ? oldRead.promise : freshRead.promise;
+  });
+  const action = operation === "removal" ? "Remove member" : "Mute posting";
+  await f.click(f.button("View details")); await f.click(f.button(action));
+  if (operation === "posting mute") await f.type(f.field("Mute duration"), "indefinite");
+  await fillRemoval(f, "Retained ordering explanation"); await f.click(f.button(action));
+  assert.equal(writes, 1); assert.equal(f.field("Additional information").value, "Retained ordering explanation");
+  const firstWrite = JSON.parse(String(f.requests.find(request => request.init?.method === "POST")!.init?.body));
+  await act(async () => { t.mock.timers.tick(5000); await flush(); }); assert.equal(reads, 1); assert.equal(writes, 1);
+  const notice = operation === "removal" ? "Member removed." : "Posting mute applied.";
+  const snapshots: { rows: string[]; summary: string | null; pagination: boolean }[] = []; let successful = false;
+  const capture = () => {
+    if (f.document.body.textContent!.includes(notice)) successful = true;
+    if (successful) snapshots.push({ rows: [...f.document.querySelectorAll("[data-member-ref]")].map(row => row.textContent ?? ""), summary: f.document.querySelector('[aria-label="Filtered visible membership summary"]')?.textContent ?? null, pagination: !!f.document.querySelector('[aria-label="Member pages"]') });
+  };
+  const observer = new f.dom.window.MutationObserver(capture); observer.observe(f.document.body, { childList: true, subtree: true, characterData: true }); t.after(() => observer.disconnect());
+  await f.click(f.button(action)); capture(); assert.equal(writes, 2); assert.equal(successful, true);
+  assert.equal(f.document.querySelector('[aria-label="Additional information"]'), null);
+  if (arrival === "before") { await act(async () => { oldRead.resolve(Response.json({ ok: true, page: original })); await flush(); }); capture(); }
+  assert.equal(reads, 2); assert(f.document.body.textContent!.includes(notice));
+  await act(async () => { freshRead.resolve(Response.json({ ok: true, page: current })); await flush(); }); capture();
+  if (arrival === "after") { await act(async () => { oldRead.resolve(Response.json({ ok: true, page: original })); await flush(); }); capture(); }
+  for (const snapshot of snapshots) {
+    assert.equal(snapshot.pagination, false, "Obsolete pagination must not return after moderation.");
+    if (operation === "removal") { assert.deepEqual(snapshot.rows, [], "A committed post-removal view must not restore the old active member."); assert(snapshot.summary === null || snapshot.summary.includes("Matching members0"), "Obsolete matching totals must not return after removal."); }
+    else assert(snapshot.rows.every(row => !row.includes("No active mute")), "A committed post-mute view must not restore the old unmuted row.");
+  }
+  assert.equal(f.field("Membership status").value, "active"); assert.equal(f.dom.window.location.search, "?status=active"); assert(f.document.body.textContent!.includes(notice));
+  if (operation === "removal") {
+    assert.equal(f.document.querySelector("[data-member-ref]"), null); assert.match(f.document.body.textContent!, /0 members match these filters/);
+    assert.match(f.document.querySelector('[role="dialog"]')!.textContent!, /Removed/);
+  } else {
+    assert([...f.document.querySelectorAll("[data-member-ref]")].every(row => row.textContent!.includes("Muted indefinitely")));
+    assert.doesNotMatch(f.document.querySelector('[role="dialog"]')!.textContent!, /No active mute/); assert.match(f.document.querySelector('[role="dialog"]')!.textContent!, /Muted indefinitely/);
+  }
+  const posts = f.requests.filter(request => request.init?.method === "POST").map(request => JSON.parse(String(request.init?.body)));
+  assert.equal(posts[1].clientActionId, firstWrite.clientActionId); assert.equal(posts[1].notes, firstWrite.notes);
+  const settled = f.requests.length; await act(async () => { t.mock.timers.tick(60000); await flush(); });
+  assert.equal(f.requests.length, settled); assert.equal(writes, 2); assert.equal(reads, 2); assert(f.document.body.textContent!.includes(notice));
+  observer.disconnect(); await f.unmount(); assert.equal(f.listeners.size, 0); assert.equal([...f.events.values()].reduce((sum, set) => sum + set.size, 0), 0);
+});
+
+test("R26 account scope replacement conceals a recovery read and an explicitly retried mutation before either old result arrives", async t => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.parse(timestamp) });
+  t.mock.method(performance, "now", () => Date.now());
+  const f = await fixture(t), oldRead = deferred<Response>(), oldMutation = deferred<Response>(); let writes = 0;
+  const replacement: ManagedMemberPage = { ...page, items: [], summary: { ...page.summary, total: 0, active: 0 } };
+  f.response(async (path, init) => {
+    if (new Headers(init?.headers).get("X-Chat-Member-Management-Scope") === "replacement-after-mutation") return Response.json({ ok: true, page: replacement });
+    if (init?.method === "POST") return ++writes === 1 ? Response.json({}, { status: 429, headers: { "Retry-After": "5" } }) : oldMutation.promise;
+    return path.endsWith("/actions") ? Response.json({ ok: true, review: actionReview }) : oldRead.promise;
+  });
+  await openRemoval(f); await fillRemoval(f, "Previous account private explanation"); await f.click(f.button("Remove member"));
+  await act(async () => { t.mock.timers.tick(5000); await flush(); }); await f.click(f.button("Remove member")); assert.equal(writes, 2);
+  const pendingRead = f.requests.findLast(request => request.init?.method === "GET")!, pendingWrite = f.requests.findLast(request => request.init?.method === "POST")!;
+  await f.auth(true, "replacement-after-mutation"); assert.equal(pendingRead.init?.signal?.aborted, true); assert.equal(pendingWrite.init?.signal?.aborted, true);
+  assert.equal(f.document.querySelector('[role="dialog"]'), null); assert.equal(f.document.querySelector("[data-member-ref]"), null);
+  const snapshots: string[] = [], observer = new f.dom.window.MutationObserver(() => snapshots.push(f.document.body.textContent ?? ""));
+  observer.observe(f.document.body, { childList: true, subtree: true, characterData: true }); t.after(() => observer.disconnect());
+  const removed: ManagedMemberDetail = { ...detail, membershipStatus: "removed", effectiveRestrictionStatus: "removed" };
+  const result: ManagedMemberActionResult = { detail: removed, review: { ...actionReview, detail: removed, actions: [] }, idempotent: false, outcome: "removed", remainingRestrictions: true };
+  const replacementRequests = f.requests.length;
+  await act(async () => { oldRead.resolve(Response.json({ ok: true, page })); oldMutation.resolve(Response.json({ ok: true, result })); await flush(); });
+  await act(async () => { t.mock.timers.tick(60000); await flush(); }); snapshots.push(f.document.body.textContent ?? "");
+  assert.equal(f.requests.length, replacementRequests); assert.equal(writes, 2); assert.equal(f.document.querySelector('[role="dialog"]'), null); assert.equal(f.document.querySelector("[data-member-ref]"), null);
+  for (const text of snapshots) { assert(!text.includes(detail.displayName)); assert(!text.includes("Previous account private explanation")); assert(!text.includes("Member removed.")); }
+  assert.match(f.document.body.textContent!, /0 members match these filters/);
+  observer.disconnect(); await f.unmount(); assert.equal(f.listeners.size, 0); assert.equal([...f.events.values()].reduce((sum, set) => sum + set.size, 0), 0);
+});

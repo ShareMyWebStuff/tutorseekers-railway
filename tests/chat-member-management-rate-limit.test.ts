@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import type { ManagedMemberActionReview, ManagedMemberDetail, ManagedMemberPage, ManagedMemberQuery } from "../shared/chat-room-member-management";
+import type { ManagedMemberAction, ManagedMemberActionCapability, ManagedMemberActionResult, ManagedMemberActionReview, ManagedMemberDetail, ManagedMemberPage, ManagedMemberQuery } from "../shared/chat-room-member-management";
 import { createMemberManagementController, type MemberManagementClock } from "../src/lib/chat-rooms/client/member-management-controller";
-import type { MemberManagementApi } from "../src/lib/chat-rooms/client/member-management-api";
+import { MemberManagementClientError, type MemberManagementApi } from "../src/lib/chat-rooms/client/member-management-api";
 import { MessagingClientError } from "../src/lib/messaging/client/errors";
-import { postingMuteDurations } from "../shared/chat-room-posting-mutes";
+import { postingMuteDurations, type ManagedPostingMuteCapability, type ManagedPostingMuteResult, type ManagedPostingMuteReview, type PostingMuteStatus } from "../shared/chat-room-posting-mutes";
 
 const roomId = "11111111-1111-4111-8111-111111111111", ref = "member-reference";
 const page: ManagedMemberPage = { room: { id: roomId, name: "Fictional room", status: "active", maxMembers: 100, authority: "room_owner" },
@@ -149,4 +149,155 @@ for (const transition of ["authority", "posting-feature", "opaque-reference"] as
   if (transition === "opaque-reference") { assert.deepEqual(state.confirmation, form); assert.deepEqual(state.detail, detail); }
   else { assert.equal(state.detail, null); assert.equal(state.selectedRef, null); assert.equal(state.review, null); assert.equal(state.postingReview, null); assert.equal(state.confirmation, null); assert.equal(state.postingConfirmation, null); }
   assert.equal(h.tasks.size, 0);
+});
+
+test("R26 a recovery read started before successful removal cannot restore stale active members", async t => {
+  const h = harness(false); t.after(() => h.controller.stop()); await flush(); h.api.review = async () => review; await h.controller.detail(ref);
+  h.controller.beginAction(capability); h.controller.updateAction({ reasonCode: "other", notes: "Valid moderation reason", confirmed: true });
+  const form = h.controller.getSnapshot().confirmation; assert(form); const ids: string[] = [];
+  h.api.act = async (_ref, input) => { ids.push(input.clientActionId); throw new MessagingClientError(429, 5000); };
+  assert.equal(await h.controller.confirmAction(), false); assert.deepEqual(h.controller.getSnapshot().confirmation, form);
+  const oldRead = deferred<ManagedMemberPage>(), currentRead = deferred<ManagedMemberPage>(); let reads = 0, oldSignal: AbortSignal | undefined;
+  h.api.list = async (query, signal) => { h.queries.push({ ...query }); if (++reads === 1) { oldSignal = signal; return oldRead.promise; } return currentRead.promise; };
+  await h.advance(5000); assert.equal(reads, 1);
+  const removed: ManagedMemberDetail = { ...detail, membershipStatus: "removed", effectiveRestrictionStatus: "removed" };
+  const result: ManagedMemberActionResult = { detail: removed, review: { ...review, detail: removed, actions: [] }, idempotent: false, outcome: "removed", remainingRestrictions: true };
+  h.api.act = async (_ref, input) => { ids.push(input.clientActionId); return result; };
+  const published: ReturnType<typeof h.controller.getSnapshot>[] = []; let succeeded = false;
+  const unsubscribe = h.controller.subscribe(() => { const state = h.controller.getSnapshot(); if (state.detail?.membershipStatus === "removed" && state.notice.startsWith("Member removed.")) succeeded = true; if (succeeded) published.push(state); }); t.after(unsubscribe);
+  const pending = h.controller.confirmAction(); await flush();
+  assert.equal(succeeded, true, "Process the successful mutation before releasing the pre-mutation response.");
+  oldRead.resolve(page); await flush();
+  const current: ManagedMemberPage = { ...page, items: [], summary: { ...page.summary, total: 0, active: 0 }, nextCursor: null };
+  currentRead.resolve(current); assert.equal(await pending, true); await h.advance(60_000);
+  assert.equal(h.controller.getSnapshot().page?.items.length, 0); assert.equal(h.controller.getSnapshot().page?.summary.total, 0);
+  assert.equal(reads, 2); assert.equal(oldSignal?.aborted, true); assert.deepEqual(ids, [form.clientActionId, form.clientActionId]);
+  assert(published.length > 0);
+  for (const state of published) { assert(!state.page || state.page.items.length === 0, "No intermediate success snapshot may republish the pre-mutation active rows."); assert(!state.page || state.page.summary.total === 0); assert.equal(state.confirmation, null); assert.equal(state.page?.nextCursor ?? null, null); }
+  assert.equal(h.controller.getSnapshot().detail?.membershipStatus, "removed"); assert.match(h.controller.getSnapshot().notice, /^Member removed\./);
+  assert.equal(h.controller.getSnapshot().loading, false); assert.equal(h.tasks.size, 0);
+});
+
+const emptyPage: ManagedMemberPage = { ...page, items: [], summary: { ...page.summary, total: 0, active: 0 }, nextCursor: null };
+const memberOutcomes: Record<ManagedMemberAction, ManagedMemberActionResult["outcome"]> = { remove: "removed", restrict: "restricted", ban: "banned", clear: "cleared", reinstate: "reinstated" };
+async function memberRace(action: ManagedMemberAction = "remove") {
+  const h = harness(false); await flush();
+  const status = action === "clear" || action === "reinstate" ? "removed" : "active";
+  const previous: ManagedMemberDetail = { ...detail, membershipStatus: status, effectiveRestrictionStatus: status === "removed" ? "removed" : null };
+  const oldPage: ManagedMemberPage = { ...page, items: [previous], summary: { ...emptyPage.summary, total: 1, [status]: 1 } };
+  h.api.list = async () => oldPage; h.controller.query({ roomId, status }); await flush();
+  const actionCapability: ManagedMemberActionCapability = { ...capability, action, restoresMembership: action === "reinstate", remainingRestrictions: action === "clear" };
+  h.api.review = async () => ({ ...review, detail: previous, actions: [actionCapability] }); await h.controller.detail(ref);
+  h.controller.beginAction(actionCapability); h.controller.updateAction({ reasonCode: "other", notes: "Valid operation reason", confirmed: true });
+  const ids: string[] = []; h.api.act = async (_ref, input) => { ids.push(input.clientActionId); throw new MessagingClientError(429, 5000); };
+  await h.controller.confirmAction();
+  const oldRead = deferred<ManagedMemberPage>(), currentRead = deferred<ManagedMemberPage>(), reads: { query: ManagedMemberQuery; signal: AbortSignal }[] = [];
+  h.api.list = async (query, signal) => { reads.push({ query: { ...query }, signal }); return reads.length === 1 ? oldRead.promise : currentRead.promise; };
+  await h.advance(5000); assert.equal(reads.length, 1);
+  const nextStatus = action === "reinstate" ? "active" : action === "restrict" ? "restricted" : action === "ban" ? "banned" : "removed";
+  const changed: ManagedMemberDetail = { ...previous, membershipStatus: nextStatus, effectiveRestrictionStatus: nextStatus === "active" ? null : nextStatus };
+  const result: ManagedMemberActionResult = { detail: changed, review: { ...review, detail: changed, actions: [] }, idempotent: false,
+    outcome: memberOutcomes[action], remainingRestrictions: action !== "reinstate" };
+  const currentPage: ManagedMemberPage = nextStatus === status ? { ...oldPage, items: [changed], nextCursor: null } : emptyPage;
+  h.api.act = async (_ref, input) => { ids.push(input.clientActionId); return result; };
+  return { ...h, oldPage, currentPage, changed, result, ids, reads, oldRead, currentRead };
+}
+
+for (const action of ["restrict", "ban", "clear", "reinstate"] as const) test(`R26 ${action} retires recovery ownership before publishing its successful result`, async t => {
+  const h = await memberRace(action); t.after(() => h.controller.stop());
+  const snapshots: ReturnType<typeof h.controller.getSnapshot>[] = []; let succeeded = false;
+  const unsubscribe = h.controller.subscribe(() => { const state = h.controller.getSnapshot(); if (state.detail === h.changed) succeeded = true; if (succeeded) snapshots.push(state); }); t.after(unsubscribe);
+  const pending = h.controller.confirmAction(); await flush(); assert(succeeded); assert.equal(h.reads.length, 2); assert.equal(h.reads[0].signal.aborted, true);
+  h.oldRead.resolve(h.oldPage); await flush(); assert.equal(h.controller.getSnapshot().loading, true, "An obsolete finally must not finish the current read.");
+  h.currentRead.resolve(h.currentPage); assert.equal(await pending, true); await h.advance(60_000);
+  for (const state of snapshots) { assert(state.page === null || state.page === h.currentPage); assert.equal(state.detail, h.changed); assert.equal(state.confirmation, null); assert.equal(state.review?.actions.length, 0); }
+  assert.equal(h.controller.getSnapshot().page, h.currentPage); assert.equal(h.reads.length, 2); assert.equal(h.ids.length, 2); assert.equal(h.ids[0], h.ids[1]); assert.equal(h.tasks.size, 0);
+  if (action === "clear") assert.match(h.controller.getSnapshot().notice, /Another active restriction/);
+});
+
+for (const outcome of ["late-success", "400", "401", "403", "404", "409", "429", "503", "network", "abort"] as const) test(`R26 obsolete recovery ${outcome} cannot replace or clear a completed post-mutation read`, async t => {
+  const h = await memberRace(); t.after(() => h.controller.stop()); const pending = h.controller.confirmAction(); await flush();
+  assert.equal(h.controller.getSnapshot().detail, h.changed); h.currentRead.resolve(h.currentPage); assert.equal(await pending, true); const current = h.controller.getSnapshot();
+  if (outcome === "late-success") h.oldRead.resolve(h.oldPage);
+  else h.oldRead.reject(outcome === "network" ? new TypeError("Controlled network failure") : outcome === "abort" ? new DOMException("Aborted", "AbortError") : new MessagingClientError(Number(outcome), 300_000));
+  await flush(); await h.advance(60_000); assert.deepEqual(h.controller.getSnapshot(), current); assert.equal(h.reads.length, 2); assert.equal(h.tasks.size, 0); assert.equal(h.ids.length, 2);
+});
+
+for (const variant of ["temporary", "indefinite", "extend", "revoke"] as const) test(`R26 ${variant} posting success cannot be overwritten by pre-mutation mute information`, async t => {
+  const h = harness(false); t.after(() => h.controller.stop()); await flush();
+  const oldMute: PostingMuteStatus = { muted: variant === "extend" || variant === "revoke", expiresAt: variant === "extend" ? "2026-12-20T12:05:00Z" : null, serverNow: "2026-12-20T12:00:00Z" };
+  const currentMute: PostingMuteStatus = { ...oldMute, muted: variant !== "revoke", expiresAt: variant === "temporary" || variant === "extend" ? "2026-12-20T12:15:00Z" : null };
+  const action = variant === "revoke" ? "revoke" : variant === "extend" ? "extend" : "mute";
+  const postingCapability: ManagedPostingMuteCapability = { action, token: "posting-operation", ...(action === "extend" ? { expiresAt: oldMute.expiresAt } : {}) };
+  const previous: ManagedMemberDetail = { ...detail, postingMute: oldMute }, changed: ManagedMemberDetail = { ...detail, postingMute: currentMute };
+  const oldPage: ManagedMemberPage = { ...page, room: { ...page.room, postingMutesEnabled: true }, items: [previous] }, currentPage: ManagedMemberPage = { ...oldPage, items: [changed], nextCursor: null };
+  const postingReview: ManagedPostingMuteReview = { detail: previous, actions: [postingCapability], postingMute: oldMute, layers: [], higherAuthorityMute: false, reasonCodes: ["other"], durations: postingMuteDurations };
+  h.api.list = async () => oldPage; h.controller.refresh(); await flush(); h.api.postingReview = async () => postingReview; await h.controller.detail(ref);
+  h.controller.beginPostingAction(postingCapability); h.controller.updatePostingAction({ reasonCode: "other", notes: "Posting operation reason", confirmed: true, duration: variant === "indefinite" ? "indefinite" : "15_minutes" });
+  const form = h.controller.getSnapshot().postingConfirmation; assert(form); const ids: string[] = [];
+  h.api.postingAct = async (_ref, input) => { ids.push(input.clientActionId); throw new MessagingClientError(429, 5000); }; await h.controller.confirmPostingAction();
+  const oldRead = deferred<ManagedMemberPage>(), currentRead = deferred<ManagedMemberPage>(); let reads = 0, oldSignal: AbortSignal | undefined;
+  h.api.list = async (_query, signal) => { if (++reads === 1) { oldSignal = signal; return oldRead.promise; } return currentRead.promise; }; await h.advance(5000); assert.equal(reads, 1); assert.equal(ids.length, 1);
+  const result: ManagedPostingMuteResult = { detail: changed, review: { ...postingReview, detail: changed, postingMute: currentMute, actions: [] }, idempotent: false, outcome: variant === "extend" ? "extended" : variant === "revoke" ? "revoked" : "muted" };
+  h.api.postingAct = async (_ref, input) => { ids.push(input.clientActionId); return result; };
+  const snapshots: ReturnType<typeof h.controller.getSnapshot>[] = []; let succeeded = false;
+  const unsubscribe = h.controller.subscribe(() => { const state = h.controller.getSnapshot(); if (state.detail === changed) succeeded = true; if (succeeded) snapshots.push(state); }); t.after(unsubscribe);
+  const pending = h.controller.confirmPostingAction(); await flush(); assert(succeeded); oldRead.resolve(oldPage); await flush(); currentRead.resolve(currentPage); assert.equal(await pending, true); await h.advance(60_000);
+  for (const state of snapshots) { assert(state.page === null || state.page === currentPage); assert.deepEqual(state.detail?.postingMute, currentMute); assert.equal(state.postingConfirmation, null); assert.equal(state.postingReview?.actions.length, 0); }
+  assert.equal(oldSignal?.aborted, true); assert.equal(h.controller.getSnapshot().page, currentPage); assert.equal(reads, 2); assert.deepEqual(ids, [form.clientActionId, form.clientActionId]); assert.equal(h.tasks.size, 0);
+});
+
+test("R26 an obsolete success cannot erase a post-mutation429 or bypass the remaining retry budget", async t => {
+  const h = await memberRace(); t.after(() => h.controller.stop()); let newReads = 0;
+  h.api.list = async query => { newReads++; h.queries.push({ ...query }); throw new MessagingClientError(429, 5000); };
+  assert.equal(await h.controller.confirmAction(), true); const limited = h.controller.getSnapshot(); assert.equal(newReads, 1); assert.equal(limited.access, "temporary"); assert.equal(limited.recovery, "manual"); assert.equal(limited.page, null); assert.equal(limited.detail, h.changed);
+  h.oldRead.resolve(h.oldPage); await flush(); assert.deepEqual(h.controller.getSnapshot(), limited);
+  for (let n = 0; n < 10; n++) h.controller.refresh(); await h.advance(4999); assert.equal(newReads, 1); assert.equal(h.tasks.size, 0);
+  h.api.list = async () => { newReads++; return h.currentPage; }; await h.advance(1); h.controller.refresh(); await flush();
+  assert.equal(newReads, 2); assert.equal(h.controller.getSnapshot().page, h.currentPage); assert.equal(h.ids.length, 2); assert.equal(h.tasks.size, 0);
+});
+
+test("R26 success while the second automatic attempt runs stays bounded and offers manual authoritative recovery", async t => {
+  const h = await memberRace(); t.after(() => h.controller.stop()); h.oldRead.reject(new MessagingClientError(429, 1000)); await flush(); await h.advance(1000);
+  assert.equal(h.reads.length, 2); assert.equal(await h.controller.confirmAction(), true); assert.equal(h.reads.length, 2); assert.equal(h.reads[1].signal.aborted, true);
+  assert.equal(h.controller.getSnapshot().page, null); assert.equal(h.controller.getSnapshot().loading, false); assert.equal(h.controller.getSnapshot().recovery, "manual");
+  h.currentRead.resolve(h.oldPage); await h.advance(60_000); assert.equal(h.controller.getSnapshot().page, null); assert.equal(h.reads.length, 2); assert.equal(h.tasks.size, 0);
+  h.api.list = async () => h.currentPage; h.controller.refresh(); await flush(); assert.equal(h.controller.getSnapshot().page, h.currentPage); assert.equal(h.ids.length, 2);
+});
+
+for (const boundary of ["stop", "deny", "suspend", "query", "invalidate"] as const) test(`R26 ${boundary} fences both old and post-mutation reads without losing applicable recovery`, async t => {
+  const h = await memberRace(); t.after(() => h.controller.stop()); const pending = h.controller.confirmAction(); await flush(); assert.equal(h.reads.length, 2);
+  const latest: ManagedMemberPage = { ...emptyPage, room: { ...emptyPage.room, name: "Latest authorised room" } }; h.api.list = async query => { h.queries.push({ ...query }); return latest; };
+  if (boundary === "query") h.controller.query({ roomId, status: "banned", search: "Latest" }); else h.controller[boundary]();
+  h.oldRead.resolve(h.oldPage); h.currentRead.resolve(h.oldPage); await pending; await flush();
+  assert.equal(h.controller.getSnapshot().page, null); assert.equal(h.controller.getSnapshot().detail, null); assert.equal(h.controller.getSnapshot().confirmation, null);
+  if (boundary === "suspend") { h.controller.resume(); await flush(); }
+  if (boundary === "query" || boundary === "invalidate" || boundary === "suspend") {
+    assert.equal(h.controller.getSnapshot().recovery, "manual", "Lifecycle events must preserve the exhausted automatic budget.");
+    h.controller.refresh(); await flush(); assert.equal(h.controller.getSnapshot().page, latest);
+    if (boundary === "query") assert.deepEqual(h.queries.at(-1), { roomId, status: "banned", search: "Latest" });
+  }
+  await h.advance(60_000); assert.equal(h.tasks.size, 0); assert.equal(h.ids.length, 2);
+});
+
+for (const conflict of ["membership", "capacity", "posting"] as const) test(`R26 ${conflict} conflict retires old recovery before obtaining fresh authority`, async t => {
+  const h = await memberRace(); t.after(() => h.controller.stop());
+  if (conflict === "posting") {
+    // Keep the held list request, but obtain a legitimate explicit posting form first.
+    const postingCapability = { action: "revoke" as const, token: "conflicting-posting-operation" };
+    const postingReview: ManagedPostingMuteReview = { detail, postingMute: { muted: true, expiresAt: null, serverNow: "2026-12-20T12:00:00Z" }, actions: [postingCapability], layers: [], higherAuthorityMute: false, reasonCodes: ["other"], durations: postingMuteDurations };
+    h.currentRead.resolve({ ...page, room: { ...page.room, postingMutesEnabled: true } }); h.oldRead.resolve({ ...page, room: { ...page.room, postingMutesEnabled: true } }); await flush();
+    h.api.postingReview = async () => postingReview; await h.controller.detail(ref); h.controller.beginPostingAction(postingCapability); h.controller.updatePostingAction({ reasonCode: "other", notes: "Review changed layer", confirmed: true });
+    h.api.postingAct = async () => { throw new MessagingClientError(429, 1000); }; await h.controller.confirmPostingAction();
+    const obsolete = deferred<ManagedMemberPage>(), current = deferred<ManagedMemberPage>(); let reads = 0;
+    h.api.list = async () => ++reads === 1 ? obsolete.promise : current.promise; await h.advance(1000);
+    h.api.postingAct = async () => { throw new MessagingClientError(409); }; const pending = h.controller.confirmPostingAction(); await flush(); assert.equal(reads, 2);
+    obsolete.resolve(page); await flush(); assert.equal(h.controller.getSnapshot().page, null); assert.equal(h.controller.getSnapshot().postingReview, null); current.resolve(emptyPage); assert.equal(await pending, false); assert.equal(h.controller.getSnapshot().page, emptyPage); assert.match(h.controller.getSnapshot().notice, /action was not repeated/);
+  } else {
+    h.api.act = async () => { throw conflict === "capacity" ? new MemberManagementClientError(409, "CAPACITY_EXCEEDED") : new MessagingClientError(409); };
+    const pending = h.controller.confirmAction(); await flush(); assert.equal(h.reads.length, 2); assert.equal(h.controller.getSnapshot().review, null); assert.equal(h.controller.getSnapshot().confirmation, null);
+    h.oldRead.resolve(h.oldPage); await flush(); assert.equal(h.controller.getSnapshot().page, null); h.currentRead.resolve(h.currentPage); assert.equal(await pending, false); assert.equal(h.controller.getSnapshot().page, h.currentPage);
+    assert.match(h.controller.getSnapshot().notice, conflict === "capacity" ? /no available membership capacity/ : /action was not repeated/);
+  }
+  await h.advance(60_000); assert.equal(h.tasks.size, 0);
 });
