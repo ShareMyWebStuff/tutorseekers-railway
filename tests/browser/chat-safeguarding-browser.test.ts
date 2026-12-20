@@ -2,6 +2,9 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { moderationBrowserFixture } from "./chat-moderation-browser-fixture";
 import { untilTutor } from "./chat-tutor-browser-fixture";
+import { randomUUID } from "node:crypto";
+import { createRoomModerationRepository } from "../../src/lib/chat-rooms/moderation-repository";
+import { createRoomMessageRepository } from "../../src/lib/chat-rooms/message-repository";
 
 test("administrator safeguarding lifecycle, protected denial and desktop/mobile layouts", { timeout: 240000 }, async t => {
   const previous = process.env.CHAT_ROOM_MODERATION_ENABLED; process.env.CHAT_ROOM_MODERATION_ENABLED = "true";
@@ -52,6 +55,39 @@ test("administrator safeguarding lifecycle, protected denial and desktop/mobile 
   await admin.page.getByRole("button", { name: "Confirm reopening", exact: true }).click();
   await untilTutor(async () => (await f.detail(admin.context, id)).case.status === "escalated", "Protected investigation did not reopen");
   await admin.page.getByRole("link", { name: "Back to message reports", exact: true }).click(); await row().waitFor();
+  // Seed normal guarded reports in the disposable fixture; no production limits
+  // or database guards are changed to create this bounded two-page workload.
+  const secret = "safeguarding-pagination-browser-fixture-secret";
+  const reports = createRoomModerationRepository(f.pool, { enabled: true, secret, safeguardingTenMinuteLimit: 1000, safeguardingHourlyLimit: 1000 });
+  const history = createRoomMessageRepository(f.pool, { secret }), reporter = f.members.student.actor;
+  const shell = await history.openShell(reporter, { roomId: room.id });
+  for (let index = 0; index < 26; index++) {
+    const message = await f.sendModerationMessage(room.id, `Fictional pagination evidence ${index}`);
+    await reports.report(reporter, { roomId: room.id, messageId: message.message.id, context: shell.context, report: { category: "grooming", information: "Fictional pagination report", clientReportId: randomUUID() } });
+  }
+  const filters = new URLSearchParams({ view: "safeguarding", roomId: room.id, status: "escalated", assignment: "unassigned", priority: "high", category: "grooming", sort: "oldest" });
+  const seeded = await f.request(admin.context, "GET", `/api/chat-rooms/moderation/cases?${filters}`);
+  assert.equal(seeded.status(), 200); const seedQueue = (await seeded.json()).queue;
+  assert(Number(seedQueue.total) > 25 && seedQueue.nextCursor, "The guarded fixture must supply more than one matching page");
+  const filteredPath = `/admin/chat-rooms/reports?${filters}`;
+  await f.navigate(admin.page, filteredPath);
+  const nextLink = admin.page.getByRole("link", { name: "Next report page", exact: true }); await nextLink.waitFor();
+  const staleHref = await nextLink.getAttribute("href"); assert(staleHref);
+  const cases = await admin.page.locator("[data-moderation-case]").evaluateAll(elements => elements.map(element => element.getAttribute("data-moderation-case")));
+  assert.equal(cases.length, 25); const anchor = cases.at(-1); assert(anchor);
+  await f.action(admin.context, anchor, { action: "note", text: "Fictional authorised anchor revision change" });
+  const navigation = admin.page.waitForResponse(response => response.request().isNavigationRequest() && response.url().includes("cursor="));
+  await f.navigate(admin.page, staleHref); assert.equal((await navigation).status(), 200);
+  const recoveryNotice = admin.page.getByRole("status").filter({ hasText: "The investigation list has changed. You have been returned to the first matching page." });
+  await recoveryNotice.waitFor(); await admin.page.locator("[data-moderation-case]").first().waitFor();
+  const corrected = new URL(admin.page.url()); assert.equal(corrected.searchParams.has("cursor"), false);
+  for (const [key, value] of filters) assert.equal(corrected.searchParams.get(key), value);
+  const current = await f.request(admin.context, "GET", `/api/chat-rooms/moderation/cases?${filters}`);
+  assert.equal(current.status(), 200); const expected = (await current.json()).queue.items.map((item: { id: string }) => item.id);
+  assert.deepEqual(await admin.page.locator("[data-moderation-case]").evaluateAll(elements => elements.map(element => element.getAttribute("data-moderation-case"))), expected);
+  await f.screenshot(admin.page, "safeguarding-pagination-recovered");
+  await f.navigate(admin.page, corrected.pathname + corrected.search); await admin.page.locator("[data-moderation-case]").first().waitFor();
+  assert.equal(await recoveryNotice.count(), 0); assert.equal(new URL(admin.page.url()).searchParams.has("cursor"), false);
   const denial = await f.request(student.context, "GET", `/api/chat-rooms/moderation/cases?view=safeguarding&roomId=${room.id}`);
   assert.equal(denial.status(), 403); const denied = await denial.json(); assert(!("queue" in denied)); assert(!JSON.stringify(denied).includes(id));
   await f.navigate(student.page, path); assert.equal(await student.page.getByRole("region", { name: "Safeguarding summary" }).count(), 0);

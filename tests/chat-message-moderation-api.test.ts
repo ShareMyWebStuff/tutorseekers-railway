@@ -8,6 +8,7 @@ import { ModerationRateLimitError } from "../src/lib/chat-rooms/moderation-repos
 import { roomCaseActions } from "../src/lib/chat-rooms/moderation-policy.js";
 import { validateModerationAction, validateModerationInspection, validateModerationQueue, validateRoomReport } from "../src/lib/chat-rooms/moderation-validation.js";
 import { ChatRoomError } from "../src/lib/chat-rooms/types.js";
+import { StaleModerationCursorError } from "../src/lib/chat-rooms/moderation-pagination.js";
 import { createMessagingActorResolver } from "../src/lib/messaging/actor.js";
 
 const origin = "http://localhost:3299", roomId = randomUUID(), messageId = randomUUID(), caseId = randomUUID(), context = "v1.authoritative-report-context";
@@ -37,6 +38,16 @@ async function fixture(safeguarding = false) {
   return { api, calls, get, post, fail(value: unknown) { failure = value; }, limit() { allowed = false; }, withdraw() { withdraw = true; } };
 }
 const noSensitive = (value: unknown) => assert(!JSON.stringify(value).includes("SECRET"));
+
+test("stale anchors preserve public INVALID_INPUT while supplying a non-sensitive bounded recovery signal", async () => {
+  for (const stale of [true, false]) {
+    const f = await fixture(); f.fail(stale ? new StaleModerationCursorError() : new ChatRoomError("INVALID_INPUT"));
+    const response = await f.api.queue(f.get()); assert.equal(response.status, 400);
+    const value = await response.json(); assert.equal(value.error.code, "INVALID_INPUT");
+    assert.equal(value.error.retryFirstPage, stale ? true : undefined); noSensitive(value);
+    assert.deepEqual(Object.keys(value.error).sort(), stale ? ["code", "message", "retryFirstPage"] : ["code", "message"]);
+  }
+});
 
 test("report categories and meaningful plain-text validation preserve every explicit intake choice", () => {
   assert.equal(roomReportCategories.length, 12);

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createModerationController, type ModerationClientClock } from "../src/lib/chat-rooms/client/moderation-controller";
-import { createModerationApi, isModerationDetail, isModerationQueue, type ModerationApi } from "../src/lib/chat-rooms/client/moderation-api";
+import { createModerationApi, isModerationDetail, isModerationQueue, StaleModerationCursorClientError, type ModerationApi } from "../src/lib/chat-rooms/client/moderation-api";
 import { MessagingClientError } from "../src/lib/messaging/client/errors";
 import type { RoomModerationCaseDetail, RoomModerationEvidence, RoomModerationQueue } from "../shared/chat-room-moderation";
 import { messagingExpectedSessionHeader, messagingExpectedUserHeader } from "../shared/messaging";
@@ -176,7 +176,7 @@ test("safeguarding filter ownership fences late rows and summary counts even wit
 });
 test("stale safeguarding cursors recover once to the first applied page without replaying mutations", async () => {
   const f = fixture(null); let calls = 0;
-  f.api.queue = async query => { calls++; if (query.cursor) throw new MessagingClientError(400); return safeQueue(); };
+  f.api.queue = async query => { calls++; if (query.cursor) throw new StaleModerationCursorClientError(); return safeQueue(); };
   f.controller.query({ view: "safeguarding", cursor: "stale" }); await f.start(); f.advance(); await flush();
   assert.equal(calls, 2); assert.equal(f.controller.getQuery().cursor, undefined); assert.equal(f.controller.getSnapshot().access, "ready");
   assert.equal(f.calls.action, 0); f.controller.suspend(); assert.equal(f.controller.getSnapshot().queue, null); f.controller.stop();
@@ -184,4 +184,19 @@ test("stale safeguarding cursors recover once to the first applied page without 
 test("safeguarding client projections reject malformed or hidden summary metadata", () => {
   assert(isModerationQueue(safeQueue()));
   for (const patch of [{ outstanding: "-1" }, { asOf: "invalid" }, { information: "private" }, { oldestCreatedAt: 42 }]) assert.equal(isModerationQueue({ ...safeQueue(), safeguarding: { ...safeQueue().safeguarding, ...patch } }), false);
+});
+
+test("ordinary HTTP 400 failures do not imply a stale cursor or automatically retry", async () => {
+  const f = fixture(null); let calls = 0;
+  f.api.queue = async () => { calls++; throw new MessagingClientError(400); };
+  f.controller.query({ view: "safeguarding", cursor: "invalid" }); await f.start(); f.advance(); await flush();
+  assert.equal(calls, 1); assert.equal(f.controller.getQuery().cursor, "invalid");
+  assert.equal(f.controller.getSnapshot().access, "temporary"); assert.equal(f.calls.action, 0); f.controller.stop();
+});
+
+test("queue client recognises only the explicit safe first-page recovery signal", async () => {
+  for (const retryFirstPage of [true, false, "true", undefined]) {
+    const api = createModerationApi({ userId: "admin", sessionId: "session" }, async () => Response.json({ ok: false, error: { code: "INVALID_INPUT", retryFirstPage } }, { status: 400 }));
+    await assert.rejects(api.queue({ cursor: "value" }, new AbortController().signal), error => error instanceof MessagingClientError && (error instanceof StaleModerationCursorClientError) === (retryFirstPage === true));
+  }
 });

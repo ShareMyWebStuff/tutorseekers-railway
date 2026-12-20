@@ -8,6 +8,7 @@ import { createRoomMessageRepository } from "../../src/lib/chat-rooms/message-re
 import type { RoomModerationActionInput, RoomModerationQueueInput, RoomReportCategory } from "../../shared/chat-room-moderation";
 import { chatActorFor, chatFixture, ownChatMembership, seedChatMember } from "../chat-test-helpers";
 import { ChatRoomError, type ChatRoom } from "../../src/lib/chat-rooms/types";
+import { StaleModerationCursorError } from "../../src/lib/chat-rooms/moderation-pagination";
 
 const secret = "safeguarding-disposable-fixture-secret";
 test("safeguarding uses canonical protection, authorisation, snapshot totals and scoped priority cursors", { timeout: 180000 }, async t => {
@@ -62,12 +63,39 @@ test("safeguarding uses canonical protection, authorisation, snapshot totals and
   });
   await t.test("view, filters, sort, room, actor and anchor revision bind every cursor", async () => {
     const first = await safe({ roomId: rooms[0].id }); assert(first.nextCursor);
-    for (const query of [{ view: undefined }, { assignment: "unassigned" }, { sort: "oldest" }, { priority: "high" }, { roomId: rooms[1].id }]) await assert.rejects(repository.queue(admin, { view: "safeguarding", roomId: rooms[0].id, cursor: first.nextCursor, ...query } as RoomModerationQueueInput), ChatRoomError);
-    await assert.rejects(repository.queue(second, { view: "safeguarding", roomId: rooms[0].id, cursor: first.nextCursor }), ChatRoomError);
+    const invalidScope = (error: unknown) => error instanceof ChatRoomError && error.code === "INVALID_INPUT" && !(error instanceof StaleModerationCursorError);
+    for (const query of [{ view: undefined }, { assignment: "unassigned" }, { sort: "oldest" }, { priority: "high" }, { roomId: rooms[1].id }]) await assert.rejects(repository.queue(admin, { view: "safeguarding", roomId: rooms[0].id, cursor: first.nextCursor, ...query } as RoomModerationQueueInput), invalidScope);
+    await assert.rejects(repository.queue(second, { view: "safeguarding", roomId: rooms[0].id, cursor: first.nextCursor }), invalidScope);
+    const extraSession = randomUUID();
+    await f.pool.query('INSERT INTO session(id,"expiresAt",token,"updatedAt","userId") VALUES($1,clock_timestamp()+interval \'1 hour\',$2,clock_timestamp(),$3)', [extraSession, randomUUID(), administrator.userId]);
+    const sameAccount = await chatActorFor({ userId: administrator.userId, sessionId: extraSession });
+    await assert.rejects(repository.queue(sameAccount, { view: "safeguarding", roomId: rooms[0].id, cursor: first.nextCursor }), invalidScope);
     const general = await repository.queue(admin, { roomId: rooms[0].id }); assert(general.nextCursor);
     await assert.rejects(safe({ roomId: rooms[0].id, cursor: general.nextCursor }), ChatRoomError);
     await act(first.items.at(-1)!.id, "note", { text: "Fictional protected investigation note" });
-    await assert.rejects(safe({ roomId: rooms[0].id, cursor: first.nextCursor }), ChatRoomError);
+    await assert.rejects(safe({ roomId: rooms[0].id, cursor: first.nextCursor }), StaleModerationCursorError);
+    const recovered = await safe({ roomId: rooms[0].id }); assert.equal(recovered.items.length, 25); assert.equal(recovered.total, first.total); noEvidence(recovered);
+  });
+  await t.test("only verified stale anchors permit recovery, including changed filter eligibility and lost visibility", async () => {
+    const query = { view: "safeguarding", roomId: rooms[0].id, status: "outstanding", assignment: "all", sort: "priority" } as const;
+    const page = await repository.queue(admin, query); assert(page.nextCursor);
+    for (const token of ["malformed", page.nextCursor.slice(0, -4) + "ABCD"]) {
+      await assert.rejects(repository.queue(admin, { ...query, cursor: token }), error => error instanceof ChatRoomError && !(error instanceof StaleModerationCursorError));
+    }
+    const anchor = page.items.at(-1)!;
+    await act(anchor.id, "resolve_no_action");
+    await assert.rejects(repository.queue(admin, { ...query, cursor: page.nextCursor }), StaleModerationCursorError);
+    assert(!(await repository.queue(admin, query)).items.some(item => item.id === anchor.id));
+    await act(anchor.id, "reopen");
+    const visibilityAdmin = await seedChatMember(f.pool, { role: "admin", noProfile: true }), visibilityActor = await chatActorFor(visibilityAdmin);
+    const fresh = await repository.queue(visibilityActor, query); assert(fresh.nextCursor);
+    const hidden = fresh.items.at(-1)!;
+    await f.pool.query('INSERT INTO chat_room_message_report("caseId","messageId","reporterIdentityId",category,information,"clientReportId","requestFingerprint") VALUES($1,$2,$3,\'child_safeguarding\',\'Fictional pagination conflict\',$4,$5)', [hidden.id, hidden.messageId, visibilityAdmin.identityId, randomUUID(), "b".repeat(64)]);
+    await assert.rejects(repository.queue(visibilityActor, { ...query, cursor: fresh.nextCursor }), StaleModerationCursorError);
+    const first = await repository.queue(visibilityActor, query); assert(!first.items.some(item => item.id === hidden.id)); assert.equal(first.total, "34");
+    await f.pool.query('UPDATE "user" SET banned=true WHERE id=$1', [visibilityAdmin.userId]);
+    try { await assert.rejects(repository.queue(visibilityActor, query), error => error instanceof ChatRoomError && error.code === "NOT_AUTHORIZED"); }
+    finally { await f.pool.query('UPDATE "user" SET banned=false WHERE id=$1', [visibilityAdmin.userId]); }
   });
   await t.test("protected cases remain through review, resolve, duplicate closure and reopen; later protection is authoritative", async () => {
     const target = ids[9]; await act(target, "start_review"); assert((await safe({ roomId: rooms[0].id, status: "under_review" })).items.some(item => item.id === target));

@@ -22,9 +22,10 @@ const validText = (value: string) => !!value.trim() && [...value.trim()].length 
 const localDate = (value: string) => new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(new Date(value));
 const field = "min-h-11 w-full rounded-lg border border-input bg-background px-3 text-base";
 
-export type ModerationWorkspaceProps = { userId: string; sessionId: string; roomId?: string; caseId?: string; administrator?: boolean; query?: RoomModerationQueueInput };
+export type ModerationWorkspaceProps = { userId: string; sessionId: string; roomId?: string; caseId?: string; administrator?: boolean; query?: RoomModerationQueueInput; paginationRecovered?: boolean };
 export function ModerationWorkspace(props: ModerationWorkspaceProps) { return <ModerationOwner key={JSON.stringify([props.userId, props.sessionId, props.roomId ?? null, props.caseId ?? null, props.query ?? null])} {...props} />; }
-function ModerationOwner({ userId, sessionId, roomId, caseId, administrator, query }: ModerationWorkspaceProps) {
+function ModerationOwner({ userId, sessionId, roomId, caseId, administrator, query, paginationRecovered = false }: ModerationWorkspaceProps) {
+  const [recoveryNotice, setRecoveryNotice] = useState(paginationRecovered), recoveryReady = useRef(false);
   const api = useMemo(() => createModerationApi({ userId, sessionId }), [userId, sessionId]);
   const [controller] = useState(() => createModerationController({ api, roomId, caseId, query }));
   const state = useSyncExternalStore(controller.subscribe, controller.getSnapshot, controller.getServerSnapshot), session = authClient.useSession();
@@ -50,16 +51,27 @@ function ModerationOwner({ userId, sessionId, roomId, caseId, administrator, que
     return () => { unsubscribe(); window.removeEventListener("focus", recover); window.removeEventListener("blur", hide); window.removeEventListener("online", recover); window.removeEventListener("pagehide", hide); window.removeEventListener("pageshow", restored); document.removeEventListener("visibilitychange", recover); };
   }, [controller]);
   const baseHref = administrator ? "/admin/chat-rooms/reports" : `/chat-rooms/${roomId}/moderation`;
+  useEffect(() => {
+    if (paginationRecovered && !caseId) {
+      const search = moderationQueryString(query ?? {}, false);
+      window.history.replaceState(null, "", baseHref + (search ? `?${search}` : ""));
+    }
+  }, [paginationRecovered, caseId, query, baseHref]);
+  useEffect(() => {
+    if (ready) recoveryReady.current = true;
+    else if (recoveryReady.current || state.access === "denied") setRecoveryNotice(false);
+  }, [ready, state.access]);
   const backHref = baseHref + (caseId && query && moderationQueryString(query, false) ? `?${moderationQueryString(query, false)}` : "");
   if (state.access === "denied") return <section className="mx-auto max-w-3xl space-y-4 px-5 py-10"><h1 className="text-2xl font-semibold">Report access is unavailable</h1>{state.notice && <p role="status">{state.notice}</p>}<p className="text-sm text-muted-foreground">Your current account or room permissions do not allow this case to be shown. Protected evidence has been cleared.</p><a href={backHref} className="inline-flex min-h-11 items-center underline">Back to message reports</a><a href="/dashboard" className="ml-5 inline-flex min-h-11 items-center underline">Back to dashboard</a></section>;
   return <section className="mx-auto w-full max-w-6xl space-y-5 px-4 py-8 sm:px-8">
     <a href={caseId ? backHref : administrator ? "/admin/chat-rooms" : `/chat-rooms/${roomId}/chat`} className="inline-flex min-h-11 items-center underline">{caseId ? "Back to message reports" : administrator ? "Back to chat room management" : "Back to room chat"}</a>
     <h1 className="text-3xl font-semibold">{caseId ? "Report case" : query?.view === "safeguarding" ? "Safeguarding" : "Message reports"}</h1>
-    {!ready && <div role="status" className="space-y-3 rounded-xl border border-border p-4"><p>{state.access === "temporary" ? state.error : "Checking current report access…"}</p><Button type="button" className="min-h-11" onClick={() => controller.refresh()}>Refresh reports</Button></div>}
+    {!ready && <div role="status" className="space-y-3 rounded-xl border border-border p-4"><p>{state.access === "temporary" ? state.error : "Checking current report access…"}</p><Button type="button" className="min-h-11" onClick={() => { setRecoveryNotice(false); controller.refresh(); }}>Refresh reports</Button></div>}
+    {recoveryNotice && <p role="status" className="rounded-lg border border-emerald-800/20 bg-emerald-50 p-3 text-sm">The investigation list has changed. You have been returned to the first matching page.</p>}
     {state.notice && <p role="status" className="rounded-lg border border-emerald-800/20 bg-emerald-50 p-3 text-sm">{state.notice}</p>}
     {ready && state.error && <p role="alert" className="text-sm text-destructive">{state.error}</p>}
     <div ref={protectedContent} hidden={!ready} inert={!ready} aria-hidden={!ready ? true : undefined} className="space-y-5">
-      {caseId && state.detail ? <CaseDetail key={state.detail.case.id} controller={controller} ready={ready} /> : !caseId && <ModerationQueue controller={controller} query={query ?? {}} roomId={roomId} baseHref={baseHref} administrator={administrator} />}
+      {caseId && state.detail ? <CaseDetail key={state.detail.case.id} controller={controller} ready={ready} /> : !caseId && <ModerationQueue controller={controller} query={query ?? {}} roomId={roomId} baseHref={baseHref} administrator={administrator} onInteraction={() => setRecoveryNotice(false)} />}
     </div>
   </section>;
 }

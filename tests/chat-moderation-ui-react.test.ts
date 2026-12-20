@@ -17,8 +17,9 @@ const flush = async () => { for (let n = 0; n < 30; n++) await Promise.resolve()
 const deferred = <T>() => { let resolve!: (value: T) => void; const promise = new Promise<T>(yes => { resolve = yes; }); return { promise, resolve }; };
 let authFetch: () => Promise<Response>;
 
-async function fixture(t: TestContext, mode: "report" | "detail" | "queue" = "detail", reporterPermission = true) {
+async function fixture(t: TestContext, mode: "report" | "detail" | "queue" = "detail", reporterPermission = true, paginationRecovered = false) {
   const dom = new JSDOM("<html><body><div id='root'></div></body></html>", { url: "http://localhost:3000/admin/chat-rooms/reports", pretendToBeVisual: true });
+  if (paginationRecovered) dom.window.history.replaceState(null, "", "?view=safeguarding&cursor=STALE");
   const globals = { window: dom.window, self: dom.window, document: dom.window.document, navigator: dom.window.navigator, HTMLElement: dom.window.HTMLElement, HTMLInputElement: dom.window.HTMLInputElement, HTMLTextAreaElement: dom.window.HTMLTextAreaElement, HTMLButtonElement: dom.window.HTMLButtonElement, HTMLSelectElement: dom.window.HTMLSelectElement, Element: dom.window.Element, DocumentFragment: dom.window.DocumentFragment, Node: dom.window.Node, NodeFilter: dom.window.NodeFilter, Event: dom.window.Event, CustomEvent: dom.window.CustomEvent, MutationObserver: dom.window.MutationObserver, getComputedStyle: dom.window.getComputedStyle, IS_REACT_ACT_ENVIRONMENT: true };
   const previous = new Map(Object.keys(globals).map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
   for (const [key, value] of Object.entries(globals)) Object.defineProperty(globalThis, key, { configurable: true, writable: true, value });
@@ -52,10 +53,11 @@ async function fixture(t: TestContext, mode: "report" | "detail" | "queue" = "de
   const root = createRoot(dom.window.document.getElementById("root")!); let unmounted = false, currentMessage = originalMessage, ready = true;
   const pauses: boolean[] = [];
   const reporting = (_messageId: string, active: boolean) => { pauses.push(active); };
-  const render = () => root.render(createElement(StrictMode, null, createElement(RealtimeControllerProvider, { controller: realtime, authentication: { status: "authenticated", userId, sessionId, expiresAt: data.session.expiresAt.getTime() } }, mode !== "report" ? createElement(ModerationWorkspace, { userId, sessionId, ...(mode === "detail" ? { caseId: id(1) } : { query: { view: "safeguarding" } }), administrator: true }) : createElement(MessageReportAction, { roomId: id(2), roomName: "Fictional study room", message: currentMessage, ready, context: "original-context", userId, sessionId, reporting }))));
+  const render = () => root.render(createElement(StrictMode, null, createElement(RealtimeControllerProvider, { controller: realtime, authentication: { status: "authenticated", userId, sessionId, expiresAt: data.session.expiresAt.getTime() } }, mode !== "report" ? createElement(ModerationWorkspace, { userId, sessionId, ...(mode === "detail" ? { caseId: id(1) } : { query: { view: "safeguarding" } }), administrator: true, paginationRecovered }) : createElement(MessageReportAction, { roomId: id(2), roomName: "Fictional study room", message: currentMessage, ready, context: "original-context", userId, sessionId, reporting }))));
   await act(async () => { render(); await flush(); });
   const unmount = async () => { if (!unmounted) { unmounted = true; await act(async () => { root.unmount(); await flush(); }); } };
   t.after(async () => { await unmount(); dom.window.close(); for (const [key, descriptor] of previous) if (descriptor) Object.defineProperty(globalThis, key, descriptor); else Reflect.deleteProperty(globalThis, key); });
+  const initialRecoveryNotice = dom.window.document.body.textContent?.includes("The investigation list has changed.") === true;
   const document = dom.window.document;
   const eventually = async (check: () => boolean) => { const end = Date.now() + 3000; while (!check() && Date.now() < end) await act(async () => { await new Promise(resolve => setTimeout(resolve, 10)); await flush(); }); assert(check(), document.body.textContent ?? "UI did not become ready"); };
   if (mode === "queue") await eventually(() => !!document.querySelector('[aria-label="Safeguarding summary"]'));
@@ -66,7 +68,7 @@ async function fixture(t: TestContext, mode: "report" | "detail" | "queue" = "de
   const type = async (element: HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement, value: string) => { await act(async () => { const prototype = element instanceof dom.window.HTMLTextAreaElement ? dom.window.HTMLTextAreaElement.prototype : element instanceof dom.window.HTMLSelectElement ? dom.window.HTMLSelectElement.prototype : dom.window.HTMLInputElement.prototype; Object.getOwnPropertyDescriptor(prototype, "value")!.set!.call(element, value); element.dispatchEvent(new dom.window.Event(element instanceof dom.window.HTMLSelectElement ? "change" : "input", { bubbles: true })); await flush(); }); };
   const emit = async (name: keyof ServerToClientEvents, value: unknown) => { await act(async () => { for (const listener of events.get(name) ?? []) listener(value); await flush(); }); };
   const openReport = async () => { await act(async () => { button("Message actions").dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true, cancelable: true })); await flush(); }); await eventually(() => !!document.querySelector('[role="menuitem"]')); await click(document.querySelector('[role="menuitem"]')!); await eventually(() => !!document.querySelector('[role="dialog"]')); };
-  return { dom, document, atom, data, requests, pauses, events, listeners, button, field, click, type, emit, openReport, eventually, unmount,
+  return { dom, document, initialRecoveryNotice, atom, data, requests, pauses, events, listeners, button, field, click, type, emit, openReport, eventually, unmount,
     response: (value: typeof respond) => { respond = value; }, detail: (value: RoomModerationCaseDetail) => { detail = value; },
     message: async (value: typeof originalMessage, available = true) => { currentMessage = value; ready = available; await act(async () => { render(); await flush(); }); },
     connection: async (connected: boolean) => { await act(async () => { state = connected ? connectionState("connected", { connectedAt: 2 }) : connectionState("reconnecting"); for (const listener of listeners) listener(); await flush(); }); },
@@ -201,4 +203,18 @@ test("safeguarding reset and account switching conceal cards and fence late summ
   assert.equal(f.document.querySelector('[aria-label="Safeguarding summary"]'), null);
   await f.auth("switch"); held.resolve(Response.json({ ok: true, queue: { items: [], total: "999", outstanding: "999", nextCursor: null, safeguarding: { outstanding: "999", unassigned: "999", urgent: "999", underReview: "999", oldestCreatedAt: null, asOf: timestamp } } }));
   await act(flush); assert.equal(f.document.querySelector('[aria-label="Safeguarding summary"]'), null); assert(!f.document.body.textContent?.includes("999"));
+});
+
+test("server recovery notice survives initial loading, corrects the URL and clears on subsequent interaction", async t => {
+  const f = await fixture(t, "queue", true, true);
+  assert.equal(f.initialRecoveryNotice, true);
+  const notice = [...f.document.querySelectorAll('[role="status"]')].find(element => element.textContent?.includes("The investigation list has changed."));
+  assert(notice); assert(!notice.textContent?.includes("STALE"));
+  assert.equal(f.dom.window.location.search, "?view=safeguarding");
+  assert.equal(f.requests.filter(request => request.path.includes("/moderation/cases")).length, 1);
+  await f.click(f.button("Apply report filters"));
+  assert(!f.document.body.textContent?.includes("The investigation list has changed."));
+  await f.eventually(() => !!f.document.querySelector('[aria-label="Safeguarding summary"]'));
+  await f.click(f.button("Refresh reports"));
+  assert(!f.document.body.textContent?.includes("The investigation list has changed."));
 });

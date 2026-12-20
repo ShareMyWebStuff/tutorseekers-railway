@@ -6,6 +6,7 @@ import { assertManagementRequestOrigin, ManagementRequestError, managementRespon
 import { ModerationRateLimitError, type createRoomModerationRepository } from "./moderation-repository";
 import { validateModerationAction, validateModerationInspection, validateModerationQueue, validateRoomReport } from "./moderation-validation";
 import { ChatRoomError } from "./types";
+import { StaleModerationCursorError } from "./moderation-pagination";
 import { validateRoomUuid } from "./validation";
 
 export type RoomModerationApiService = Readonly<{ actor: TrustedMessagingActor; repository: ReturnType<typeof createRoomModerationRepository> }>;
@@ -54,7 +55,8 @@ export function createRoomModerationApi(dependencies: Readonly<{ getService(head
       if (!rate.allowed) { if (!Number.isFinite(rate.retryAfter) || rate.retryAfter < 0) throw new ModerationHttpError(503, "UNAVAILABLE"); throw new ModerationHttpError(429, "RATE_LIMITED", Math.max(1, Math.ceil(rate.retryAfter))); }
       return await operation(service);
     } catch (error) {
-      const mapped = mapError(error), response = json({ ok: false, error: { code: mapped.code, message: mapped.message } }, mapped.status);
+      const mapped = mapError(error), response = json({ ok: false, error: { code: mapped.code, message: mapped.message,
+        ...(error instanceof StaleModerationCursorError ? { retryFirstPage: true } : {}) } }, mapped.status);
       if (mapped.retryAfter !== undefined) response.headers.set("Retry-After", String(mapped.retryAfter)); return response;
     }
   };

@@ -11,6 +11,7 @@ import { roomReadAccessSql } from "../../../shared/server/room-read-access-sql";
 import { publishRealtimeEvent } from "../../../shared/server/realtime-event-publisher";
 import { getMessagingActorIdentity, type TrustedMessagingActor } from "../messaging/actor";
 import { createDirectoryCursorCodec } from "./directory-cursor";
+import { StaleModerationCursorError } from "./moderation-pagination";
 import { roomMessageFence, sameRoomMessageFence } from "./message-repository";
 import { createRoomMessageTokenCodec } from "./message-token";
 import { messageModerationAuthorityRank, moderationCaseAccessSql, roomCaseActions } from "./moderation-policy";
@@ -234,7 +235,7 @@ export function createRoomModerationRepository(pool: Pick<Pool, "connect">, opti
         ) SELECT (SELECT count(*)::text FROM selected) AS total,(SELECT count(*)::text FROM permitted WHERE status IN ('open','under_review','escalated')) AS outstanding,
           (SELECT md5(id::text||':'||revision::text) FROM selected WHERE id=$6) AS "anchorRevision",(SELECT row_to_json(safeguarding_totals) FROM safeguarding_totals) AS safeguarding,row_to_json(projected) AS item FROM (SELECT 1) base LEFT JOIN projected ON true ORDER BY ${prioritySort ? 'projected."priorityRank" ASC,' : ""}projected."createdAt" ${direction},projected.id ${direction}`,
         [tx.actor.identityId, input.roomId ?? null, statuses, input.category ?? null, input.priority ?? null, cursor?.id ?? null, roomModerationLimits.page + 1, input.assignment ?? null, safeguarding])).rows;
-        if (cursor && rows[0]?.anchorRevision !== cursor.revision) invalidModerationInput();
+        if (cursor && rows[0]?.anchorRevision !== cursor.revision) throw new StaleModerationCursorError();
         const items = rows.flatMap(row => row.item ? [row.item] : []), page = items.slice(0, roomModerationLimits.page), last = page.at(-1);
         return { items: page.map(summary), total: rows[0]?.total ?? "0", outstanding: rows[0]?.outstanding ?? "0", ...(safeguarding ? { safeguarding: rows[0].safeguarding } : {}), nextCursor: items.length > roomModerationLimits.page && last ? codec.encode(scope, "my-rooms", { id: last.id, revision: last.cursorRevision }, criteria) : null };
       });

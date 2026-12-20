@@ -4,6 +4,10 @@ import { messagingExpectedSessionHeader, messagingExpectedUserHeader } from "../
 import { MessagingClientError } from "../../messaging/client/errors";
 import { parseRetryAfterMs } from "../../realtime/retry";
 
+export class StaleModerationCursorClientError extends MessagingClientError {
+  constructor() { super(400); }
+}
+
 const object = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === "object" && !Array.isArray(value);
 const uuid = (value: unknown): value is string => typeof value === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value);
 const counter = (value: unknown): value is string => typeof value === "string" && /^(0|[1-9][0-9]{0,18})$/.test(value) && BigInt(value) <= BigInt("9223372036854775807");
@@ -58,7 +62,13 @@ export function createModerationApi(identity: { userId: string; sessionId: strin
       const response = await fetcher(path, { method: input ? "POST" : "GET", credentials: "same-origin", cache: "no-store", signal: abort.signal,
         headers: { [messagingExpectedUserHeader]: identity.userId, [messagingExpectedSessionHeader]: identity.sessionId, ...(input ? { "Content-Type": "application/json" } : {}), ...(context ? { "X-Chat-Context": context } : {}) }, ...(input ? { body: JSON.stringify(input) } : {}) });
       if (abort.signal.aborted) throw new DOMException("Request cancelled", "AbortError");
-      if (!response.ok) { try { await response.body?.cancel(); } catch {} throw new MessagingClientError(response.status, response.status === 429 ? parseRetryAfterMs(response.headers.get("Retry-After")) : 0); }
+      if (!response.ok) {
+        if (response.status === 400 && !input && new URL(path, "http://localhost").pathname === "/api/chat-rooms/moderation/cases") {
+          const body: unknown = await response.json().catch(() => null);
+          if (object(body) && body.ok === false && object(body.error) && body.error.code === "INVALID_INPUT" && body.error.retryFirstPage === true) throw new StaleModerationCursorClientError();
+        } else { try { await response.body?.cancel(); } catch {} }
+        throw new MessagingClientError(response.status, response.status === 429 ? parseRetryAfterMs(response.headers.get("Retry-After")) : 0);
+      }
       const value: unknown = await response.json(); if (abort.signal.aborted) throw new DOMException("Request cancelled", "AbortError");
       if (!object(value) || value.ok !== true) throw new MessagingClientError(503); return value;
     };

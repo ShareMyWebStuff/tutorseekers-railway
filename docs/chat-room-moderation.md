@@ -135,6 +135,16 @@ Existing encrypted cursors bind actor/session, view, room, normalized filters an
 sort; priority pagination compares the full rank/time/ID tuple and retains anchor
 revision checks. Filter application resets pagination. Draft edits do not change
 existing next-page links. Stale anchors recover once to the first matching page.
+This includes initial server rendering: only a verified, correctly scoped cursor
+whose anchor changed or became unavailable qualifies. The fresh first-page read
+repeats rate limiting and repository authority checks, retains validated filters,
+removes the cursor from the URL and displays an accessible recovery notice through
+initial client loading. There is no recursive retry. Invalid integrity/scope or
+filters retain existing rejection behaviour; ordinary HTTP 400 is not a recovery
+signal. The queue API retains HTTP 400/INVALID_INPUT and adds `retryFirstPage: true`
+only for this verified stale-anchor outcome, without identifying its cause/anchor.
+Ordinary administrator and authorised room queues use the same recovery; case
+details and explicit investigation mutations are unaffected.
 Case return links contain only validated filter fields on the fixed reports path,
 without a cursor or arbitrary redirect destination.
 

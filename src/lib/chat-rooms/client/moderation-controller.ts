@@ -1,6 +1,7 @@
 import type { RoomModerationActionInput, RoomModerationCandidate, RoomModerationCaseDetail, RoomModerationEvidence, RoomModerationQueue, RoomModerationQueueInput, RoomModerationReporterDetails } from "../../../../shared/chat-room-moderation";
 import { MessagingClientError, isAbort } from "../../messaging/client/errors";
 import type { ModerationApi } from "./moderation-api";
+import { StaleModerationCursorClientError } from "./moderation-api";
 
 export type ModerationClientState = Readonly<{
   access: "checking" | "ready" | "temporary" | "denied";
@@ -43,7 +44,7 @@ export function createModerationController(options: { api: ModerationApi; caseId
     } catch (error) {
       if (!active || abort.signal.aborted || generation !== ownGeneration || isAbort(error)) return;
       if (denied(error)) conceal(true);
-      else if (error instanceof MessagingClientError && error.status === 400 && query.cursor && !options.caseId) {
+      else if (error instanceof StaleModerationCursorClientError && query.cursor && !options.caseId) {
         query = { ...query, cursor: undefined }; pending = true;
         publish({ queue: null, access: "checking", notice: "This report page changed. Returning to the first matching page." });
       }

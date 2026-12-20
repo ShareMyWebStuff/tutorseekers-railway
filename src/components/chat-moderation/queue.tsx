@@ -11,13 +11,13 @@ const statusLabels = { ...roomModerationStatusLabels, outstanding: "All outstand
 const assignmentLabels = { all: "All assignments", unassigned: "Unassigned", assigned: "Assigned", mine: "Assigned to me" };
 const localDate = (value: string) => new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(new Date(value));
 
-export function ModerationQueue({ controller, query, roomId, baseHref, administrator }: { controller: ModerationController; query: RoomModerationQueueInput; roomId?: string; baseHref: string; administrator?: boolean }) {
+export function ModerationQueue({ controller, query, roomId, baseHref, administrator, onInteraction }: { controller: ModerationController; query: RoomModerationQueueInput; roomId?: string; baseHref: string; administrator?: boolean; onInteraction?: () => void }) {
   const state = useSyncExternalStore(controller.subscribe, controller.getSnapshot, controller.getServerSnapshot);
   const [filters, setFilters] = useState<RoomModerationQueueInput>({ ...query, ...(roomId ? { roomId } : {}) });
   const applied = controller.getQuery(), page = state.queue, safeguarding = applied.view === "safeguarding";
   const rooms = new Map(page?.items.map(item => [item.roomId, item.roomName]) ?? []), appliedSearch = moderationQueryString(applied);
   const apply = (value = filters) => {
-    const next = { ...value, cursor: undefined }; setFilters(next); controller.query(next);
+    const next = { ...value, cursor: undefined }; onInteraction?.(); setFilters(next); controller.query(next);
     window.history.replaceState(null, "", `${baseHref}${moderationQueryString(next) ? `?${moderationQueryString(next)}` : ""}`);
   };
   useEffect(() => {
@@ -44,7 +44,7 @@ export function ModerationQueue({ controller, query, roomId, baseHref, administr
       <label className="space-y-1 text-sm font-medium"><span>Report priority</span><select aria-label="Report priority" className={field} value={filters.priority ?? ""} onChange={event => setFilters(current => ({ ...current, priority: (event.target.value || undefined) as RoomModerationQueueInput["priority"] }))}><option value="">All priorities</option>{roomModerationPriorities.map(value => <option key={value} value={value}>{value}</option>)}</select></label>
       <label className="space-y-1 text-sm font-medium"><span>Room filter</span><select aria-label="Room filter" className={field} disabled={!!roomId} value={filters.roomId ?? ""} onChange={event => setFilters(current => ({ ...current, roomId: event.target.value || undefined }))}><option value="">All authorised rooms</option>{filters.roomId && !rooms.has(filters.roomId) && <option value={filters.roomId}>Selected room</option>}{[...rooms].map(([id, name]) => <option key={id} value={id}>{name}</option>)}</select></label>
       <label className="space-y-1 text-sm font-medium"><span>Sort reports</span><select aria-label="Sort reports" className={field} value={filters.sort ?? (safeguarding ? "priority" : "newest")} onChange={event => setFilters(current => ({ ...current, sort: event.target.value as RoomModerationQueueInput["sort"] }))}>{safeguarding && <option value="priority">Priority, then oldest first</option>}<option value="newest">Newest first</option><option value="oldest">Oldest first</option></select></label>
-      <div className="flex flex-wrap items-end gap-2"><Button type="submit" className="min-h-11" disabled={!!state.busy}>Apply report filters</Button><Button type="button" variant="outline" className="min-h-11" disabled={!!state.busy} onClick={() => controller.refresh()}>Refresh reports</Button></div>
+      <div className="flex flex-wrap items-end gap-2"><Button type="submit" className="min-h-11" disabled={!!state.busy}>Apply report filters</Button><Button type="button" variant="outline" className="min-h-11" disabled={!!state.busy} onClick={() => { onInteraction?.(); controller.refresh(); }}>Refresh reports</Button></div>
     </form>
     {page && <><p role="status" className="text-sm text-muted-foreground">{page.outstanding} outstanding {page.outstanding === "1" ? "case" : "cases"}. {page.total} {page.total === "1" ? "case matches" : "cases match"} these filters.</p>
       {!page.items.length ? <p className="rounded-xl border border-dashed border-border p-8 text-center text-sm">{safeguarding ? overview?.outstanding === "0" && (applied.status ?? "outstanding") === "outstanding" && !applied.category && !applied.priority && (applied.assignment === undefined || applied.assignment === "all") ? "There are no outstanding safeguarding cases." : "No safeguarding cases match the selected filters." : "No reports are available for your current permissions and filters."}</p>
