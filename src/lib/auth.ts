@@ -3,16 +3,14 @@ import { betterAuth } from "better-auth";
 import { Pool } from "pg";
 import { createAuthOptions } from "./auth-options";
 import { getWebObservability, instrumentWebPool } from "../../shared/server/web-observability";
+import { readAuthEnvironment } from "../../shared/server/web-auth-config";
 
 export function isGoogleConfigured() {
   return Boolean(process.env.GOOGLE_CLIENT_ID?.trim() && process.env.GOOGLE_CLIENT_SECRET?.trim());
 }
 
 function createAuth() {
-  const { DATABASE_URL, BETTER_AUTH_URL, BETTER_AUTH_SECRET } = process.env;
-  if (!DATABASE_URL || !BETTER_AUTH_URL || !BETTER_AUTH_SECRET || BETTER_AUTH_SECRET.length < 32) {
-    throw new Error("Configure DATABASE_URL, BETTER_AUTH_URL and a BETTER_AUTH_SECRET of at least 32 characters.");
-  }
+  const { BETTER_AUTH_URL, BETTER_AUTH_SECRET } = readAuthEnvironment(process.env);
 
   const pool = getAuthDatabasePool();
 
