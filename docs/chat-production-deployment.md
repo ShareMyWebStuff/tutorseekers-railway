@@ -38,6 +38,18 @@ and enablement. This includes 028's limits, 029's targeted membership publisher,
 append-only receipts and 033's posting guards/notification/index. Ordinary-origin
 and ALWAYS triggers are accepted; disabled/replica-only enforcement fails.
 
+`migrations.history` checks membership/gaps independently of `migrations.order`.
+The latter compares the ledger's `applied_at` against canonical filename order,
+using exact PostgreSQL epoch microseconds rather than JavaScript Date precision
+or database row order. A demonstrable inversion is a mandatory FAIL in either
+phase. Missing, nullable, non-timestamptz or non-finite timestamp metadata also
+fails. An empty database remains valid before migration; pending files fail after.
+The unchanged migration runner uses a transaction, so `now()` may give many rows
+identical timestamps. Ties do not fail: `migrations.order-evidence` explicitly
+reports optional UNVERIFIED for order within those groups. Neither alphabetical
+sorting nor physical tuples establish that missing historical evidence. Review
+deployment records on failure; do not rewrite timestamps/names to obtain PASS.
+
 Web checks current chat reads/writes, serialization-column UPDATE, mutable mute
 columns, functions, sequences and excessive append-only privileges. Realtime reuses
 the existing readiness SQL for foundation/decision-column grants and checks known
@@ -48,6 +60,47 @@ qualification. `--service=database` scopes automated results to schema/history;
 runtime permissions on other connections remain explicitly UNVERIFIED. Non-chat
 business/auth grants and complete arbitrary-role least-privilege proof remain
 operator responsibilities, not inferred from this targeted matrix.
+
+The typed inventory in `shared/server/deployment-permissions.ts` checks effective
+table/column privileges, including inheritance, PUBLIC and ownership. Required
+web INSERT/UPDATE targets accept column-only grants; SELECT requirements include
+query predicates, conflict arbiters, EXCLUDED expressions and RETURNING projections.
+Room/member locks use existing mutable-column access. All current chat functions
+are invokers; their SQL side effects need the runtime's own privileges. Assigning
+trigger NEW fields does not independently require UPDATE on those fields.
+
+| Web operation group | Required writes |
+| --- | --- |
+| Room configuration/lifecycle and message sequence | Room INSERT and specific configuration/sequence UPDATE columns |
+| Membership, restrictions and read state | Member INSERT/UPDATE; restriction INSERT/UPDATE, including invoker synchronization |
+| Admin/member/tutor/workflow rate limits | INSERT keys/counters/windows and UPDATE counters/windows |
+| Admin/tutor creation idempotency | Creation-request INSERT; no UPDATE/DELETE required |
+| Invitations and membership requests | INSERT and decision/status/admission UPDATE columns |
+| Messages and reports | Message INSERT; report INSERT and active UPDATE |
+| Moderation cases, actions and removal state | Case INSERT/UPDATE, append-only action INSERT, removal-state INSERT/UPDATE |
+| Posting mutes and operation receipts | Mute INSERT/mutable UPDATE and append-only receipt INSERT |
+| Notification preferences | INSERT/mutable UPDATE; room preference DELETE for migration 030's invoker admission/identity cleanup |
+
+Message/moderation rate limits do not acquire unnecessary DELETE requirements:
+the current web repositories perform upserts, not cleanup deletes, on those tables.
+Missing operations fail stable `permissions.web-write.<table>` checks and identify
+the operation/column. `permissions.web-read`, `permissions.management` and
+`permissions.posting-update` remain available; function/sequence and append-only
+checks remain separate. This matrix covers chat requirements, not every auth grant.
+
+`permissions.realtime-private` checks protected moderation action text/reasons,
+report information, case investigation/provenance, private receipts/notes, audit
+history, restriction actor history, posting reasons, stored bodies/client metadata,
+private read activity, workflow payloads, account credentials and session/private
+account information. Whole-table denials apply to evidence/credential/workflow
+tables with no realtime read path; reviewed column denials preserve actual routing,
+case-conflict and visibility decisions. For example, case protected/authorAuthority,
+report case/reporter IDs, action case/actor/kind and removal revision/decision bits
+remain usable. Existing direct chat write prohibitions remain enforced. Reports
+identify only inventory objects/categories, never their stored values. Production
+excess is mandatory FAIL; diagnostic local owners receive WARNING and explicitly
+cannot establish least-privilege production readiness. Remediation is an approved
+review of effective grants/role membership/ownership, never automatic GRANT/REVOKE.
 
 All database work uses a startup read-only default and explicit read-only transaction,
 3-second connection, 5-second statement, 6-second client-query and 1-second lock

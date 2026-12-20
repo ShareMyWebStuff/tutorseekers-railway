@@ -3,9 +3,29 @@ import { test } from "node:test";
 import { mkdtemp, rm, rmdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { migrationChronology, type MigrationRecord } from "../shared/server/deployment-migrations";
 import { compareCatalog, configurationChecks, finish, formatPreflight, migrationHistory, migrationSources, parsePreflightArgs, preflightConnectionUrl, runPreflight } from "../shared/server/deployment-preflight";
 
 const options = parsePreflightArgs([]);
+for (const [name, timestamps, valid, limited, metadataValid] of [
+  ["sequential", ["10", "20", "30"], true, false, true],
+  ["reversed", ["30", "20", "10"], false, false, true],
+  ["partial inversion", ["10", "30", "20"], false, false, true],
+  ["one transaction", ["10", "10", "10"], true, true, true],
+  ["transaction groups", ["10", "10", "20", "20"], true, true, true],
+  ["reversed groups", ["20", "20", "10", "10"], false, true, true],
+  ["sub-millisecond inversion", ["1767225600000002", "1767225600000001"], false, false, true],
+  ["beyond JS integer precision", ["9007199254740993", "9007199254740992"], false, false, true],
+  ["missing metadata", [null], false, false, false],
+  ["malformed metadata", ["not-a-timestamp"], false, false, false],
+  ["infinite metadata", ["Infinity"], false, false, false],
+  ["empty", [], true, false, true],
+] as const) test(`migration chronology: ${name}`, () => {
+  const expected = ["001.sql", "002.sql", "003.sql", "004.sql"];
+  const records: MigrationRecord[] = timestamps.map((appliedMicros, index) => ({ name: expected[index], appliedMicros }));
+  assert.deepEqual(migrationChronology(expected, records), { valid, limited, metadataValid });
+  assert.deepEqual(migrationChronology(expected, records.reverse()), { valid, limited, metadataValid }, "Database result row order is irrelevant");
+});
 test("migration reference identity survives Windows/Linux checkout line endings but detects SQL edits", async () => {
   const directory = await mkdtemp(join(tmpdir(), "deployment-sources-"));
   const file = join(directory, "001.sql");

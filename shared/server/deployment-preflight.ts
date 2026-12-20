@@ -7,6 +7,8 @@ import { readinessQuery } from "../../realtime/src/database";
 import { trustedEmailBaseUrl } from "./email-config";
 import { deploymentCatalog, type Catalog } from "./deployment-catalog";
 import { readAuthEnvironment } from "./web-auth-config";
+import { migrationChronology, type MigrationRecord } from "./deployment-migrations";
+import { missingPrivileges, realtimeLeaks, webReadColumns, webWrites, type RequiredPrivilege } from "./deployment-permissions";
 
 export type Status = "PASS" | "FAIL" | "WARNING" | "NOT APPLICABLE" | "UNVERIFIED" | "MANUAL CHECK";
 export type Check = { id: string; status: Status; description: string; mandatory: boolean };
@@ -108,7 +110,19 @@ export async function runPreflight(options: Options, env: Environment = process.
     add("permissions.schema", schema.rows[0]?.permitted ? "PASS" : "FAIL", "Current connection requires USAGE on the selected application schema.");
     const source = await migrationSources();
     const ledger = await client.query("SELECT pg_catalog.to_regclass($1) IS NOT NULL AS present", [`"${options.schema}".app_migration`]);
-    const installed = ledger.rows[0].present ? (await client.query(`SELECT name FROM "${options.schema}".app_migration ORDER BY name`)).rows.map(row => String(row.name)) : [];
+    const ledgerPresent = ledger.rows[0].present === true;
+    const metadata = ledgerPresent ? await client.query("SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid=pg_catalog.to_regclass($1) AND attname='applied_at' AND atttypid='timestamptz'::regtype AND attnotnull AND NOT attisdropped) AS valid", [`"${options.schema}".app_migration`]) : undefined;
+    const metadataValid = metadata?.rows[0]?.valid === true;
+    const records: MigrationRecord[] = ledgerPresent ? (await client.query<MigrationRecord>(`SELECT name,${metadataValid ? "CASE WHEN pg_catalog.isfinite(applied_at) THEN trunc(extract(epoch FROM applied_at)*1000000)::text ELSE NULL END" : "NULL::text"} AS "appliedMicros" FROM "${options.schema}".app_migration`)).rows : [];
+    const installed = records.map(row => row.name);
+    const chronology = migrationChronology(source.names, records);
+    add("migrations.order", ledgerPresent && (!metadataValid || !chronology.metadataValid) ? "FAIL" : !chronology.valid ? "FAIL" : records.length ? "PASS" : "NOT APPLICABLE",
+      ledgerPresent && (!metadataValid || !chronology.metadataValid) ? "Migration ledger requires non-null finite applied_at timestamptz metadata; review the existing ledger without rewriting history."
+        : !chronology.valid ? "Migration applied_at timestamps demonstrate an inversion of repository execution order; investigate the deployment history without rewriting records."
+          : "No chronological inversion in exact PostgreSQL microsecond evidence; database row order is not used.");
+    add("migrations.order-evidence", ledgerPresent && (!metadataValid || !chronology.metadataValid) || chronology.limited ? "UNVERIFIED" : records.length ? "PASS" : "NOT APPLICABLE",
+      ledgerPresent && (!metadataValid || !chronology.metadataValid) ? "Required chronological evidence is unavailable; the mandatory ordering check fails." : chronology.limited ? "Identical transaction timestamps cannot establish execution order within each timestamp group."
+        : "Chronology uses available applied_at evidence only; it is not a historical execution or checksum certificate.", false);
     const history = migrationHistory(source.names, installed);
     add("migrations.history", history.valid ? "PASS" : "FAIL", history.valid ? `Installed repository migrations: ${installed.join(", ") || "none"}.` : "Unknown migration records, duplicates or gaps: review migration history against repository sources.");
     add("migrations.pending", history.pending.length ? options.phase === "before-migration" ? "WARNING" : "FAIL" : "PASS", history.pending.length ? `Pending repository migrations: ${history.pending.join(", ")}` : "All repository migrations are installed.");
@@ -121,29 +135,32 @@ export async function runPreflight(options: Options, env: Environment = process.
       add("catalog.summary", catalogChecks.every(check => check.status === "PASS") ? "PASS" : "FAIL", `Compared ${catalogChecks.length} required table/column/constraint/index/function/trigger definitions with the migration-derived reference.`);
       if (options.service === "realtime") {
         const probe = await client.query(readinessQuery); add("permissions.realtime", probe.rows[0]?.permitted ? "PASS" : "FAIL", "Existing realtime readiness SQL checks actual decision-column access and foundation permissions.");
-        const denied = await client.query(`SELECT bool_and(NOT has_column_privilege(current_user,format('%I.%I',$1::text,t),c,'SELECT')) AND NOT has_any_column_privilege(current_user,format('%I.chat_room_member_moderation_operation',$1::text),'SELECT') AS restricted FROM (VALUES('chat_room_posting_mute','reasonCode'),('chat_room_posting_mute','imposedByIdentityId'),('chat_room_member','lastReadSequence'),('chat_room_message','body'),('session','token'),('user','email')) AS protected(t,c)`, [options.schema]);
-        add("permissions.realtime-private", denied.rows[0]?.restricted ? "PASS" : env.NODE_ENV === "production" ? "FAIL" : "WARNING", "Realtime must not read protected moderation reasons or operation receipts; local owner connections are diagnostic only.");
+        const leaks = await realtimeLeaks(client, options.schema);
+        add("permissions.realtime-private", !leaks.length ? "PASS" : env.NODE_ENV === "production" ? "FAIL" : "WARNING",
+          leaks.length ? "Excessive effective reads: " + leaks.map(row => row.category + ": " + row.table + (row.column ? "." + row.column : " (any column)")).join("; ") + ". Review table, column, inherited, PUBLIC and owner privileges. Local owner diagnostics cannot qualify production least privilege."
+            : "No prohibited protected evidence, credential or private workflow reads are available.");
         const mutations = await client.query(`SELECT NOT EXISTS(SELECT 1 FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=$1 AND c.relkind IN ('r','p') AND c.relname LIKE 'chat_%' AND c.relname<>'chat_fixture_owner' AND (has_any_column_privilege(current_user,c.oid,'INSERT') OR has_any_column_privilege(current_user,c.oid,'UPDATE') OR has_table_privilege(current_user,c.oid,'DELETE') OR has_table_privilege(current_user,c.oid,'TRUNCATE'))) AS restricted`, [options.schema]);
         add("permissions.realtime-writes", mutations.rows[0]?.restricted ? "PASS" : env.NODE_ENV === "production" ? "FAIL" : "WARNING", "Realtime must not have direct chat membership/message/moderation write privileges.");
       } else if (options.service === "web") {
-        const tables = Object.keys(manifest.catalog).filter(key => key.startsWith("table:")).map(key => key.slice(6));
-        const grants = await client.query(`SELECT bool_and(has_table_privilege(current_user,format('%I.%I',$1::text,t),'SELECT')) AS readable FROM unnest($2::text[]) AS t`, [options.schema, tables]);
-        add("permissions.web-read", grants.rows[0]?.readable ? "PASS" : "FAIL", "The web/management connection requires current chat metadata and protected management reads.");
-        const writes = await client.query(`SELECT has_table_privilege(current_user,'chat_room_member_moderation_operation','INSERT') AND has_table_privilege(current_user,'chat_room_posting_mute','INSERT') AND has_column_privilege(current_user,'chat_room','nextMessageSequence','UPDATE') AND has_function_privilege(current_user,'chat_room_guard_member_moderation_operation()','EXECUTE') AND has_function_privilege(current_user,'chat_room_guard_posting_mute()','EXECUTE') AND has_function_privilege(current_user,'chat_room_guard_posting_message()','EXECUTE') AS permitted`);
-        add("permissions.management", writes.rows[0]?.permitted ? "PASS" : "FAIL", "Required management receipt/mute writes, room serialization fence and guard execution privileges.");
-        const writeTables: Record<string, string[]> = {
-          chat_room: ["INSERT", "UPDATE"], chat_room_member: ["INSERT", "UPDATE"], chat_room_message: ["INSERT"], chat_room_audit_event: ["INSERT"],
-          chat_room_restriction: ["INSERT", "UPDATE"], chat_room_moderation_case: ["INSERT", "UPDATE"], chat_room_message_report: ["INSERT", "UPDATE"],
-          chat_room_moderation_action: ["INSERT"], chat_room_message_moderation: ["INSERT", "UPDATE"],
-          account_group_notification_preference: ["INSERT", "UPDATE"], chat_room_notification_preference: ["INSERT", "UPDATE"],
-          chat_room_message_rate_limit: ["INSERT", "UPDATE", "DELETE"], chat_room_moderation_rate_limit: ["INSERT", "UPDATE", "DELETE"],
-        };
-        for (const [table, privileges] of Object.entries(writeTables)) {
-          const result = await client.query("SELECT bool_and(has_table_privilege(current_user,format('%I.%I',$1::text,$2::text),p)) AS permitted FROM unnest($3::text[]) AS p", [options.schema, table, privileges]);
-          add(`permissions.web-write.${table}`, result.rows[0]?.permitted ? "PASS" : "FAIL", "Required effective chat write privileges for the web/management connection.");
+        const reads: RequiredPrivilege[] = Object.keys(manifest.catalog).filter(key => key.startsWith("table:")).flatMap(key => {
+          const table = key.slice(6), columns = webReadColumns[table] ?? Object.keys(manifest.catalog).filter(key => key.startsWith("column:" + table + ".")).map(key => key.slice(table.length + 8));
+          return columns.map(column => ({ table, column, operation: "SELECT" as const }));
+        });
+        const writes: RequiredPrivilege[] = Object.entries(webWrites).flatMap(([table, grants]) => [
+          ...grants.insert.map(column => ({ table, column, operation: "INSERT" as const })),
+          ...(grants.update ?? []).map(column => ({ table, column, operation: "UPDATE" as const })),
+          ...(grants.delete ? [{ table, column: null, operation: "DELETE" as const }] : []),
+        ]);
+        const missing = await missingPrivileges(client, options.schema, [...reads, ...writes]);
+        const readMissing = missing.filter(row => row.operation === "SELECT");
+        add("permissions.web-read", readMissing.length ? "FAIL" : "PASS", readMissing.length ? "Missing effective SELECT: " + readMissing.map(row => row.table + "." + row.column).join(", ") : "Current chat query projections are readable with table-level or column-level grants.");
+        for (const table of Object.keys(webWrites)) {
+          const absent = missing.filter(row => row.table === table && row.operation !== "SELECT");
+          add(`permissions.web-write.${table}`, absent.length ? "FAIL" : "PASS", absent.length ? "Missing effective " + absent.map(row => row.operation + (row.column ? "(" + row.column + ")" : "")).join(", ") + "; review approved runtime grants." : "Required SQL target-column and invoker-trigger operations are available.");
         }
-        const muteUpdates = await client.query(`SELECT bool_and(has_column_privilege(current_user,format('%I.chat_room_posting_mute',$1::text),c,'UPDATE')) AS permitted FROM unnest($2::text[]) AS c`, [options.schema, ["imposedByIdentityId", "expiresAt", "reasonCode", "revokedAt", "revokedByIdentityId"]]);
-        add("permissions.posting-update", muteUpdates.rows[0]?.permitted ? "PASS" : "FAIL", "Posting managers require each documented mutable slot column.");
+        const managementMissing = missing.some(row => row.operation === "INSERT" && ["chat_room_member_moderation_operation", "chat_room_posting_mute"].includes(row.table) || row.table === "chat_room" && row.column === "nextMessageSequence" && row.operation === "UPDATE");
+        add("permissions.management", managementMissing ? "FAIL" : "PASS", "Management receipt/mute insert columns and room serialization fence are required; function execution is checked separately.");
+        add("permissions.posting-update", missing.some(row => row.table === "chat_room_posting_mute" && row.operation === "UPDATE") ? "FAIL" : "PASS", "Posting managers require each documented mutable slot column.");
         const sequences = await client.query(`SELECT NOT EXISTS(SELECT 1 FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=$1 AND c.relkind='S' AND c.relname LIKE 'chat_%' AND NOT has_sequence_privilege(current_user,c.oid,'USAGE')) AS permitted`, [options.schema]);
         add("permissions.sequences", sequences.rows[0]?.permitted ? "PASS" : "FAIL", "Required chat sequence usage is available.");
         const appendOnly = await client.query(`SELECT bool_and(NOT has_any_column_privilege(current_user,format('%I.%I',$1::text,t),'UPDATE') AND NOT has_table_privilege(current_user,format('%I.%I',$1::text,t),'DELETE') AND NOT has_table_privilege(current_user,format('%I.%I',$1::text,t),'TRUNCATE')) AS restricted FROM unnest($2::text[]) AS t`, [options.schema, ["chat_room_audit_event", "chat_room_member_moderation_operation", "chat_room_moderation_action"]]);
