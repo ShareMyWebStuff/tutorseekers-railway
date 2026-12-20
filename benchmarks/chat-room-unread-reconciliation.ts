@@ -5,6 +5,7 @@ import { resolve } from "node:path";
 import { monitorEventLoopDelay, performance } from "node:perf_hooks";
 import { Client } from "pg";
 import { chatActorFor, chatFixture, seedChatMember, waitForChatCondition } from "../tests/chat-test-helpers";
+import { withBrowserCleanup } from "../tests/browser/browser-test-cleanup";
 import { createChatRoomRepository } from "../src/lib/chat-rooms/repository";
 import { createRoomMessageRepository } from "../src/lib/chat-rooms/message-repository";
 import { createRoomUnreadRepository } from "../src/lib/chat-rooms/unread-repository";
@@ -23,8 +24,22 @@ const percentile = (values: readonly number[], fraction: number) => [...values].
 /** Actual PostgreSQL membership triggers, strict parser, production targeting,
  * global and room controllers, room admissions and Node timers. This does not
  * substitute a synthetic reset classification for the real event chain. */
-export async function runUnreadReconciliationNative() {
-  const f = await chatFixture(undefined), core = createChatRoomRepository(f.pool), unread = createRoomUnreadRepository(f.pool, { secret });
+export async function runUnreadReconciliationNative(options: { onDiagnostic?(report: Record<string, unknown>): void } = {}) {
+  const queryDurations: number[] = [], database = { statements: 0, active: 0, maximumActive: 0, maximumMs: 0, totalMs: 0, failures: 0 };
+  const observe = <Target extends object>(target: Target): Target => new Proxy(target, { get(owned, property) {
+    const method: unknown = Reflect.get(owned, property);
+    if (property === "query" && typeof method === "function") return (...args: unknown[]) => {
+      const at = performance.now(); database.statements++; database.maximumActive = Math.max(database.maximumActive, ++database.active);
+      return Promise.resolve(Reflect.apply(method, owned, args)).catch((error: unknown) => { database.failures++; throw error; }).finally(() => {
+        const elapsed = performance.now() - at; database.active--; database.maximumMs = Math.max(database.maximumMs, elapsed); database.totalMs += elapsed;
+        if (queryDurations.length < 16_384) queryDurations.push(elapsed);
+      });
+    };
+    if (property === "connect" && typeof method === "function") return async () => observe(await Reflect.apply(method, owned, []) as object);
+    return typeof method === "function" ? method.bind(owned) : method;
+  } });
+  const fixture = await chatFixture(undefined), f = { ...fixture, pool: observe(fixture.pool) };
+  const core = createChatRoomRepository(f.pool), unread = createRoomUnreadRepository(f.pool, { secret });
   const history = createRoomMessageRepository(f.pool, { secret }), store = createRoomNotificationStore(f.pool);
   const cpu = process.cpuUsage(), eventLoop = monitorEventLoopDelay({ resolution: 10 }); eventLoop.enable();
   const metrics = { requestsStarted: 0, requestsCompleted: 0, requestsCancelled: 0, activeRequests: 0, maximumConcurrentPerController: 0, maximumPendingPerController: 0,
@@ -50,7 +65,7 @@ export async function runUnreadReconciliationNative() {
     } catch (error) { if (signal.aborted) metrics.requestsCancelled++; throw error; }
     finally { metrics.activeRequests--; active[index]--; }
   };
-  try {
+  return withBrowserCleanup(async () => {
     const owner = await seedChatMember(f.pool, { role: "tutor", tutorVerificationStatus: "verified" }), viewer = await seedChatMember(f.pool, { role: "parent_guardian" }), peer = await seedChatMember(f.pool);
     const secondSession = randomUUID();
     await f.pool.query('INSERT INTO session (id,"expiresAt",token,"updatedAt","userId") VALUES ($1,clock_timestamp()+interval \'1 hour\',$2,clock_timestamp(),$3)', [secondSession, randomUUID(), viewer.userId]);
@@ -189,15 +204,26 @@ export async function runUnreadReconciliationNative() {
       ...metrics, occupancyLookupsCompleted, occupancyRenewalsDuringInput, ownMembershipWithdrawalConcealedDuringInput: true, newMembershipGenerationRecovered: true, finalInFlightInvalidationReconciled: true, resources,
       cpuMicroseconds: process.cpuUsage(cpu), memory: process.memoryUsage() };
     return result;
-  } finally {
-    collecting = false; unsubscribers.forEach(off => off()); summaries.forEach(controller => controller.stop()); roomControllers.forEach(controller => controller.stop()); manager?.stop();
-    if (invalidator) await invalidator.stop(); if (listener) { await listener.query("UNLISTEN *"); listener.removeAllListeners("notification"); await listener.end(); }
-    await waitForChatCondition(() => metrics.activeRequests === 0 && metrics.activeOccupancyLookups === 0 && (!manager || manager.getDiagnostics().active === 0), "Native scheduler work remained after shutdown.");
-    resources.activeRequests = metrics.activeRequests; resources.controllers = summaries.map(controller => controller.diagnostics()); resources.invalidator = invalidator?.diagnostics(); resources.roomManager = manager?.getDiagnostics(); resources.occupancy = manager?.getOccupancyDiagnostics(); resources.typing = manager?.getTypingDiagnostics();
-    eventLoop.disable(); resources.eventLoopDelayMs = { p95: eventLoop.percentile(95) / 1e6, maximum: eventLoop.max / 1e6 };
-    await f.close(); resources.ownedSchemaAndPoolsCleaned = true;
-    assert.equal(metrics.activeRequests, 0); assert(summaries.every(controller => !controller.diagnostics().timer && !controller.diagnostics().deadline && !controller.diagnostics().request));
-  }
+  }, [
+    { name: "native-unread-controllers", run() { collecting = false; unsubscribers.forEach(off => off()); summaries.forEach(controller => controller.stop()); roomControllers.forEach(controller => controller.stop()); manager?.stop(); } },
+    { name: "native-unread-invalidator", run: () => invalidator?.stop() },
+    { name: "native-unread-listener", async run() {
+      if (!listener) return;
+      try { await listener.query("UNLISTEN *"); } finally { listener.removeAllListeners("notification"); await listener.end(); }
+    } },
+    { name: "native-unread-pending", run: () => waitForChatCondition(() => metrics.activeRequests === 0 && metrics.activeOccupancyLookups === 0 && (!manager || manager.getDiagnostics().active === 0), "Native scheduler work remained after shutdown.") },
+    { name: "native-unread-diagnostics", run() {
+      resources.activeRequests = metrics.activeRequests; resources.controllers = summaries.map(controller => controller.diagnostics()); resources.invalidator = invalidator?.diagnostics(); resources.roomManager = manager?.getDiagnostics(); resources.occupancy = manager?.getOccupancyDiagnostics(); resources.typing = manager?.getTypingDiagnostics();
+      eventLoop.disable(); resources.eventLoopDelayMs = { p95: eventLoop.percentile(95) / 1e6, maximum: eventLoop.max / 1e6 };
+    } },
+    { name: "native-unread-schema", async run() { await f.close(); resources.ownedSchemaAndPoolsCleaned = true; } },
+    { name: "native-unread-evidence", run() {
+      options.onDiagnostic?.({ ...metrics, database: { ...database, retainedSamples: queryDurations.length, p95Ms: queryDurations.length ? percentile(queryDurations, .95) : null },
+        resources, cpuMicroseconds: process.cpuUsage(cpu), memory: process.memoryUsage(), requiredContributions: required.length * 2,
+        completedContributions: required.flatMap(entry => entry.delivered.filter(at => at !== undefined)).length });
+      assert.equal(metrics.activeRequests, 0); assert(summaries.every(controller => !controller.diagnostics().timer && !controller.diagnostics().deadline && !controller.diagnostics().request));
+    } },
+  ]);
 }
 
 async function main() {

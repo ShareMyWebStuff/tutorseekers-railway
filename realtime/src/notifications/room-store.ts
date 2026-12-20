@@ -7,10 +7,13 @@ import { roomPresenceDisplayName } from "../../../shared/room-occupancy";
 import { roomReadAccessSql, unblockedRoomIdentitySql } from "../../../shared/server/room-read-access-sql";
 import type { RoomUnreadBatch, RoomUnreadTargets } from "./room-unread";
 import { roomMessageNotRemovedSql } from "../../../shared/server/room-message-visibility-sql";
+import type { PostingMuteStatus } from "../../../shared/chat-room-posting-mutes";
+import { loadPostingMuteStates } from "../../../src/lib/chat-rooms/posting-mutes";
 
 export type RoomPermissionState = Readonly<{
   role: AccountRole; fence: string; sessionExpiresAt: number; expiresAt: number | null;
   visibilityKey: string; visibleSequence: string; canSend: boolean;
+  postingMute?: PostingMuteStatus;
   messageVisible?: boolean; relatedUserIds: readonly string[];
 }>;
 export type RoomOccupancyCandidate = Readonly<{ userId: string; sessionId: string; role: AccountRole; fence: string }>;
@@ -95,6 +98,7 @@ export function createRoomNotificationStore(pool: Pick<Pool, "connect">) {
         const sessionMap = new Map(sessions.map(value => [JSON.stringify([value.userId, value.id]), value]));
         const accountMap = new Map(accounts.map(value => [value.userId, value]));
         const memberMap = new Map(members.map(value => [value.identityId, value]));
+        const postingMutes = await loadPostingMuteStates(client, roomId, identities);
         const blocked = new Map<string, Set<string>>();
         for (const edge of blocks) { const first = blocked.get(edge.blocker) ?? new Set<string>(), second = blocked.get(edge.blocked) ?? new Set<string>(); first.add(edge.blocked); second.add(edge.blocker); blocked.set(edge.blocker, first); blocked.set(edge.blocked, second); }
         const grants: RoomOccupancyGrant[] = [], allowed = new Map<string, RoomOccupancyMember>();
@@ -104,7 +108,8 @@ export function createRoomNotificationStore(pool: Pick<Pool, "connect">) {
           if (!actor || !session || !member || actor.role !== candidate.role) continue;
           const fence = [member.joinedAt, member.historyStartSequence, member.restrictionRevision].join("|");
           const context: RoomPolicyContext = { actor, room, owner, membership: member,
-            blockConflict: !!room.ownerIdentityId && actor.identityId !== room.ownerIdentityId && !!blocked.get(actor.identityId!)?.has(room.ownerIdentityId), now: Number(session.now) * 1000 };
+            blockConflict: !!room.ownerIdentityId && actor.identityId !== room.ownerIdentityId && !!blocked.get(actor.identityId!)?.has(room.ownerIdentityId),
+            postingMute: postingMutes.get(actor.identityId!), now: Number(session.now) * 1000 };
           if (fence !== candidate.fence || !canReadRoomMessages(context).allowed) continue;
           const sessionExpiresAt = Number(session.expires) * 1000;
           if (sessionExpiresAt <= Date.now()) continue;
@@ -152,7 +157,8 @@ export function createRoomNotificationStore(pool: Pick<Pool, "connect">) {
           md5(COALESCE(string_agg("blockerIdentityId"::text||':'||"blockedIdentityId"::text,',' ORDER BY "blockerIdentityId","blockedIdentityId"),'')) AS digest,
           CASE WHEN $1::uuid=$2::uuid OR $2::uuid IS NULL THEN false ELSE COALESCE(bool_or("blockerIdentityId"=$2::uuid OR "blockedIdentityId"=$2::uuid),false) END AS conflict
           FROM user_block WHERE "blockerIdentityId"=$1 OR "blockedIdentityId"=$1`, [actor.identityId, room.ownerIdentityId])).rows[0];
-        const context: RoomPolicyContext = { actor, room, owner, membership: member, blockConflict: blocks.conflict, now: Number(session.now) * 1000 };
+        const postingMute = (await loadPostingMuteStates(client, roomId, [actor.identityId!])).get(actor.identityId!);
+        const context: RoomPolicyContext = { actor, room, owner, membership: member, blockConflict: blocks.conflict, postingMute, now: Number(session.now) * 1000 };
         if (!canReadRoomMessages(context).allowed || !member) { await client.query("COMMIT"); return null; }
         const visible = (await client.query<{ sequence: string | null; messageVisible: boolean }>(`SELECT
           (SELECT m."messageSequence"::text FROM chat_room_message m WHERE m."roomId"=$1 AND m."messageSequence">=$2::bigint
@@ -168,7 +174,7 @@ export function createRoomNotificationStore(pool: Pick<Pool, "connect">) {
         const sessionExpiresAt = Number(session.expires) * 1000;
         if (sessionExpiresAt <= Date.now() || (expiresAt !== null && expiresAt <= Date.now())) return null;
         return { role: actor.role, fence: [member.joinedAt, member.historyStartSequence, member.restrictionRevision].join("|"),
-          sessionExpiresAt, expiresAt, canSend: canSendRoomMessage(context).allowed,
+          sessionExpiresAt, expiresAt, canSend: canSendRoomMessage(context).allowed, postingMute,
           visibleSequence: visible.sequence ?? (BigInt(member.historyStartSequence) - BigInt(1)).toString(),
           visibilityKey: createHash("sha256").update(blocks.digest).digest("base64url"),
           ...(messageId === undefined ? {} : { messageVisible: visible.messageVisible }),

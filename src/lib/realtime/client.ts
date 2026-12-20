@@ -48,7 +48,13 @@ export function createRealtimeSocket<Events extends RealtimeEventMap<Events> = S
     get connected() { return socket.connected; },
     connect(ticket) { socket.auth = { ticket }; socket.connect(); },
     clearAuth() { socket.auth = {}; },
-    close() { socket.auth = {}; socket.disconnect(); socket.removeAllListeners(); socket.io.removeAllListeners(); },
+    close() {
+      socket.auth = {};
+      // Final retirement must not queue a namespace DISCONNECT behind an
+      // offline transport. This port owns its dedicated Engine.IO connection.
+      socket.io.engine?.close();
+      socket.disconnect(); socket.removeAllListeners(); socket.io.removeAllListeners();
+    },
     onConnect(callback) { socket.on("connect", callback); return () => { socket.off("connect", callback); }; },
     onDisconnect(callback) { socket.on("disconnect", callback); return () => { socket.off("disconnect", callback); }; },
     onConnectError(callback) { socket.on("connect_error", callback); return () => { socket.off("connect_error", callback); }; },

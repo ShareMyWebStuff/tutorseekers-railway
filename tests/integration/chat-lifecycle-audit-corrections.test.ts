@@ -159,7 +159,9 @@ test("migration021 upgrades populated020 without rewriting historical suspension
   const core = createChatRoomRepository(fixture.pool);
   const studentActor = await chatActorFor(student);
   const member = await core.joinRoom(studentActor, { roomId: room.id });
-  await core.persistMessage(studentActor, { roomId: room.id, expectedGeneration: member.membershipGeneration, body: "Pre-correction immutable teaching history" });
+  // The current writer requires033's posting policy. Populate this historical
+  // schema through020's unchanged message guard before comparing021's effects.
+  await fixture.pool.query('INSERT INTO chat_room_message ("roomId","senderIdentityId","senderMembershipGeneration",body) VALUES ($1,$2,$3,$4)', [room.id, student.identityId, member.membershipGeneration, "Pre-correction immutable teaching history"]);
   for (const [from, status] of [["active", "suspended"], ["suspended", "archived"]] as const) {
     await fixture.pool.query('UPDATE chat_room SET status=$2 WHERE id=$1', [room.id, status]);
     await fixture.pool.query('INSERT INTO chat_room_audit_event ("roomId","actorIdentityId","eventType",metadata) VALUES ($1,$2,\'room_status_changed\',$3::jsonb)', [room.id, administrator.identityId, JSON.stringify({ previousStatus: from, status })]);

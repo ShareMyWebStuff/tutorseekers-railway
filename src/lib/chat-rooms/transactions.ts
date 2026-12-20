@@ -3,6 +3,7 @@ import { unblockedRoomIdentitySql } from "../../../shared/server/room-read-acces
 import { isAccountRole } from "../../../shared/account-roles";
 import { getMessagingActorIdentity, type TrustedMessagingActor } from "../messaging/actor";
 import { assertMessagingSession } from "../messaging/transactions";
+import { loadPostingMuteStates } from "./posting-mutes";
 import type { AgeCategory, MessagingStatus, TutorVerificationStatus } from "../messaging/types";
 import {
   ChatRoomError,
@@ -101,6 +102,9 @@ export async function withChatRoomTransaction<Result>(
     roomId?: string;
     targetUserIds?: readonly string[];
     write?: boolean;
+    /** Message permission/projection paths opt in; unrelated canonical writers
+     * retain their existing table grants and query shape. */
+    postingMute?: boolean;
     /** Only advanceRead uses this server-controlled mode. It locks the room
      * compatibly, then the caller's membership before observing its cursor. */
     readCursor?: boolean;
@@ -224,6 +228,7 @@ export async function withChatRoomTransaction<Result>(
         membership,
         now,
         blockConflict,
+        ...(options.postingMute && room ? { postingMute: (await loadPostingMuteStates(client, room.id, [callerIdentityId])).get(callerIdentityId)! } : {}),
         ...(options.expectedGeneration !== undefined ? { expectedGeneration: options.expectedGeneration } : {}),
       };
       const result = await operation({ client, context, actor: caller, account });

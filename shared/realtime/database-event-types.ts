@@ -15,6 +15,7 @@ export type DatabaseRealtimeEvent = DatabaseEventEnvelope & (
   | Readonly<{ type: "chat.room.message_created"; roomId: string; messageId: string }>
   | Readonly<{ type: "chat.room.access_changed"; roomId: string }>
   | Readonly<{ type: "chat.room.membership_changed"; roomId: string; userId: string }>
+  | Readonly<{ type: "chat.room.posting_changed"; roomId: string; userId: string }>
   | Readonly<{ type: "chat.room.account_changed"; userId: string }>
   | Readonly<{ type: "session.revoked"; sessionId: string }>
   | Readonly<{ type: "user.access_changed"; userId: string }>
@@ -36,6 +37,7 @@ export type DatabaseRealtimeEventInput = Partial<DatabaseEventEnvelope> & (
   | Readonly<{ type: "chat.room.message_created"; roomId: string; messageId: string }>
   | Readonly<{ type: "chat.room.access_changed"; roomId: string }>
   | Readonly<{ type: "chat.room.membership_changed"; roomId: string; userId: string }>
+  | Readonly<{ type: "chat.room.posting_changed"; roomId: string; userId: string }>
   | Readonly<{ type: "chat.room.account_changed"; userId: string }>
   | Readonly<{ type: "session.revoked"; sessionId: string }>
   | Readonly<{ type: "user.access_changed"; userId: string }>

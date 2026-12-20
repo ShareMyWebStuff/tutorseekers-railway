@@ -105,7 +105,7 @@ test("TS-CHAT-013 persistent secure group notifications and cross-tab ownership"
       failure = error;
       const nativePages = [];
       for (const page of pages) if (!page.isClosed()) nativePages.push({ events: frames.get(page)!.length, cards: await cards(page).count().catch(() => -1), visibility: await page.evaluate(() => ({ visible: document.visibilityState, focused: document.hasFocus() })).catch(() => null) });
-      console.log("Sanitised notification failure:", JSON.stringify({ nativePages, publisher: f.service().notifications.group.diagnostics(), browserErrors, browserErrorKinds, invalidFrames }));
+      console.log("Sanitised notification failure:", JSON.stringify({ nativePages, publisher: f.service().notifications.group.diagnostics(), browserErrors, browserErrorKinds, invalidFrames, offlineDiagnostic: report.offlineDiagnostic }));
       await f.diagnose(`notifications-${name.split(" ", 1)[0]}`).catch(() => undefined); throw error;
     } });
     (report.scenarios as unknown[]).push({ name, state: failure ? "FAIL" : "PASS", elapsedMs: performance.now() - begun });
@@ -341,12 +341,57 @@ test("TS-CHAT-013 persistent secure group notifications and cross-tab ownership"
   });
   await scenario("K disconnect/restart clears transient cards and reconnect has no historical flood", async () => {
     await foreground(first); await navigation(first, "/dashboard");
-    await untilTutor(() => samplePhysical(first) === 1 && samplePhysical(second) === 1, "Both profile tabs did not establish their actual physical transports before the offline scenario.");
+    const engineForId = (id: string) => [...f.service().io.sockets.sockets.values()].find(socket => (serverIds.get(socket.conn) ?? socket.conn.transport.sid) === id)?.conn;
+    const upgraded = (page: Page) => [...activeSockets.get(page)!].some(socket => {
+      const id = engineIds.get(socket), engine = id ? engineForId(id) : undefined;
+      return engine?.readyState === "open" && engine.transport.name === "websocket";
+    });
+    await untilTutor(() => samplePhysical(first) === 1 && samplePhysical(second) === 1 && upgraded(first) && upgraded(second), "Both profile tabs did not complete their actual WebSocket upgrades before the offline scenario.");
     assert.equal(samplePhysical(first), 1); assert.equal(samplePhysical(second), 1);
-    await profile.setOffline(true);
-    // CDP may retain an old WebSocket object after its server transport has
-    // retired. Engine.IO identities prove physical retirement directly.
-    await untilTutor(() => samplePhysical(first) === 0 && samplePhysical(second) === 0, "The offline profile's two physical transports were not retired.", 35_000);
+    // Freeze the actual two server identities before changing network state.
+    // Browser close bookkeeping must not hide a still-open server transport.
+    const offlineStarted = performance.now(), observations: unknown[] = [];
+    const cohort = [first, second].map((page, index) => {
+      const ids = [...activeSockets.get(page)!].map(socket => engineIds.get(socket)).filter((id): id is string => !!id && engineForId(id)?.readyState === "open");
+      assert.equal(new Set(ids).size, 1, "The offline tab did not identify exactly one current server transport.");
+      const id = ids[0], engine = engineForId(id); assert(engine);
+      assert.equal(engine.transport.name, "websocket");
+      const marker = { tab: index + 1, pingsCreated: 0, pongsReceived: 0, closeReason: null as string | null };
+      const ping = (packet: { type: string }) => { if (packet.type === "ping") marker.pingsCreated++; };
+      const pong = (packet: { type: string }) => { if (packet.type === "pong") marker.pongsReceived++; };
+      const close = (reason: string) => { marker.closeReason = ["ping timeout", "transport close", "transport error", "server close", "client error", "parse error", "forced close"].includes(reason) ? reason : "other"; };
+      engine.on("packetCreate", ping); engine.on("packet", pong); engine.on("close", close);
+      return { page, id, engine, marker, remove: () => { engine.off("packetCreate", ping); engine.off("packet", pong); engine.off("close", close); } };
+    });
+    assert.notEqual(cohort[0].id, cohort[1].id, "Both tabs must have distinct physical transports.");
+    await Promise.all(cohort.map(({ page }) => page.evaluate(() => {
+      Object.defineProperty(window, "__tsChat013NetworkEvidence", { configurable: true, value: { offline: 0, online: 0, trustedOffline: 0, trustedOnline: 0 } });
+      window.addEventListener("offline", event => {
+        const evidence = (window as unknown as { __tsChat013NetworkEvidence: { offline: number; trustedOffline: number } }).__tsChat013NetworkEvidence;
+        evidence.offline++; if (event.isTrusted) evidence.trustedOffline++;
+      });
+      window.addEventListener("online", event => {
+        const evidence = (window as unknown as { __tsChat013NetworkEvidence: { online: number; trustedOnline: number } }).__tsChat013NetworkEvidence;
+        evidence.online++; if (event.isTrusted) evidence.trustedOnline++;
+      });
+    })));
+    const snapshot = async (stage: string) => {
+      observations.push({ stage, elapsedMs: Math.round(performance.now() - offlineStarted), serverSockets: f.service().io.sockets.sockets.size, serverTransports: f.service().io.engine.clientsCount,
+        tabs: await Promise.all(cohort.map(async ({ page, id, engine, marker }) => ({ ...marker, currentNamespaceConnection: engineForId(id) === engine, serverState: engine.readyState, transport: engine.transport.name, transportState: engine.transport.readyState,
+          browserBookkeeping: samplePhysical(page), browser: await page.evaluate(() => ({ onLine: navigator.onLine, ...((window as unknown as { __tsChat013NetworkEvidence: { offline: number; online: number; trustedOffline: number; trustedOnline: number } }).__tsChat013NetworkEvidence) })).catch(() => ({ unavailable: true })) }))) });
+      report.offlineDiagnostic = observations;
+    };
+    try {
+      await snapshot("before-offline");
+      await profile.setOffline(true); await snapshot("after-set-offline");
+      // Keep the original bounded retirement assertion. The fixed server
+      // cohort separately verifies that client-side bookkeeping agrees.
+      await untilTutor(() => samplePhysical(first) === 0 && samplePhysical(second) === 0, "The offline profile's two physical transports were not retired.", 35_000);
+      assert(cohort.every(({ engine }) => engine.readyState === "closed"), "Offline browser bookkeeping hid a retained physical server transport.");
+    } finally {
+      try { await snapshot("retirement-result"); }
+      finally { for (const target of cohort) target.remove(); }
+    }
     assert.equal(await first.evaluate(() => navigator.onLine), false);
     report.offline = { sameProfilePhysicalTransportsBefore: 2, sameProfilePhysicalTransportsAfter: 0, actualBrowserNetworkOffline: true };
     await f.send(room.id, "A fictional offline message recovered through unread state.", "tutor"); await f.stopRealtime(); await f.startRealtime(); await profile.setOffline(false);

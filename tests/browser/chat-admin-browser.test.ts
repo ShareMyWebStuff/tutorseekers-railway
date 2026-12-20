@@ -118,7 +118,10 @@ test("TS-CHAT-002 administrator workflows Aâ€“O against real Next.js, Bette
     try {
       const page = await anonymous.newPage(); await page.goto(`${fixture.web.origin}${overview}`);
       await page.waitForURL(url => url.pathname === "/account");
-      await page.locator('input[type="password"]').waitFor();
+      // Cache Components can retain a hidden account form. Require the unique
+      // visible password control without selecting retained hidden route DOM.
+      const password = page.locator('input[type="password"]').filter({ visible: true });
+      await password.waitFor(); assert.equal(await password.count(), 1);
       assert.equal(new URL(page.url()).pathname, "/account");
       assert.equal((await request(anonymous, endpoint, "GET")).status(), 401);
       assert.equal((await request(anonymous, endpoint, "POST", { requestId: randomUUID(), name: "Denied anonymous", status: "draft" })).status(), 401);

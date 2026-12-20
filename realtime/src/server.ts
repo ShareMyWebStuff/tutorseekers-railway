@@ -173,6 +173,7 @@ export function createRealtimeServer<Events extends EventContract<Events> = Serv
       "chat.room.message_created": async event => { rooms.changed(event.roomId); },
       "chat.room.access_changed": async () => { /* Fenced before bounded dispatch below. */ },
       "chat.room.membership_changed": async () => { /* Exact member fenced before dispatch. */ },
+      "chat.room.posting_changed": async () => { /* Posting alone fenced before dispatch; reading and occupancy remain. */ },
       "chat.room.account_changed": async () => { /* Fenced before bounded dispatch below. */ },
       "chat.room.read_changed": async event => { groupUnread.ownRead(event.userId); },
       ...options.notificationHandlers?.(connectionManager),
@@ -211,6 +212,7 @@ export function createRealtimeServer<Events extends EventContract<Events> = Serv
         else if (event.type === "user.access_changed") { typing.invalidateUser(event.userId); presence.invalidateUser(event.userId); rooms.invalidateUser(event.userId); }
         else if (event.type === "chat.room.access_changed") rooms.invalidateRoom(event.roomId);
         else if (event.type === "chat.room.membership_changed") rooms.invalidateMembership(event.roomId, event.userId);
+        else if (event.type === "chat.room.posting_changed") rooms.invalidatePosting(event.roomId, event.userId);
         else if (event.type === "chat.room.account_changed") rooms.invalidateUser(event.userId);
         else if (event.type === "conversation.capabilities_changed") { typing.invalidateConversation(event.conversationId); presence.invalidateConversation(event.conversationId); }
         else if (event.type === "presence.preference_changed") { presence.invalidateUser(event.userId); rooms.invalidateOccupancyUser(event.userId); }

@@ -362,6 +362,10 @@ export function canSendRoomMessage(context: RoomPolicyContext): RoomPermissionDe
     return deny("ROOM_NOT_ACTIVE");
   }
 
+  if (context.postingMute?.muted) {
+    return deny("POSTING_RESTRICTED");
+  }
+
   if (context.room.postingMode === "all_members" || isOwner(context)) {
     return allowed;
   }
@@ -369,6 +373,28 @@ export function canSendRoomMessage(context: RoomPolicyContext): RoomPermissionDe
   const moderatorPosting = context.room.postingMode === "moderators_only"
     && context.membership?.membershipRole === "moderator";
   return moderatorPosting ? allowed : deny("POSTING_RESTRICTED");
+}
+
+/** Posting-only moderation deliberately has its own decision. Inspecting a
+ * dashboard or membership status never grants mutation authority. */
+export function canManageRoomPostingMute(
+  context: RoomPolicyContext, target: ChatRoomMember | null,
+  operation: Readonly<{ action: "mute" | "extend" | "revoke"; authority?: RoomRestrictionAuthority }>,
+): RoomPermissionDecision {
+  const authority = resolveRoomModerationAuthority(context);
+  if (!authority.allowed) return authority;
+  if (authority.authority === "room_member") return deny("MODERATION_REQUIRED");
+  const valid = validTarget(context, target);
+  if (!valid.allowed) return valid;
+  if (!target || target.identityId === context.actor?.identityId) return deny("MODERATION_REQUIRED");
+  if (authority.authority === "room_moderator" && target.membershipRole === "moderator") return deny("MODERATION_REQUIRED");
+  if (operation.action === "mute" && (target.membershipStatus !== "active" || target.leftAt !== null)) return deny("MEMBERSHIP_RESTRICTED");
+  if (operation.authority !== undefined && (!has(roomRestrictionAuthorities, operation.authority)
+    || authorityRank[operation.authority] > authorityRank[authority.authority])) return deny("MODERATION_REQUIRED");
+  // A higher manager may revoke a lower layer, but an extension is imposed at
+  // their own captured authority so a lower manager cannot later undo it.
+  if ((operation.action === "mute" || operation.action === "extend") && operation.authority !== undefined && operation.authority !== authority.authority) return deny("MODERATION_REQUIRED");
+  return allowed;
 }
 
 /** The only authority resolver. Inputs are current locked server state, never

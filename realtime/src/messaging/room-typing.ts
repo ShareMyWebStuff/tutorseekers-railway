@@ -15,7 +15,7 @@ export type RoomTypingSource = Readonly<{
 export type RoomTypingPayloads = { "chat:room:typing-changed": RoomTypingChanged };
 type Cache = { snapshot: RoomOccupancySnapshot; until: number; grants: Map<string, RoomOccupancySnapshot["grants"][number]>;
   members: Map<string, RoomOccupancySnapshot["members"][number]>; blocks: Map<string, Set<string>>; ready: boolean; indexing?: Generator<void>;
-  deniedUsers: Set<string>; deniedSessions: Set<string> };
+  deniedUsers: Set<string>; deniedSessions: Set<string>; deniedPostingUsers: Set<string> };
 type Activity = { source: RoomTypingSource; until: number; order: number };
 type ActivityFact = Readonly<Activity & { activity: Activity }>;
 type AbandonReason = "authority" | "policy" | "expiry" | "stop" | "view" | "departure" | "user" | "session" | "room" | "service" | "shutdown" | "superseded";
@@ -67,7 +67,7 @@ export function createRoomTypingManager(options: {
   };
   const canPublish = (source: RoomTypingSource, cache: Cache) => {
     const grant = authority(source, cache), member = cache.members.get(source.userId);
-    return !!grant && grant.canSend === true && source.canSend && member?.shareRoomPresence === true && member.shareRoomTyping === true;
+    return !!grant && !cache.deniedPostingUsers.has(source.userId) && grant.canSend === true && source.canSend && member?.shareRoomPresence === true && member.shareRoomTyping === true;
   };
   const currentActivity = (activity: Activity, cache: Cache) => {
     const previous = activity.source, source = options.source(previous.socketId);
@@ -361,7 +361,7 @@ export function createRoomTypingManager(options: {
       const started = performance.now();
       if (!snapshot) { caches.delete(roomId); for (const source of options.sources(roomId)) invalidateView(source); }
       else {
-        const cache: Cache = { snapshot, until: observedAt + 45_000, blocks: new Map(), members: new Map(), grants: new Map(), ready: false, deniedUsers: new Set(), deniedSessions: new Set() };
+        const cache: Cache = { snapshot, until: observedAt + 45_000, blocks: new Map(), members: new Map(), grants: new Map(), ready: false, deniedUsers: new Set(), deniedSessions: new Set(), deniedPostingUsers: new Set() };
         cache.indexing = indexCache(cache); caches.set(roomId, cache);
       }
       // Small initial/recovery confirmations retain same-turn delivery. Large
@@ -425,6 +425,17 @@ export function createRoomTypingManager(options: {
       if (!options.sources(source.roomId).some(s => s.stamp !== source.stamp)) { caches.delete(source.roomId); cancelWork(source.roomId); }
       else schedule(source.roomId, "departure");
       arm();
+    },
+    invalidatePosting(roomId: string, userId: string) {
+      if (stopped) return;
+      const cache = caches.get(roomId);
+      if (!cache?.snapshot.members.some(member => member.userId === userId)
+        && !options.sources(roomId).some(source => source.userId === userId) && !roomAccounts.get(roomId)?.has(userId)) return;
+      // Posting withdrawal leaves this participant's read/view grant intact.
+      // The deny set also fences an unfinished bulk index using older facts.
+      cache?.deniedPostingUsers.add(userId);
+      for (const activity of [...byRoom.get(roomId) ?? []]) if (activity.source.userId === userId) remove(activity);
+      schedule(roomId, "policy"); arm();
     },
     invalidateUser(userId: string, roomIds: readonly string[], exactMembership = false) {
       if (stopped) return;

@@ -27,6 +27,7 @@ export function SuspendedTutorRoom({ room }: { room: TutorSuspendedRoomSummary }
 
 export function TutorRoomDetails({ room, success }: { room: TutorRoomDetail; success: "created" | "updated" | "status" | null }) {
   return <>
+    {room.availability === "available" && <a href={`/tutor/chat-rooms/${room.id}/members`} className="inline-flex min-h-11 items-center rounded-md text-sm font-medium underline underline-offset-4">Manage members</a>}
     {room.status === "active" && room.availability !== "expired" && <a href={`/chat-rooms/${room.id}/moderation`} className="inline-flex min-h-11 items-center rounded-md text-sm font-medium underline underline-offset-4">Review message reports</a>}
     <div>
       <RoomBackLink href="/tutor/chat-rooms">Back to My Teaching Rooms</RoomBackLink>
