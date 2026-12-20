@@ -3,6 +3,9 @@
   "version": "0.1.0",
   "private": true,
   "scripts": {
+    "deploy:preflight": "node --env-file-if-exists=.env --import tsx scripts/deploy-preflight.ts",
+    "deploy:manifest": "node --import tsx scripts/generate-deployment-manifest.ts",
+    "deploy:typecheck": "tsc -p tsconfig.deployment.json",
     "dev": "next dev",
     "build": "next build",
     "start": "next start --hostname 0.0.0.0",

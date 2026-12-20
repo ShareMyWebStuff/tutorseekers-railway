@@ -12,7 +12,7 @@ import { createRoomNotificationStore } from "./notifications/room-store";
 
 // The probe checks actual query access and delete privileges without modifying
 // data. Column grants suffice; credentials need no user/account write access.
-const readinessQuery = `
+export const readinessQuery = `
   SELECT
     CASE WHEN to_regclass('chat_room') IS NULL THEN true ELSE
       NOT EXISTS (

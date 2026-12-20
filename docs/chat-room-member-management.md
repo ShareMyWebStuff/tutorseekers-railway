@@ -125,6 +125,8 @@ Grant no DELETE/TRUNCATE on posting-mute state and no UPDATE/DELETE/TRUNCATE on 
 
 ## Combined Railway deployment and rollback
 
+The current operational procedure and read-only verification commands are in the [controlled deployment runbook](chat-production-deployment.md). The compatibility evidence below explains that procedure.
+
 **TS-015D-01 — medium operational finding:** numerical migration order or the existing web Pre-deploy Command alone does not provide a safe rolling multi-service upgrade. The repository's `scripts/migrate.mjs` applies every pending SQL file transactionally under an advisory lock; it does not stop older web/realtime services. Latest realtime readiness requires 033 once chat tables exist, older strict listeners cannot route new membership/posting events, and pre-031 web readers can return removed originals. The safe combined path is an explicitly controlled maintenance/drain, not a claim of a compatible arbitrary rolling deployment.
 
 No deployment, production migration, credential change or Railway setting change is executed by qualification. For an authorised later rollout:
