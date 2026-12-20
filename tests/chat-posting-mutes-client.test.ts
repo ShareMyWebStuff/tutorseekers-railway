@@ -84,7 +84,7 @@ for (const boundary of ["suspend", "deny", "invalidate"] as const) test(`${bound
 });
 test("a partial unmute keeps other layers visible and preserves the applied membership filters", async () => {
   const f = await fixture(); f.api.postingAct = async () => ({ ...result, outcome: "revoked" }); assert.equal(await f.controller.confirmPostingAction(), true);
-  assert.match(f.controller.getSnapshot().notice, /Another active posting restriction remains/); assert.deepEqual(f.controller.currentQuery(), { roomId, status: "active", search: "Approved" }); f.controller.stop();
+  assert.match(f.controller.getSnapshot().notice, /Another active posting mute remains/); assert.deepEqual(f.controller.currentQuery(), { roomId, status: "active", search: "Approved" }); f.controller.stop();
 });
 
 function fakeClock() {

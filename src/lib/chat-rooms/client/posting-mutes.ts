@@ -21,7 +21,7 @@ export function postingMuteDate(value: string): string {
   return new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(new Date(value));
 }
 export function postingMuteLabel(value: PostingMuteStatus): string {
-  return !value.muted ? "Allowed" : value.expiresAt === null ? "Muted indefinitely" : `Muted until ${postingMuteDate(value.expiresAt)}`;
+  return !value.muted ? "No active mute" : value.expiresAt === null ? "Muted indefinitely" : `Muted until ${postingMuteDate(value.expiresAt)}`;
 }
 export function participantPostingMuteNotice(value: PostingMuteStatus): string {
   return value.expiresAt === null ? "You have been muted in this room until a moderator restores your posting permission. You can still read messages."

@@ -22,7 +22,8 @@ function MemberManagementOwner({ scope, roomId, query, href, backHref, backLabel
   const api = useMemo(() => createMemberManagementApi({ roomId, scope }), [roomId, scope]);
   const [controller] = useState(() => createMemberManagementController({ api, query }));
   const state = useSyncExternalStore(controller.subscribe, controller.getSnapshot, controller.getServerSnapshot);
-  const [filters, setFilters] = useState<ManagedMemberQuery>(query), [applied, setApplied] = useState(query);
+  const [filters, setFilters] = useState<ManagedMemberQuery>(query);
+  const applied = controller.currentQuery();
   const actions = useDirectorySessionActions(), realtime = useRealtimeStatus(), content = useRef<HTMLDivElement>(null), trigger = useRef<HTMLButtonElement | null>(null), section = useRef<HTMLElement>(null);
   const lifetime = useRef({ generation: 0 }), permitted = useRef(false), connection = useRef<number | null>(null);
   // Reuse optional existing transport. Disabled installations still verify every
@@ -47,17 +48,21 @@ function MemberManagementOwner({ scope, roomId, query, href, backHref, backLabel
     window.addEventListener("blur", hide); window.addEventListener("pagehide", hide); window.addEventListener("focus", recover); document.addEventListener("visibilitychange", recover);
     return () => { window.removeEventListener("blur", hide); window.removeEventListener("pagehide", hide); window.removeEventListener("focus", recover); document.removeEventListener("visibilitychange", recover); };
   }, [controller, actions]);
+  // Recovery can discard an invalid cursor after the action handler has returned.
+  // Keep pagination and the URL tied to the controller's accepted query.
+  useEffect(() => {
+    const params = new URLSearchParams(); for (const [key, value] of Object.entries(applied)) if (key !== "roomId" && value !== undefined && value !== "") params.set(key, String(value));
+    window.history.replaceState(window.history.state, "", `${href}${params.size ? `?${params}` : ""}`);
+  }, [applied, href]);
   const update = (next: ManagedMemberQuery) => {
     if (!actions.canAct() || !permitted.current) return;
-    setApplied(next); controller.query(next);
-    const params = new URLSearchParams(); for (const [key, value] of Object.entries(next)) if (key !== "roomId" && value !== undefined && value !== "") params.set(key, String(value));
-    window.history.replaceState(window.history.state, "", `${href}${params.size ? `?${params}` : ""}`);
+    controller.query(next);
   };
   const apply = () => { const next = { ...filters, roomId, search: filters.search?.trim(), cursor: undefined }; setFilters(next); update(next); };
   const clear = () => { const next = { roomId, sort: "name_asc" as const }; setFilters(next); update(next); };
   const select = (member: ManagedMemberSummary, element: HTMLButtonElement) => { if (!actions.canAct() || !ready) return; trigger.current = element; void controller.detail(member.memberRef); };
   const saved = () => {
-    const next = controller.currentQuery(); setApplied(next);
+    const next = controller.currentQuery();
     const params = new URLSearchParams(); for (const [key, value] of Object.entries(next)) if (key !== "roomId" && value !== undefined && value !== "") params.set(key, String(value));
     window.history.replaceState(window.history.state, "", `${href}${params.size ? `?${params}` : ""}`);
   };
@@ -69,7 +74,7 @@ function MemberManagementOwner({ scope, roomId, query, href, backHref, backLabel
       <MemberManagementFilters filters={filters} change={setFilters} apply={apply} clear={clear} refresh={() => { if (actions.canAct() && permitted.current) controller.refresh(); }} available={actions.ready && !state.actionPending} loading={state.loading} />
       {state.error && <p role="alert" className="rounded-lg border border-border p-4 text-sm">{state.error}</p>}
       {state.notice && <p role="status" aria-live="polite" className="rounded-lg border border-border p-4 text-sm">{state.notice}</p>}
-      {!ready && <p role="status" aria-live="polite">{state.access === "temporary" ? "Member information is temporarily unavailable. Use Refresh members to try again." : !transportReady ? "Checking the current connection before loading member information…" : "Loading current member information…"}</p>}
+      {!ready && <p role="status" aria-live="polite">{!transportReady ? "Checking the current connection before loading member information…" : state.loading ? "Loading current member information…" : state.recovery === "scheduled" ? "Member information is temporarily rate limited. An automatic retry is scheduled." : state.access === "temporary" ? "Member information is temporarily unavailable. Use Refresh members to try again." : "Member information is hidden while access is being checked."}</p>}
       <div ref={content} hidden={!ready} inert={!ready} aria-hidden={!ready ? true : undefined} className="space-y-5">
         {ready && page && <>
           <div className="space-y-2"><h2 className="break-words text-2xl font-semibold [overflow-wrap:anywhere]">{page.room.name}</h2><p className="text-sm">Room status: <span className="capitalize">{page.room.status}</span>. Membership capacity: {page.room.maxMembers.toLocaleString("en-GB")}.</p></div>
@@ -83,7 +88,7 @@ function MemberManagementOwner({ scope, roomId, query, href, backHref, backLabel
     <Dialog.Root open={ready && state.selectedRef !== null} onOpenChange={open => { if (!open) controller.closeDetail(); }}>
       <Dialog.Portal><Dialog.Overlay className="fixed inset-0 z-50 bg-ink-navy/40" /><Dialog.Content aria-describedby="managed-member-description" className="fixed inset-x-0 bottom-0 z-50 mx-auto max-h-[95dvh] w-full overflow-y-auto rounded-t-2xl border border-border bg-background p-5 shadow-xl focus:outline-none sm:inset-x-auto sm:bottom-auto sm:left-1/2 sm:top-1/2 sm:w-[calc(100%-3rem)] sm:max-w-xl sm:-translate-x-1/2 sm:-translate-y-1/2 sm:rounded-xl sm:p-7" onEscapeKeyDown={event => { if (state.actionPending) event.preventDefault(); }} onInteractOutside={event => { if (state.actionPending) event.preventDefault(); }} onCloseAutoFocus={event => { event.preventDefault(); if (actions.canAct() && ready) { if (trigger.current?.isConnected) trigger.current.focus(); else section.current?.querySelector<HTMLButtonElement>("[data-member-refresh]")?.focus(); } }}>
         <Dialog.Title className="text-xl font-semibold">{state.postingConfirmation ? `${postingActionLabels[state.postingConfirmation.capability.action]}?` : state.confirmation ? `${memberActionLabels[state.confirmation.capability.action]}?` : "Member details"}</Dialog.Title><Dialog.Description id="managed-member-description" className="mt-2 text-sm text-muted-foreground">{state.postingConfirmation ? "Review the posting consequence, duration and reason before confirming." : state.confirmation ? "Review the consequence and reason before confirming this membership action." : "Permitted current membership metadata. Membership dates are UTC; posting expiry uses your local time."}</Dialog.Description>
-        {state.detailLoading ? <p role="status" className="my-5">Loading current member details…</p> : state.detail ? <><div hidden={!!state.postingConfirmation}><MemberModerationControls state={state} controller={controller} canAct={() => actions.canAct() && permitted.current && ready} saved={saved} /></div>{!state.confirmation && <PostingModerationControls state={state} controller={controller} canAct={() => actions.canAct() && permitted.current && ready} saved={saved} />}</> : <div role="status" className="my-5 space-y-3"><p>Member details could not be loaded.</p><Button type="button" variant="outline" onClick={() => { if (state.selectedRef && actions.canAct()) void controller.detail(state.selectedRef); }}>Retry member details</Button></div>}
+        {state.detailLoading ? <p role="status" className="my-5">Loading current member details…</p> : state.detail ? <><div hidden={!!state.postingConfirmation}><MemberModerationControls state={state} controller={controller} canAct={() => actions.canAct() && permitted.current && ready} saved={saved} /></div>{!state.confirmation && <PostingModerationControls state={state} controller={controller} canAct={() => actions.canAct() && permitted.current && ready} saved={saved} />}</> : <div role="status" className="my-5 space-y-3"><p>Member details could not be loaded.</p>{state.error && <p>{state.error}</p>}<Button type="button" variant="outline" onClick={() => { if (state.selectedRef && actions.canAct()) void controller.detail(state.selectedRef); }}>Retry member details</Button></div>}
         {!state.confirmation && !state.postingConfirmation && <Dialog.Close asChild><Button type="button" variant="outline" className="mt-6 min-h-11" disabled={state.actionPending}>Close member details</Button></Dialog.Close>}
       </Dialog.Content></Dialog.Portal>
     </Dialog.Root>

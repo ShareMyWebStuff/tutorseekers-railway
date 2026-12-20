@@ -37,12 +37,165 @@ test("TS-CHAT-015A focused real-browser member management", { timeout: 300_000 }
   };
   const dialogFocusCleanup = (page: Page) => untilTutor(() => page.evaluate(() => Reflect.get(window, "__memberManagementFocusCleanup") === true),
     "The actual dialog focus cleanup event did not complete.");
-  const open = async (page: Page, path = route) => { await page.bringToFront(); await page.goto(f.web.origin + path); await loaded(page); };
+  const sessionReadinessRetries: { path: string; attempt: number; status: number; retryAfter: string | null }[] = [];
+  const open = async (page: Page, path = route) => {
+    let limited: import("playwright-core").Response | undefined;
+    const received = (response: import("playwright-core").Response) => {
+      if (new URL(response.url()).pathname === "/api/auth/get-session" && response.request().method() === "GET" && response.status() === 429) limited = response;
+    };
+    page.on("response", received);
+    try {
+      await page.bringToFront(); await page.goto(f.web.origin + path);
+      for (let attempt = 0; attempt < 3; attempt++) {
+        try { await loaded(page); return; }
+        catch (error) {
+          if (!limited || attempt === 2) throw error;
+          await page.getByRole("status").filter({ hasText: "We couldn't check your session just now." }).waitFor();
+          assert.equal(await rows(page).count(), 0, "A temporary session failure must conceal the previous member page.");
+          const response = limited; limited = undefined;
+          sessionReadinessRetries.push({ path, attempt: attempt + 1, status: response.status(), retryAfter: response.headers()["retry-after"] ?? response.headers()["x-retry-after"] ?? null });
+          await honourTutorRetryAfter(response);
+          await page.reload({ waitUntil: "domcontentloaded" });
+        }
+      }
+    } finally {
+      page.off("response", received);
+      await writeFile(resolve(f.evidence, "observed-session-recovery.json"), JSON.stringify({ maximumRetriesPerNavigation: 2, retries: sessionReadinessRetries }, null, 2) + "\n");
+    }
+  };
   const apply = async (page: Page) => {
     const response = page.waitForResponse(value => new URL(value.url()).pathname === api && value.request().method() === "GET" && value.status() === 200);
     await page.getByRole("button", { name: "Apply filters", exact: true }).click();
     assert.equal(await (await response).finished(), null); await loaded(page);
   };
+  const rateLimit = { status: 429, headers: { "Content-Type": "application/json", "Cache-Control": "private, no-store", "Retry-After": "2" },
+    body: JSON.stringify({ ok: false, error: { code: "RATE_LIMITED", message: "A controlled member-management rate limit." } }) };
+  const noFalseLoading = async (page: Page) => assert.equal(await page.getByRole("status").filter({ hasText: /^Loading current member information/ }).count(), 0,
+    "Waiting for Retry-After must not claim that an HTTP request is loading.");
+  await scenario("015E1 initial dashboard 429 recovers automatically and coalesces refreshes without an early or duplicate read", async () => {
+    const page = signed.owner.page; let requests = 0, limitedAt = 0;
+    const started: number[] = [], target = (url: URL) => url.origin === f.web.origin && url.pathname === api;
+    const phases: { phase: string; elapsedMs: number; focused: boolean; visibility: string; visibleMembers: number; alerts: string[] }[] = [];
+    const authResponses: { elapsedMs: number; status: number; retryAfter: string | null }[] = [];
+    const record = async (phase: string) => phases.push({ phase, elapsedMs: performance.now() - limitedAt,
+      ...await page.evaluate(() => ({ focused: document.hasFocus(), visibility: document.visibilityState })),
+      visibleMembers: await rows(page).count(), alerts: await page.getByRole("alert").allTextContents() });
+    const received = (response: import("playwright-core").Response) => {
+      if (new URL(response.url()).pathname === "/api/auth/get-session") authResponses.push({ elapsedMs: performance.now() - limitedAt,
+        status: response.status(), retryAfter: response.headers()["retry-after"] ?? response.headers()["x-retry-after"] ?? null });
+    };
+    const handler = async (intercept: import("playwright-core").Route) => {
+      if (intercept.request().method() !== "GET") { await intercept.continue(); return; }
+      requests++;
+      if (requests === 1) { limitedAt = performance.now(); await intercept.fulfill(rateLimit); }
+      else { started.push(performance.now() - limitedAt); await intercept.continue(); }
+    };
+    await page.route(target, handler); page.on("response", received);
+    try {
+      await page.bringToFront(); await page.goto(f.web.origin + route);
+      await page.getByRole("heading", { name: "Manage members", exact: true }).waitFor();
+      await page.getByRole("alert").filter({ hasText: /rate limited/i }).waitFor();
+      await noFalseLoading(page); await record("initial-rate-limit");
+      const recovered = page.waitForResponse(value => new URL(value.url()).pathname === api && value.request().method() === "GET" && value.status() === 200);
+      // The global security boundary deliberately reloads the page on focus.
+      // Retained-controller suspend/resume is covered deterministically; this
+      // browser case measures natural recovery and real refresh coalescing.
+      for (let index = 0; index < 3; index++) await page.getByRole("button", { name: "Refresh members", exact: true }).click();
+      await record("refreshes-coalesced");
+      if (performance.now() - limitedAt < 2_000) {
+        assert.equal(requests, 1, "Refresh must retain the server's cooldown rather than issue an early read.");
+        assert.equal(await rows(page).count(), 0); await noFalseLoading(page);
+      }
+      assert.equal(await (await recovered).finished(), null); await loaded(page);
+      assert.equal(await rows(page).count(), 25); assert.equal(requests, 2); await noFalseLoading(page); await record("recovered");
+      assert(started.every(elapsed => elapsed >= 2_000), `A resumed dashboard read preceded Retry-After: ${JSON.stringify(started)}`);
+    } finally {
+      await writeFile(resolve(f.evidence, "015E1-rate-limit-recovery.json"), JSON.stringify({ cooldownInteraction: "three-explicit-refresh-clicks", requests, retryAfterMs: 2_000, recoveryReadDelayMs: started, phases, authResponses }, null, 2) + "\n");
+      page.off("response", received); await page.unroute(target, handler);
+    }
+  });
+  await scenario("015E2 a filter submitted after detail 429 hides stale results and recovers with accurate mute terminology", async () => {
+    const page = signed.owner.page; await open(page); let limitedAt = 0, injected = false;
+    const listReads: { elapsedMs: number; status: string | null; search: string | null }[] = [];
+    const target = (url: URL) => url.origin === f.web.origin && url.pathname === api;
+    const detailTarget = (url: URL) => url.origin === f.web.origin && url.pathname.startsWith(api + "/") && url.pathname.endsWith("/actions");
+    const handler = async (intercept: import("playwright-core").Route) => {
+      const address = new URL(intercept.request().url());
+      listReads.push({ elapsedMs: performance.now() - limitedAt, status: address.searchParams.get("status"), search: address.searchParams.get("search") });
+      await intercept.continue();
+    };
+    const detailHandler = async (intercept: import("playwright-core").Route) => {
+      if (!injected && intercept.request().method() === "GET") { injected = true; limitedAt = performance.now(); await intercept.fulfill(rateLimit); }
+      else await intercept.continue();
+    };
+    await page.route(target, handler); await page.route(detailTarget, detailHandler);
+    try {
+      const failed = page.waitForResponse(value => detailTarget(new URL(value.url())) && value.status() === 429);
+      await page.getByRole("button", { name: "View details for Avery Active Member", exact: true }).click(); await failed;
+      const dialog = page.getByRole("dialog", { name: "Member details", exact: true });
+      await dialog.getByText("Member details could not be loaded.", { exact: true }).waitFor();
+      await page.getByRole("button", { name: "Close member details", exact: true }).click(); await dialog.waitFor({ state: "hidden" });
+      await page.getByRole("alert").filter({ hasText: /rate limited/i }).waitFor();
+      await page.getByRole("searchbox", { name: "Search members", exact: true }).fill("Page Member 03");
+      await page.getByRole("combobox", { name: "Membership status", exact: true }).selectOption("banned");
+      const recovered = page.waitForResponse(value => new URL(value.url()).pathname === api && value.status() === 200);
+      await page.getByRole("button", { name: "Apply filters", exact: true }).click();
+      assert.equal(new URL(page.url()).searchParams.get("status"), "banned");
+      assert.equal(new URL(page.url()).searchParams.get("search"), "Page Member 03");
+      assert.equal(await rows(page).count(), 0); assert.equal(await page.getByText("Avery Active Member", { exact: true }).count(), 0);
+      assert.equal(await page.locator('dl[aria-label="Filtered visible membership summary"]:visible').count(), 0);
+      assert.equal(await page.getByRole("navigation", { name: "Member pages", exact: true }).count(), 0);
+      assert.equal(await page.getByRole("button", { name: /^View details/ }).count(), 0);
+      await page.getByRole("alert").filter({ hasText: /rate limited/i }).waitFor(); await noFalseLoading(page);
+      assert.equal(listReads.length, 0, "Changing filters must not bypass an active detail cooldown.");
+      assert.equal(await (await recovered).finished(), null); await loaded(page);
+      assert.equal(listReads.length, 1); assert.equal(listReads[0].status, "banned"); assert.equal(listReads[0].search, "Page Member 03");
+      assert(listReads[0].elapsedMs >= 2_000, `The filtered read preceded Retry-After: ${JSON.stringify(listReads)}`);
+      assert.equal(await rows(page).count(), 1); await rows(page).getByText("Page Member 03", { exact: true }).waitFor();
+      assert.equal(await rows(page).getByText("Banned", { exact: true }).count(), 1);
+      assert.equal(await page.getByRole("columnheader", { name: "Posting mute", exact: true }).count(), 1);
+      assert.equal(await rows(page).getByText("No active mute", { exact: true }).count(), 1);
+      assert.equal(await rows(page).getByText(/^(Allowed|Posting allowed)$/).count(), 0);
+      await page.setViewportSize({ width: 375, height: 812 });
+      assert.equal(await rows(page).locator("dt").filter({ hasText: /^Posting mute$/ }).count(), 1);
+      assert.equal(await rows(page).getByText("No active mute", { exact: true }).count(), 1);
+      await page.getByRole("button", { name: "View details for Page Member 03", exact: true }).click();
+      await dialog.getByText("No active mute", { exact: true }).waitFor();
+      assert.equal(await dialog.locator("dt").filter({ hasText: /^Posting mute$/ }).count(), 1);
+      assert.equal(await dialog.getByText(/^(Allowed|Posting allowed)$/).count(), 0);
+      await page.getByRole("button", { name: "Close member details", exact: true }).click(); await dialog.waitFor({ state: "hidden" });
+      await writeFile(resolve(f.evidence, "015E2-filter-recovery.json"), JSON.stringify({ retryAfterMs: 2_000, listReads, staleResultsConcealed: true, desktopMobileAndDetailMuteLabels: true }, null, 2) + "\n");
+    } finally { await page.setViewportSize({ width: 1440, height: 1000 }); await page.unroute(target, handler); await page.unroute(detailTarget, detailHandler); }
+  });
+  await scenario("015E3 authority revoked during rate-limit recovery cannot restore protected member data", async () => {
+    const page = signed.moderator.page; await open(page, `/chat-rooms/${f.room.id}/members/manage`);
+    let injected = false, demoted = false;
+    const target = (url: URL) => url.origin === f.web.origin && url.pathname.startsWith(api + "/") && url.pathname.endsWith("/actions");
+    const handler = async (intercept: import("playwright-core").Route) => {
+      if (!injected && intercept.request().method() === "GET") { injected = true; await intercept.fulfill(rateLimit); }
+      else await intercept.continue();
+    };
+    await page.route(target, handler);
+    try {
+      const failed = page.waitForResponse(value => target(new URL(value.url())) && value.status() === 429);
+      await page.getByRole("button", { name: "View details for Avery Active Member", exact: true }).click(); await failed;
+      const dialog = page.getByRole("dialog", { name: "Member details", exact: true });
+      await dialog.getByText("Member details could not be loaded.", { exact: true }).waitFor();
+      const current = await f.repository.getMembershipForManagement(f.members.admin.actor, { roomId: f.room.id, userId: f.members.moderator.userId });
+      await f.repository.changeMembership(f.members.admin.actor, { roomId: f.room.id, userId: f.members.moderator.userId, expectedGeneration: current.membershipGeneration, expectedVersion: current.version, membershipRole: "member" }); demoted = true;
+      await dialog.waitFor({ state: "hidden" });
+      await page.getByRole("heading", { name: "Member management is unavailable", exact: true }).waitFor();
+      assert.equal(await rows(page).count(), 0); assert.equal(await page.getByText("Avery Active Member", { exact: true }).count(), 0);
+      assert.equal(await page.getByRole("button", { name: /^View details/ }).count(), 0);
+      const response = await f.request(signed.moderator.context, api); assert([403, 404].includes(response.status()));
+    } finally {
+      await page.unroute(target, handler);
+      if (demoted) {
+        const current = await f.repository.getMembershipForManagement(f.members.admin.actor, { roomId: f.room.id, userId: f.members.moderator.userId });
+        await f.repository.changeMembership(f.members.admin.actor, { roomId: f.room.id, userId: f.members.moderator.userId, expectedGeneration: current.membershipGeneration, expectedVersion: current.version, membershipRole: "moderator" });
+      }
+    }
+  });
   await scenario("A authorized navigation and bounded dashboard metadata", async () => {
     for (const [key, path] of [["admin", `/admin/chat-rooms/${f.room.id}`], ["owner", `/tutor/chat-rooms/${f.room.id}`], ["moderator", `/chat-rooms/${f.room.id}/chat`]] as const) {
       const page = signed[key].page; await page.bringToFront(); await page.goto(f.web.origin + path);
@@ -427,7 +580,7 @@ test("TS-CHAT-015A focused real-browser member management", { timeout: 300_000 }
     const member = signed.member.page; await member.bringToFront(); await reloadIndefinitelyMutedParticipant(member);
     await member.locator("[data-room-posting-status]").filter({ hasText: /until a moderator restores/ }).waitFor(); assert.equal(await member.getByRole("textbox", { name: "Message", exact: true }).count(), 0);
     const admin = await openActions("admin"); await postingAction(admin, "Mute posting", "indefinite");
-    const lower = await openActions("owner"); await lower.getByRole("button", { name: "Review posting restrictions", exact: true }).click();
+    const lower = await openActions("owner"); await lower.getByRole("button", { name: "Review posting mutes", exact: true }).click();
     await lower.getByText(/A higher-authority posting mute applies/).waitFor();
     assert.equal(await lower.getByRole("button", { name: /^Unmute posting.*Platform administrator/ }).count(), 0);
     await postingAction(lower, "Unmute posting", undefined, "Room owner"); await member.bringToFront();
@@ -489,6 +642,7 @@ test("TS-CHAT-015A focused real-browser member management", { timeout: 300_000 }
   assert.equal(f.diagnostics.browserCrashes, 0);
   assert.equal(f.diagnostics.applicationConsoleErrors, 0);
   await writeFile(resolve(f.evidence, "results.json"), JSON.stringify({ status: "PASS", scenarios: results,
-    realAuthenticatedPersonas: Object.keys(signed), privacyAssertions: true, initialReadOnlyRegression: true, membershipModerationActions: true, postingMutes: true, browserErrors: f.diagnostics.browserErrors,
+    realAuthenticatedPersonas: Object.keys(signed), privacyAssertions: true, initialReadOnlyRegression: true, membershipModerationActions: true, postingMutes: true,
+    memberManagementRateLimitRecovery: true, postingMuteTerminology: true, browserErrors: f.diagnostics.browserErrors,
     resourceCleanup: "Recorded after actual browser/web/realtime/schema shutdown in cleanup.json" }, null, 2) + "\n");
 });

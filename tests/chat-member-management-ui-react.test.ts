@@ -15,21 +15,22 @@ const detail: ManagedMemberDetail = { ...page.items[0], leftAt: null, effectiveR
 const flush = async () => { for (let n = 0; n < 30; n++) await Promise.resolve(); };
 const deferred = <T>() => { let resolve!: (value: T) => void; const promise = new Promise<T>(yes => { resolve = yes; }); return { promise, resolve }; };
 
-async function fixture(t: TestContext) {
+type ResponseHandler = (path: string, init?: RequestInit) => Promise<Response>;
+async function fixture(t: TestContext, initialResponse?: ResponseHandler) {
   const dom = new JSDOM("<html><body><div id='root'></div></body></html>", { url: `http://localhost:3000/chat-rooms/${roomId}/members/manage`, pretendToBeVisual: true });
   const globals = { window: dom.window, self: dom.window, document: dom.window.document, navigator: dom.window.navigator, HTMLElement: dom.window.HTMLElement, HTMLInputElement: dom.window.HTMLInputElement, HTMLTextAreaElement: dom.window.HTMLTextAreaElement, HTMLButtonElement: dom.window.HTMLButtonElement, HTMLSelectElement: dom.window.HTMLSelectElement, Element: dom.window.Element, DocumentFragment: dom.window.DocumentFragment, Node: dom.window.Node, NodeFilter: dom.window.NodeFilter, Event: dom.window.Event, CustomEvent: dom.window.CustomEvent, MutationObserver: dom.window.MutationObserver, getComputedStyle: dom.window.getComputedStyle, IS_REACT_ACT_ENVIRONMENT: true };
   const previous = new Map(Object.keys(globals).map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
   for (const [key, value] of Object.entries(globals)) Object.defineProperty(globalThis, key, { configurable: true, writable: true, value });
   Object.defineProperty(dom.window.document, "visibilityState", { configurable: true, value: "visible" }); Object.defineProperty(dom.window.document, "hasFocus", { configurable: true, value: () => true });
   const requests: { path: string; init?: RequestInit }[] = [];
-  let respond: (path: string, init?: RequestInit) => Promise<Response> = async path => Response.json(path.endsWith("/actions") ? { ok: true, review: { detail, actions: [], reasonCodes: [] } } : path.includes(`/manage/${encodeURIComponent(ref)}`) ? { ok: true, detail } : { ok: true, page });
+  let respond: ResponseHandler = initialResponse ?? (async path => Response.json(path.endsWith("/actions") ? { ok: true, review: { detail, actions: [], reasonCodes: [] } } : path.includes(`/manage/${encodeURIComponent(ref)}`) ? { ok: true, detail } : { ok: true, page }));
   t.mock.method(globalThis, "fetch", async (input: RequestInfo | URL, init?: RequestInit) => { const path = String(input); requests.push({ path, init }); return respond(path, init); });
   const events = new Map<string, Set<(value: unknown) => void>>(), listeners = new Set<() => void>(), noop = () => undefined;
-  let connection = connectionState("connected", { connectedAt: 1 }), allowed = true, scope = "original-scope";
+  let connection = connectionState("connected", { connectedAt: 1 }), allowed = true, scope = "original-scope", ownedRoomId = roomId;
   const realtime: RealtimeReactController<ServerToClientEvents> = { start: noop, stop: noop, setAuthentication: noop, reconnect: noop, suspendForSignOut: noop, recoverAfterSignOutFailure: async () => undefined, getSnapshot: () => connection, getServerSnapshot: () => connection, subscribe: listener => { listeners.add(listener); return () => { listeners.delete(listener); }; }, getScope: () => 0, subscribeScope: () => noop, subscribeEvent(name, listener) { const set = events.get(name) ?? new Set(); events.set(name, set); const receive = listener as (value: unknown) => void; set.add(receive); return () => { set.delete(receive); }; } };
   const { MemberManagementWorkspace } = await import("../src/components/chat-member-management/workspace"), { createRoot } = await import("react-dom/client");
   const root = createRoot(dom.window.document.getElementById("root")!); let unmounted = false;
-  const render = () => root.render(createElement(StrictMode, null, createElement(RealtimeControllerProvider, { controller: realtime, authentication: { status: "authenticated", userId: "fictional-manager", sessionId: "fictional-session", expiresAt: Date.now() + 3600000 } }, createElement(DirectorySessionActionsContext.Provider, { value: { ready: allowed, canAct: () => allowed, clearProtectedRoom: noop, announce: noop, notice: "", membershipChanged: false } }, createElement(MemberManagementWorkspace, { scope, roomId, query: { roomId }, href: `/chat-rooms/${roomId}/members/manage`, backHref: `/chat-rooms/${roomId}/chat`, backLabel: "Back to room chat" })))));
+  const render = () => root.render(createElement(StrictMode, null, createElement(RealtimeControllerProvider, { controller: realtime, authentication: { status: "authenticated", userId: "fictional-manager", sessionId: "fictional-session", expiresAt: Date.now() + 3600000 } }, createElement(DirectorySessionActionsContext.Provider, { value: { ready: allowed, canAct: () => allowed, clearProtectedRoom: noop, announce: noop, notice: "", membershipChanged: false } }, createElement(MemberManagementWorkspace, { scope, roomId: ownedRoomId, query: { roomId: ownedRoomId }, href: `/chat-rooms/${ownedRoomId}/members/manage`, backHref: `/chat-rooms/${ownedRoomId}/chat`, backLabel: "Back to room chat" })))));
   await act(async () => { render(); await flush(); });
   const unmount = async () => { if (!unmounted) { unmounted = true; await act(async () => { root.unmount(); await flush(); }); } };
   t.after(async () => { await unmount(); dom.window.close(); for (const [key, descriptor] of previous) if (descriptor) Object.defineProperty(globalThis, key, descriptor); else Reflect.deleteProperty(globalThis, key); });
@@ -41,6 +42,8 @@ async function fixture(t: TestContext) {
   return { dom, document, requests, events, listeners, button, field, click, type, unmount,
     response: (next: typeof respond) => { respond = next; },
     auth: async (next: boolean, nextScope = scope) => { allowed = next; scope = nextScope; await act(async () => { render(); await flush(); }); },
+    room: async (next: string) => { ownedRoomId = next; dom.reconfigure({ url: `http://localhost:3000/chat-rooms/${next}/members/manage` }); await act(async () => { render(); await flush(); }); },
+    focus: async (focused: boolean) => { Object.defineProperty(document, "hasFocus", { configurable: true, value: () => focused }); await act(async () => { dom.window.dispatchEvent(new dom.window.Event(focused ? "focus" : "blur")); await flush(); }); },
     emit: async (name: keyof ServerToClientEvents, value: unknown) => { await act(async () => { for (const listener of events.get(name) ?? []) listener(value); await flush(); }); },
     disconnect: async () => { await act(async () => { connection = connectionState("reconnecting"); for (const listener of listeners) listener(); await flush(); }); },
   };
@@ -149,4 +152,99 @@ test("posting temporary failure retains one operation and successful retry clear
   await f.click(f.button("Mute posting")); assert.equal(f.field("Additional information").value, "Protected posting explanation"); await f.click(f.button("Mute posting"));
   assert.equal(writes, 2); const inputs = f.requests.filter(request => request.init?.method === "POST").map(request => JSON.parse(String(request.init?.body)));
   assert.equal(inputs[0].clientActionId, inputs[1].clientActionId); assert.equal(inputs[0].duration, "indefinite"); assert(!f.document.body.textContent?.includes("Protected posting explanation")); assert.match(f.document.body.textContent!, /Muted indefinitely/);
+});
+
+test("R25 initial rate limit remains a temporary state through blur/focus and displays loading only for the recovery request", async t => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.parse(timestamp) });
+  t.mock.method(performance, "now", () => Date.now());
+  const f = await fixture(t, async () => Response.json({}, { status: 429, headers: { "Retry-After": "5" } })), initial = f.requests.length;
+  assert.match(f.document.querySelector('[role="alert"]')!.textContent!, /rate limited/);
+  assert.doesNotMatch(f.document.body.textContent!, /Loading current member information/);
+  const held = deferred<Response>(); f.response(() => held.promise);
+  await act(async () => { t.mock.timers.tick(1000); await flush(); }); await f.focus(false);
+  assert.equal(f.document.querySelector("[data-member-ref]"), null); await f.focus(true); await f.focus(true);
+  assert.equal(f.requests.length, initial); assert.match(f.document.querySelector('[role="alert"]')!.textContent!, /rate limited/);
+  assert.doesNotMatch(f.document.body.textContent!, /Loading current member information|Use Refresh members to try again/);
+  await act(async () => { t.mock.timers.tick(3999); await flush(); }); assert.equal(f.requests.length, initial);
+  await act(async () => { t.mock.timers.tick(1); await flush(); }); assert.equal(f.requests.length, initial + 1);
+  assert.match(f.document.body.textContent!, /Loading current member information/);
+  await act(async () => { held.resolve(Response.json({ ok: true, page })); await flush(); });
+  assert(f.document.querySelector("[data-member-ref]")); assert.doesNotMatch(f.document.body.textContent!, /Loading current member information|rate limited/);
+  await f.unmount(); const finished = f.requests.length;
+  await act(async () => { t.mock.timers.tick(300000); await flush(); }); assert.equal(f.requests.length, finished);
+  assert.equal(f.listeners.size, 0); assert.equal([...f.events.values()].reduce((sum, set) => sum + set.size, 0), 0);
+});
+
+test("R25 detail rate limit followed by filters clears old rows, totals, pagination and portal before recovering the latest URL query", async t => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.parse(timestamp) });
+  t.mock.method(performance, "now", () => Date.now());
+  const f = await fixture(t, async () => Response.json({ ok: true, page: { ...page, nextCursor: "next-page" } }));
+  assert(f.document.querySelector('[aria-label="Member pages"]')); assert(f.document.querySelector('[aria-label="Filtered visible membership summary"]'));
+  f.response(async () => Response.json({}, { status: 429, headers: { "Retry-After": "5" } }));
+  await f.click(f.button("View details")); assert(f.document.querySelector('[role="dialog"]'));
+  assert.match(f.document.querySelector('[role="dialog"] [role="status"]')!.textContent!, /rate limited.*retried automatically/);
+  await f.click(f.button("Close member details"));
+  const before = f.requests.length; await f.type(f.field("Membership status"), "banned"); await f.click(f.button("Apply filters"));
+  await f.type(f.field("Search members"), "Latest banned"); await f.click(f.button("Apply filters"));
+  assert.equal(f.requests.length, before); assert.equal(f.document.querySelector("[data-member-ref]"), null);
+  assert.equal(f.document.querySelector('[aria-label="Filtered visible membership summary"]'), null); assert.equal(f.document.querySelector('[aria-label="Member pages"]'), null);
+  assert.equal(f.document.querySelector('[role="dialog"]'), null); assert.equal(f.button("Remove member"), undefined);
+  assert(!f.document.body.textContent!.includes(detail.displayName)); assert.match(f.document.querySelector('[role="alert"]')!.textContent!, /rate limited/);
+  assert.equal(f.dom.window.location.search, "?status=banned&search=Latest+banned");
+  const held = deferred<Response>(); f.response(() => held.promise);
+  await act(async () => { t.mock.timers.tick(5000); await flush(); }); assert.equal(f.requests.length, before + 1);
+  const query = new URL(f.requests.at(-1)!.path, "http://localhost").searchParams;
+  assert.equal(query.get("status"), "banned"); assert.equal(query.get("search"), "Latest banned"); assert.equal(query.has("cursor"), false);
+  const latest: ManagedMemberPage = { ...page, summary: { ...page.summary, active: 0, banned: 1 }, items: [{ ...page.items[0], memberRef: `v1.${"b".repeat(100)}`, displayName: "Latest banned member", membershipStatus: "banned" }] };
+  await act(async () => { held.resolve(Response.json({ ok: true, page: latest })); await flush(); });
+  assert(f.document.body.textContent!.includes("Latest banned member")); assert(!f.document.body.textContent!.includes(detail.displayName));
+  assert.equal(f.field("Membership status").value, "banned"); assert.equal(f.field("Search members").value, "Latest banned");
+  assert.equal(f.dom.window.location.search, "?status=banned&search=Latest+banned");
+});
+
+for (const owner of ["account", "room"] as const) test(`R25 ${owner} owner replacement cancels the old recovery timer and cannot restore its members`, async t => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.parse(timestamp) });
+  t.mock.method(performance, "now", () => Date.now());
+  const timeouts = t.mock.method(globalThis, "setTimeout"), clears = t.mock.method(globalThis, "clearTimeout");
+  const f = await fixture(t); assert(f.document.body.textContent!.includes(detail.displayName));
+  f.response(async () => Response.json({}, { status: 429, headers: { "Retry-After": "5" } })); await f.click(f.button("Refresh members"));
+  const oldTimer = timeouts.mock.calls.findLast(call => call.arguments[1] === 5000)?.result; assert(oldTimer);
+  const nextRoomId = owner === "room" ? "22222222-2222-4222-8222-222222222222" : roomId, held = deferred<Response>(); f.response(() => held.promise);
+  if (owner === "account") await f.auth(true, "replacement-account-scope"); else await f.room(nextRoomId);
+  assert(clears.mock.calls.some(call => call.arguments[0] === oldTimer)); assert.equal(f.document.querySelector("[data-member-ref]"), null); assert.equal(f.document.querySelector('[role="dialog"]'), null);
+  const owned = f.requests.length;
+  assert.equal(new Headers(f.requests.at(-1)!.init?.headers).get("X-Chat-Member-Management-Scope"), owner === "account" ? "replacement-account-scope" : "original-scope");
+  assert(f.requests.at(-1)!.path.startsWith(`/api/chat-rooms/${nextRoomId}/members/manage`));
+  await act(async () => { t.mock.timers.tick(10000); await flush(); }); assert.equal(f.requests.length, owned);
+  await act(async () => { held.resolve(Response.json({ ok: true, page: { ...page, room: { ...page.room, id: nextRoomId }, items: [] } })); await flush(); });
+  assert(!f.document.body.textContent!.includes(detail.displayName)); assert.match(f.document.body.textContent!, /No members match/);
+  await f.unmount(); await act(async () => { t.mock.timers.tick(300000); await flush(); }); assert.equal(f.requests.length, owned);
+  assert.equal(f.listeners.size, 0); assert.equal([...f.events.values()].reduce((sum, set) => sum + set.size, 0), 0);
+});
+
+test("R25 exhausted automatic recovery accurately offers a working manual refresh without another focus-triggered request", async t => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.parse(timestamp) });
+  t.mock.method(performance, "now", () => Date.now());
+  const f = await fixture(t, async () => Response.json({}, { status: 429, headers: { "Retry-After": "5" } })), initial = f.requests.length;
+  for (let n = 0; n < 2; n++) await act(async () => { t.mock.timers.tick(5000); await flush(); });
+  assert.equal(f.requests.length, initial + 2); assert.match(f.document.querySelector('[role="alert"]')!.textContent!, /Refresh members/);
+  assert.doesNotMatch(f.document.body.textContent!, /retried automatically|Loading current member information/); assert.equal(f.button("Refresh members").disabled, false);
+  await f.focus(false); await f.focus(true); await f.focus(true);
+  await act(async () => { t.mock.timers.tick(10000); await flush(); }); assert.equal(f.requests.length, initial + 2);
+  assert.doesNotMatch(f.document.body.textContent!, /retried automatically|Loading current member information/);
+  f.response(async () => Response.json({ ok: true, page })); await f.click(f.button("Refresh members"));
+  assert.equal(f.requests.length, initial + 3); assert(f.document.querySelector("[data-member-ref]")); assert.equal(f.document.querySelector('[role="alert"]'), null);
+});
+
+test("a filter submit during a pending moderation write leaves the applied URL and member owner unchanged", async t => {
+  const f = await fixture(t), held = deferred<Response>();
+  f.response(async (path, init) => init?.method === "POST" ? held.promise : Response.json(path.endsWith("/actions") ? { ok: true, review: actionReview } : { ok: true, page }));
+  await openRemoval(f); await fillRemoval(f); await f.click(f.button("Remove member"));
+  assert.equal(f.button("Apply filters").disabled, true); const before = f.requests.length, url = f.dom.window.location.href;
+  await f.type(f.field("Membership status"), "banned");
+  await act(async () => { f.document.querySelector('form[aria-label="Member filters"]')!.dispatchEvent(new f.dom.window.Event("submit", { bubbles: true, cancelable: true })); await flush(); });
+  assert.equal(f.dom.window.location.href, url); assert.equal(f.requests.length, before); assert(f.document.querySelector('[role="dialog"]')?.textContent?.includes("Remove member?"));
+  assert.equal(f.field("Additional information").value, "Protected explanation"); assert.equal(f.requests.filter(request => request.init?.method === "POST").length, 1);
+  await f.unmount(); assert.equal(f.requests.find(request => request.init?.method === "POST")!.init?.signal?.aborted, true);
+  await act(async () => { held.resolve(Response.json({}, { status: 503 })); await flush(); }); assert.equal(f.document.querySelector('[role="dialog"]'), null);
 });
