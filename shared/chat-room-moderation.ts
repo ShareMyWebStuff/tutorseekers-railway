@@ -8,6 +8,7 @@ export const roomReportCategoryLabels: Readonly<Record<RoomReportCategory, strin
 };
 export const roomModerationStatuses = ["open", "under_review", "resolved_removed", "resolved_no_action", "escalated", "closed_duplicate"] as const;
 export type RoomModerationStatus = typeof roomModerationStatuses[number];
+export const roomModerationStatusLabels = { open: "Open", under_review: "Under review", resolved_removed: "Resolved — content removed", resolved_no_action: "Resolved — no action required", escalated: "Escalated", closed_duplicate: "Closed — duplicate" } as const;
 export const roomModerationPriorities = ["normal", "high", "urgent"] as const;
 export type RoomModerationPriority = typeof roomModerationPriorities[number];
 export const roomModerationActions = ["assign", "start_review", "note", "escalate", "remove", "restore", "resolve_no_action", "close_duplicate", "reopen"] as const;
@@ -21,7 +22,10 @@ export type RoomModerationCaseSummary = Readonly<{
   assigneeIdentityId: string | null; assigneeName: string | null; revision: string;
   createdAt: string; updatedAt: string; resolvedAt: string | null;
 }>;
-export type RoomModerationQueue = Readonly<{ items: readonly RoomModerationCaseSummary[]; nextCursor: string | null; total: string; outstanding: string }>;
+export type SafeguardingSummary = Readonly<{ outstanding: string; unassigned: string; urgent: string; underReview: string; oldestCreatedAt: string | null; asOf: string }>;
+export type RoomModerationQueue = Readonly<{ items: readonly RoomModerationCaseSummary[]; nextCursor: string | null; total: string; outstanding: string; safeguarding?: SafeguardingSummary }>;
+export const safeguardingStatuses = ["outstanding", "open", "escalated", "under_review", "resolved", "closed_duplicate", "all"] as const;
+export const safeguardingAssignments = ["all", "unassigned", "assigned", "mine"] as const;
 export type RoomModerationAuditItem = Readonly<{
   id: string; kind: string; actorName: string | null; authority: RoomInvestigatorAuthority | "room_member";
   reason: string | null; createdAt: string;
@@ -50,8 +54,8 @@ export type RoomModerationActionInput = Readonly<{
 }>;
 export type RoomModerationActionResult = Readonly<{ detail: RoomModerationCaseDetail | null; withdrawn: boolean }>;
 export type RoomModerationQueueInput = Readonly<{
-  roomId?: string; status?: RoomModerationStatus; category?: RoomReportCategory; priority?: RoomModerationPriority;
-  sort?: "newest" | "oldest"; cursor?: string;
+  view?: "safeguarding"; roomId?: string; status?: RoomModerationStatus | "outstanding" | "resolved" | "all"; category?: RoomReportCategory; priority?: RoomModerationPriority;
+  assignment?: typeof safeguardingAssignments[number]; sort?: "newest" | "oldest" | "priority"; cursor?: string;
 }>;
 export const roomModerationLimits = Object.freeze({ information: 2_000, reason: 2_000, page: 25, notes: 30, reporters: 50, candidates: 50 });
 export function isProtectedRoomReportCategory(category: RoomReportCategory): boolean {

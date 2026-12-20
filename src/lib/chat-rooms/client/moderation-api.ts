@@ -4,6 +4,10 @@ import { messagingExpectedSessionHeader, messagingExpectedUserHeader } from "../
 import { MessagingClientError } from "../../messaging/client/errors";
 import { parseRetryAfterMs } from "../../realtime/retry";
 
+export class StaleModerationCursorClientError extends MessagingClientError {
+  constructor() { super(400); }
+}
+
 const object = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === "object" && !Array.isArray(value);
 const uuid = (value: unknown): value is string => typeof value === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value);
 const counter = (value: unknown): value is string => typeof value === "string" && /^(0|[1-9][0-9]{0,18})$/.test(value) && BigInt(value) <= BigInt("9223372036854775807");
@@ -29,7 +33,11 @@ export function isModerationDetail(value: unknown): value is RoomModerationCaseD
     && new Set(value.capabilities.actions).size === value.capabilities.actions.length && value.capabilities.actions.every(action => roomModerationActions.includes(action as never));
 }
 export function isModerationQueue(value: unknown): value is RoomModerationQueue {
-  return object(value) && fields(value, ["items", "nextCursor", "total", "outstanding"]) && Array.isArray(value.items) && value.items.length <= 25 && value.items.every(summary)
+  return object(value) && fields(value, ["items", "nextCursor", "total", "outstanding", ...(Object.hasOwn(value, "safeguarding") ? ["safeguarding"] : [])])
+    && (!Object.hasOwn(value, "safeguarding") || object(value.safeguarding) && fields(value.safeguarding, ["outstanding", "unassigned", "urgent", "underReview", "oldestCreatedAt", "asOf"])
+      && [value.safeguarding.outstanding, value.safeguarding.unassigned, value.safeguarding.urgent, value.safeguarding.underReview].every(counter)
+      && (value.safeguarding.oldestCreatedAt === null || date(value.safeguarding.oldestCreatedAt)) && date(value.safeguarding.asOf))
+    && Array.isArray(value.items) && value.items.length <= 25 && value.items.every(summary)
     && new Set(value.items.map(item => item.id)).size === value.items.length && (value.nextCursor === null || text(value.nextCursor, 4096)) && counter(value.total) && counter(value.outstanding);
 }
 function evidence(value: unknown): value is RoomModerationEvidence {
@@ -54,7 +62,13 @@ export function createModerationApi(identity: { userId: string; sessionId: strin
       const response = await fetcher(path, { method: input ? "POST" : "GET", credentials: "same-origin", cache: "no-store", signal: abort.signal,
         headers: { [messagingExpectedUserHeader]: identity.userId, [messagingExpectedSessionHeader]: identity.sessionId, ...(input ? { "Content-Type": "application/json" } : {}), ...(context ? { "X-Chat-Context": context } : {}) }, ...(input ? { body: JSON.stringify(input) } : {}) });
       if (abort.signal.aborted) throw new DOMException("Request cancelled", "AbortError");
-      if (!response.ok) { try { await response.body?.cancel(); } catch {} throw new MessagingClientError(response.status, response.status === 429 ? parseRetryAfterMs(response.headers.get("Retry-After")) : 0); }
+      if (!response.ok) {
+        if (response.status === 400 && !input && new URL(path, "http://localhost").pathname === "/api/chat-rooms/moderation/cases") {
+          const body: unknown = await response.json().catch(() => null);
+          if (object(body) && body.ok === false && object(body.error) && body.error.code === "INVALID_INPUT" && body.error.retryFirstPage === true) throw new StaleModerationCursorClientError();
+        } else { try { await response.body?.cancel(); } catch {} }
+        throw new MessagingClientError(response.status, response.status === 429 ? parseRetryAfterMs(response.headers.get("Retry-After")) : 0);
+      }
       const value: unknown = await response.json(); if (abort.signal.aborted) throw new DOMException("Request cancelled", "AbortError");
       if (!object(value) || value.ok !== true) throw new MessagingClientError(503); return value;
     };
@@ -71,7 +85,7 @@ export function createModerationApi(identity: { userId: string; sessionId: strin
       if (!object(value) || !fields(value, ["id", "createdAt", "idempotent"]) || !uuid(value.id) || !date(value.createdAt) || typeof value.idempotent !== "boolean") throw new MessagingClientError(503);
       return value as RoomReportAcknowledgement;
     },
-    async queue(query: RoomModerationQueueInput, signal: AbortSignal) { const search = new URLSearchParams(); for (const [key, value] of Object.entries(query)) if (value) search.set(key, value); const result = (await request(`${base}${search.size ? `?${search}` : ""}`, signal)).queue; if (!isModerationQueue(result)) throw new MessagingClientError(503); return result; },
+    async queue(query: RoomModerationQueueInput, signal: AbortSignal) { const search = new URLSearchParams(); for (const [key, value] of Object.entries(query)) if (value) search.set(key, value); const result = (await request(`${base}${search.size ? `?${search}` : ""}`, signal)).queue; if (!isModerationQueue(result) || (query.view === "safeguarding") !== (result.safeguarding !== undefined)) throw new MessagingClientError(503); return result; },
     async detail(id: string, signal: AbortSignal, roomId?: string) { const result = (await request(target(id) + (roomId ? `?roomId=${encodeURIComponent(roomId)}` : ""), signal)).detail; if (!isModerationDetail(result) || result.case.id !== id || roomId && result.case.roomId !== roomId) throw new MessagingClientError(503); return result; },
     async inspect(id: string, input: RoomModerationInspectionInput, signal: AbortSignal) { const result = (await request(`${target(id)}/inspect`, signal, input)).evidence; if (!evidence(result) || result.caseId !== id || result.revision !== input.revision) throw new MessagingClientError(503); return result; },
     async reporters(id: string, input: RoomModerationInspectionInput, signal: AbortSignal) { const result = (await request(`${target(id)}/reporter-details`, signal, input)).reporterDetails; if (!reporters(result) || result.caseId !== id || result.revision !== input.revision) throw new MessagingClientError(503); return result; },

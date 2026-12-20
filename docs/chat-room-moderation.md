@@ -104,6 +104,66 @@ For rollback, disable new moderation operations first and keep every serving rea
 
 Retention/deletion periods, access-review processes, human safeguarding operations and legal obligations require separate product/security assessment. There is no automatic evidence purge. Account retirement unlinks personal account access while protected identity references and historical authority remain. This implementation cannot erase previously viewed content or copies outside the application.
 
+## Administrator safeguarding dashboard
+
+Choose **All reports**, then **Safeguarding** at
+`/admin/chat-rooms/reports?view=safeguarding`. The default is protected cases in
+open, under_review or escalated status, ordered by explicit urgent/high/normal
+rank, oldest creation time and unique case ID. Protection uses the authoritative
+sticky flag, including later reports and ordinary cases subsequently escalated.
+Under-review cases remain outstanding; resolution/duplicate closure excludes them,
+and reopening returns them. Deliberate resolved, duplicate and all-protected views
+retain access to authorised history. Existing case details, assignments, notes,
+reasoned inspections, decisions and append-only audit workflows are reused.
+
+Cards count **all currently authorised outstanding protected cases within the room
+scope**, independently of row status, assignment, priority, category and pagination.
+Counts overlap. Card actions retain the room and apply their corresponding filter;
+the matching list total is separate. Case age uses immutable case creation time at
+the last server refresh, never time since protection/escalation or an SLA. Retired
+assignee references remain assigned and display "Former investigator".
+
+Canonical session/account checks and case conflict/author restrictions run before
+aggregation. Non-admins, including room owners/moderators, cannot request this view
+or summary through pages, APIs or repositories. One SQL statement materialises
+permitted native keys, computes counts/oldest age, selects at most 26 keys and
+hydrates the bounded page. Summary and rows share its database snapshot. Existing
+indexes support the representative native plan; no schema/index migration or new
+runtime grants are needed. This small-fixture evidence is not a capacity claim.
+
+Existing encrypted cursors bind actor/session, view, room, normalized filters and
+sort; priority pagination compares the full rank/time/ID tuple and retains anchor
+revision checks. Filter application resets pagination. Draft edits do not change
+existing next-page links. Stale anchors recover once to the first matching page.
+This includes initial server rendering: only a verified, correctly scoped cursor
+whose anchor changed or became unavailable qualifies. The fresh first-page read
+repeats rate limiting and repository authority checks, retains validated filters,
+removes the cursor from the URL and displays an accessible recovery notice through
+initial client loading. There is no recursive retry. Invalid integrity/scope or
+filters retain existing rejection behaviour; ordinary HTTP 400 is not a recovery
+signal. The queue API retains HTTP 400/INVALID_INPUT and adds `retryFirstPage: true`
+only for this verified stale-anchor outcome, without identifying its cause/anchor.
+Ordinary administrator and authorised room queues use the same recovery; case
+details and explicit investigation mutations are unaffected.
+Case return links contain only validated filter fields on the fixed reports path,
+without a cursor or arbitrary redirect destination.
+
+The existing shared realtime connection supplies authorised generic invalidation;
+focus/reconnect and manual refresh reconcile rows and cards. Generation ownership
+fences late responses, while security resets, suspension, logout/account switches
+clear the same queue object containing totals. No protected browser storage,
+polling, new connection, implicit inspection or automatic mutation replay is added.
+Offline/undeliverable hints require focus recovery or explicit refresh; this is not
+an independent alerting or guaranteed-notification system. Administrator alerts,
+reminders, SLAs and overdue workflows remain deferred to TS-CHAT-018.
+
+`npm run chat:test:safeguarding` uses the existing guarded fictional-account
+browser fixtures for desktop/mobile, review, resolution and reopening, filter return
+context, non-admin denial and zero automatic inspections. Screenshots/logs stay in
+ignored dist output. Focused unit/React and PostgreSQL tests cover filters, totals
+beyond the first page, tied timestamps, cursor scope, privacy and request ownership.
+No production data, permissions, feature flag or Railway setting is modified.
+
 ## Validation
 
 `npm run chat:test:moderation` exercises the production web build, authenticated fictional personas, native Chromium and the actual realtime service against disposable PostgreSQL/PostGIS. `npm run chat:benchmark:moderation` measures production repositories, normal triggers, queue/detail/action latency, query plans, visibility density, concurrency and sustained connected publication. Large controlled recipients are distinguished from native rendering browsers. Existing unread/notifications benchmarks retain their independent thresholds.

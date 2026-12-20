@@ -8,13 +8,14 @@ import { ModerationRateLimitError } from "../src/lib/chat-rooms/moderation-repos
 import { roomCaseActions } from "../src/lib/chat-rooms/moderation-policy.js";
 import { validateModerationAction, validateModerationInspection, validateModerationQueue, validateRoomReport } from "../src/lib/chat-rooms/moderation-validation.js";
 import { ChatRoomError } from "../src/lib/chat-rooms/types.js";
+import { StaleModerationCursorError } from "../src/lib/chat-rooms/moderation-pagination.js";
 import { createMessagingActorResolver } from "../src/lib/messaging/actor.js";
 
 const origin = "http://localhost:3299", roomId = randomUUID(), messageId = randomUUID(), caseId = randomUUID(), context = "v1.authoritative-report-context";
 const date = "2026-12-19T12:00:00.123456Z";
 const row = { id: caseId, roomId, roomName: "Fictional room", messageId, category: "harassment" as const, priority: "normal" as const,
   status: "open" as const, protected: false, reportCount: "2", assigneeIdentityId: null, assigneeName: null, revision: "1", createdAt: date, updatedAt: date, resolvedAt: null };
-async function fixture() {
+async function fixture(safeguarding = false) {
   const actor = await createMessagingActorResolver(async () => ({ user: { id: "moderation-viewer" }, session: { id: "moderation-session" } }))(new Headers());
   const calls: { name: string; input?: unknown }[] = [], hidden = { reporterIdentityId: "SECRETreporter", information: "SECRETreporterExplanation", body: "SECREToriginal" };
   let failure: unknown, allowed = true, withdraw = false;
@@ -24,7 +25,7 @@ async function fixture() {
   const repository = {
     async rateLimit(_actor: unknown, write: unknown) { record("rate", write); return { allowed, retryAfter: 9 }; },
     async report(_actor: unknown, input: unknown) { record("report", input); return { id: randomUUID(), createdAt: date, idempotent: false, ...hidden }; },
-    async queue(_actor: unknown, input: unknown) { record("queue", input); return { items: [{ ...row, ...hidden }], total: "1", outstanding: "1", nextCursor: null, ...hidden }; },
+    async queue(_actor: unknown, input: unknown) { record("queue", input); return { items: [{ ...row, ...hidden }], total: "1", outstanding: "1", nextCursor: null, ...(safeguarding ? { safeguarding: { outstanding: "15", unassigned: "7", urgent: "3", underReview: "5", oldestCreatedAt: date, asOf: date, ...hidden } } : {}), ...hidden }; },
     async getCase(_actor: unknown, input: unknown) { record("getCase", input); return detail; },
     async inspect(_actor: unknown, input: unknown) { record("inspect", input); return { caseId, revision: "1", message: { ...hidden, id: messageId, body: "Authorised original evidence", createdAt: date, authorLabel: "Permitted author", removed: false }, actions: detail.actions, nextCursor: null }; },
     async reporterDetails(_actor: unknown, input: unknown) { record("reporterDetails", input); return { caseId, revision: "1", reports: [{ id: randomUUID(), category: "harassment", information: "Permitted protected explanation", reporterIdentityId: "permitted-identity", reporterLabel: "Permitted reporter", createdAt: date }], nextCursor: null }; },
@@ -37,6 +38,16 @@ async function fixture() {
   return { api, calls, get, post, fail(value: unknown) { failure = value; }, limit() { allowed = false; }, withdraw() { withdraw = true; } };
 }
 const noSensitive = (value: unknown) => assert(!JSON.stringify(value).includes("SECRET"));
+
+test("stale anchors preserve public INVALID_INPUT while supplying a non-sensitive bounded recovery signal", async () => {
+  for (const stale of [true, false]) {
+    const f = await fixture(); f.fail(stale ? new StaleModerationCursorError() : new ChatRoomError("INVALID_INPUT"));
+    const response = await f.api.queue(f.get()); assert.equal(response.status, 400);
+    const value = await response.json(); assert.equal(value.error.code, "INVALID_INPUT");
+    assert.equal(value.error.retryFirstPage, stale ? true : undefined); noSensitive(value);
+    assert.deepEqual(Object.keys(value.error).sort(), stale ? ["code", "message", "retryFirstPage"] : ["code", "message"]);
+  }
+});
 
 test("report categories and meaningful plain-text validation preserve every explicit intake choice", () => {
   assert.equal(roomReportCategories.length, 12);
@@ -112,5 +123,15 @@ test("errors preserve meaningful status, honest retry deadlines and no SQL or pr
   for (const [error, status, code] of [[new Error("SECRET database failure"), 503, "UNAVAILABLE"], [new ChatRoomError("AUTHENTICATION_REQUIRED"), 401, "AUTHENTICATION_REQUIRED"], [new ChatRoomError("NOT_AUTHORIZED"), 403, "FORBIDDEN"], [new ChatRoomError("UNAVAILABLE", "ROOM_UNAVAILABLE"), 404, "NOT_AVAILABLE"], [new ChatRoomError("CONFLICT"), 409, "CONFLICT"], [new ModerationRateLimitError(123), 429, "RATE_LIMITED"]] as const) {
     const f = await fixture(); f.fail(error); const response = await f.api.queue(f.get()); const body = await response.json(); assert.equal(response.status, status); assert.equal(body.error.code, code); noSensitive(body);
     if (status === 429) assert.equal(response.headers.get("Retry-After"), "123");
+  }
+});
+
+
+test("safeguarding query fields are strict and summary projections exclude private extras", async () => {
+  const f = await fixture(true), response = await f.api.queue(f.get("?view=safeguarding&assignment=mine&status=under_review&sort=priority"));
+  assert.equal(response.status, 200); const body = await response.json(); assert.equal(body.queue.safeguarding.outstanding, "15"); noSensitive(body);
+  assert.deepEqual(Object.keys(body.queue.safeguarding).sort(), ["asOf", "oldestCreatedAt", "outstanding", "unassigned", "underReview", "urgent"].sort());
+  for (const query of ["?view=safeguarding&view=safeguarding", "?view=unknown", "?view=safeguarding&assignment=other", "?sort=priority", "?assignment=mine", "?view=safeguarding&status=unknown"]) {
+    const bad = await f.api.queue(f.get(query)); assert.equal(bad.status, 400); noSensitive(await bad.json());
   }
 });

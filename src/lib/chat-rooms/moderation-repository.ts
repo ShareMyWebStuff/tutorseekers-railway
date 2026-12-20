@@ -4,18 +4,19 @@ import {
   isProtectedRoomReportCategory, roomModerationLimits, roomReportCategories,
   type RoomInvestigatorAuthority, type RoomModerationActionInput, type RoomModerationActionResult, type RoomModerationAuditItem,
   type RoomModerationCandidate, type RoomModerationCaseDetail, type RoomModerationCaseSummary, type RoomModerationEvidence,
-  type RoomModerationInspectionInput, type RoomModerationQueue, type RoomModerationQueueInput, type RoomModerationReporterDetails,
+  type SafeguardingSummary, type RoomModerationInspectionInput, type RoomModerationQueue, type RoomModerationQueueInput, type RoomModerationReporterDetails,
   type RoomReportAcknowledgement, type RoomReportInput,
 } from "../../../shared/chat-room-moderation";
 import { roomReadAccessSql } from "../../../shared/server/room-read-access-sql";
 import { publishRealtimeEvent } from "../../../shared/server/realtime-event-publisher";
 import { getMessagingActorIdentity, type TrustedMessagingActor } from "../messaging/actor";
 import { createDirectoryCursorCodec } from "./directory-cursor";
+import { StaleModerationCursorError } from "./moderation-pagination";
 import { roomMessageFence, sameRoomMessageFence } from "./message-repository";
 import { createRoomMessageTokenCodec } from "./message-token";
 import { messageModerationAuthorityRank, moderationCaseAccessSql, roomCaseActions } from "./moderation-policy";
 import { invalidModerationInput, validateModerationAction, validateModerationInspection, validateModerationQueue, validateRoomReport } from "./moderation-validation";
-import { canAccessRoomDirectory, canReadRoomMessages, resolveRoomModerationAuthority } from "./permissions";
+import { canAccessRoomDirectory, canCreatePlatformRoom, canReadRoomMessages, resolveRoomModerationAuthority } from "./permissions";
 import { unblockedIdentityPredicate, withChatRoomTransaction, type ChatRoomTransaction } from "./transactions";
 import { ChatRoomError } from "./types";
 import { validateRoomFields, validateRoomUuid } from "./validation";
@@ -190,6 +191,7 @@ export function createRoomModerationRepository(pool: Pick<Pool, "connect">, opti
     async queue(actor: TrustedMessagingActor, raw: RoomModerationQueueInput = {}): Promise<RoomModerationQueue> {
       assertEnabled(); const input = validateModerationQueue(raw), { cursor: token, ...filters } = input;
       return withChatRoomTransaction(pool, actor, input.roomId ? { roomId: input.roomId } : {}, async tx => {
+        if (input.view === "safeguarding" && !canCreatePlatformRoom(tx.actor).allowed) throw new ChatRoomError("NOT_AUTHORIZED", "ADMINISTRATION_REQUIRED");
         if (tx.actor.role !== "admin") {
           const eligibility = canAccessRoomDirectory(tx.actor); if (!eligibility.allowed) throw new ChatRoomError("NOT_AUTHORIZED", eligibility.reason);
           if (input.roomId) { const authority = resolveRoomModerationAuthority(tx.context); if (!authority.allowed || authority.authority === "room_member") unavailable(); }
@@ -203,28 +205,39 @@ export function createRoomModerationRepository(pool: Pick<Pool, "connect">, opti
         }
         const scope = cursorScope(actor, "queue"), criteria = JSON.stringify(filters), codec = createDirectoryCursorCodec(secret());
         const cursor = token ? codec.decode(scope, "my-rooms", token, criteria) : null;
-        const direction = input.sort === "oldest" ? "ASC" : "DESC", comparison = direction === "ASC" ? ">" : "<";
+        const safeguarding = input.view === "safeguarding", prioritySort = input.sort === "priority";
+        const direction = input.sort === "oldest" || prioritySort ? "ASC" : "DESC", comparison = direction === "ASC" ? ">" : "<";
+        const statuses = input.status === "outstanding" ? activeStatuses : input.status === "resolved" ? ["resolved_removed", "resolved_no_action"] : input.status && input.status !== "all" ? [input.status] : null;
+        const order = prioritySort ? '\"priorityRank\" ASC,' : "";
+        const tuple = prioritySort ? '\"priorityRank\",\"createdAt\",id' : '\"createdAt\",id';
         // Counts and cursor validation need only authorised native keys. Format
         // timestamps and hydrate assignee metadata after the bounded page, in
         // this same statement/snapshot; detail/evidence joins stay independent.
-        const rows = (await tx.client.query<{ item: (RoomModerationCaseSummary & { cursorRevision: string }) | null; total: string; outstanding: string; anchorRevision: string | null }>(`WITH permitted AS MATERIALIZED (
-          SELECT c.id,c."roomId",c.status,c.category,c.priority,c."createdAt",c.revision ${caseAuthorityJoins}
-            WHERE ($2::uuid IS NULL OR c."roomId"=$2) AND ${moderationCaseAccessSql}
-        ), selected AS MATERIALIZED (SELECT * FROM permitted WHERE ($3::text IS NULL OR status=$3)
+        const rows = (await tx.client.query<{ item: (RoomModerationCaseSummary & { cursorRevision: string }) | null; total: string; outstanding: string; safeguarding: SafeguardingSummary; anchorRevision: string | null }>(`WITH permitted AS MATERIALIZED (
+          SELECT c.id,c."roomId",c.status,c.category,c.priority,c."createdAt",c.revision,c.protected,c."assignedIdentityId",
+            CASE c.priority WHEN 'urgent' THEN 0 WHEN 'high' THEN 1 ELSE 2 END AS "priorityRank" ${caseAuthorityJoins}
+            WHERE ($2::uuid IS NULL OR c."roomId"=$2) AND (NOT $9::boolean OR c.protected) AND ${moderationCaseAccessSql}
+        ), safeguarding_totals AS MATERIALIZED (
+          SELECT count(*)::text AS outstanding,count(*) FILTER(WHERE "assignedIdentityId" IS NULL)::text AS unassigned,
+            count(*) FILTER(WHERE priority='urgent')::text AS urgent,count(*) FILTER(WHERE status='under_review')::text AS "underReview",
+            ${utc('min("createdAt")')} AS "oldestCreatedAt",${utc('statement_timestamp()')} AS "asOf"
+          FROM permitted WHERE protected AND status IN ('open','under_review','escalated')
+        ), selected AS MATERIALIZED (SELECT * FROM permitted WHERE ($3::text[] IS NULL OR status=ANY($3))
+          AND ($8::text IS NULL OR $8='all' OR $8='unassigned' AND "assignedIdentityId" IS NULL OR $8='assigned' AND "assignedIdentityId" IS NOT NULL OR $8='mine' AND "assignedIdentityId"=$1)
           AND ($4::text IS NULL OR EXISTS(SELECT 1 FROM chat_room_message_report category_report WHERE category_report."caseId"=permitted.id AND category_report.category=$4))
           AND ($5::text IS NULL OR priority=$5)), page AS (
-          SELECT * FROM selected WHERE ($6::uuid IS NULL OR ("createdAt",id)${comparison}(SELECT "createdAt",id FROM selected WHERE id=$6))
-          ORDER BY "createdAt" ${direction},id ${direction} LIMIT $7
+          SELECT * FROM selected WHERE ($6::uuid IS NULL OR (${tuple})${comparison}(SELECT ${tuple} FROM selected WHERE id=$6))
+          ORDER BY ${order}"createdAt" ${direction},id ${direction} LIMIT $7
         ), projected AS (
-          SELECT ${caseSummaryFields},md5(c.id::text||':'||c.revision::text) AS "cursorRevision" FROM page
+          SELECT ${caseSummaryFields},page."priorityRank",md5(c.id::text||':'||c.revision::text) AS "cursorRevision" FROM page
           JOIN chat_room_moderation_case c ON c.id=page.id JOIN chat_room r ON r.id=c."roomId"
           LEFT JOIN messaging_identity ai ON ai.id=c."assignedIdentityId" LEFT JOIN "user" assignee ON assignee.id=ai."userId"
         ) SELECT (SELECT count(*)::text FROM selected) AS total,(SELECT count(*)::text FROM permitted WHERE status IN ('open','under_review','escalated')) AS outstanding,
-          (SELECT md5(id::text||':'||revision::text) FROM selected WHERE id=$6) AS "anchorRevision",row_to_json(projected) AS item FROM (SELECT 1) base LEFT JOIN projected ON true ORDER BY projected."createdAt" ${direction},projected.id ${direction}`,
-        [tx.actor.identityId, input.roomId ?? null, input.status ?? null, input.category ?? null, input.priority ?? null, cursor?.id ?? null, roomModerationLimits.page + 1])).rows;
-        if (cursor && rows[0]?.anchorRevision !== cursor.revision) invalidModerationInput();
+          (SELECT md5(id::text||':'||revision::text) FROM selected WHERE id=$6) AS "anchorRevision",(SELECT row_to_json(safeguarding_totals) FROM safeguarding_totals) AS safeguarding,row_to_json(projected) AS item FROM (SELECT 1) base LEFT JOIN projected ON true ORDER BY ${prioritySort ? 'projected."priorityRank" ASC,' : ""}projected."createdAt" ${direction},projected.id ${direction}`,
+        [tx.actor.identityId, input.roomId ?? null, statuses, input.category ?? null, input.priority ?? null, cursor?.id ?? null, roomModerationLimits.page + 1, input.assignment ?? null, safeguarding])).rows;
+        if (cursor && rows[0]?.anchorRevision !== cursor.revision) throw new StaleModerationCursorError();
         const items = rows.flatMap(row => row.item ? [row.item] : []), page = items.slice(0, roomModerationLimits.page), last = page.at(-1);
-        return { items: page.map(summary), total: rows[0]?.total ?? "0", outstanding: rows[0]?.outstanding ?? "0", nextCursor: items.length > roomModerationLimits.page && last ? codec.encode(scope, "my-rooms", { id: last.id, revision: last.cursorRevision }, criteria) : null };
+        return { items: page.map(summary), total: rows[0]?.total ?? "0", outstanding: rows[0]?.outstanding ?? "0", ...(safeguarding ? { safeguarding: rows[0].safeguarding } : {}), nextCursor: items.length > roomModerationLimits.page && last ? codec.encode(scope, "my-rooms", { id: last.id, revision: last.cursorRevision }, criteria) : null };
       });
     },
     getCase(actor: TrustedMessagingActor, input: Readonly<{ caseId: string; roomId?: string }>): Promise<RoomModerationCaseDetail> {

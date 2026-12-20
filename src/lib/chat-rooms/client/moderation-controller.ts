@@ -1,6 +1,7 @@
 import type { RoomModerationActionInput, RoomModerationCandidate, RoomModerationCaseDetail, RoomModerationEvidence, RoomModerationQueue, RoomModerationQueueInput, RoomModerationReporterDetails } from "../../../../shared/chat-room-moderation";
 import { MessagingClientError, isAbort } from "../../messaging/client/errors";
 import type { ModerationApi } from "./moderation-api";
+import { StaleModerationCursorClientError } from "./moderation-api";
 
 export type ModerationClientState = Readonly<{
   access: "checking" | "ready" | "temporary" | "denied";
@@ -43,6 +44,10 @@ export function createModerationController(options: { api: ModerationApi; caseId
     } catch (error) {
       if (!active || abort.signal.aborted || generation !== ownGeneration || isAbort(error)) return;
       if (denied(error)) conceal(true);
+      else if (error instanceof StaleModerationCursorClientError && query.cursor && !options.caseId) {
+        query = { ...query, cursor: undefined }; pending = true;
+        publish({ queue: null, access: "checking", notice: "This report page changed. Returning to the first matching page." });
+      }
       else { rateLimit(error); clearSensitive(); publish({ access: "temporary", error: error instanceof MessagingClientError && error.status === 429 ? "Report access is temporarily rate limited. Wait before refreshing." : "We couldn’t check report access. Your unsaved review text is kept in this tab. Try again." }); }
     } finally { if (metadata === abort) { metadata = null; publish({ busy: null }); if (pending) schedule(); } }
   };
@@ -70,7 +75,7 @@ export function createModerationController(options: { api: ModerationApi; caseId
   };
   const current = (signal: AbortSignal, epoch: number) => active && !suspended && !signal.aborted && epoch === sensitiveGeneration;
   return Object.freeze({
-    subscribe(listener: () => void) { listeners.add(listener); return () => { listeners.delete(listener); }; }, getSnapshot: () => state, getServerSnapshot: () => empty,
+    subscribe(listener: () => void) { listeners.add(listener); return () => { listeners.delete(listener); }; }, getSnapshot: () => state, getServerSnapshot: () => empty, getQuery: () => ({ ...query }),
     start() { if (active) return; active = true; suspended = false; pending = true; schedule(); },
     stop() { conceal(true); active = false; state = empty; listeners.clear(); },
     suspend: () => conceal(false), deny: () => conceal(true),
