@@ -112,6 +112,34 @@ test("authorised pinned messages in real web and restricted realtime services",{
     await change(latest,false);await reader.getByRole("button",{name:"Pinned messages (1)"}).waitFor();
     await change(recent,true);await disclosure.click();await navigate(recent,"Recent resource");
   });
+  await t.test("protected case withdraws prominence live without revealing the reason or disturbing the composer", async () => {
+    await disclosure.waitFor();
+    const socket = await f.connectPeer(getMessagingActorIdentity(f.members.student.actor));
+    const input = await f.subscribe(socket, roomId), hints: unknown[] = [], sideEffects: unknown[] = [];
+    socket.on("chat:room:pins-changed", value => hints.push(value));
+    socket.on("chat:notification", value => sideEffects.push(value));
+    socket.on("chat:unread-changed", value => sideEffects.push(value));
+    const secret = "Fictional confidential investigation";
+    const response = reader.waitForResponse(r => new URL(r.url()).pathname === path && r.request().method() === "GET");
+    await f.reportMessage(page, roomId, recent, "child_safeguarding", secret);
+    const pins = await (await response).json();
+    assert.deepEqual(pins.pins.items.map((item: { id: string }) => item.id), [old]);
+    await reader.getByRole("button", { name: "Pinned messages (1)" }).waitFor();
+    await untilTutor(() => hints.length > 0, "Missing authorised withdrawal");
+    assert.deepEqual(hints, [{ version: 1, ...input }]);
+    assert.deepEqual(sideEffects, []);
+    socket.disconnect();
+    await article(recent).getByText("Recent resource", { exact: true }).waitFor();
+    assert.equal(await article(recent).getByText("Pinned message", { exact: true }).count(), 0);
+    assert.equal(await panel.getByText("Recent resource", { exact: true }).count(), 0);
+    assert(!JSON.stringify(pins).includes(secret));
+    assert(!(await reader.locator("body").innerText()).includes(secret));
+    assert.equal(await reader.locator("#room-message").inputValue(), "Draft @Participant ");
+    await reader.getByRole("button", { name: "Cancel reply" }).waitFor();
+    await reader.getByRole("button", { name: /Remove mention 1 of Fictional Hazel/ }).waitFor();
+    await change(third,true);
+    await disclosure.waitFor();
+  });
   await t.test("moderation withdrawal, missed event during server restart and account and room switches",async()=>{
     assert(await disclosure.isVisible());
     await f.reportMessage(reader,roomId,old);
@@ -125,6 +153,8 @@ test("authorised pinned messages in real web and restricted realtime services",{
     await f.startRealtime();await disclosure.waitFor();await disclosure.click();
     await panel.getByText(/Lesson resources/).waitFor();
     assert.equal(await panel.getByText(/examination reminder/).count(),0);
+    assert.equal(await panel.getByText(/Recent resource/).count(),0);
+    await article(recent).getByText("Recent resource", { exact: true }).waitFor();
     await f.openChat(reader,f.moderationRooms.authority.id);assert.equal(await panel.count(),0);
     await reader.getByRole("button",{name:"Sign Out",exact:true}).click();
     await reader.waitForURL(url=>url.pathname==="/account");

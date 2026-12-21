@@ -82,7 +82,7 @@ audit trail. The application enforces the configured limit for all writers.
 Direct owner SQL is outside that application contract.
 
 Audit records use `message_pinned`, `message_unpinned` or `pin_retired`
-with the room, actor identity, original message reference and timestamp.
+with the room, actor or system attribution, original message reference and timestamp.
 An invoker trigger retires a live pin in the same transaction as removal,
 even while creation is disabled. It reads the moderation actor from the
 existing action. Restoration leaves the pin inactive. Audit or publication
@@ -145,7 +145,7 @@ one read when permitted. No polling or new connection is involved.
 
 Use the [deployment guide](chat-production-deployment.md#ts-chat-023-room-message-pins)
 for exact column grants. Back up and rehearse, drain writes, apply migration
-039 after 038 and then 040, apply the restricted grants and run preflight before resuming
+039 after 038, then 040 and 041. Apply the restricted grants and run preflight before resuming
 moderation. The web role needs limited pin reads, inserts and updates, the
 audit insert column and the existing report category update. Realtime needs
 no access to the pin table. Deploy compatible realtime first and then web
@@ -168,6 +168,101 @@ a bitmap heap read for 20 retained messages (0.196 ms), and indexed
 projection through `chat_room_message_id_room_unique` (0.340 ms). These
 are local observations. Tests enforce the plan shape without a latency gate.
 History rendering uses an in-memory set of at most 20 visible IDs.
+
+## TS-CHAT-023B — Safeguarding Pin Retirement
+
+### CHAT-R52
+
+On `7f8992b` the platform regression test reproduced a protected case and
+an active pin on the same original. Both administrative paths correctly
+excluded that message. The removal trigger only watched the message removal
+marker, so protection alone left the prominent placement and capacity slot.
+
+Migration `041_chat_room_protected_pin_retirement.sql` extends the existing
+invoker function. A case trigger runs after inserts and updates. It sees the
+final `protected` value after the database guard derives it from a category
+or escalation status. This covers new protected reports, upgrades to ordinary
+cases, manual escalation, report-driven reopening and direct protection
+updates. No separate automatic escalation service is required. Routine
+unprotected reports keep pins and evidence controls intact. Protection is
+sticky in the current case model.
+
+### Transactions, evidence and privacy
+
+Room writes use the existing account, session and room lock order at
+`READ COMMITTED`. Both database guards reassert the room lock with `NOWAIT`
+to reject conflicting out-of-order SQL writers. They reject fixed transaction
+snapshots that could miss a committed change on the other table. The shared
+target lookup checks the current case again inside the mutation transaction.
+The database also rejects inserts and reactivations for protected messages.
+An old selection, revision or delayed request cannot repin the original.
+
+Only a matching active row transitions to inactive. The winner advances
+the room revision and immediately frees the capacity slot on commit.
+Removal retains its moderation action actor. Protection records a single
+`pin_retired` with system attribution and the internal source `case_protection`.
+Ordinary management projections omit that source and no reporter is named.
+An audit error rolls back the entire operation. Original content, author,
+timestamps, history and case evidence remain subject to existing policies.
+
+PostgreSQL queues one `chat.room.pins_changed` for an effective protection
+retirement. Rollback discards it. Realtime checks visibility of the original,
+admission, blocks and session authority, independently of pin eligibility.
+The usual browser hint contains version, room and subscription only. No case,
+reporter, reason, message content or message ID reaches participants in this
+hint. There is no message send, unread movement, mention replay or notification.
+During a read cooldown a hint conceals the whole projection immediately.
+A throttled reconciliation also clears obsolete placement. Pending hints share
+a trailing authorised read. There is no new connection, polling or mutation replay.
+
+### Deployment and recovery
+
+Apply 041 after 040 with writers drained, even if creation is disabled.
+The migration joins active pins to the unique case message key. A
+transaction-local work list in the application schema runs the same trigger
+in room and message order, then is dropped before commit. Cases never need
+a synthetic update. Rehearse lock duration and notification volume on a
+disposable copy before rollout. Existing restricted grants suffice. Run
+deployment preflight with the regenerated catalog. Retain 041 on rollback.
+Disabling the feature, reconnecting, restoring a message, resolving a case
+or reopening it never restores a retired pin. A future eligible pin always
+requires a new explicit command. See the [deployment guide](chat-production-deployment.md#ts-chat-023-room-message-pins).
+
+### Regression coverage
+
+The existing `chat:test:pins:db` glob includes the protection suite in
+`database-and-smoke`. Independent transactions queue behind an observed
+PostgreSQL room lock to exercise both pin/report orders, two reports,
+manual unpin and competing removal. If removal wins, reporting an already
+removed original is refused. If protection wins, the investigator must review
+the new case revision before removal. A notification barrier checks rollback
+and duplicate delivery. Other checks cover the populated 040 upgrade,
+restricted writer, audit failure, stale capabilities, disabled feature and
+cooldown. Chromium checks withdrawal, reconnect and composer preservation.
+
+### TS-CHAT-023B validation
+
+Local validation used Node 24.10.0, disposable PostGIS 17 and Chromium 157.
+Database workloads and browser suites ran serially. Counts overlap.
+
+| Check | Result |
+| --- | --- |
+| `npm run chat:test:pins`, `:db` and `:browser` | 17, 26 and 6 passed |
+| Moderation, visibility, realtime and safeguarding integration | 64 passed |
+| Restricted reply authority and lifecycle audit integration | 28 passed |
+| Migration qualification | 5 passed, including all 30 functions checked for invoker security, restricted execution and search path |
+| Deployment preflight | 92 passed, including both missing-trigger fixtures |
+| Moderation, safeguarding, safeguarding alerts and notifications browser suites | 21, 1, 1 and 16 passed |
+| `npm test` | 3,330 passed, zero skipped |
+| Chat, messaging, realtime, realtime client, deployment and performance type checks | Passed |
+| Lint, web and realtime builds, Git whitespace checks | Passed |
+
+The first preflight attempt exceeded its 90-second limit during concurrent
+unit testing. It passed in isolation in 52.6 seconds with the original limit.
+Two fixture schemas from the cancelled run were verified against their owner
+markers and removed. Final checks found no leftover fixture schemas, roles or
+clients across the three databases. The disposable container, volume and
+credentials were removed. Production data and deployment remain untouched.
 
 ## TS-CHAT-023A validation
 

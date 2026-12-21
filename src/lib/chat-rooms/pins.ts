@@ -29,6 +29,7 @@ export async function pinTarget(tx:ChatRoomTransaction,messageId:string,history:
   const result=await tx.client.query<{active:boolean;revision:string}>(`SELECT coalesce(p.active,false) AS active,coalesce(p.revision,0)::text AS revision
     FROM chat_room_message m LEFT JOIN chat_room_message_pin p ON p."roomId"=m."roomId" AND p."messageId"=m.id
     WHERE m.id=$1 AND m."roomId"=$2 AND m."messageSequence">=$3::bigint
+    AND NOT EXISTS (SELECT 1 FROM chat_room_moderation_case c WHERE c."messageId"=m.id AND c.protected)
     AND ${roomMessageNotRemovedSql("m")} AND ${unblockedIdentityPredicate('m."senderIdentityId"','$4::uuid')}`,
     [messageId,tx.context.room!.id,history,tx.actor.identityId]);
   return result.rows[0];

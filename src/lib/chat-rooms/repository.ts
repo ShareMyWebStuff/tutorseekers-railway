@@ -1001,7 +1001,7 @@ export function createChatRoomRepository(pool: Pick<Pool, "connect">) {
       const cursor = input.cursor === undefined ? null : validateRoomUuid(input.cursor);
       return withChatRoomTransaction(pool, actor, { roomId }, async (tx) => {
         allow(canManageRoom(tx.context));
-        const rows = (await tx.client.query<ChatAuditEvent>('SELECT id,"roomId","actorIdentityId","eventType","targetIdentityId",metadata,to_char("createdAt" AT TIME ZONE \'UTC\',\'YYYY-MM-DD"T"HH24:MI:SS.US"Z"\') AS "createdAt" FROM chat_room_audit_event WHERE "roomId"=$1 AND ($2::uuid IS NULL OR (chat_room_audit_event."createdAt",id)>(SELECT "createdAt",id FROM chat_room_audit_event WHERE "roomId"=$1 AND id=$2)) ORDER BY chat_room_audit_event."createdAt",id LIMIT $3', [roomId, cursor, limit + 1])).rows;
+        const rows = (await tx.client.query<ChatAuditEvent>('SELECT id,"roomId","actorIdentityId","eventType","targetIdentityId",CASE WHEN "eventType"=\'pin_retired\' THEN \'{}\'::jsonb ELSE metadata END AS metadata,to_char("createdAt" AT TIME ZONE \'UTC\',\'YYYY-MM-DD"T"HH24:MI:SS.US"Z"\') AS "createdAt" FROM chat_room_audit_event WHERE "roomId"=$1 AND ($2::uuid IS NULL OR (chat_room_audit_event."createdAt",id)>(SELECT "createdAt",id FROM chat_room_audit_event WHERE "roomId"=$1 AND id=$2)) ORDER BY chat_room_audit_event."createdAt",id LIMIT $3', [roomId, cursor, limit + 1])).rows;
         const items = rows.slice(0, limit);
         return { items, nextCursor: rows.length > limit ? items.at(-1)!.id : null };
       });

@@ -74,6 +74,14 @@ test("native restricted web LOGIN creates and projects replies using reviewed co
  assert.equal((await restricted.query("SELECT active FROM chat_room_message_pin")).rows[0].active,false);
  assert.equal((await restricted.query(`SELECT 1 FROM chat_room_audit_event WHERE "eventType"='pin_retired'`)).rowCount,1);
  await f.remove(room.id,parent.id,true);
+ const guarded=(await f.send(f.p,room.id,"Restricted safeguarding retirement")).message.id;
+ const {revision}=await repo.pins(f.o,scope);assert(revision);
+ await repo.setPin(f.o,{...scope,messageId:guarded,revision,pinned:true});
+ await moderation.report(f.v,{roomId:room.id,context,messageId:guarded,report:{
+   category:"child_safeguarding",information:"Fictional restricted escalation",clientReportId:randomUUID()}});
+ assert.equal((await restricted.query('SELECT active FROM chat_room_message_pin WHERE "messageId"=$1',[guarded])).rows[0].active,false);
+ assert.equal((await restricted.query(`SELECT 1 FROM chat_room_audit_event WHERE "eventType"='pin_retired' AND "actorIdentityId" IS NULL`)).rowCount,1);
+ await assert.rejects(restricted.query('UPDATE chat_room_message_pin SET active=true WHERE "messageId"=$1',[guarded]),{code:"23514"});
  await assert.rejects(restricted.query('SELECT "pinMessageId" FROM chat_room_audit_event'),{code:"42501"});
  await assert.rejects(restricted.query('SELECT "pinnedByIdentityId" FROM chat_room_message_pin'),{code:"42501"});
  await assert.rejects(restricted.query('DELETE FROM chat_room_message_pin'),{code:"42501"});

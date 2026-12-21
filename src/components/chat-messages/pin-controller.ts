@@ -52,6 +52,7 @@ export function pinRequests<List extends object, Command extends object>(options
   const empty = { ...options.empty, ...idle };
   const limits = cooldowns(options.scope);
   let state = empty, enabled = false, dirty = false, disposed = false;
+  let invalidated = false;
   let unauthorized: (() => void) | undefined;
   let pending: AbortController | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -68,7 +69,7 @@ export function pinRequests<List extends object, Command extends object>(options
     owner?.abort();
   }
   function stop() {
-    enabled = dirty = false;
+    enabled = dirty = invalidated = false;
     clearTimeout(timer);
     clearTimeout(wake);
     timer = undefined;
@@ -106,6 +107,8 @@ export function pinRequests<List extends object, Command extends object>(options
     if (timer && command) dirty = true;
     clearTimeout(timer);
     timer = undefined;
+    const refreshingHint = !command && invalidated;
+    if (!command) invalidated = false;
     const owner = new AbortController();
     pending = owner;
     timeout = setTimeout(() => {
@@ -128,9 +131,13 @@ export function pinRequests<List extends object, Command extends object>(options
       if (status === 429) {
         limits.defer(lane, response.headers.get("Retry-After"));
         syncLimits();
-        // A confirmed write waiting for its new revision cannot keep using
-        // the old one when reconciliation itself is throttled.
-        if (!command && state.busy) update(options.empty);
+        // A hint arriving before or during a throttled read may withdraw
+        // any card. Queue one reconciliation, never a retry loop.
+        if (!command && (state.busy || refreshingHint || invalidated)) {
+          update(options.empty);
+          dirty = true;
+          invalidated = false;
+        }
         update({ busy: false, failed: !command, feedback: "" });
         return;
       }
@@ -186,7 +193,14 @@ export function pinRequests<List extends object, Command extends object>(options
       syncLimits();
       if (!options.manualReview) refresh();
     },
-    changed: () => refresh(),
+    changed() {
+      if (!enabled) return;
+      // Hints carry neither a message ID nor a reason. During cooldown
+      // withdraw the whole projection without bypassing the read deadline.
+      invalidated = true;
+      if (limits.current().read > Date.now()) update(options.empty);
+      refresh();
+    },
     retry: () => { if (!pending && (!options.manualReview || limits.current().read <= Date.now())) refresh(0); },
     submit(command: Command) {
       if (!enabled || state.busy || !options.accepts(state, command)) return;

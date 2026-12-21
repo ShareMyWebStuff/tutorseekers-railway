@@ -134,3 +134,24 @@ test("invalid and extreme cooldowns use bounded delays without polling", async t
     controller.dispose();
   }
 });
+
+test("a content-free withdrawal before or during read throttling hides obsolete placement until one authorised refresh", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+  for (const alreadyCooling of [true, false]) {
+    const { controller, requests, retired } = deferred();
+    const start = controller.start(); requests[0].resolve(list()); await start;
+    if (alreadyCooling) controller.retry(); else controller.changed();
+    t.mock.timers.tick(150);
+    requests[1].resolve(throttle()); await settled();
+    assert(controller.getSnapshot().readBlocked);
+    if (alreadyCooling) controller.changed();
+    retired();
+    for (let i = 0; i < 100; i++) controller.changed();
+    t.mock.timers.tick(29_999); assert.equal(requests.length, 2);
+    t.mock.timers.tick(1); assert.equal(requests.length, 3);
+    requests[2].resolve(Response.json({ ok: true, pins: { items: [] } })); await settled();
+    retired(); t.mock.timers.tick(60_000);
+    assert.equal(requests.length, 3);
+    controller.dispose();
+  }
+});

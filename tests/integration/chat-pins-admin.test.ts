@@ -127,3 +127,28 @@ test("platform HTTP rejects browse parameters, missing purpose, spoofed roles an
   assert.equal((await review(valid, "", scope, "https://other.invalid")).status, 403);
   assert.equal((await f.pool.query("SELECT 1 FROM chat_room_audit_event WHERE \"eventType\"='platform_pin_review'")).rowCount, 0);
 });
+
+test("CHAT-R52 protected platform case retires the pin without removing the message and frees capacity", async t => {
+  const f = await fixture(t);
+  const messageId = await f.send("Workshop announcement");
+  const original = async () => (await f.pool.query("SELECT * FROM chat_room_message WHERE id=$1", [messageId])).rows;
+  const before = await original();
+  const { selection } = (await f.review()).items[0];
+  await f.apply(selection);
+  const scope = { roomId: f.id, context: (await f.web.openShell(f.v, { roomId: f.id })).context };
+  const pins = async () => (await f.web.pins(f.v, scope)).items.map(item => item.id);
+  assert.deepEqual(await pins(), [messageId]);
+  await f.moderation.report(f.v, { ...scope, messageId, report: {
+    category: "child_safeguarding", information: "Fictional safeguarding report", clientReportId: randomUUID()
+  } });
+  const row = (await f.pool.query('SELECT protected,active FROM chat_room_moderation_case JOIN chat_room_message_pin USING ("messageId","roomId") WHERE "messageId"=$1', [messageId])).rows[0];
+  assert.equal(row.protected, true);
+  assert.deepEqual((await f.review()).items, []);
+  assert.equal(row.active, false, "a protected case cannot keep an active pin");
+  assert.deepEqual(await pins(), []);
+  assert.deepEqual(await original(), before);
+  await assert.rejects(f.apply(selection));
+  const other = await f.send("Next announcement");
+  assert(await f.apply((await f.review()).items[0].selection));
+  assert.deepEqual(await pins(), [other]);
+});

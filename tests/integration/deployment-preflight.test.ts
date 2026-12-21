@@ -251,6 +251,8 @@ test("deployment preflight qualifies isolated catalog, roles, read-only executio
     } finally { await pool.end(); await f.pool.query(`DROP OWNED BY "${role}"; DROP ROLE "${role}"`); }
   });
   for (const [name, sql] of [
+    ["missing protection retirement", "DROP TRIGGER chat_room_retire_protected_pin ON chat_room_moderation_case"],
+    ["missing protected pin guard", "DROP TRIGGER chat_room_active_pin_guard ON chat_room_message_pin"],
     ["missing pin retirement guard", "DROP TRIGGER chat_room_retire_removed_pin ON chat_room_message_moderation"],
     ["missing mention guard", "DROP TRIGGER chat_room_message_mentions_guard ON chat_room_message"],
     ["missing reply guard", "DROP TRIGGER chat_room_message_reply_guard ON chat_room_message"],
