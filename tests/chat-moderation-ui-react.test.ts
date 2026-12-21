@@ -20,7 +20,7 @@ const flush = async () => { for (let n = 0; n < 30; n++) await Promise.resolve()
 const deferred = <T>() => { let resolve!: (value: T) => void; const promise = new Promise<T>(yes => { resolve = yes; }); return { promise, resolve }; };
 let authFetch: () => Promise<Response>;
 
-async function fixture(t: TestContext, mode: "report" | "detail" | "queue" = "detail", reporterPermission = true, paginationRecovered = false, reminderHarness?: { controller: SafeguardingController; query: RoomModerationQueueInput; controlled?: boolean }) {
+async function fixture(t: TestContext, mode: "report" | "detail" | "queue" = "detail", reporterPermission = true, paginationRecovered = false, reminderHarness?: { controller: SafeguardingController; query: RoomModerationQueueInput; controlled?: boolean; initialQueue?(): Promise<Response>; initialSummary?(): Promise<Response>; waitForQueue?: boolean }) {
   let virtualNow = 0;
   if (reminderHarness?.controlled) { t.mock.timers.enable({ apis: ["setTimeout"] }); t.mock.method(performance, "now", () => virtualNow); }
   const advance = async (ms: number) => { assert(reminderHarness?.controlled); await act(async () => { virtualNow += ms; t.mock.timers.tick(ms); await flush(); }); };
@@ -37,10 +37,10 @@ async function fixture(t: TestContext, mode: "report" | "detail" | "queue" = "de
   const requests: { path: string; method: string; body: Record<string, unknown> | null; signal: AbortSignal | null | undefined }[] = [];
   const queue: RoomModerationQueue = { items: [{ ...initialDetail.case, protected: true, priority: "urgent", status: "under_review" }], total: "35", outstanding: "35", nextCursor: "v1." + "x".repeat(80), safeguarding: { outstanding: "35", unassigned: "12", urgent: "9", underReview: "7", oldestCreatedAt: timestamp, asOf: "2026-12-20T16:00:00.000Z" } };
   let queueValue: RoomModerationQueue = reminderHarness ? { ...queue, items: [], total: "0", nextCursor: null } : queue;
-  let summaryResponse = async () => Response.json({ ok: true, summary: reminderHarness?.controller.getSnapshot().summary });
+  let summaryResponse = reminderHarness?.initialSummary ?? (async () => Response.json({ ok: true, summary: reminderHarness?.controller.getSnapshot().summary }));
   let detail = { ...initialDetail, capabilities: { ...initialDetail.capabilities, reporterDetails: reporterPermission } };
   let respond = async (path: string, init?: RequestInit): Promise<Response> => {
-    if (mode === "queue" && new URL(path, "http://localhost:3000").pathname === "/api/chat-rooms/moderation/cases") return Response.json({ ok: true, queue: queueValue });
+    if (mode === "queue" && new URL(path, "http://localhost:3000").pathname === "/api/chat-rooms/moderation/cases") return reminderHarness?.initialQueue ? reminderHarness.initialQueue() : Response.json({ ok: true, queue: queueValue });
     if (path.endsWith("/inspect")) return Response.json({ ok: true, evidence: initialEvidence });
     if (path.endsWith("/reporter-details")) return Response.json({ ok: true, reporterDetails: { caseId: id(1), revision: "1", reports: [{ id: id(9), category: "harassment", information: "Private reporter explanation", reporterIdentityId: id(10), reporterLabel: "Protected reporter", createdAt: timestamp }], nextCursor: null } });
     if (path.endsWith("/reports")) return Response.json({ ok: true, report: { id: id(9), createdAt: timestamp, idempotent: false } });
@@ -69,7 +69,7 @@ async function fixture(t: TestContext, mode: "report" | "detail" | "queue" = "de
   const initialRecoveryNotice = dom.window.document.body.textContent?.includes("The investigation list has changed.") === true;
   const document = dom.window.document;
   const eventually = async (check: () => boolean) => { const end = Date.now() + 3000; let turns = 0; while (!check() && Date.now() < end && turns++ < 300) { if (reminderHarness?.controlled) await advance(10); else await act(async () => { await new Promise(resolve => setTimeout(resolve, 10)); await flush(); }); } assert(check(), document.body.textContent ?? "UI did not become ready"); };
-  if (mode === "queue") await eventually(() => !!document.querySelector('[aria-label="Safeguarding summary"]'));
+  if (mode === "queue" && reminderHarness?.waitForQueue !== false) await eventually(() => !!document.querySelector('[aria-label="Safeguarding summary"]'));
   if (mode === "detail") await eventually(() => !!document.querySelector("[data-case-id]"));
   const button = (label: string) => [...document.querySelectorAll("button")].find(button => button.textContent === label || button.getAttribute("aria-label") === label)!;
   const field = (label: string) => [...document.querySelectorAll("label")].find(element => element.querySelector("span")?.textContent === label)!.querySelector<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>("input,textarea,select")!;
@@ -243,6 +243,133 @@ function reminderFixture() {
     response(value: typeof respond) { respond = value; }, current: () => summary,
     async start() { controller.start(); controller.recover(); await advance(100); } };
 }
+
+function eligibleReminderQueue(priority: "high" | "urgent" = "high"): RoomModerationQueue {
+  return { items: [{ ...initialDetail.case, protected: true, priority, status: "under_review" }], total: "1", outstanding: "35", nextCursor: null, safeguarding: { outstanding: "35", unassigned: "12", urgent: "9", underReview: "7", oldestCreatedAt: timestamp, asOf: "2026-12-20T12:00:05Z" } };
+}
+
+test("CHAT-R35 initial summary recovery reconciles an already loaded reminder-filtered queue", async t => {
+  const s = reminderFixture();
+  s.response(async () => { throw new MessagingClientError(429, 5000); });
+  await s.start(); t.after(async () => { await act(async () => s.controller.stop()); });
+  const f = await fixture(t, "queue", true, false, { controller: s.controller, query: { view: "safeguarding", reminder: "attention" } });
+  assert.equal(f.requests.length, 1); assert.equal(s.controller.getSnapshot().access, "temporary");
+  assert.match(f.document.body.textContent!, /No safeguarding cases match/);
+  f.queue(eligibleReminderQueue()); s.summary({ urgent: "9", unassigned: "12", highUnassigned: "1", attention: "1", nextReminderAt: null, asOf: "2026-12-20T12:00:05Z" });
+  s.response(async () => s.current());
+  await act(async () => { await s.advance(4999); }); assert.equal(s.calls(), 1); assert.equal(f.requests.length, 1);
+  await act(async () => { await s.advance(1); });
+  await f.eventually(() => !!f.document.querySelector("[data-moderation-case]"));
+  assert.equal(f.requests.length, 2); assert.equal(s.controller.getSnapshot().summary?.attention, "1");
+  assert(!f.document.body.textContent!.includes("No safeguarding cases match"));
+  assert.equal(s.controller.getSnapshot().notification, null, "Recovery remains a silent notification baseline");
+  await act(async () => { await s.advance(60000); }); assert.equal(f.requests.length, 2); assert.equal(s.timers.size, 0);
+});
+
+for (const [reminder, category, status] of [["attention", "highUnassigned", 503], ["urgent_unassigned", "urgentUnassigned", 429], ["high_unassigned", "highUnassigned", 502], ["long_running", "longRunning", 0]] as const) test(`R35 ${reminder} initial recovery preserves the complete applied query`, async t => {
+  const s = reminderFixture(); s.response(async () => { throw status ? new MessagingClientError(status, 1000) : new TypeError("Network interrupted"); });
+  await s.start(); t.after(async () => { await act(async () => s.controller.stop()); });
+  const priority = reminder === "urgent_unassigned" ? "urgent" : "high";
+  const query = { view: "safeguarding", reminder, assignment: "unassigned", priority, category: "harassment", status: "under_review", sort: "oldest" } as const;
+  const f = await fixture(t, "queue", true, false, { controller: s.controller, query, controlled: true });
+  assert.equal(f.requests.length, 1); f.queue(eligibleReminderQueue(priority));
+  s.summary({ [category]: "1", attention: "1", nextReminderAt: null }); s.response(async () => s.current());
+  await act(async () => { await s.advance(1000); }); await f.advance(100);
+  assert(f.document.querySelector("[data-moderation-case]")); assert.equal(f.requests.length, 2);
+  const applied = new URL(f.requests[1].path, "http://localhost:3000").searchParams;
+  for (const [key, value] of Object.entries(query)) assert.equal(applied.get(key), value);
+  await act(async () => { s.controller.invalidate(); s.controller.invalidate(); await s.advance(100); }); await f.advance(60000);
+  assert.equal(f.requests.length, 2, "Identical reads and StrictMode renders cannot replay recovery");
+  assert.equal(s.controller.getSnapshot().notification, null);
+});
+
+test("R35 a held initial queue and coincident realtime hint coalesce one recovery follow-up", async t => {
+  const s = reminderFixture(); s.response(async () => { throw new MessagingClientError(429, 1000); }); await s.start();
+  t.after(async () => { await act(async () => s.controller.stop()); });
+  const held = deferred<Response>(); let reads = 0;
+  const f = await fixture(t, "queue", true, false, { controller: s.controller, query: { view: "safeguarding", reminder: "attention" }, controlled: true, waitForQueue: false,
+    initialQueue: async () => ++reads === 1 ? held.promise : Response.json({ ok: true, queue: eligibleReminderQueue() }) });
+  await f.advance(100); assert.equal(f.requests.length, 1);
+  await f.emit("chat:moderation-changed", { version: 1, reset: false });
+  s.summary({ attention: "1", highUnassigned: "1", nextReminderAt: null }); s.response(async () => s.current());
+  await act(async () => { await s.advance(1000); });
+  held.resolve(Response.json({ ok: true, queue: { ...eligibleReminderQueue(), items: [], total: "0" } })); await act(flush);
+  assert(!f.document.body.textContent!.includes("No safeguarding cases match"), "The obsolete empty response must not be published");
+  await f.advance(100); assert(f.document.querySelector("[data-moderation-case]")); assert.equal(f.requests.length, 2);
+  await f.advance(60000); assert.equal(f.requests.length, 2);
+});
+
+test("R35 independent summary and queue cooldowns remain enforced after initial recovery", async t => {
+  const s = reminderFixture(); s.response(async () => { throw new MessagingClientError(429, 5000); }); await s.start();
+  t.after(async () => { await act(async () => s.controller.stop()); });
+  const f = await fixture(t, "queue", true, false, { controller: s.controller, query: { view: "safeguarding", reminder: "attention" }, controlled: true, waitForQueue: false,
+    initialQueue: async () => Response.json({}, { status: 429, headers: { "Retry-After": "8" } }) });
+  await f.advance(100); assert.equal(f.requests.length, 1);
+  f.response(async () => Response.json({ ok: true, queue: eligibleReminderQueue() }));
+  s.summary({ highUnassigned: "1", attention: "1", nextReminderAt: null }); s.response(async () => s.current());
+  await f.advance(5000); await act(async () => { await s.advance(5000); });
+  await f.advance(2999); assert.equal(f.requests.length, 1); await f.advance(1);
+  assert.equal(f.requests.length, 2); assert(f.document.querySelector("[data-moderation-case]"));
+});
+
+for (const recovered of [false, true]) test(`R35 ${recovered ? "already recovered" : "ordinary initial"} summary avoids duplicate requests for a newly mounted queue`, async t => {
+  const s = reminderFixture(); s.summary({ attention: "1", highUnassigned: "1", nextReminderAt: null });
+  if (recovered) { s.response(async () => { throw new MessagingClientError(503); }); await s.start(); s.response(async () => s.current()); await s.advance(1000); }
+  else await s.start();
+  t.after(async () => { await act(async () => s.controller.stop()); });
+  const f = await fixture(t, "queue", true, false, { controller: s.controller, query: { view: "safeguarding", reminder: "attention" }, controlled: true, initialQueue: async () => Response.json({ ok: true, queue: eligibleReminderQueue() }) });
+  assert(f.document.querySelector("[data-moderation-case]")); await f.advance(60000); assert.equal(f.requests.length, 1);
+});
+
+for (const next of ["changed", "removed", "ordinary"] as const) test(`R35 ${next} query during initial recovery binds only its own initial request`, async t => {
+  const s = reminderFixture(); s.response(async () => { throw new MessagingClientError(503); }); await s.start();
+  t.after(async () => { await act(async () => s.controller.stop()); });
+  const f = await fixture(t, "queue", true, false, { controller: s.controller, query: { view: "safeguarding", reminder: "attention" }, controlled: true });
+  if (next === "ordinary") await f.navigateQuery({});
+  else await f.navigateQuery({ view: "safeguarding", ...(next === "changed" ? { reminder: "high_unassigned", priority: "high" } : {}) });
+  s.summary({ highUnassigned: "1", attention: "1", nextReminderAt: null }); s.response(async () => s.current());
+  // The replacement queue begins after recovery and must use its initial read.
+  await act(async () => { await s.advance(1000); }); await f.advance(100);
+  const expected = 2;
+  assert.equal(f.requests.length, expected); await f.advance(60000); assert.equal(f.requests.length, expected);
+});
+
+test("R35 actual room-scoped summary recovery reconciles only its complete room query", async t => {
+  const s = reminderFixture(); s.summary({ nextReminderAt: null }); await s.start(); t.after(async () => { await act(async () => s.controller.stop()); });
+  const query = { view: "safeguarding", reminder: "high_unassigned", roomId: id(2), assignment: "unassigned", priority: "high", category: "harassment", status: "under_review", sort: "oldest" } as const;
+  const f = await fixture(t, "queue", true, false, { controller: s.controller, query, controlled: true,
+    initialSummary: async () => Response.json({}, { status: 429, headers: { "Retry-After": "5" } }) });
+  await f.eventually(() => f.document.body.textContent!.includes("reminder information is temporarily unavailable"));
+  f.queue(eligibleReminderQueue()); f.summaryResponse(async () => Response.json({ ok: true, summary: { ...s.current(), highUnassigned: "1", attention: "1" } }));
+  await f.advance(4999); assert.equal(f.requests.filter(r => r.path.includes("/moderation/safeguarding")).length, 1);
+  await f.advance(1); await f.advance(100); assert(f.document.querySelector("[data-moderation-case]"));
+  const queues = f.requests.filter(r => r.path.includes("/moderation/cases")); assert.equal(queues.length, 2);
+  for (const [key, value] of Object.entries(query)) assert.equal(new URL(queues[1].path, "http://localhost:3000").searchParams.get(key), value);
+  await f.advance(60000); assert.equal(f.requests.length, 4);
+});
+
+for (const end of ["switch", "logout", "unmount", "denial", "scope"] as const) test(`R35 ${end} retires an actual scoped initial recovery even when transport ignores cancellation`, async t => {
+  const s = reminderFixture(); s.summary({ nextReminderAt: null }); await s.start(); t.after(async () => { await act(async () => s.controller.stop()); });
+  const f = await fixture(t, "queue", true, false, { controller: s.controller, query: { view: "safeguarding", reminder: "attention", roomId: id(2) }, controlled: true,
+    initialSummary: async () => Response.json({}, { status: 503 }) });
+  await f.eventually(() => f.document.body.textContent!.includes("reminder information is temporarily unavailable"));
+  const held = deferred<Response>(); f.summaryResponse(async () => held.promise); await f.advance(1000);
+  const queues = () => f.requests.filter(r => r.path.includes("/moderation/cases")); assert.equal(queues().length, 1);
+  if (end === "switch" || end === "logout") await f.auth(end);
+  else if (end === "unmount") await f.unmount();
+  else if (end === "scope") {
+    f.summaryResponse(async () => Response.json({ ok: true, summary: s.current() }));
+    await f.navigateQuery({ view: "safeguarding", reminder: "attention", roomId: id(20) }); await f.advance(100);
+  } else { f.response(async () => Response.json({}, { status: 403 })); await f.emit("chat:moderation-changed", { version: 1, reset: true }); }
+  held.resolve(end === "denial" ? Response.json({}, { status: 403 }) : Response.json({ ok: true, summary: { ...s.current(), attention: "999", highUnassigned: "999", outstanding: "999", unassigned: "999" } }));
+  await act(flush); await f.advance(100);
+  if (end === "denial") {
+    // The security reset retired the older request; the current read confirms denial.
+    await f.advance(100);
+  }
+  assert(!f.document.body.textContent!.includes("999")); assert.equal(f.document.querySelector("[data-moderation-case]"), null);
+  assert.equal(queues().length, end === "scope" || end === "denial" ? 2 : 1);
+});
 
 test("CHAT-R32 a deadline alone reconciles an initially empty actual reminder workspace", async t => {
   const s = reminderFixture(); await s.start(); t.after(async () => { await act(async () => s.controller.stop()); });

@@ -21,6 +21,42 @@ function fixture() {
 }
 const enabled = { SAFEGUARDING_REMINDERS_ENABLED: "true", SAFEGUARDING_URGENT_UNASSIGNED_MINUTES: "15", SAFEGUARDING_HIGH_UNASSIGNED_MINUTES: "60", SAFEGUARDING_OUTSTANDING_MINUTES: "1440" };
 
+for (const failure of [429, 500, 502, 503, 504, "network", "transport", "invalid"] as const) test(`R35 initial ${failure} recovery publishes one eligibility revision without a historical notification`, async () => {
+  const f = fixture();
+  f.response(async () => { if (failure === "invalid") return { ...base, attention: "impossible" }; throw typeof failure === "number" ? new MessagingClientError(failure, 1000) : new Error(failure); });
+  await f.start(); assert.equal(f.controller.getSnapshot().access, "temporary"); assert.equal(f.controller.getSnapshot().reminderRevision, 0);
+  f.response(async () => ({ ...base, attention: "1", highUnassigned: "1" })); await f.advance(1000);
+  assert.equal(f.controller.getSnapshot().reminderRevision, 1); assert.equal(f.controller.getSnapshot().notification, null); assert.equal(f.claims.length, 0);
+  f.controller.invalidate(); await f.advance(); assert.equal(f.controller.getSnapshot().reminderRevision, 1);
+  f.controller.stop(); assert.equal(f.timers.size, 0); assert.equal(f.controller.diagnostics().request, 0);
+});
+
+test("R35 exhausted initial retries retain recovery evidence through manual budget reset and same-owner suspension", async () => {
+  const f = fixture(); f.response(async () => { throw new MessagingClientError(429, 5000); });
+  await f.start(); await f.advance(5000); await f.advance(5000); assert.equal(f.calls(), 3); assert.equal(f.timers.size, 0);
+  f.controller.suspend(); f.controller.recover(); f.controller.refresh();
+  await f.advance(100); assert.equal(f.calls(), 3); f.response(async () => base);
+  await f.advance(4900); assert.equal(f.calls(), 4); assert.equal(f.controller.getSnapshot().reminderRevision, 1);
+  assert.equal(f.controller.getSnapshot().notification, null); f.controller.stop(); assert.equal(f.timers.size, 0);
+});
+
+for (const status of [401, 403, 404]) test(`R35 ${status} is denied rather than initial temporary recovery`, async () => {
+  const f = fixture(); f.response(async () => { throw new MessagingClientError(status); }); await f.start();
+  f.controller.recover(); f.controller.refresh(); f.controller.invalidate(); await f.advance(60000);
+  assert.equal(f.calls(), 1); assert.equal(f.controller.getSnapshot().access, "denied"); assert.equal(f.timers.size, 0);
+  f.controller.stop(); f.response(async () => base); await f.start();
+  assert.equal(f.controller.getSnapshot().reminderRevision, 0); assert.equal(f.controller.getSnapshot().notification, null); f.controller.stop();
+});
+
+test("R35 stopped owner cannot publish a late recovery or carry its requirement to a replacement", async () => {
+  const f = fixture(); f.response(async () => { throw new MessagingClientError(503); }); await f.start();
+  let complete!: (value: unknown) => void; f.response(() => new Promise(resolve => { complete = resolve; })); await f.advance(1000);
+  f.controller.stop(); f.response(async () => base); await f.start();
+  complete({ ...base, attention: "1", highUnassigned: "1", outstanding: "999" }); await flush();
+  assert.equal(f.controller.getSnapshot().summary?.outstanding, "35"); assert.equal(f.controller.getSnapshot().reminderRevision, 0);
+  assert.equal(f.controller.getSnapshot().notification, null); f.controller.stop(); assert.equal(f.timers.size, 0);
+});
+
 test("reminders default disabled and enabling requires explicit bounded whole-minute settings", () => {
   assert.deepEqual(readSafeguardingReminderConfig({}), { enabled: false });
   assert.deepEqual(readSafeguardingReminderConfig({ ...enabled, SAFEGUARDING_REMINDERS_ENABLED: "false" }), { enabled: false });

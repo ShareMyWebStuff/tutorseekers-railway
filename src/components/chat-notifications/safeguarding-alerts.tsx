@@ -78,9 +78,12 @@ export function SafeguardingAttention({ roomId, select, reminder, queryKey = "",
   const summary = state.summary;
   const processed = useRef<{ owner: string | null; query: string; revision: number } | null>(null), hasSummary = summary !== null;
   useLayoutEffect(() => {
-    if (!reminder || !state.verified || state.access === "denied") { processed.current = null; return; }
-    if (!hasSummary || state.access !== "ready") return;
+    if (!reminder || state.access === "denied") { processed.current = null; return; }
     const previous = processed.current;
+    // Bind even before the first accepted summary: a later initial recovery
+    // revision must reach this queue, but must not replay on a newly bound query.
+    if (previous?.owner !== identity || previous.query !== queryKey) processed.current = { owner: identity, query: queryKey, revision: state.reminderRevision };
+    if (!hasSummary || !state.verified || state.access !== "ready") return;
     processed.current = { owner: identity, query: queryKey, revision: state.reminderRevision };
     // Initial ownership/query binding establishes a baseline. Subsequent
     // accepted eligibility transitions reconcile only the still-applied queue.

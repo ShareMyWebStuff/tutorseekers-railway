@@ -88,6 +88,34 @@ test("administrator alert badge outside dashboard, controlled case-age reminders
   assert.equal(new URL(admin.page.url()).searchParams.get("reminder"), "attention"); assert.equal(new URL(admin.page.url()).searchParams.get("roomId"), room.id);
   await f.screenshot(admin.page, "safeguarding-deadline-reconciled");
   await admin.page.unroute("**/api/chat-rooms/moderation/**");
+  // Initial recovery is distinct from a deadline following an accepted baseline.
+  // Only the disposable browser's first scoped summary fails; native recovery
+  // and its queue read remain subject to the real API's authorisation/filters.
+  let recoverySummaries = 0, recoveryQueues = 0;
+  await admin.page.route("**/api/chat-rooms/moderation/**", async route => {
+    const url = new URL(route.request().url());
+    if (url.searchParams.get("roomId") !== room.id) { await route.continue(); return; }
+    if (url.pathname === "/api/chat-rooms/moderation/safeguarding") {
+      if (++recoverySummaries === 1) { await route.fulfill({ status: 429, headers: { "Retry-After": "2", "Cache-Control": "private, no-store" }, json: { ok: false } }); return; }
+    } else if (url.pathname === "/api/chat-rooms/moderation/cases" && url.searchParams.get("reminder") === "attention") {
+      recoveryQueues++;
+      if (recoverySummaries < 2) {
+        const response = await route.fetch(); assert.equal(response.status(), 200); const body = await response.json();
+        await route.fulfill({ response, json: { ok: true, queue: { ...body.queue, items: [], total: "0", nextCursor: null } } }); return;
+      }
+    }
+    await route.continue();
+  });
+  await f.navigate(admin.page, `/admin/chat-rooms/reports?view=safeguarding&reminder=attention&roomId=${room.id}`);
+  await admin.page.getByText("No safeguarding cases match the selected filters.", { exact: true }).waitFor();
+  await admin.page.getByText("Investigation reminder information is temporarily unavailable.", { exact: true }).waitFor();
+  assert.equal(recoveryQueues, 1); assert.equal(recoverySummaries, 1);
+  await admin.page.locator(`[data-moderation-case="${id}"]`).waitFor();
+  assert.equal(recoveryQueues, 2); assert.equal(recoverySummaries, 2);
+  assert.equal(await admin.page.getByText("No safeguarding cases match the selected filters.", { exact: true }).count(), 0);
+  assert.equal(new URL(admin.page.url()).searchParams.get("reminder"), "attention"); assert.equal(new URL(admin.page.url()).searchParams.get("roomId"), room.id);
+  await f.screenshot(admin.page, "safeguarding-initial-recovery");
+  await admin.page.unroute("**/api/chat-rooms/moderation/**");
   const denied = await f.request(student.context, "GET", "/api/chat-rooms/moderation/safeguarding"); assert.equal(denied.status(), 403); assert(!(await denied.text()).includes("outstanding"));
   await admin.page.getByRole("button", { name: "Sign Out", exact: true }).click();
   await untilTutor(async () => await admin.page.locator("[data-safeguarding-count]").count() === 0 && await admin.page.getByRole("complementary", { name: "Safeguarding notifications" }).count() === 0, "Sign-out retained protected state");

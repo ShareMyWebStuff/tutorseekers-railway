@@ -234,6 +234,14 @@ refreshes do not duplicate queue reads. An older in-flight queue response cannot
 restore obsolete empty rows; one coalesced follow-up honours existing Retry-After
 and stale-cursor recovery. Scope/owner changes retire the previous binding.
 
+TS-CHAT-018B: a temporary failure before the first accepted summary retains one
+owner-scoped initial recovery requirement, including after automatic retry
+exhaustion. The first successful recovery advances the eligibility revision while
+remaining a silent notification baseline. A reminder queue bound during that
+failure consumes the revision through the same bounded reconciliation path; an
+earlier in-flight response cannot restore stale rows. Ordinary first success and
+queues mounted after recovery establish their baseline without an extra read.
+
 Notification kinds (activity, urgent, reminder) define validity independently of
 translated text. Every successful summary withdraws invalid alerts before applying
 presentation throttles/deduplication; an urgent card cannot survive a zero urgent

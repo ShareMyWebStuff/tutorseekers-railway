@@ -21,7 +21,7 @@ export function createSafeguardingController(options: { load(signal: AbortSignal
   let request: AbortController | null = null, timer: unknown = null, timerAt = Infinity;
   let pending = false, deadline = Infinity, deadlineKey: string | null = null, attemptedDeadline: string | null = null;
   let deadlineRevision = 0, reconciledDeadline = 0, reminderRevision = 0, eligibility: string | null = null, manualPending = false, timerGeneration = 0;
-  let cooldown = 0, failures = 0, baseline: string | null = null, lastAlert = -Infinity, wasEmpty = false;
+  let cooldown = 0, failures = 0, initialRecovery = false, baseline: string | null = null, lastAlert = -Infinity, wasEmpty = false;
   const publish = (patch: Partial<SafeguardingState>) => { state = { ...state, ...patch }; for (const listener of listeners) listener(); };
   const cancelTimer = () => { timerGeneration++; if (timer !== null) clock.clearTimeout(timer); timer = null; timerAt = Infinity; };
   const clear = (denied = false) => {
@@ -72,8 +72,10 @@ export function createSafeguardingController(options: { load(signal: AbortSignal
       const nextEligibility = JSON.stringify([value.change, value.reminderStatus, value.urgentUnassigned, value.highUnassigned, value.longRunning, value.attention]);
       // A consumed deadline is authoritative reconciliation evidence even when
       // aggregate totals/membership counts stay equal. Failed reads cannot consume it.
-      if (eligibility !== null && (eligibility !== nextEligibility || ownDeadline > reconciledDeadline)) reminderRevision++;
-      eligibility = nextEligibility; reconciledDeadline = ownDeadline;
+      // Initial failure recovery can outlive an independently loaded queue,
+      // while an ordinary first success still establishes a silent baseline.
+      if (initialRecovery || eligibility !== null && (eligibility !== nextEligibility || ownDeadline > reconciledDeadline)) reminderRevision++;
+      initialRecovery = false; eligibility = nextEligibility; reconciledDeadline = ownDeadline;
       baseline = signature; wasEmpty = value.outstanding === "0"; failures = 0;
       publish({ access: "ready", summary: value, verified: true, notification, reminderRevision });
       cancelTimer();
@@ -85,6 +87,7 @@ export function createSafeguardingController(options: { load(signal: AbortSignal
     } catch (error) {
       if (!current()) return;
       if (error instanceof MessagingClientError && [401, 403, 404].includes(error.status)) { clear(true); return; }
+      if (eligibility === null) initialRecovery = true;
       publish({ access: "temporary", summary: null, notification: null });
       cancelTimer(); deadline = Infinity;
       if (error instanceof MessagingClientError && error.status === 429) cooldown = Math.max(cooldown, clock.now() + Math.max(1000, Number.isFinite(error.retryAfterMs) ? error.retryAfterMs : 1000));
@@ -104,7 +107,7 @@ export function createSafeguardingController(options: { load(signal: AbortSignal
     getSnapshot: () => state, getServerSnapshot: () => empty,
     setClaim(value: (id: string) => boolean) { claim = value; },
     start() { active = true; },
-    stop() { active = false; clear(); baseline = null; eligibility = null; deadlineRevision = 0; reconciledDeadline = 0; reminderRevision = 0; attemptedDeadline = null; failures = 0; cooldown = 0; lastAlert = -Infinity; wasEmpty = false; },
+    stop() { active = false; clear(); baseline = null; eligibility = null; initialRecovery = false; deadlineRevision = 0; reconciledDeadline = 0; reminderRevision = 0; attemptedDeadline = null; failures = 0; cooldown = 0; lastAlert = -Infinity; wasEmpty = false; },
     suspend() { clear(); },
     recover() { if (!active || state.access === "denied") return; suspended = false; pending = true; schedule(); },
     invalidate,

@@ -11,6 +11,10 @@ summary, independently of the new-card throttle. Reminder queue reconciliation u
 accepted eligibility transitions rather than total counts alone. Exhausting the
 automatic retry budget preserves the latest Retry-After deadline for manual,
 realtime and focus recovery; no cross-tab payload or delivery guarantee changes.
+An initial temporary summary failure also retains a recovery requirement: its
+first successful read reconciles an already bound reminder queue without
+presenting historical investigations as new alerts. A queue opened after that
+recovery uses its normal initial read, avoiding a duplicate request.
 
 TS-CHAT-013 adds account-private in-app alerts, optional original Web Audio tones and persistent global/room preferences. Private messages, external browser push and email keep their independent settings and delivery. There is no notification inbox, external provider, recipient outbox or additional socket.
 
