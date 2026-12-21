@@ -2,7 +2,7 @@ import { createCipheriv,createDecipheriv,createHmac,randomBytes } from "node:cry
 import { getMessagingActorIdentity,type TrustedMessagingActor } from "../messaging/actor";
 import { roomReadAccessSql,unblockedRoomIdentitySql } from "../../../shared/server/room-read-access-sql";
 import { roomMessageNotRemovedSql } from "../../../shared/server/room-message-visibility-sql";
-import { safeMentionLabel,validMentions,mentionMarker,type MentionView } from "../../../shared/chat-room-mentions";
+import { maximumMentionRecipients,safeMentionLabel,validMentions,mentionMarker,type MentionView } from "../../../shared/chat-room-mentions";
 import {roomPresenceDisplayName} from "../../../shared/room-occupancy";
 import type {ChatRoomTransaction} from "./transactions";
 import {ChatRoomError} from "./types";
@@ -12,9 +12,9 @@ export function mentionSettings(){
     const raw=process.env[name]??String(fallback);
     return /^[1-9]\d{0,2}$/.test(raw)&&Number(raw)<=max?Number(raw):0;
   };
-  const maximum=read("CHAT_MESSAGE_MAX_MENTIONS",10,10),limit=read("CHAT_MENTION_SUGGESTION_LIMIT",10,10),
+  const maximum=read("CHAT_MESSAGE_MAX_MENTIONS",maximumMentionRecipients,maximumMentionRecipients),limit=read("CHAT_MENTION_SUGGESTION_LIMIT",10,10),
     searches=read("CHAT_MENTION_SEARCH_REQUEST_LIMIT",60,300),budget=read("CHAT_MENTION_RECIPIENT_LIMIT",30,300);
-  return {maximum,limit,searches,budget,enabled:process.env.CHAT_MESSAGE_MENTIONS_ENABLED==="true" && Math.min(maximum,limit,searches,budget)>0};
+  return {recipientLimit:Math.min(maximum,budget),limit,searches,budget,enabled:process.env.CHAT_MESSAGE_MENTIONS_ENABLED==="true" && Math.min(maximum,limit,searches,budget)>0};
 }
 export class MentionBudgetError extends ChatRoomError {
   constructor(readonly retryAfter:number){super("MENTION_LIMIT");}
@@ -107,7 +107,7 @@ export const mentionBudgetSql=`WITH moment AS MATERIALIZED (SELECT clock_timesta
  AND "createdAt">(SELECT now FROM moment)-interval '60 seconds' ORDER BY "createdAt" DESC LIMIT $2`;
 export async function validateNewMentions(tx:ChatRoomTransaction,decoded:DecodedMentions,now:number){
   const settings=mentionSettings(),member=tx.context.membership!,cost=new Set(decoded.claims.map(c=>c.id)).size;
-  if(!settings.enabled || cost>settings.maximum || cost>settings.budget)return unavailable();
+  if(!settings.enabled || cost>settings.recipientLimit)return unavailable();
   const current=new Map((await candidates(tx)).map(row=>[row.id,row]));
   for(const c of decoded.claims){
     const row=current.get(c.id);

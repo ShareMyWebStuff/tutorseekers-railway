@@ -300,3 +300,36 @@ workload calls the membership manager directly without the server's mention
 reset handler. A local rerun recorded 300 changes, zero starved tabs and a
 maximum of 860.10 ms. The same CI step passed on retry without any code or
 threshold changes. The exact cause of the first timing outlier is unknown.
+
+## TS-CHAT-022A Mention composer reliability and recipient limits
+
+On the reviewed `a391121` baseline, all seven new unit cases and four
+browser scenarios failed. The browser recorded an extra message request
+after a 429 and accepted a third recipient under a two-person cap.
+
+- **CHAT-R46** pairs the native beforeinput range, type, prior value and
+  composition state with the matching input. Direction resolves repeated
+  characters. Edits shift unaffected UTF-16 spans and remove touched
+  relationships. Uncertain edits keep the text and provably unaffected
+  selections, then block sending until explicit review or draft clearance.
+- **CHAT-R47** consumes Enter throughout lookup, including debounce, failure,
+  empty and rate-limited states. Results allow selection. Escape dismisses
+  before reply cancellation. Shift+Enter and the explicit Send button still
+  work. The debounce remains 250 ms and Retry-After survives dismissal.
+- **CHAT-R48** adds optional `mentionRecipientLimit` to the authorised room
+  response for enabled writers. This is the lower of the configured maximum
+  and static recipient budget. Remaining allowance stays private. The composer
+  checks admission tags and the separate 20-occurrence cap after replacement.
+  A lower limit preserves the draft for correction. Missing limits prevent
+  new selections. The server retains eligibility, budget and replay checks.
+
+Migration 038, environment variables, realtime events and deployment order
+are unchanged. Mention creation remains off by default.
+
+Node 24 validation passed with zero failures and skips in the final runs.
+The 19 focused mention unit tests are included in the 3,312 passed by `npm test`. The
+disposable PostGIS suite passed 12 tests. Chromium passed 17 mention and
+25 reply checks, including request counts and exact wire offsets and
+references. Composition and a missing native edit event were simulated
+in Chromium. Lint, chat, messaging, realtime, realtime client, deployment
+and performance type checks, both builds and Git whitespace checks passed.

@@ -1,27 +1,50 @@
 import {mentionMarker,type MentionSpan,type MentionOption} from "../../../shared/chat-room-mentions";
 export type Selection=MentionSpan & {label:string};
-export type EditRange={start:number;end:number};
+export type EditRange={start:number;end:number;inputType?:string};
 export function mentionQuery(body:string,caret:number){
   const match=/(?:^|[\s(\[{])@([\p{L}\p{M}\p{N}.'-]{0,60})$/u.exec(body.slice(0,caret));
   if(!match||/^(?:media|override|decorator)$/i.test(match[1]))return null;
   return {start:caret-match[1].length-1,end:caret,query:match[1]};
 }
 
-// Use the actual pre-edit selection to resolve repeated, identical markers.
-// Ambiguous history/replacement operations retire relationships fail-closed.
-export function editSelections(before:string,after:string,items:readonly Selection[],range?:EditRange){
-  if(!items.length)return items;
-  if(!range)return [];
+// Browser offsets and all lengths here are UTF-16 code units. Only an
+// operation that explains both unchanged sides can remove a marker directly.
+function verifiedRange(before:string,after:string,range?:EditRange){
+  if (!range || range.inputType?.startsWith("history")) return;
   let {start,end}=range;
   const delta=after.length-before.length;
-  if(start===end && delta<0){
-    const backward=start+delta>=0 && before.slice(0,start+delta)+before.slice(start)===after;
-    const forward=before.slice(0,start)+before.slice(start-delta)===after;
-    if(backward===forward)return [];
-    if(backward)start+=delta;else end-=delta;
+  if (start===end && delta<0) {
+    if (range.inputType?.endsWith("Backward")) start+=delta;
+    else if (range.inputType?.endsWith("Forward")) end-=delta;
+    else return;
   }
-  if(end+delta<start || before.slice(0,start)!==after.slice(0,start) || before.slice(end)!==after.slice(end+delta))return [];
-  return items.flatMap(m=>m.end<=start?[m]:m.start>=end?[{...m,start:m.start+delta,end:m.end+delta}]:[]);
+  if (start<0 || end<start || end>before.length || end+delta<start ||
+      before.slice(0,start)!==after.slice(0,start) || before.slice(end)!==after.slice(end+delta)) return;
+  return {start,end};
+}
+
+// History and mobile replacements need not report the affected range. Include
+// every possible placement of the shortest edit across repeated characters.
+// Never infer which copy of an identical marker represents a recipient.
+function uncertainRange(before:string,after:string){
+  const shortest=Math.min(before.length,after.length);
+  let prefix=0,suffix=0;
+  while(prefix<shortest && before[prefix]===after[prefix]) prefix++;
+  while(suffix<shortest && before[before.length-1-suffix]===after[after.length-1-suffix]) suffix++;
+  return {start:Math.min(prefix,shortest-suffix),end:Math.max(before.length-suffix,prefix+before.length-shortest)};
+}
+
+export function reconcileSelections(before:string,after:string,items:readonly Selection[],range?:EditRange){
+  if (!items.length || !after) return {mentions:[],invalidated:false};
+  const verified=verifiedRange(before,after,range);
+  const {start,end}=verified ?? uncertainRange(before,after);
+  const delta=after.length-before.length;
+  const mentions=items.flatMap(m=>m.end<=start?[m]:m.start>=end?[{...m,start:m.start+delta,end:m.end+delta}]:[]);
+  return {mentions,invalidated:!verified && mentions.length!==items.length};
+}
+
+export function editSelections(before:string,after:string,items:readonly Selection[],range?:EditRange){
+  return reconcileSelections(before,after,items,range).mentions;
 }
 export function insertMention(body:string,items:readonly Selection[],range:EditRange,option:MentionOption){
   const end=range.start+mentionMarker.length;

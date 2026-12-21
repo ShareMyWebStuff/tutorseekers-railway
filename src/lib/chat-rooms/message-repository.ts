@@ -86,6 +86,7 @@ function selectedReply(id:string|undefined,rows:readonly RoomChatMessage[]):{rep
 
 async function roomProjection(tx: ChatRoomTransaction): Promise<RoomChatRoom> {
   const room = tx.context.room ?? denied(), canSend = canSendRoomMessage(tx.context).allowed;
+  const mentions=mentionSettings();
   const activeMembers = (await tx.client.query<{ count: number }>('SELECT count(*)::int AS count FROM chat_room_member WHERE "roomId"=$1 AND "membershipStatus"=\'active\'', [room.id])).rows[0].count;
   return { id: room.id, name: room.name, description: room.description, subject: room.subject, educationLevel: room.educationLevel,
     rules: room.rules, visibility: room.visibility, audience: room.audience, status: room.status as RoomChatRoom["status"], postingMode: room.postingMode,
@@ -97,7 +98,7 @@ async function roomProjection(tx: ChatRoomTransaction): Promise<RoomChatRoom> {
         : room.postingMode === "owner_only" ? "Only the room tutor can post messages." : "Only the room tutor and moderators can post messages.",
     canLeave: canLeaveRoom(tx.context).allowed, canManage: canManageRoom(tx.context).allowed,
     canManageMembers: canModerateRoom(tx.context).allowed,
-    canModerateMessages: process.env.CHAT_ROOM_MODERATION_ENABLED === "true" && canModerateRoom(tx.context).allowed,...(mentionSettings().enabled?{mentionsEnabled:true}:{}),...(roomRepliesEnabled()?{repliesEnabled:true}:{}) };
+    canModerateMessages: process.env.CHAT_ROOM_MODERATION_ENABLED === "true" && canModerateRoom(tx.context).allowed,...(mentions.enabled?{mentionsEnabled:true,...(canSend?{mentionRecipientLimit:mentions.recipientLimit}:{})}:{}),...(roomRepliesEnabled()?{repliesEnabled:true}:{}) };
 }
 
 export async function roomMessageVisibilityKey(actor: TrustedMessagingActor, roomId: string, tx: ChatRoomTransaction, secret: string, includeModeration = false): Promise<string> {

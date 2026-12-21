@@ -52,7 +52,7 @@ test("versioned private event, mixed aggregation, one sound and exact withdrawal
   presenter.withdraw(mention.roomId,mention.messageId);
   assert.equal(presenter.getSnapshot()[0].count,1);assert.doesNotMatch(presenter.getSnapshot()[0].announcement,/mentioned/);
 });
-const room:RoomChatRoom={id:randomUUID(),name:"Room",description:null,subject:null,educationLevel:null,rules:null,visibility:"public",audience:"adults",status:"active",postingMode:"all_members",expiresAt:null,activeMembers:3,maxMembers:30,canSend:true,canLeave:true,canManage:false,readOnlyMessage:null,repliesEnabled:true,mentionsEnabled:true};
+const room:RoomChatRoom={id:randomUUID(),name:"Room",description:null,subject:null,educationLevel:null,rules:null,visibility:"public",audience:"adults",status:"active",postingMode:"all_members",expiresAt:null,activeMembers:3,maxMembers:30,canSend:true,canLeave:true,canManage:false,readOnlyMessage:null,repliesEnabled:true,mentionsEnabled:true,mentionRecipientLimit:10};
 const original={id:randomUUID(),body:mentionMarker,isOwnMessage:false,createdAt:new Date().toISOString(),displayName:"Other",mentions:[{start:0,end:12,label:"Alex",isCurrentUser:false}]};
 const page:RoomMessagePage={items:[original],room,visibilityKey:"same",direction:"initial",olderCursor:null,newerCursor:"after",rangeBeforeCursor:"before",rangeAfterCursor:"after",hasMoreNewer:false};
 for (const signal of ["membership", "moderation"]) {
@@ -140,3 +140,106 @@ for(const scenario of ["different recipient","same recipient","invalidation","un
     }
   });
 }
+
+async function composer(t:import("node:test").TestContext,limit=10){
+  const attempts:ChatAttempt[]=[];
+  let current={...room,mentionRecipientLimit:limit};
+  const c=createRoomChatController({context:"opaque",departure:null,room:current,page:{...page,room:current}},{
+    read:async()=>({...page,room:current,items:[],direction:"newer"}),
+    authority:async ids=>({allowedIds:ids,room:current,visibilityKey:"same"}),
+    send:async attempt=>{
+      attempts.push(attempt);
+      return {message:{...original,id:randomUUID(),body:attempt.body,isOwnMessage:true},idempotent:false};
+    }
+  },randomUUID);
+  t.after(()=>c.stop());await c.verify();
+  const add=(n:number,nonce="b")=>{
+    const {draft}=c.getSnapshot(),start=draft.length;
+    c.setDraft(draft+"@",{start,end:start,inputType:"insertText"});
+    return c.selectMention({start,end:start+1},{label:"Alex",reference:String.fromCharCode(65+n).repeat(43)+"."+nonce.repeat(50)});
+  };
+  return {c,add,attempts,async reduce(value:number){current={...current,mentionRecipientLimit:value};await c.verify();}};
+}
+
+for(const direction of ["Backward","Forward"])test("R46 repeated letters and spaces "+direction+" preserve outgoing references",async t=>{
+  const {c,add,attempts}=await composer(t);
+  add(0);c.setDraft(mentionMarker+" Hello  ",{start:13,end:13});add(1);
+  const refs=c.getSnapshot().mentions.map(m=>m.reference);
+  const remove=(at:number)=>{
+    const before=c.getSnapshot().draft;
+    const start=direction==="Backward"?at-1:at;
+    c.setDraft(before.slice(0,start)+before.slice(start+1),{start:at,end:at,inputType:"deleteContent"+direction});
+  };
+  remove(16);remove(18);
+  const prefix="\u{1f600}e\u0301 ";
+  c.setDraft(prefix+c.getSnapshot().draft,{start:0,end:0,inputType:"insertFromPaste"});
+  await c.send();
+  assert.equal(attempts.length,1);
+  assert.equal(attempts[0].body,prefix+"@Participant Helo @Participant ");
+  assert.deepEqual(attempts[0].mentions,[{start:5,end:17,reference:refs[0]},{start:23,end:35,reference:refs[1]}]);
+});
+
+test("R46 identical markers, directional deletion, cut, replacement and composition",()=>{
+  const items=[{...option,start:0,end:12},{...option,start:12,end:24,reference:"c"+reference.slice(1)}];
+  const both=mentionMarker.repeat(2);
+  for(const [inputType,kept] of [["deleteWordBackward",1],["deleteWordForward",0]] as const){
+    assert.deepEqual(editSelections(both,mentionMarker,items,{start:12,end:12,inputType}),[{...items[kept],start:0,end:12}]);
+  }
+  assert.deepEqual(editSelections(both,mentionMarker,items,{start:12,end:24,inputType:"deleteByCut"}),[items[0]]);
+  assert.deepEqual(editSelections(both,both,items,{start:12,end:24,inputType:"insertFromPaste"}),[items[0]]);
+  for(const inputType of ["insertReplacementText","insertCompositionText"]){
+    const changed=both.slice(0,3)+"xx"+both.slice(4);
+    assert.deepEqual(editSelections(both,changed,items,{start:3,end:4,inputType}),[{...items[1],start:13,end:25}]);
+  }
+  for(const inputType of ["historyUndo","historyRedo"]){
+    assert.deepEqual(editSelections(both+"abc",both+"a",items,{start:0,end:0,inputType}),items);
+  }
+});
+
+test("R46 uncertain duplicate deletion blocks send and preserves unrelated selections until review",async t=>{
+  const {c,add,attempts}=await composer(t);
+  add(0);add(1);c.setDraft(c.getSnapshot().draft+"end ",{start:26,end:26});add(2);
+  const last=c.getSnapshot().mentions[2];
+  const draft=c.getSnapshot().draft.slice(13);
+  c.setDraft(draft,{start:13,end:13,inputType:"historyUndo"});
+  assert.equal(c.getSnapshot().draft,draft);
+  assert(c.getSnapshot().mentionsInvalidated);
+  assert.deepEqual(c.getSnapshot().mentions,[{...last,start:17,end:29}]);
+  await c.send();assert.equal(attempts.length,0);
+  c.clearInvalidMentions();assert.equal(c.getSnapshot().mentions.length,1);
+  c.setDraft(draft);assert(c.getSnapshot().mentionsInvalidated);
+  c.setDraft("");assert(!c.getSnapshot().mentionsInvalidated);assert.equal(c.getSnapshot().mentions.length,0);
+});
+
+for(const limit of [3,10])test("R48 distinct limit "+limit+", immutable attempts and occurrence cap",async t=>{
+  const {c,add,attempts}=await composer(t,limit);
+  assert(c.selectReply(original));
+  for(let n=0;n<limit;n++)assert(add(n));
+  const before=c.getSnapshot();
+  assert.equal(add(limit),undefined);
+  assert.equal(c.getSnapshot().draft,before.draft+"@");
+  assert.deepEqual(c.getSnapshot().mentions,before.mentions);
+  assert.equal(c.getSnapshot().replyTarget,before.replyTarget);
+  assert.match(c.getSnapshot().error,new RegExp(String(limit)));
+  c.setDraft(before.draft,{start:before.draft.length,end:before.draft.length+1});
+  for(let n=limit;n<20;n++)assert(add(0,"z"));
+  assert.equal(add(0),undefined);assert.equal(c.getSnapshot().mentions.length,20);
+  assert.match(c.getSnapshot().error,/20/);
+  c.removeMention(0);assert.equal(add(limit),undefined);
+  c.removeMention(0);assert(add(limit));
+  assert.equal(attempts.length,0);
+});
+
+test("R48 replacement, reduced limits and malformed limits preserve corrections",async t=>{
+  const {c,add,attempts,reduce}=await composer(t,2);
+  add(0);add(1);
+  assert(c.selectMention({start:0,end:12},option));
+  assert.equal(c.getSnapshot().mentions.length,2);
+  const before=c.getSnapshot();
+  await reduce(1);await c.send();
+  assert.equal(attempts.length,0);assert.equal(c.getSnapshot().draft,before.draft);
+  assert.deepEqual(c.getSnapshot().mentions,before.mentions);
+  c.removeMention(1);await reduce(0);assert.equal(add(2),undefined);
+  await c.send();assert.equal(attempts.length,0);
+  await reduce(1);await c.send();assert.equal(attempts.length,1);
+});

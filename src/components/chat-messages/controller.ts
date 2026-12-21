@@ -1,6 +1,6 @@
 import type { RoomChatBootstrap, RoomChatMessage, RoomChatRoom, RoomMessagePage, RoomMessageReconcileInput, RoomMessageReconciliation, RoomMessageSendResult, RoomMessageVisibility } from "@/lib/chat-rooms/message-types";
-import {sameMentions,type MentionOption,type MentionSpan} from "../../../shared/chat-room-mentions";
-import {editSelections,insertMention,type Selection,type EditRange} from "./mention-edit";
+import {mentionLimitError,sameMentions,type MentionOption,type MentionSpan} from "../../../shared/chat-room-mentions";
+import {reconcileSelections,editSelections,insertMention,type Selection,type EditRange} from "./mention-edit";
 import { roomRetryFallbackMs } from "./retry-after";
 import { createPostingMuteReconciler } from "./posting-mute-reconciler";
 import { normalizeChatContent } from "../../../shared/chat-content-normalization";
@@ -625,13 +625,14 @@ export function createRoomChatController(initial: RoomChatSeed, transport: ChatT
     deny,
     setDraft(draft:string,range?:EditRange){
       if(state.access!=="ready")return;
-      const mentions=editSelections(state.draft,draft,state.mentions,range);
-      publish({draft,mentions,mentionsInvalidated:!!draft && (state.mentionsInvalidated || mentions.length<state.mentions.length && !range),error:"",...(duplicatePause?{notice:""}:{})});
+      const {mentions,invalidated}=reconcileSelections(state.draft,draft,state.mentions,range);
+      publish({draft,mentions,mentionsInvalidated:!!draft && (state.mentionsInvalidated || invalidated),error:"",...(duplicatePause?{notice:""}:{})});
     },
     selectMention(range:EditRange,option:MentionOption){
       if(!state.room?.mentionsEnabled||!state.room.canSend||!state.quotesReady||state.access!=="ready"||state.mentionsInvalidated)return;
       const {draft,mentions,caret}=insertMention(state.draft,state.mentions,range,option);
-      if(mentions.length>20 || [...draft].length>10000){publish({error:"Use up to 20 mentions and 10,000 characters."});return;}
+      const error=mentionLimitError(mentions,state.room.mentionRecipientLimit);
+      if(error || [...draft].length>10000){publish({error:error || "Use up to 10,000 characters."});return;}
       publish({draft,mentions,error:"",notice:"Mention selected."});
       return caret;
     },
@@ -639,9 +640,9 @@ export function createRoomChatController(initial: RoomChatSeed, transport: ChatT
       const item=state.mentions[index];
       if(!item)return;
       const draft=state.draft.slice(0,item.start)+state.draft.slice(item.end);
-      publish({draft,mentions:editSelections(state.draft,draft,state.mentions,item)});
+      publish({draft,error:"",mentions:editSelections(state.draft,draft,state.mentions,item)});
     },
-    clearInvalidMentions(){draftVersion++;publish({mentions:[],mentionsInvalidated:false,error:"",notice:"Mentions removed. Review the remaining plain text."});},
+    clearInvalidMentions(){draftVersion++;publish({mentionsInvalidated:false,error:"",notice:"Unavailable mentions cleared. Review the remaining text and selections."});},
     selectReply(message:RoomChatMessage){
       if(stopped||state.access!=="ready"||!state.quotesReady||!state.room?.canSend||!state.room.repliesEnabled)return false;
       const safe=protect(message);if(safe.removed)return false;replyVersion++;
@@ -658,6 +659,8 @@ export function createRoomChatController(initial: RoomChatSeed, transport: ChatT
         publish({error:"This matches an unconfirmed message. Choose Retry message to check it, or Dismiss reminder before sending a new copy."});
         return Promise.resolve();
       }
+      const limitError=mentionLimitError(state.mentions,state.room?.mentionRecipientLimit);
+      if(limitError){publish({error:limitError});return Promise.resolve();}
       if (state.failed.length >= 5) { publish({ error: "Retry your unconfirmed messages before sending another new message." }); return Promise.resolve(); }
       return submit({ id: uuid(), body: state.draft,...(state.mentions.length?{mentions:state.mentions.map(({start,end,reference})=>({start,end,reference}))}:{}),...(state.replyTarget?{replyToMessageId:state.replyTarget.id}:{}) });
     },

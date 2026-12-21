@@ -9,7 +9,7 @@ import {createMessagingRepository} from "../../src/lib/messaging/repository";
 import {replyEnvironment} from "../chat-reply-test-helpers";
 
 test("native group mentions, authenticated delivery, retries and authority loss",{timeout:240000},async t=>{
-  replyEnvironment(t,{CHAT_MESSAGE_MENTIONS_ENABLED:"true"});
+  replyEnvironment(t,{CHAT_MESSAGE_MENTIONS_ENABLED:"true",CHAT_MESSAGE_MAX_MENTIONS:"2"});
   const f=await moderationBrowserFixture(t),roomId=f.moderationRooms.ordinary.id;
   await f.pool.query(`UPDATE "user" SET name=CASE WHEN id=$1 THEN 'Fictional Hazel' ELSE 'Fictional River' END WHERE id=ANY($2::text[])`,
     [f.members.guardian.userId,[f.members.guardian.userId,f.members.tutor.userId]]);
@@ -24,6 +24,118 @@ test("native group mentions, authenticated delivery, retries and authority loss"
   const ready=()=>untilTutor(()=>page.getByRole("button",{name:"Search messages",exact:true}).isEnabled(),"No current room subscription");
   const mentionReady=()=>page.getByText("Type @ to mention a recent participant",{exact:true}).waitFor();
   await ready();await mentionReady();
+  const submissions: {body:string;mentions?:{start:number;end:number;reference:string}[]}[]=[];
+  page.on("request",request=>{
+    if(request.method()==="POST" && new URL(request.url()).pathname===messages)submissions.push(request.postDataJSON());
+  });
+  await t.test("R47 Enter during debounce and a held request never sends, then Enter selects once",async()=>{
+    const path="**/mentions/suggestions";
+    let release!:()=>void,started!:()=>void;
+    const gate=new Promise<void>(done=>{release=done;}),waiting=new Promise<void>(done=>{started=done;});
+    let reference="";
+    await page.route(path,async route=>{
+      started();
+      const response=await route.fetch();
+      reference=(await response.json()).items[0].reference;
+      await gate;
+      await route.fulfill({response}).catch(()=>undefined);
+    });
+    try{
+      await editor.fill("Can you help @Haz");
+      assert(await page.getByText("Finding recent participants...",{exact:true}).isVisible());
+      await editor.press("Enter");
+      assert.equal(await editor.inputValue(),"Can you help @Haz");
+      assert.equal(await page.getByRole("listbox",{name:"Mention a recent participant"}).count(),1);
+      await waiting;
+      for(let n=0;n<3;n++)await editor.press("Enter");
+      assert.equal(await editor.inputValue(),"Can you help @Haz");
+      release();await option.waitFor();
+      assert.equal(submissions.length,0);
+      assert.equal(await editor.getAttribute("aria-activedescendant"),"mention-0");
+      await editor.press("Enter");
+      await page.getByRole("button",{name:/Remove mention 1 of Fictional Hazel/}).waitFor();
+      assert.equal(await editor.inputValue(),"Can you help @Participant ");
+      assert.equal(submissions.length,0);
+      await editor.press("End");await editor.pressSequentially("Hello");
+      await editor.press("ArrowLeft");await editor.press("ArrowLeft");await editor.press("Backspace");
+      await editor.press("Home");await editor.pressSequentially("aa");await editor.press("ArrowLeft");await editor.press("Delete");
+      await editor.press("Enter");
+      await untilTutor(async()=>await editor.inputValue()==="","Edited mention did not send.");
+      assert.equal(submissions.length,1);
+      assert.equal(submissions[0].body,"aCan you help @Participant Helo");
+      assert.deepEqual(submissions[0].mentions,[{start:14,end:26,reference}]);
+    }finally{release();await page.unroute(path);}
+  });
+  await t.test("R47 empty and failed lookups consume Enter, Escape keeps reply and Shift+Enter adds a line",async()=>{
+    const path="**/mentions/suggestions",count=submissions.length;
+    await page.locator('article[data-message-id="'+parent.id+'"]').getByRole("button",{name:"Message actions"}).click();
+    await page.getByRole("menuitem",{name:"Reply",exact:true}).click();
+    const cancel=page.getByRole("button",{name:"Cancel reply"});
+    await editor.fill("Draft @Nobody");await page.getByText(/No recent matches/).waitFor();
+    await editor.press("Enter");await editor.press("Escape");assert(await cancel.isVisible());
+    await page.route(path,route=>route.fulfill({status:503,json:{ok:false}}));
+    try{
+      await editor.fill("Draft @Haz");await page.getByText("Suggestions unavailable. Try again.").waitFor();
+      await editor.press("Enter");assert.equal(await editor.inputValue(),"Draft @Haz");
+      await editor.press("Shift+Enter");assert.equal(await editor.inputValue(),"Draft @Haz\n");
+      assert.equal(submissions.length,count);
+    }finally{await page.unroute(path);}
+    await cancel.click();
+    await editor.fill("Plain text @Nobody");await page.getByText(/No recent matches/).waitFor();
+    await editor.press("Escape");await editor.press("Enter");
+    await untilTutor(async()=>await editor.inputValue()==="","Enter after dismissal did not send.");
+    assert.equal(submissions.length,count+1);assert.equal(submissions[count].body,"Plain text @Nobody");
+    assert.equal(submissions[count].mentions,undefined);
+  });
+  await t.test("R48 third recipient is refused without losing the first two",async()=>{
+    const count=submissions.length;
+    await editor.fill("@Haz");await option.waitFor();await editor.press("Enter");
+    await editor.press("End");await editor.pressSequentially("@Riv");
+    await page.getByRole("option",{name:"Fictional River"}).waitFor();await editor.press("Enter");
+    await editor.press("End");await editor.pressSequentially("@Jor");
+    await page.getByRole("option",{name:"Fictional Jordan"}).waitFor();
+    const before=await editor.inputValue();
+    await editor.press("Enter");assert.equal(await editor.inputValue(),before);
+    await page.getByText(/up to 2 different people/).waitFor();
+    assert.equal(await page.getByRole("button",{name:/Remove mention/}).count(),2);
+    assert.equal(submissions.length,count);
+    await editor.fill("");
+  });
+  await t.test("R46 cancelled beforeinput cannot attribute a later ambiguous deletion to the wrong person",async()=>{
+    const count=submissions.length;
+    await editor.fill("@Haz");await option.waitFor();await editor.press("Enter");
+    await editor.press("End");await editor.pressSequentially("@Riv");
+    await page.getByRole("option",{name:"Fictional River"}).waitFor();await editor.press("Enter");
+    await editor.evaluate(element=>{
+      if(!(element instanceof HTMLTextAreaElement))throw Error("Expected a textarea");
+      element.setSelectionRange(0,13);
+      element.addEventListener("beforeinput",event=>event.preventDefault(),{once:true});
+      element.dispatchEvent(new InputEvent("beforeinput",{bubbles:true,cancelable:true,inputType:"deleteContentForward"}));
+      // An unrelated mobile edit arrives without its own beforeinput.
+      const setter=Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,"value")?.set;
+      if(!setter)throw Error("Missing textarea setter");
+      setter.call(element,element.value.slice(13));
+      element.dispatchEvent(new InputEvent("input",{bubbles:true,inputType:"deleteContentForward"}));
+    });
+    await page.getByRole("button",{name:"Clear unavailable mentions"}).waitFor();
+    assert.equal(await editor.inputValue(),"@Participant ");
+    assert(await page.getByRole("button",{name:"Send message",exact:true}).isDisabled());
+    await editor.press("Enter");assert.equal(submissions.length,count);
+    await editor.fill("");
+    assert.equal(await page.getByRole("button",{name:"Clear unavailable mentions"}).count(),0);
+  });
+  await t.test("R47 composing Enter leaves suggestions alone and deliberate Send still works",async()=>{
+    const count=submissions.length;
+    await editor.fill("Explicit send @Haz");await option.waitFor();
+    await editor.dispatchEvent("keydown",{key:"Enter",isComposing:true});
+    assert.equal(await editor.inputValue(),"Explicit send @Haz");assert(await option.isVisible());
+    assert.equal(submissions.length,count);
+    await page.getByRole("button",{name:"Send message",exact:true}).click();
+    await untilTutor(async()=>await editor.inputValue()==="","Explicit submission did not complete.");
+    assert.equal(submissions.length,count+1);
+    assert.equal(submissions[count].body,"Explicit send @Haz");
+    assert.equal(submissions[count].mentions,undefined);
+  });
   await t.test("literal @, keyboard, repeated pointer selections, narrow widths and explicit removal",async()=>{
     await editor.fill("student@example.com");assert.equal(await option.count(),0);
     await editor.fill("@");await option.waitFor();await editor.press("ArrowDown");await editor.press("ArrowUp");await editor.press("Escape");
@@ -201,8 +313,10 @@ test("native group mentions, authenticated delivery, retries and authority loss"
     await page.route(path,route=>{count++;return route.fulfill({status:429,headers:{"Retry-After":"60"},json:{ok:false}});});
     try{
       await editor.fill("@Haz");await page.getByText("Please wait before searching again.").waitFor();
+      const before=submissions.length;
+      await editor.press("Enter");assert.equal(await editor.inputValue(),"@Haz");
       await editor.press("Escape");await editor.fill("@Riv");await page.getByText("Please wait before searching again.").waitFor();
-      assert.equal(count,1);await editor.press("Escape");
+      assert.equal(count,1);assert.equal(submissions.length,before);await editor.press("Escape");
     }finally{await page.unroute(path);}
   });
   await t.test("logout and account replacement discard protected draft state",async()=>{

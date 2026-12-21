@@ -70,7 +70,7 @@ function projectRoom(room: RoomChatRoom): RoomChatRoom {
     readOnlyMessage: room.readOnlyMessage, canLeave: room.canLeave, canManage: room.canManage,
     ...(room.canModerateMessages === undefined ? {} : { canModerateMessages: room.canModerateMessages }),
     ...(room.canManageMembers === undefined ? {} : { canManageMembers: room.canManageMembers }),
-    ...(room.postingMute === undefined ? {} : { postingMute: { muted: room.postingMute.muted, expiresAt: room.postingMute.expiresAt, serverNow: room.postingMute.serverNow } }),...(room.mentionsEnabled===true?{mentionsEnabled:true}:{}),...(room.repliesEnabled===undefined?{}:{repliesEnabled:room.repliesEnabled}) };
+    ...(room.postingMute === undefined ? {} : { postingMute: { muted: room.postingMute.muted, expiresAt: room.postingMute.expiresAt, serverNow: room.postingMute.serverNow } }),...(room.mentionsEnabled===true?{mentionsEnabled:true,mentionRecipientLimit:room.mentionRecipientLimit}:{}),...(room.repliesEnabled===undefined?{}:{repliesEnabled:room.repliesEnabled}) };
 }
 export function projectMessage(message: RoomChatMessage): RoomChatMessage {
   if(message.mentions!==undefined && (message.removed||!validMentions(message.body,message.mentions,true)))throw new MessageHttpError(503,"UNAVAILABLE");

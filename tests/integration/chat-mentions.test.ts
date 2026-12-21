@@ -35,6 +35,28 @@ test("structured room mentions",async t=>{
     };
     return {input,suggest,send,update,roomId};
   };
+  await t.test("R48 room authority reports the static cap and enforces it without exposing remaining allowance",async sub=>{
+    replyEnvironment(sub,{CHAT_MESSAGE_MAX_MENTIONS:"3",CHAT_MENTION_RECIPIENT_LIMIT:"30"});
+    const {roomId,input,suggest}=await make();
+    const view=async()=>(await f.web.open(f.o,{roomId})).page.room;
+    assert.equal((await view()).mentionRecipientLimit,3);
+    const [rowan]=await suggest("Rowan"),[alex]=await suggest("Alex");
+    assert.notEqual(alex.reference,input.mentions[0].reference);
+    process.env.CHAT_MENTION_RECIPIENT_LIMIT="1";
+    assert.equal((await view()).mentionRecipientLimit,1);
+    const withSecond=(reference:string)=>({...input,mentions:[input.mentions[0],{...input.mentions[1],reference}]});
+    await assert.rejects(f.web.send(f.o,withSecond(rowan.reference)),{code:"MENTION_UNAVAILABLE"});
+    assert.equal((await f.web.open(f.o,{roomId})).page.items.length,2);
+    const message=(await f.web.send(f.o,withSecond(alex.reference))).message;
+    assert.equal(message.mentions?.length,2);
+    const alerts=await targets(message.id);
+    assert.equal(alerts.length,1);assert.equal(alerts[0].payload.kind,"mention");
+    assert.equal((await view()).mentionRecipientLimit,1);
+    process.env.CHAT_MESSAGE_MAX_MENTIONS="invalid";
+    const disabled=await view();
+    assert.equal(disabled.mentionsEnabled,undefined);
+    assert.equal(disabled.mentionRecipientLimit,undefined);
+  });
   await t.test("room and actor scoping, canonical replay, repeated mentions and atomic replies",async()=>{
     const {input,suggest,roomId}=await make();
     assert.equal((await suggest()).length,2);
@@ -136,6 +158,7 @@ test("structured room mentions",async t=>{
     const [{reference:second}]=await suggest("Rowan");
     replyEnvironment(sub,{CHAT_MESSAGE_MENTIONS_ENABLED:"true",CHAT_MESSAGE_MAX_MENTIONS:"1",CHAT_MENTION_SEARCH_REQUEST_LIMIT:"1"});
     await assert.rejects(f.web.send(f.o,{...input,mentions:[input.mentions[0],{...input.mentions[1],reference:second}]}),{code:"MENTION_UNAVAILABLE"});
+    assert.equal((await f.web.open(f.o,{roomId})).room.mentionRecipientLimit,1);
     const limits=await Promise.all([1,2].map(()=>f.web.rateLimit(f.o,{action:"mention-search"})));
     assert.equal(limits.filter(r=>r.allowed).length,1);
     assert(limits.some(r=>!r.allowed&&r.retryAfter>0));
