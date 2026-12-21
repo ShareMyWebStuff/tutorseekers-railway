@@ -1,5 +1,5 @@
 {
-  "migrationDigest": "8dfe7e631fecd57ff456a44a563a6adfd2007f38250268edb079175763dcf1ef",
+  "migrationDigest": "fa27c675537a20a7ec18847c6af1080318c0305f86ae2cd458a322a8bf09f9c7",
   "catalog": {
     "column:account_group_notification_preference.content": {
       "type": "text",
@@ -84,6 +84,10 @@
     "column:chat_room_audit_event.metadata": {
       "type": "jsonb",
       "required": true
+    },
+    "column:chat_room_audit_event.pinMessageId": {
+      "type": "uuid",
+      "required": false
     },
     "column:chat_room_audit_event.roomId": {
       "type": "uuid",
@@ -455,6 +459,30 @@
     },
     "column:chat_room_message_moderation.updatedAt": {
       "type": "timestamp with time zone",
+      "required": true
+    },
+    "column:chat_room_message_pin.active": {
+      "type": "boolean",
+      "required": true
+    },
+    "column:chat_room_message_pin.createdAt": {
+      "type": "timestamp with time zone",
+      "required": true
+    },
+    "column:chat_room_message_pin.messageId": {
+      "type": "uuid",
+      "required": true
+    },
+    "column:chat_room_message_pin.pinnedByIdentityId": {
+      "type": "uuid",
+      "required": true
+    },
+    "column:chat_room_message_pin.revision": {
+      "type": "bigint",
+      "required": true
+    },
+    "column:chat_room_message_pin.roomId": {
+      "type": "uuid",
       "required": true
     },
     "column:chat_room_message_rate_limit.action": {
@@ -1049,22 +1077,32 @@
     "constraint:chat_room_audit_event.chat_room_audit_actor_required": {
       "type": "c",
       "valid": true,
-      "definition": "CHECK (((\"actorIdentityId\" IS NOT NULL) OR (\"eventType\" = 'membership_workflow_invalidated'::text) OR (((\"eventType\" = 'membership_integrity_corrected'::text) AND ((metadata ->> 'source'::text) = 'draft_integrity'::text)) IS TRUE)))"
+      "definition": "CHECK (((\"actorIdentityId\" IS NOT NULL) OR (\"eventType\" = 'membership_workflow_invalidated'::text) OR (((\"eventType\" = 'membership_integrity_corrected'::text) AND ((metadata ->> 'source'::text) = 'draft_integrity'::text)) IS TRUE) OR ((\"eventType\" = 'pin_retired'::text) AND (metadata = '{\"source\": \"case_protection\"}'::jsonb) AND (\"targetIdentityId\" IS NULL))))"
     },
     "constraint:chat_room_audit_event.chat_room_audit_event_actorIdentityId_fkey": {
       "type": "f",
       "valid": true,
       "definition": "FOREIGN KEY (\"actorIdentityId\") REFERENCES messaging_identity(id)"
     },
+    "constraint:chat_room_audit_event.chat_room_audit_event_check": {
+      "type": "c",
+      "valid": true,
+      "definition": "CHECK (((\"eventType\" = ANY (ARRAY['message_pinned'::text, 'message_unpinned'::text, 'pin_retired'::text])) = (\"pinMessageId\" IS NOT NULL)))"
+    },
     "constraint:chat_room_audit_event.chat_room_audit_event_eventType_check": {
       "type": "c",
       "valid": true,
-      "definition": "CHECK ((\"eventType\" = ANY (ARRAY['room_created'::text, 'room_updated'::text, 'room_status_changed'::text, 'member_added'::text, 'member_status_changed'::text, 'member_role_changed'::text, 'restriction_imposed'::text, 'restriction_strengthened'::text, 'restriction_cleared'::text, 'membership_restored'::text, 'moderator_assigned'::text, 'moderator_removed'::text, 'membership_removed'::text, 'voluntary_departure'::text, 'membership_integrity_corrected'::text, 'membership_requested'::text, 'membership_request_cancelled'::text, 'membership_request_approved'::text, 'membership_request_declined'::text, 'invitation_created'::text, 'invitation_accepted'::text, 'invitation_declined'::text, 'invitation_revoked'::text, 'invitation_expired'::text, 'membership_workflow_resolved'::text, 'membership_workflow_invalidated'::text, 'posting_mute_applied'::text, 'posting_mute_extended'::text, 'posting_mute_revoked'::text])))"
+      "definition": "CHECK ((\"eventType\" = ANY (ARRAY['room_created'::text, 'room_updated'::text, 'room_status_changed'::text, 'member_added'::text, 'member_status_changed'::text, 'member_role_changed'::text, 'restriction_imposed'::text, 'restriction_strengthened'::text, 'restriction_cleared'::text, 'membership_restored'::text, 'moderator_assigned'::text, 'moderator_removed'::text, 'membership_removed'::text, 'voluntary_departure'::text, 'membership_integrity_corrected'::text, 'membership_requested'::text, 'membership_request_cancelled'::text, 'membership_request_approved'::text, 'membership_request_declined'::text, 'invitation_created'::text, 'invitation_accepted'::text, 'invitation_declined'::text, 'invitation_revoked'::text, 'invitation_expired'::text, 'membership_workflow_resolved'::text, 'membership_workflow_invalidated'::text, 'posting_mute_applied'::text, 'posting_mute_extended'::text, 'posting_mute_revoked'::text, 'message_pinned'::text, 'message_unpinned'::text, 'pin_retired'::text, 'platform_pin_review'::text])))"
     },
     "constraint:chat_room_audit_event.chat_room_audit_event_metadata_check": {
       "type": "c",
       "valid": true,
-      "definition": "CHECK (chat_room_audit_metadata_valid(metadata))"
+      "definition": "CHECK ((chat_room_audit_metadata_valid(metadata) OR ((\"eventType\" = 'pin_retired'::text) AND (\"actorIdentityId\" IS NULL) AND (\"targetIdentityId\" IS NULL) AND (metadata = '{\"source\": \"case_protection\"}'::jsonb))))"
+    },
+    "constraint:chat_room_audit_event.chat_room_audit_event_pinMessageId_roomId_fkey": {
+      "type": "f",
+      "valid": true,
+      "definition": "FOREIGN KEY (\"pinMessageId\", \"roomId\") REFERENCES chat_room_message(id, \"roomId\")"
     },
     "constraint:chat_room_audit_event.chat_room_audit_event_pkey": {
       "type": "p",
@@ -1490,6 +1528,36 @@
       "type": "f",
       "valid": true,
       "definition": "FOREIGN KEY (\"roomId\") REFERENCES chat_room(id)"
+    },
+    "constraint:chat_room_message_pin.chat_room_message_pin_messageId_roomId_fkey": {
+      "type": "f",
+      "valid": true,
+      "definition": "FOREIGN KEY (\"messageId\", \"roomId\") REFERENCES chat_room_message(id, \"roomId\")"
+    },
+    "constraint:chat_room_message_pin.chat_room_message_pin_pinnedByIdentityId_fkey": {
+      "type": "f",
+      "valid": true,
+      "definition": "FOREIGN KEY (\"pinnedByIdentityId\") REFERENCES messaging_identity(id)"
+    },
+    "constraint:chat_room_message_pin.chat_room_message_pin_pkey": {
+      "type": "p",
+      "valid": true,
+      "definition": "PRIMARY KEY (\"roomId\", \"messageId\")"
+    },
+    "constraint:chat_room_message_pin.chat_room_message_pin_revision_check": {
+      "type": "c",
+      "valid": true,
+      "definition": "CHECK ((revision > 0))"
+    },
+    "constraint:chat_room_message_pin.chat_room_message_pin_roomId_fkey": {
+      "type": "f",
+      "valid": true,
+      "definition": "FOREIGN KEY (\"roomId\") REFERENCES chat_room(id)"
+    },
+    "constraint:chat_room_message_pin.chat_room_message_pin_roomId_revision_key": {
+      "type": "u",
+      "valid": true,
+      "definition": "UNIQUE (\"roomId\", revision)"
     },
     "constraint:chat_room_message_rate_limit.chat_room_message_rate_limit_action_check": {
       "type": "c",
@@ -2183,6 +2251,15 @@
       "volatility": "v",
       "securityDefiner": false
     },
+    "function:chat_room_guard_active_pin()": {
+      "body": "\nDECLARE unavailable boolean;\nBEGIN\n  IF current_setting('transaction_isolation') IN ('repeatable read','serializable') THEN\n    RAISE EXCEPTION USING ERRCODE='25000',MESSAGE='Room writes require a fresh read committed snapshot.';\n  END IF;\n  EXECUTE format('SELECT 1 FROM %I.chat_room WHERE id=$1 FOR UPDATE NOWAIT',TG_TABLE_SCHEMA) USING NEW.\"roomId\";\n  EXECUTE format('SELECT EXISTS(SELECT 1 FROM %I.chat_room_moderation_case\n    WHERE \"messageId\"=$1 AND protected)',TG_TABLE_SCHEMA) INTO unavailable USING NEW.\"messageId\";\n  IF unavailable THEN\n    RAISE EXCEPTION USING ERRCODE='23514',MESSAGE='Message unavailable.';\n  END IF;\n  RETURN NEW;\nEND ",
+      "result": "trigger",
+      "settings": [
+        "search_path=pg_catalog"
+      ],
+      "volatility": "v",
+      "securityDefiner": false
+    },
     "function:chat_room_guard_audit()": {
       "body": "\nBEGIN\n  IF TG_OP<>'INSERT' THEN RAISE EXCEPTION USING ERRCODE='23514',MESSAGE='Chat room audit events are append only.'; END IF;\n  IF NEW.\"eventType\"='room_created' AND NEW.metadata NOT IN (\n    '{}'::jsonb,'{\"status\":\"draft\"}'::jsonb,'{\"status\":\"active\"}'::jsonb\n  ) THEN\n    RAISE EXCEPTION USING ERRCODE='23514',MESSAGE='Chat room creation audit metadata requires a validated initial status.';\n  END IF;\n  NEW.\"createdAt\":=pg_catalog.clock_timestamp(); RETURN NEW;\nEND;\n",
       "result": "trigger",
@@ -2402,6 +2479,15 @@
     "function:chat_room_publish_live_change(kind text, room_id uuid, message_id uuid, user_id text)": {
       "body": "\nDECLARE payload jsonb;\nBEGIN\n  IF kind NOT IN ('chat.room.message_created','chat.room.access_changed','chat.room.account_changed','chat.room.membership_changed') THEN\n    RAISE EXCEPTION 'Unsupported room change';\n  END IF;\n  payload := jsonb_build_object('version',1,'eventId',gen_random_uuid()::text,'type',kind,\n    'occurredAt',to_char(clock_timestamp() AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"'));\n  IF kind='chat.room.account_changed' THEN payload:=payload||jsonb_build_object('userId',user_id);\n  ELSE payload:=payload||jsonb_build_object('roomId',room_id);\n    IF kind='chat.room.message_created' THEN payload:=payload||jsonb_build_object('messageId',message_id); END IF;\n    IF kind='chat.room.membership_changed' THEN\n      IF user_id IS NULL THEN RAISE EXCEPTION 'Membership routing requires its account'; END IF;\n      payload:=payload||jsonb_build_object('userId',user_id);\n    END IF;\n  END IF;\n  IF kind='chat.room.membership_changed' AND octet_length(payload::text)>2048 THEN\n    -- A valid database account can have a large UTF-8 identifier. Precision\n    -- must never turn its old room fence into a silently dropped notification.\n    payload:=(payload-'userId')||jsonb_build_object('type','chat.room.access_changed');\n  END IF;\n  IF octet_length(payload::text)<=2048 THEN PERFORM pg_notify('tutorseekers_realtime',payload::text); END IF;\nEND ",
       "result": "void",
+      "settings": [
+        "search_path=pg_catalog"
+      ],
+      "volatility": "v",
+      "securityDefiner": false
+    },
+    "function:chat_room_retire_pin()": {
+      "body": "\nDECLARE retired uuid; audit_id uuid; actor uuid; reason jsonb:='{}'; payload text;\nBEGIN\n  IF TG_TABLE_NAME='chat_room_moderation_case' AND TG_OP='UPDATE' THEN\n    IF OLD.protected THEN RETURN NEW; END IF;\n  END IF;\n  IF current_setting('transaction_isolation') IN ('repeatable read','serializable') THEN\n    RAISE EXCEPTION USING ERRCODE='25000',MESSAGE='Room writes require a fresh read committed snapshot.';\n  END IF;\n  EXECUTE format('SELECT 1 FROM %I.chat_room WHERE id=$1 FOR UPDATE NOWAIT',TG_TABLE_SCHEMA) USING NEW.\"roomId\";\n  EXECUTE format('UPDATE %1$I.chat_room_message_pin SET active=false,\n    revision=(SELECT max(revision)+1 FROM %1$I.chat_room_message_pin WHERE \"roomId\"=$1)\n    WHERE \"roomId\"=$1 AND \"messageId\"=$2 AND active RETURNING \"messageId\"',TG_TABLE_SCHEMA)\n    INTO retired USING NEW.\"roomId\",NEW.\"messageId\";\n  IF retired IS NULL THEN\n    -- A suppressed UPDATE (for example, a rejecting BEFORE trigger) is\n    -- not a successful no-op when the active row still exists.\n    EXECUTE format('SELECT \"messageId\" FROM %I.chat_room_message_pin\n      WHERE \"roomId\"=$1 AND \"messageId\"=$2 AND active',TG_TABLE_SCHEMA)\n      INTO retired USING NEW.\"roomId\",NEW.\"messageId\";\n    IF retired IS NOT NULL THEN\n      RAISE EXCEPTION USING ERRCODE='23514',MESSAGE='Pin retirement failed.';\n    END IF;\n    RETURN NEW;\n  END IF;\n\n  IF TG_TABLE_NAME='chat_room_message_moderation' THEN\n    EXECUTE format('SELECT \"actorIdentityId\" FROM %I.chat_room_moderation_action WHERE id=$1',TG_TABLE_SCHEMA)\n      INTO STRICT actor USING NEW.\"lastActionId\";\n  ELSE\n    reason:='{\"source\":\"case_protection\"}';\n  END IF;\n  EXECUTE format('INSERT INTO %I.chat_room_audit_event (\"roomId\",\"actorIdentityId\",\"eventType\",\"pinMessageId\",metadata)\n    VALUES ($1,$2,''pin_retired'',$3,$4) RETURNING id',TG_TABLE_SCHEMA)\n    INTO STRICT audit_id USING NEW.\"roomId\",actor,NEW.\"messageId\",reason;\n\n  -- A removal already has a moderation invalidation. Protection alone\n  -- leaves the original visible and needs the ordinary pin invalidation.\n  IF actor IS NULL THEN\n    payload:=json_build_object('version',1,'eventId',gen_random_uuid(),'type','chat.room.pins_changed',\n      'occurredAt',to_char(clock_timestamp() AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"'),\n      'roomId',NEW.\"roomId\",'messageId',NEW.\"messageId\")::text;\n    PERFORM pg_notify('tutorseekers_realtime',payload);\n  END IF;\n  RETURN NEW;\nEND ",
+      "result": "trigger",
       "settings": [
         "search_path=pg_catalog"
       ],
@@ -2685,6 +2771,11 @@
       "valid": true,
       "definition": "CREATE INDEX chat_content_room ON chat_room_content_acceptance USING btree (\"roomId\")"
     },
+    "index:chat_room_active_pins_idx": {
+      "ready": true,
+      "valid": true,
+      "definition": "CREATE INDEX chat_room_active_pins_idx ON chat_room_message_pin USING btree (\"roomId\", \"createdAt\" DESC, \"messageId\" DESC) WHERE active"
+    },
     "index:chat_room_admin_create_request_pkey": {
       "ready": true,
       "valid": true,
@@ -2809,6 +2900,16 @@
       "ready": true,
       "valid": true,
       "definition": "CREATE INDEX chat_room_message_moderation_removed_idx ON chat_room_message_moderation USING btree (\"messageId\") WHERE removed"
+    },
+    "index:chat_room_message_pin_pkey": {
+      "ready": true,
+      "valid": true,
+      "definition": "CREATE UNIQUE INDEX chat_room_message_pin_pkey ON chat_room_message_pin USING btree (\"roomId\", \"messageId\")"
+    },
+    "index:chat_room_message_pin_roomId_revision_key": {
+      "ready": true,
+      "valid": true,
+      "definition": "CREATE UNIQUE INDEX \"chat_room_message_pin_roomId_revision_key\" ON chat_room_message_pin USING btree (\"roomId\", revision)"
     },
     "index:chat_room_message_pkey": {
       "ready": true,
@@ -3055,6 +3156,11 @@
       "kind": "r",
       "forceRls": false
     },
+    "table:chat_room_message_pin": {
+      "rls": false,
+      "kind": "r",
+      "forceRls": false
+    },
     "table:chat_room_message_rate_limit": {
       "rls": false,
       "kind": "r",
@@ -3268,6 +3374,24 @@
       "attributes": "",
       "localFunction": true
     },
+    "trigger:chat_room_message_moderation.chat_room_retire_removed_pin": {
+      "type": 21,
+      "enabled": "O",
+      "function": "chat_room_retire_pin",
+      "arguments": "",
+      "condition": "CREATE TRIGGER chat_room_retire_removed_pin AFTER INSERT OR UPDATE OF removed ON __schema__.chat_room_message_moderation FOR EACH ROW WHEN (new.removed) EXECUTE FUNCTION chat_room_retire_pin()",
+      "attributes": "3",
+      "localFunction": true
+    },
+    "trigger:chat_room_message_pin.chat_room_active_pin_guard": {
+      "type": 23,
+      "enabled": "O",
+      "function": "chat_room_guard_active_pin",
+      "arguments": "",
+      "condition": "CREATE TRIGGER chat_room_active_pin_guard BEFORE INSERT OR UPDATE ON __schema__.chat_room_message_pin FOR EACH ROW WHEN (new.active) EXECUTE FUNCTION chat_room_guard_active_pin()",
+      "attributes": "",
+      "localFunction": true
+    },
     "trigger:chat_room_message_report.chat_room_message_report_guard": {
       "type": 31,
       "enabled": "O",
@@ -3346,6 +3470,15 @@
       "function": "chat_room_moderation_guard_case",
       "arguments": "",
       "condition": "CREATE TRIGGER chat_room_moderation_case_guard BEFORE INSERT OR DELETE OR UPDATE ON __schema__.chat_room_moderation_case FOR EACH ROW EXECUTE FUNCTION chat_room_moderation_guard_case()",
+      "attributes": "",
+      "localFunction": true
+    },
+    "trigger:chat_room_moderation_case.chat_room_retire_protected_pin": {
+      "type": 21,
+      "enabled": "O",
+      "function": "chat_room_retire_pin",
+      "arguments": "",
+      "condition": "CREATE TRIGGER chat_room_retire_protected_pin AFTER INSERT OR UPDATE ON __schema__.chat_room_moderation_case FOR EACH ROW WHEN (new.protected) EXECUTE FUNCTION chat_room_retire_pin()",
       "attributes": "",
       "localFunction": true
     },

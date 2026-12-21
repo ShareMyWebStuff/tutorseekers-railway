@@ -1,3 +1,5 @@
+import {canManagePins,changePin,nextPinRevision,orderedPinsSql,pinLimit} from "./pins";
+import type {PinCommand,PinList} from "../../../shared/chat-room-pins";
 import { mentionCodec, mentionSettings, mentionViews, type DecodedMentions } from "./mentions";
 import { createHmac } from "node:crypto";
 import type { Pool } from "pg";
@@ -69,14 +71,16 @@ export async function projectMessages(tx: ChatRoomTransaction, messages: readonl
     ...(!message.removed&&byId.get(message.id)?.isReply?{replyTo:byId.get(message.id)!.parentId?{status:"available" as const,id:byId.get(message.id)!.parentId!,displayName:byId.get(message.id)!.parentName,preview:byId.get(message.id)!.preview,moderationRevision:byId.get(message.id)!.parentRevision}:{status:"unavailable" as const}}:{}) }));
 }
 
+export const retainedMessagesSql=`SELECT ${safeRoomMessageColumns()} FROM chat_room_message message
+    LEFT JOIN chat_room_message_moderation moderation ON moderation."messageId"=message.id
+    WHERE message."roomId"=$1 AND message.id=ANY($2::uuid[]) AND message."messageSequence">=$3::bigint
+      AND ${unblockedIdentityPredicate('message."senderIdentityId"', '$4::uuid')}`;
+
 /** A retained ID can stay readable while its original body is removed. Always
  * replace its projection, including targets outside the newly fetched page. */
 async function retainedMessages(tx: ChatRoomTransaction, roomId: string, history: string, ids: readonly string[]): Promise<readonly RoomChatMessage[]> {
   if (!ids.length) return [];
-  const rows = (await tx.client.query<ChatRoomMessage>(`SELECT ${safeRoomMessageColumns()} FROM chat_room_message message
-    LEFT JOIN chat_room_message_moderation moderation ON moderation."messageId"=message.id
-    WHERE message."roomId"=$1 AND message.id=ANY($2::uuid[]) AND message."messageSequence">=$3::bigint
-      AND ${unblockedIdentityPredicate('message."senderIdentityId"', '$4::uuid')}`, [roomId, ids, history, tx.actor.identityId])).rows;
+  const rows = (await tx.client.query<ChatRoomMessage>(retainedMessagesSql, [roomId, ids, history, tx.actor.identityId])).rows;
   return projectMessages(tx, rows);
 }
 function selectedReply(id:string|undefined,rows:readonly RoomChatMessage[]):{replyTarget?:RoomReplyQuote}{
@@ -90,6 +94,7 @@ async function roomProjection(tx: ChatRoomTransaction): Promise<RoomChatRoom> {
   const activeMembers = (await tx.client.query<{ count: number }>('SELECT count(*)::int AS count FROM chat_room_member WHERE "roomId"=$1 AND "membershipStatus"=\'active\'', [room.id])).rows[0].count;
   return { id: room.id, name: room.name, description: room.description, subject: room.subject, educationLevel: room.educationLevel,
     rules: room.rules, visibility: room.visibility, audience: room.audience, status: room.status as RoomChatRoom["status"], postingMode: room.postingMode,
+    ...(pinLimit()?{pinsEnabled:true}:{}),
     expiresAt: room.expiresAt, activeMembers, maxMembers: room.maxMembers, canSend,
     ...(tx.context.postingMute ? { postingMute: tx.context.postingMute } : {}),
     readOnlyMessage: canSend ? null : room.status === "locked" ? "This room is locked. You can still read available messages."
@@ -169,6 +174,35 @@ export function createRoomMessageRepository(pool: Pick<Pool, "connect">, options
       departure: canLeaveRoom(tx.context).allowed ? { leaveToken: createRoomMemberActionCodec(secret()).encode(actor, roomId, "leave", { status: "active", generation: member.membershipGeneration, version: member.version }), moderator: member.membershipRole === "moderator" } : null };
   };
   return Object.freeze({
+    pins(actor:TrustedMessagingActor,input:{roomId:string;context:string}):Promise<PinList>{
+      validateRoomFields(input,["roomId","context"]);
+      const roomId=validateRoomUuid(input.roomId);
+      return withChatRoomTransaction(pool,actor,{roomId,postingMute:true},async tx=>{
+        context(actor,roomId,tx,input.context);
+        if(!pinLimit())denied();
+        const ids=(await tx.client.query<{messageId:string}>(orderedPinsSql,[roomId])).rows.map(row=>row.messageId);
+        const messages=await retainedMessages(tx,roomId,fence(tx).history,ids);
+        const visible=new Map(messages.filter(m=>!m.removed).map(m=>[m.id,m]));
+        const items=ids.flatMap(id=>{
+          const m=visible.get(id);
+          return m?[{id,displayName:m.displayName,preview:roomReplyPreview(m.body),createdAt:m.createdAt}]:[];
+        });
+        if(!canManagePins(tx.context))return {items};
+        return {items,revision:codec().encode(actor,roomId,"pins",{...fence(tx),position:await nextPinRevision(tx)})};
+      });
+    },
+    setPin(actor:TrustedMessagingActor,input:PinCommand & {roomId:string;context:string}){
+      validateRoomFields(input,["roomId","context","messageId","pinned","revision"]);
+      const roomId=validateRoomUuid(input.roomId),messageId=validateRoomUuid(input.messageId);
+      if(typeof input.pinned!=="boolean")throw new ChatRoomError("INVALID_INPUT");
+      return withChatRoomTransaction(pool,actor,{roomId,postingMute:true,write:true},async tx=>{
+        context(actor,roomId,tx,input.context);
+        if(!pinLimit() || !canManagePins(tx.context))denied();
+        const token=codec().decode(actor,roomId,"pins",input.revision);
+        if(!sameFence(token,fence(tx)) || token.generation!==fence(tx).generation)conflict();
+        return changePin(tx,messageId,input.pinned,token.position!);
+      });
+    },
     suggest(actor:TrustedMessagingActor,input:{roomId:string;context:string;query:string;limit:number}){
       validateRoomFields(input,["roomId","context","query","limit"]);
       const roomId=validateRoomUuid(input.roomId);

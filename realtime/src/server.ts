@@ -185,6 +185,9 @@ export function createRealtimeServer<Events extends EventContract<Events> = Serv
       "chat.moderation.case_changed": async () => { /* Protected audience batch below. */ },
       "chat.moderation.investigator_withdrawn": async () => { /* Exact own investigator cache batch below. */ },
       "chat.notifications.preference_changed": async () => { /* Fenced before bounded dispatcher admission. */ },
+      "chat.room.pins_changed": async event=>{
+        if(store.rooms?.pinViewers)await rooms.pinsChanged(event.roomId,event.messageId,store.rooms.pinViewers);
+      },
       "chat.room.message_created": async event => { rooms.changed(event.roomId); },
       "chat.room.access_changed": async () => { /* Fenced before bounded dispatch below. */ },
       "chat.room.membership_changed": async () => { /* Exact member fenced before dispatch. */ },
@@ -218,6 +221,7 @@ export function createRealtimeServer<Events extends EventContract<Events> = Serv
       const parsed = parseDatabaseRealtimeNotification(notification.channel, notification.payload);
       if (parsed.ok) {
         const event = parsed.event;
+        if(event.type==="chat.room.pins_changed")return dispatcher.receive(notification.channel,notification.payload);
         groupNotifications.receive(event);
         moderation.receive(event);
         // Read-cursor events retain their dispatcher ordering above. Access

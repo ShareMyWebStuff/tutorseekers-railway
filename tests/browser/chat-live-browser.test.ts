@@ -269,6 +269,9 @@ test("TS-CHAT-009 live rooms use the existing authenticated connection and autho
     await verifyLiveRoomWorkloads({ fixture, pages, tutor: tutor.page, rooms, accounts, statistics, rendered, latency, open, send, visible, connected, readHeadroom, assertOrder, drain });
   });
   assert.equal(fixture.diagnostics.pageErrors, 0, "Live room workflows emitted uncaught JavaScript errors.");
-  assert.equal(fixture.directoryPageErrors.length, 0); assert(fixture.wire.cookieFree && fixture.wire.minimalEvents);
+  assert.equal(fixture.directoryPageErrors.length, 0);
+  assert.equal(fixture.wire.pinHints,0,"Ordinary room activity generated a pin hint.");
+  assert(fixture.wire.mentionResets>0,"Membership changes did not exercise the mention reset contract.");
+  assert(fixture.wire.cookieFree && fixture.wire.minimalEvents);
   console.log("Sanitised live room privacy:", { cookieFree: fixture.wire.cookieFree, minimalRoomEvents: fixture.wire.minimalEvents, javascriptErrors: fixture.diagnostics.pageErrors + fixture.directoryPageErrors.length });
 });

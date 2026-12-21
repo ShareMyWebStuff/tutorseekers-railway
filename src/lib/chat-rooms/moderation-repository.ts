@@ -1,3 +1,5 @@
+import {canManageEvidencePin} from "./permissions";
+import {changePin,nextPinRevision,pinLimit,pinTarget,PinCapacityError} from "./pins";
 import { createHash, randomUUID } from "node:crypto";
 import type { Pool } from "pg";
 import {
@@ -290,7 +292,29 @@ export function createRoomModerationRepository(pool: Pick<Pool, "connect">, opti
           FROM chat_room_message message LEFT JOIN messaging_identity author_identity ON author_identity.id=message."senderIdentityId" LEFT JOIN "user" author ON author.id=author_identity."userId" WHERE message.id=$1`, [row.messageId, row.removed])).rows[0];
         if (!message) unavailable();
         const page = await readActions(tx, row.id, true, { actor, revision: row.revision, cursor: request.cursor });
-        return { caseId: row.id, revision: row.revision, message, actions: page.items, nextCursor: page.nextCursor };
+        // Only the already inspected, unprotected case message can be pinned.
+        // Never expose a room list or issue a participant context to an admin.
+        const target=pinLimit() && !row.protected && !row.removed && row.authority==="platform_admin" &&
+          canManageEvidencePin(tx.context) ? await pinTarget(tx,row.messageId,"1") : undefined;
+        const pin=target ? {pinned:target.active,revision:createRoomMessageTokenCodec(secret()).encode(actor,
+          row.roomId+"/"+row.id,"pins",{generation:row.revision,history:"1",revision:row.moderationRevision,position:await nextPinRevision(tx)})}:undefined;
+        return { ...(pin?{pin}:{}),caseId: row.id, revision: row.revision, message, actions: page.items, nextCursor: page.nextCursor };
+      });
+    },
+    setEvidencePin(actor:TrustedMessagingActor,input:{caseId:string;revision:string;pinned:boolean}){
+      validateRoomFields(input,["caseId","revision","pinned"]);
+      if(typeof input.pinned!=="boolean" || typeof input.revision!=="string")throw new ChatRoomError("INVALID_INPUT");
+      return caseTransaction(actor,input.caseId,true,async(tx,row)=>{
+        if(!pinLimit() || row.protected || row.removed || row.authority!=="platform_admin" || !canManageEvidencePin(tx.context))unavailable();
+        const token=createRoomMessageTokenCodec(secret()).decode(actor,row.roomId+"/"+row.id,"pins",input.revision);
+        if(token.generation!==row.revision || token.revision!==row.moderationRevision)conflict();
+        try{
+          await changePin(tx,row.messageId,input.pinned,token.position!,"evidence");
+          return {maximum:null};
+        }catch(error){
+          if(error instanceof PinCapacityError)return {maximum:error.maximum};
+          throw error;
+        }
       });
     },
     reporterDetails(actor: TrustedMessagingActor, input: RoomModerationInspectionInput & Readonly<{ caseId: string }>): Promise<RoomModerationReporterDetails> {

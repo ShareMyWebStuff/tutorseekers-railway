@@ -234,7 +234,7 @@ test("deployment preflight qualifies isolated catalog, roles, read-only executio
         ["chat_room_member", "UPDATE", "lastReadSequence"], ["chat_room_posting_mute", "INSERT", "reasonCode"],
         ["chat_room_content_acceptance", "UPDATE", "messageId"],
         ["chat_room_search_rate_limit", "UPDATE", "requestCount"],
-        ["chat_room_message", "INSERT", "mentionSpans"], ["chat_room_message", "INSERT", "replyToMessageId"],
+        ["chat_room_moderation_case", "UPDATE", "category"], ["chat_room_audit_event","INSERT","pinMessageId"], ["chat_room_message_pin", "INSERT", "revision"], ["chat_room_message_pin", "UPDATE", "active"], ["chat_room_message", "INSERT", "mentionSpans"], ["chat_room_message", "INSERT", "replyToMessageId"],
       ]) {
         await f.pool.query(`REVOKE ${operation}("${column}") ON "${table}" FROM "${role}"`);
         try {
@@ -251,6 +251,9 @@ test("deployment preflight qualifies isolated catalog, roles, read-only executio
     } finally { await pool.end(); await f.pool.query(`DROP OWNED BY "${role}"; DROP ROLE "${role}"`); }
   });
   for (const [name, sql] of [
+    ["missing protection retirement", "DROP TRIGGER chat_room_retire_protected_pin ON chat_room_moderation_case"],
+    ["missing protected pin guard", "DROP TRIGGER chat_room_active_pin_guard ON chat_room_message_pin"],
+    ["missing pin retirement guard", "DROP TRIGGER chat_room_retire_removed_pin ON chat_room_message_moderation"],
     ["missing mention guard", "DROP TRIGGER chat_room_message_mentions_guard ON chat_room_message"],
     ["missing reply guard", "DROP TRIGGER chat_room_message_reply_guard ON chat_room_message"],
     ["missing trigger", "DROP TRIGGER chat_room_000_posting_message_guard ON chat_room_message"],

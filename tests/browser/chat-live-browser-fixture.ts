@@ -128,7 +128,7 @@ export async function liveRoomBrowserFixture(t: TestContext) {
     for (const sql of ['SELECT information FROM chat_room_message_report LIMIT 1', 'SELECT "protectedText" FROM chat_room_moderation_action LIMIT 1', 'SELECT category FROM chat_room_moderation_case LIMIT 1']) await assert.rejects(restricted.query(sql), { code: "42501" });
     for (const sql of ['SELECT "mentionSpans" FROM chat_room_message LIMIT 1','SELECT body FROM chat_room_message LIMIT 1', 'SELECT rules FROM chat_room LIMIT 1', 'SELECT body FROM message LIMIT 1', 'SELECT email FROM "user" LIMIT 1', 'SELECT token FROM session LIMIT 1', 'SELECT "lastReadSequence" FROM chat_room_member LIMIT 1', 'UPDATE account_group_notification_preference SET enabled=false WHERE false', 'UPDATE chat_room SET version=version WHERE false']) await assert.rejects(restricted.query(sql), { code: "42501" });
   } finally { await restricted.end(); }
-  const wire = { cookieFree: true, minimalEvents: true, roomEvents: 0, occupancyEvents: 0, typingEvents: 0, roomMessageNotifications: 0, roomAccessNotifications: 0 };
+  const wire = { cookieFree: true, minimalEvents: true, pinHints: 0, mentionResets: 0, roomEvents: 0, occupancyEvents: 0, typingEvents: 0, roomMessageNotifications: 0, roomAccessNotifications: 0 };
   const observedRooms = new Set(Object.values(fixture.messageRooms).map(room => room.id));
   const outgoing = new Map<string, number>();
   const typingProjections = new Map<string, RoomTypingChanged>();
@@ -205,9 +205,11 @@ export async function liveRoomBrowserFixture(t: TestContext) {
         wire.minimalEvents &&= args.length === 1 && (event === "chat:room:occupancy" ? isRoomOccupancySummary(args[0]) : isRoomOccupancyUnavailableEvent(args[0]));
         return;
       }
+      if(event==="chat:room:pins-changed")wire.pinHints++;
+      if(event==="chat:room:mentions-reset")wire.mentionResets++;
       wire.roomEvents++;
       outgoing.set(socket.data.userId!, (outgoing.get(socket.data.userId!) ?? 0) + 1);
-      wire.minimalEvents &&= args.length === 1 && (event === "chat:room:unavailable" ? isRoomUnavailableEvent(args[0]) : ["chat:room:changed", "chat:room:access-changed"].includes(event) && isRoomChangedEvent(args[0]));
+      wire.minimalEvents &&= args.length === 1 && (event === "chat:room:unavailable" ? isRoomUnavailableEvent(args[0]) : ["chat:room:changed", "chat:room:access-changed", "chat:room:mentions-reset", "chat:room:pins-changed"].includes(event) && isRoomChangedEvent(args[0]));
       });
     });
     await instance.listen();

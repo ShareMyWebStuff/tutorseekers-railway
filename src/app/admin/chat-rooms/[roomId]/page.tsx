@@ -4,6 +4,8 @@ import { notFound } from "next/navigation";
 import { Pencil, ShieldCheck } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { AdminBackLink, AdminDate, AdminNotice, AdminPage, Availability, StatusBadge, audienceLabels, panelClass, postingLabels, statusLabels, visibilityLabels } from "@/components/chat-admin/presentation";
+import { PlatformPins } from "@/components/chat-admin/platform-pins";
+import { pinLimit } from "@/lib/chat-rooms/pins";
 import { LifecycleControls } from "@/components/chat-admin/lifecycle-controls";
 import { AdminSessionBoundary } from "@/components/chat-admin/session-boundary";
 import { requireChatRoomAdministrator } from "@/lib/chat-rooms/admin-service";
@@ -61,9 +63,11 @@ async function ManageRoom({ params, searchParams }: { params: Params; searchPara
       <div className="min-w-0 space-y-6"><section className={panelClass} aria-labelledby="room-ownership-heading"><h2 id="room-ownership-heading" className="mb-6 text-xl font-semibold">Ownership</h2><dl className="space-y-5"><DetailItem label="Room ownership">{room.ownershipType === "platform" ? "TutorSeekers platform" : "Tutor-owned"}</DetailItem>{room.ownershipType === "tutor" && <><DetailItem label="Tutor">{room.ownerDisplayName ?? "Former tutor"}</DetailItem><DetailItem label="Owner eligibility">{room.ownerEligible ? "Currently eligible" : "Eligibility requirements not met"}</DetailItem></>}<DetailItem label="Created by">{room.creatorDisplayName}</DetailItem></dl></section><section className={panelClass} aria-labelledby="room-membership-heading"><h2 id="room-membership-heading" className="mb-6 text-xl font-semibold">Membership summary</h2><dl className="space-y-5"><DetailItem label="Active members">{room.membershipSummary.activeMembers.toLocaleString("en-GB")} / {room.membershipSummary.maxMembers.toLocaleString("en-GB")}</DetailItem><DetailItem label="Active moderators">{room.membershipSummary.moderators.toLocaleString("en-GB")}</DetailItem><DetailItem label="Restricted members">{room.membershipSummary.restrictedMembers.toLocaleString("en-GB")}</DetailItem></dl><p className="mt-5 text-xs text-muted-foreground">Counts represent active memberships, not people currently online. Full member moderation is not available here.</p></section></div>
     </div>
     <Button asChild variant="outline" className="min-h-11 self-start"><Link href={`/admin/chat-rooms/${encodeURIComponent(room.id)}/members`} prefetch={false}>Manage members</Link></Button>
+    {pinLimit() > 0 && room.ownershipType === "platform" && room.availability === "available" && room.audience !== "supervised" &&
+      <PlatformPins key={`${scope}:${room.id}:${room.version}`} roomId={room.id} />}
     <RoomWorkflowManagement roomId={room.id} surface="admin" searchParams={searchParams} />
     <AuditHistory page={audit} roomId={room.id} invalid={invalidAudit} paginated={Boolean(auditCursor)} />
-    <p className="flex items-start gap-2 text-xs leading-relaxed text-muted-foreground"><ShieldCheck className="mt-0.5 size-4 shrink-0" aria-hidden="true" />Administrator oversight provides room metadata and audit activity. It does not enrol you as a member or provide access to chat messages.</p>
+    <p className="flex items-start gap-2 text-xs leading-relaxed text-muted-foreground"><ShieldCheck className="mt-0.5 size-4 shrink-0" aria-hidden="true" />Administrator oversight provides room metadata and audit activity. It does not enrol you as a member or grant access to participant chat history.</p>
   </AdminPage></AdminSessionBoundary>;
 }
 

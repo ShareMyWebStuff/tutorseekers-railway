@@ -6,6 +6,7 @@ import {replyFixture,replyEnvironment,replySecret} from "../chat-reply-test-help
 import {chatFixture,chatActorFor,seedChatMember,waitForChatCondition} from "../chat-test-helpers";
 import {createChatRoomRepository,persistRoomMessageInTransaction} from "../../src/lib/chat-rooms/repository";
 import {createRoomMessageRepository} from "../../src/lib/chat-rooms/message-repository";
+import {createRoomModerationRepository} from "../../src/lib/chat-rooms/moderation-repository";
 import {createRoomUnreadRepository} from "../../src/lib/chat-rooms/unread-repository";
 import {createMessagingRepository} from "../../src/lib/messaging/repository";
 import {ContentPolicyError} from "../../src/lib/chat-rooms/content-policy";
@@ -58,6 +59,32 @@ test("native restricted web LOGIN creates and projects replies using reviewed co
  const [{reference}]=await repo.suggest(f.v,{roomId:room.id,context,query:"Qualified",limit:10});
  const mention=await repo.send(f.v,{roomId:room.id,context,body:"@Participant",mentions:[{start:0,end:12,reference}],clientMessageId:randomUUID()});
  assert.equal(mention.message.mentions?.[0].label,"Fictional Qualified");
+ replyEnvironment(t,{CHAT_ROOM_PINS_ENABLED:"true"});
+ const scope={roomId:room.id,context:(await repo.openShell(f.o,{roomId:room.id})).context};
+ for(const pinned of [true,false,true]){
+   const {revision}=await repo.pins(f.o,scope);assert(revision);
+   assert(await repo.setPin(f.o,{...scope,messageId:parent.id,revision,pinned}));
+   assert.equal((await repo.pins(f.v,{roomId:room.id,context})).items.length,Number(pinned));
+ }
+ const moderation=createRoomModerationRepository(restricted,{secret:replySecret,enabled:true});
+ await moderation.report(f.v,{roomId:room.id,context,messageId:parent.id,report:{category:"harassment",information:"Fictional restricted test",clientReportId:randomUUID()}});
+ const caseId=(await f.pool.query('SELECT id FROM chat_room_moderation_case WHERE "messageId"=$1',[parent.id])).rows[0].id;
+ await moderation.act(f.a,{caseId,input:{action:"remove",revision:(await moderation.getCase(f.a,{caseId})).case.revision,
+   clientActionId:randomUUID(),reason:"Fictional restricted removal."}});
+ assert.equal((await restricted.query("SELECT active FROM chat_room_message_pin")).rows[0].active,false);
+ assert.equal((await restricted.query(`SELECT 1 FROM chat_room_audit_event WHERE "eventType"='pin_retired'`)).rowCount,1);
+ await f.remove(room.id,parent.id,true);
+ const guarded=(await f.send(f.p,room.id,"Restricted safeguarding retirement")).message.id;
+ const {revision}=await repo.pins(f.o,scope);assert(revision);
+ await repo.setPin(f.o,{...scope,messageId:guarded,revision,pinned:true});
+ await moderation.report(f.v,{roomId:room.id,context,messageId:guarded,report:{
+   category:"child_safeguarding",information:"Fictional restricted escalation",clientReportId:randomUUID()}});
+ assert.equal((await restricted.query('SELECT active FROM chat_room_message_pin WHERE "messageId"=$1',[guarded])).rows[0].active,false);
+ assert.equal((await restricted.query(`SELECT 1 FROM chat_room_audit_event WHERE "eventType"='pin_retired' AND "actorIdentityId" IS NULL`)).rowCount,1);
+ await assert.rejects(restricted.query('UPDATE chat_room_message_pin SET active=true WHERE "messageId"=$1',[guarded]),{code:"23514"});
+ await assert.rejects(restricted.query('SELECT "pinMessageId" FROM chat_room_audit_event'),{code:"42501"});
+ await assert.rejects(restricted.query('SELECT "pinnedByIdentityId" FROM chat_room_message_pin'),{code:"42501"});
+ await assert.rejects(restricted.query('DELETE FROM chat_room_message_pin'),{code:"42501"});
  await f.pool.query(`REVOKE INSERT("replyToMessageId") ON chat_room_message FROM "${role}"`);await assert.rejects(repo.send(f.v,{roomId:room.id,context,body:"Missing column grant",clientMessageId:randomUUID(),replyToMessageId:parent.id}));
  }finally{await restricted.end();await f.pool.query(`DROP OWNED BY "${role}"; DROP ROLE "${role}"`);}
 });

@@ -36,6 +36,7 @@ export type RoomModerationCaseDetail = Readonly<{
   capabilities: Readonly<{ inspect: boolean; reporterDetails: boolean; actions: readonly RoomModerationAction[] }>;
 }>;
 export type RoomModerationEvidence = Readonly<{
+  pin?: import("./chat-room-pins").EvidencePin;
   caseId: string; revision: string;
   message: Readonly<{ id: string; body: string; createdAt: string; authorLabel: string | null; removed: boolean }>;
   actions: readonly RoomModerationAuditItem[];

@@ -317,3 +317,59 @@ Rollback creation by setting the flag to false everywhere. Retain migration 038,
 narrow grants, compatible clients, preference enforcement and replay-aware code.
 Use a compatible forward correction or drain affected traffic if those services
 cannot be maintained. Do not drop stored relationships or reset preferences.
+
+
+## TS-CHAT-023 room message pins
+
+Keep `CHAT_ROOM_PINS_ENABLED=false` on web and set
+`CHAT_ROOM_MAX_PINNED_MESSAGES=5` consistently across instances. Only the
+literal flag `true` and an integer from 1 through 20 enable the feature. The
+default maximum is five. Invalid values disable pins. A lower maximum blocks
+additional pins until space is available and preserves existing pins.
+
+1. Rehearse on a disposable copy, back up, run the before-migration preflight
+   and drain writes, including moderation. Migration 039 takes locks on
+   existing audit and message tables. Its invoker trigger runs on moderation
+   removal even with the feature disabled.
+2. Apply `039_chat_room_message_pins.sql` after 038, then
+   `040_chat_room_platform_pin_review.sql` and
+   `041_chat_room_protected_pin_retirement.sql` using the migration service
+   at `READ COMMITTED`. Apply 041 even with pin creation disabled.
+   Migration 040 extends the audit event check for the explicit administrative
+   review purpose. Allow for a lock and validation scan of the audit table.
+   Migration 041 validates the audit constraints and installs guards on
+   pin activation and case protection. It retires legacy protected pins in
+   room order using a work table dropped before commit. Each repair advances
+   the pin revision, records system audit evidence and queues a normal pin
+   hint. Rehearse the audit scan, lock window and notification volume before
+   rollout. Use the existing room lock order and read-committed transactions
+   for writes. Fixed snapshots can miss a concurrent change and are refused.
+   Neither 040 nor 041 requires new grants. Retain the restricted privileges
+   below, replacing the example schema and role with application identifiers.
+
+```sql
+GRANT SELECT ("roomId","messageId","createdAt",active,revision),
+      INSERT ("roomId","messageId","pinnedByIdentityId",revision),
+      UPDATE ("pinnedByIdentityId","createdAt",active,revision)
+  ON application_schema.chat_room_message_pin TO web_writer;
+GRANT UPDATE (category) ON application_schema.chat_room_moderation_case TO web_writer;
+GRANT INSERT ("pinMessageId")
+  ON application_schema.chat_room_audit_event TO web_writer;
+```
+
+3. The existing moderation report upsert also updates category for safeguarding escalation. Verify the column grant above. Run after-migration preflight with each runtime role and verify removal
+   and protection each retire an active pin with the restricted writer.
+   Confirm zero active pins joined to protected cases on room and message.
+   Keep audit append-only.
+   No extra trigger EXECUTE, pin DELETE or realtime, email or push grants
+   are required. Keep pin history and audit data inaccessible to realtime.
+4. Roll out realtime first and confirm listener readiness. Drain old readers
+   before activation. Roll out web with pins disabled, resume writes, refresh
+   old browser sessions, then enable consistently across web replicas.
+   Test owner, ordinary reader, blocked and newly admitted accounts in a
+   fictional room. Check recovery and moderation before wider rollout.
+5. To roll back, disable the flag on all web instances and refresh clients.
+   Leave migrations 039 through 041, grants, guards and audit rows in place.
+   Keep retirement active and never reverse the repair by reactivating pins.
+   Drain writers before reverting binaries and use a forward migration for
+   any schema correction. See the [handover](ts-chat-023-handover.md).

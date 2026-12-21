@@ -1,3 +1,4 @@
+import { PinCapacityError } from "./pins";
 import { ManagementRequestError, assertManagementRequestOrigin, managementResponseHeaders, managementSearchParameters, readManagementJson } from "./management-http";
 import type { TrustedMessagingActor } from "../messaging/actor";
 import { MessagingError } from "../messaging/types";
@@ -35,6 +36,7 @@ class AdminHttpError extends Error {
 const json = (body: unknown, status = 200) => Response.json(body, { status, headers: responseHeaders });
 const invalid = (): never => { throw new AdminHttpError(400, "INVALID_INPUT"); };
 function errorResponse(error: unknown): Response {
+  if (error instanceof PinCapacityError) return json({ error: { code: "PIN_LIMIT", maximum: error.maximum } }, 409);
   let mapped: AdminHttpError;
   if (error instanceof AdminHttpError) mapped = error;
   else if (error instanceof ManagementRequestError) mapped = new AdminHttpError(error.status, error.code);
@@ -57,7 +59,7 @@ const parameters = managementSearchParameters;
 const readBody = readManagementJson;
 
 export function createChatRoomAdminApi(dependencies: Dependencies) {
-  async function execute(request: Request, method: "GET" | "POST" | "PATCH", operation: (service: ChatRoomAdminApiService) => Promise<Response>) {
+  async function execute(request: Request, method: "GET" | "POST" | "PATCH", operation: (service: ChatRoomAdminApiService) => Promise<Response>, lane: "admin-read" | "admin-write" = method === "GET" ? "admin-read" : "admin-write") {
     try {
       if (request.method !== method) {
         const response = json({ error: { code: "FORBIDDEN", message: messages.FORBIDDEN } }, 405);
@@ -68,12 +70,23 @@ export function createChatRoomAdminApi(dependencies: Dependencies) {
       await service.repository.assertAdministrator(service.actor);
       const scope = request.headers.get("X-Chat-Administration-Scope");
       if ((method !== "GET" || scope !== null) && !matchesChatAdministratorScope(service.scope, scope)) throw new AdminHttpError(401, "AUTHENTICATION_REQUIRED");
-      const rate = await service.repository.rateLimit(service.actor, { action: method === "GET" ? "admin-read" : "admin-write" });
+      const rate = await service.repository.rateLimit(service.actor, { action: lane });
       if (!rate.allowed) throw new AdminHttpError(429, "RATE_LIMITED", undefined, rate.retryAfter);
       return await operation(service);
     } catch (error) { return errorResponse(error); }
   }
   return Object.freeze({
+    reviewPins: (request: Request, roomId: string) => execute(request, "POST", async service => {
+      parameters(request, []);
+      const body = validateRoomFields(await readBody(request), ["purpose"]);
+      return json(await service.repository.reviewPins(service.actor, roomId, body.purpose));
+    }, "admin-read"),
+    applyPinSelection: (request: Request, roomId: string) => execute(request, "PATCH", async service => {
+      parameters(request, []);
+      const body = validateRoomFields(await readBody(request), ["selection"]);
+      const changed = await service.repository.applyPinSelection(service.actor, roomId, body.selection);
+      return json({ ok: true, changed });
+    }),
     authority: (request: Request) => execute(request, "GET", async service => {
       parameters(request, []); return json({ authorized: true, scope: service.scope });
     }),

@@ -42,7 +42,8 @@ export function isModerationQueue(value: unknown): value is RoomModerationQueue 
     && new Set(value.items.map(item => item.id)).size === value.items.length && (value.nextCursor === null || text(value.nextCursor, 4096)) && counter(value.total) && counter(value.outstanding);
 }
 function evidence(value: unknown): value is RoomModerationEvidence {
-  return object(value) && fields(value, ["caseId", "revision", "message", "actions", "nextCursor"]) && uuid(value.caseId) && counter(value.revision) && (value.nextCursor === null || text(value.nextCursor, 4096)) && object(value.message) && fields(value.message, ["id", "body", "createdAt", "authorLabel", "removed"])
+  return object(value) && fields(value, ["caseId", "revision", "message", "actions", "nextCursor",...("pin" in value?["pin"]:[])])
+    && (!("pin" in value) || object(value.pin) && fields(value.pin,["pinned","revision"]) && typeof value.pin.pinned==="boolean" && text(value.pin.revision,1600)) && uuid(value.caseId) && counter(value.revision) && (value.nextCursor === null || text(value.nextCursor, 4096)) && object(value.message) && fields(value.message, ["id", "body", "createdAt", "authorLabel", "removed"])
     && uuid(value.message.id) && text(value.message.body, 10000) && date(value.message.createdAt) && nullableName(value.message.authorLabel) && typeof value.message.removed === "boolean"
     && Array.isArray(value.actions) && value.actions.length <= 30 && value.actions.every(audit);
 }
@@ -102,10 +103,16 @@ export function createModerationApi(identity: { userId: string; sessionId: strin
     },
     async queue(query: RoomModerationQueueInput, signal: AbortSignal) { const search = new URLSearchParams(); for (const [key, value] of Object.entries(query)) if (value) search.set(key, value); const result = (await request(`${base}${search.size ? `?${search}` : ""}`, signal)).queue; if (!isModerationQueue(result) || (query.view === "safeguarding") !== (result.safeguarding !== undefined)) throw new MessagingClientError(503); return result; },
     async detail(id: string, signal: AbortSignal, roomId?: string) { const result = (await request(target(id) + (roomId ? `?roomId=${encodeURIComponent(roomId)}` : ""), signal)).detail; if (!isModerationDetail(result) || result.case.id !== id || roomId && result.case.roomId !== roomId) throw new MessagingClientError(503); return result; },
+    async setEvidencePin(id:string,revision:string,pinned:boolean,signal:AbortSignal){
+      const {maximum}=await request(target(id)+"/pin",signal,{revision,pinned});
+      if(maximum!==null && !(typeof maximum==="number" && Number.isInteger(maximum) && maximum>0 && maximum<=20))throw new MessagingClientError(503);
+      return maximum;
+    },
     async inspect(id: string, input: RoomModerationInspectionInput, signal: AbortSignal) { const result = (await request(`${target(id)}/inspect`, signal, input)).evidence; if (!evidence(result) || result.caseId !== id || result.revision !== input.revision) throw new MessagingClientError(503); return result; },
     async reporters(id: string, input: RoomModerationInspectionInput, signal: AbortSignal) { const result = (await request(`${target(id)}/reporter-details`, signal, input)).reporterDetails; if (!reporters(result) || result.caseId !== id || result.revision !== input.revision) throw new MessagingClientError(503); return result; },
     async candidates(id: string, signal: AbortSignal) { const result = (await request(`${target(id)}/candidates`, signal)).candidates; if (!Array.isArray(result) || result.length > 50 || !result.every(value => object(value) && fields(value, ["identityId", "name", "authority"]) && uuid(value.identityId) && nullableName(value.name) && ["room_moderator", "room_owner", "platform_admin"].includes(String(value.authority)))) throw new MessagingClientError(503); return result as readonly RoomModerationCandidate[]; },
     async action(id: string, input: RoomModerationActionInput, signal: AbortSignal) { const value = await request(`${target(id)}/actions`, signal, input); if (typeof value.withdrawn !== "boolean" || value.withdrawn && value.detail !== null || !value.withdrawn && (!isModerationDetail(value.detail) || value.detail.case.id !== id)) throw new MessagingClientError(503); return { detail: value.detail as RoomModerationCaseDetail | null, withdrawn: value.withdrawn }; },
   });
 }
-export type ModerationApi = ReturnType<typeof createModerationApi>;
+type Api=ReturnType<typeof createModerationApi>;
+export type ModerationApi = Omit<Api,"setEvidencePin"> & Partial<Pick<Api,"setEvidencePin">>;

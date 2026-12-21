@@ -95,6 +95,14 @@ export function createModerationController(options: { api: ModerationApi; caseId
     },
     refresh() { if (!active) return; if (paginationNotice && !recoveringPagination) { paginationNotice = false; publish({ notice: "" }); } invalidate(); },
     query(value: RoomModerationQueueInput) { if (paginationNotice) { recoveringPagination = false; paginationNotice = false; publish({ notice: "" }); } query = { ...value, ...(options.roomId ? { roomId: options.roomId } : {}) }; generation++; metadata?.abort(); metadata = null; clearSensitive(); publish({ queue: null, access: "checking" }); pending = true; schedule(); },
+    setEvidencePin(){return run("action",async(signal,detail)=>{
+      const pin=state.evidence?.pin,epoch=sensitiveGeneration;
+      if(!pin || !options.api.setEvidencePin)return;
+      const limit=await options.api.setEvidencePin(detail.case.id,pin.revision,!pin.pinned,signal);
+      if(!current(signal,epoch))return;
+      if(limit)publish({error:`This room already has ${limit} pinned ${limit===1?"message":"messages"}. Unpin a message before pinning another.`});
+      else publish({evidence:null,notice:pin.pinned?"Message unpinned.":"Message pinned."});
+    });},
     inspect(reason: string, cursor?: string) { return run("inspect", async (signal, detail) => { if (!detail.capabilities.inspect) return; const epoch = sensitiveGeneration, value = await options.api.inspect(detail.case.id, { revision: detail.case.revision, reason, ...(cursor ? { cursor } : {}) }, signal); if (value.message.id !== detail.case.messageId) throw new MessagingClientError(503); if (current(signal, epoch)) { const previous = state.evidence; const actions = cursor && previous?.revision === value.revision ? [...new Map([...previous.actions, ...value.actions].map(action => [action.id, action])).values()].slice(-90) : value.actions; publish({ evidence: { ...value, actions }, notice: "Protected inspection recorded." }); } }); },
     reporters(reason: string, cursor?: string) { return run("reporters", async (signal, detail) => { if (!detail.capabilities.reporterDetails) return; const epoch = sensitiveGeneration, value = await options.api.reporters(detail.case.id, { revision: detail.case.revision, reason, ...(cursor ? { cursor } : {}) }, signal); if (current(signal, epoch)) publish({ reporters: value, notice: "Protected reporter inspection recorded." }); }); },
     candidates() { return run("candidates", async (signal, detail) => { const epoch = sensitiveGeneration, value = await options.api.candidates(detail.case.id, signal); if (current(signal, epoch)) publish({ candidates: value }); }); },
