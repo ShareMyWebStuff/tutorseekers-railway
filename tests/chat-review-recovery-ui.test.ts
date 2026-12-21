@@ -74,7 +74,7 @@ test("actual workspace retains a delayed rejected submission beside the newer ed
   assert.equal(view.sends.length, 1);
 });
 
-for (const [status, code] of [[400, "INVALID_INPUT"], [413, "PAYLOAD_TOO_LARGE"], [409, "IDEMPOTENCY_CONFLICT"]] as const) {
+for (const [status, code] of [[429, "SPAM_DUPLICATE"], [429, "SPAM_BURST"], [400, "CONTENT_LINKS"], [400, "CONTENT_CONTACT"], [400, "CONTENT_PHRASE"], [400, "INVALID_INPUT"], [413, "PAYLOAD_TOO_LARGE"], [409, "IDEMPOTENCY_CONFLICT"]] as const) {
   test(`actual workspace retains a delayed typed ${code} rejection without overwriting the newer draft`, async t => {
     const view = await fixture(t); await rejectedAfterEdit(view, status, code);
     assert.equal(view.editor().value, "Second message");

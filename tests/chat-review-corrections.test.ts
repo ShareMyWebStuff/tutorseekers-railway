@@ -94,7 +94,7 @@ test("R10 baseline: an earlier allowed-id snapshot cannot remove a later ACK dur
   finally { view.controller.stop(); }
 });
 
-for (const [status, code, kind] of [[429, "RATE_LIMITED", "rate-limit"], [400, "INVALID_INPUT", "validation"], [413, "PAYLOAD_TOO_LARGE", "validation"], [409, "IDEMPOTENCY_CONFLICT", "conflict"], [403, "POSTING_FORBIDDEN", "posting-restricted"]] as const) {
+for (const [status, code, kind] of [[429, "SPAM_BURST", "rate-limit"], [429, "SPAM_DUPLICATE", "rate-limit"], [400, "CONTENT_LINKS", "validation"], [400, "CONTENT_CONTACT", "validation"], [400, "CONTENT_PHRASE", "validation"], [429, "RATE_LIMITED", "rate-limit"], [400, "INVALID_INPUT", "validation"], [413, "PAYLOAD_TOO_LARGE", "validation"], [409, "IDEMPOTENCY_CONFLICT", "conflict"], [403, "POSTING_FORBIDDEN", "posting-restricted"]] as const) {
   test(`R08 delayed ${status} ${code} preserves both bodies without an unknown-send entry`, async () => {
     const view = fixture(page([message(1)])); await view.controller.verify();
     const reply = deferred<Awaited<ReturnType<ChatTransport["send"]>>>(); view.send(() => reply.promise);
@@ -115,6 +115,16 @@ for (const [status, code, kind] of [[429, "RATE_LIMITED", "rate-limit"], [400, "
     } finally { view.controller.stop(); }
   });
 }
+
+test("TS-CHAT-019 duplicate cooldown applies to equivalent text while edited content can be sent", async () => {
+  const view = fixture(); await view.controller.verify();
+  view.send(async () => { throw new RoomChatRequestError(429, "SPAM_DUPLICATE", 5000); });
+  view.controller.setDraft("A repeated fictional lesson"); await view.controller.send(); assert.equal(view.attempts.length, 1);
+  view.controller.setDraft("A different valid contribution"); assert.equal(view.controller.getSnapshot().sendCooldownUntil, null);
+  view.controller.setDraft("Ａ repeated   fictional lesson"); await view.controller.send(); assert.equal(view.attempts.length, 1);
+  view.controller.setDraft("A different valid contribution"); view.send(async () => ({ message: message(1, true), idempotent: false }));
+  await view.controller.send(); assert.equal(view.attempts.length, 2); await view.clock.advance(6000); assert.equal(view.attempts.length, 2); view.controller.stop();
+});
 
 test("R08 recovery refuses to overwrite a newer draft, restores safely after clearing, and allocates a new send UUID", async () => {
   const view = fixture(); await view.controller.verify();

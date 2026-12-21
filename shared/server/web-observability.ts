@@ -1,5 +1,6 @@
 import { monitorEventLoopDelay, performance } from "node:perf_hooks";
 import type { Pool, PoolClient } from "pg";
+import { chatContentMetrics } from "../../src/lib/chat-rooms/content-enforcement";
 
 export const webRequestOperations = ["sync", "draft-access", "recipients", "conversations", "create-conversation", "conversation", "summary", "messages", "send-message", "read", "delivery", "receipts", "archive", "unread"] as const;
 export type WebRequestOperation = typeof webRequestOperations[number];
@@ -72,7 +73,7 @@ export function createWebObservability(options: Readonly<{
     const metrics = snapshot();
     log("web_request_metrics", { operations: metrics.requests, latencyBoundsMs: operationalLatencyBoundsMs });
     log("web_database_metrics", { queries: metrics.queries, acquire: metrics.acquire, rollbacks: metrics.rollbacks, pools: metrics.pools, latencyBoundsMs: operationalLatencyBoundsMs });
-    if (sampler) safe(() => { const values = sampler!.sample(); log("web_process_metrics", { cpuCorePercent: counter(values.cpuCorePercent), rssBytes: counter(values.rssBytes), heapUsedBytes: counter(values.heapUsedBytes), eventLoopP95Ms: duration(values.eventLoopP95Ms), eventLoopP99Ms: duration(values.eventLoopP99Ms), loggerFailures }); });
+    if (sampler) safe(() => { const values = sampler!.sample(); log("web_process_metrics", { cpuCorePercent: counter(values.cpuCorePercent), rssBytes: counter(values.rssBytes), heapUsedBytes: counter(values.heapUsedBytes), eventLoopP95Ms: duration(values.eventLoopP95Ms), eventLoopP99Ms: duration(values.eventLoopP99Ms), loggerFailures, chatContent: chatContentMetrics() }); });
   };
   const schedule = () => {
     if (!active() || !started || timer) return;

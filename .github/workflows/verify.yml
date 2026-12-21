@@ -81,6 +81,7 @@ jobs:
         run: node --import tsx --test --test-concurrency=1 tests/integration/chat-member-management-qualification.test.ts tests/integration/chat-member-management-reliability.test.ts tests/integration/chat-lifecycle-audit-corrections.test.ts tests/integration/chat-live-notifications.test.ts tests/integration/chat-membership.test.ts
       - run: node --import tsx --test --test-concurrency=1 tests/integration/messaging-*.test.ts
       - run: npm run realtime:test:db
+      - run: node --import tsx --test --test-concurrency=1 tests/integration/chat-content-controls.test.ts
       - run: npm run build
         env:
           NODE_ENV: production

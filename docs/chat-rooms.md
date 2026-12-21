@@ -1,5 +1,11 @@
 # Chat room architecture and management
 
+Group message spam and content controls (TS-CHAT-019) are independently disabled
+by default. See [configuration, enforcement and rollout](ts-chat-019-handover.md).
+They cover both canonical persistence and the web send API, preserve original
+message text and authorised UUID retries, and never apply to reports or review
+notes. Apply migration 034 before enabling spam controls on every web instance.
+
 ## Message reporting and moderation (TS-CHAT-014)
 
 An authorised incoming message offers **Message actions → Report message**. The responsive dialog shows only a limited current preview, category and optional plain-text information (required for Other). Submission uses the original room context and a retry UUID; acknowledgement stays open until dismissed. Opening the menu/dialog pauses automatic read observation while preserving the conversation, draft and scroll anchor. Reporting does not block an author or publish anything into chat.

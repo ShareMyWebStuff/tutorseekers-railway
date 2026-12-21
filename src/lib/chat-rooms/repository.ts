@@ -1,4 +1,5 @@
 import type { Pool, PoolClient } from "pg";
+import { enforceChatContent, lockContentSender, recordChatAcceptance } from "./content-enforcement";
 import { publishRealtimeEvent } from "../../../shared/server/realtime-event-publisher";
 import { roomMessageNotRemovedSql, safeRoomMessageColumns } from "../../../shared/server/room-message-visibility-sql";
 import type { TrustedMessagingActor } from "../messaging/actor";
@@ -593,6 +594,10 @@ export async function persistRoomMessageInTransaction(tx: ChatRoomTransaction, i
   // new content or notification. Preserve its original admission/body fences.
   allow(canSendRoomMessage({ ...tx.context, postingMute: undefined, expectedGeneration: undefined }));
   currentGeneration(currentMember(tx.context), input.generation);
+  const sendNow = await lockContentSender(tx);
+  // A queued sender lock can cross the room's expiry. Recheck database time
+  // before even an authorised replay; disabled controls keep the original path.
+  if (sendNow !== undefined) allow(canSendRoomMessage({ ...tx.context, now: sendNow, postingMute: undefined, expectedGeneration: undefined }));
   if (input.key) {
     const existing = (await tx.client.query<ChatRoomMessage & { matchesBody: boolean }>(`SELECT ${safeRoomMessageColumns()},message.body=$3 AS "matchesBody"
       FROM chat_room_message message LEFT JOIN chat_room_message_moderation moderation ON moderation."messageId"=message.id
@@ -607,9 +612,11 @@ export async function persistRoomMessageInTransaction(tx: ChatRoomTransaction, i
     }
   }
   const postingMute = (await loadPostingMuteStates(tx.client, input.roomId, [tx.actor.identityId!])).get(tx.actor.identityId!)!;
-  allow(canSendRoomMessage({ ...tx.context, postingMute, expectedGeneration: undefined }));
+  allow(canSendRoomMessage({ ...tx.context, now: sendNow ?? tx.context.now, postingMute, expectedGeneration: undefined }));
+  const acceptance = await enforceChatContent(tx, input.roomId, input.body);
   try {
     const result = await tx.client.query<ChatRoomMessage>(`INSERT INTO chat_room_message ("roomId","senderIdentityId","senderMembershipGeneration",body,"clientMessageId") VALUES ($1,$2,$3,$4,$5) RETURNING ${messageColumns}`, [input.roomId, tx.actor.identityId, input.generation, input.body, input.key]);
+    await recordChatAcceptance(tx, input.roomId, result.rows[0].id, acceptance);
     return { message: { ...result.rows[0], removed: false, moderationRevision: "0" }, idempotent: false };
   } catch (error) {
     if (error && typeof error === "object" && "code" in error && error.code === "23505") throw new ChatRoomError("IDEMPOTENCY_CONFLICT");

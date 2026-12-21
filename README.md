@@ -1,5 +1,10 @@
 # TutorSeekers
 
+Optional group-message spam and content controls default disabled. Apply migration
+034 before enabling spam enforcement consistently across all web instances. See
+the [TS-CHAT-019 operational handover](docs/ts-chat-019-handover.md) for settings,
+bounded metadata cleanup, detection limitations and rollback.
+
 TutorSeekers runs on Next.js with Better Auth and PostgreSQL with PostGIS. The navbar shows **Sign In** for visitors and **Dashboard**, **Messages**, **Lessons** and **Sign Out** for signed-in members. Messages displays the member's actual unread message total, updates across authenticated tabs/devices, and shows **99+** for totals above 99 while retaining the exact accessible count. `/messages` provides the protected messaging workspace, while `/lessons` remains a protected placeholder. By default, Google or email/password authentication opens `/dashboard`, a protected summary of the member's name, email and account type. Signed-in visits to `/` also open the dashboard. **Manage account** opens `/account` for account details and connecting Google.
 
 A separate Node.js Socket.IO process authenticates connections using short-lived, single-use tickets issued by the existing Better Auth web application and atomically consumed in PostgreSQL. A persistent React provider opens one connection per authenticated browser tab, obtains a fresh ticket for every attempt and closes immediately on sign-out or account changes. Authenticated connections join server-managed user and session rooms. One dedicated PostgreSQL listener receives committed access and messaging signals, validates current database state, removes revoked connections and sends authorized user rooms minimal change notifications. Browsers fetch current counts, conversation summaries and incremental history through the authenticated HTTP API; socket events never contain message bodies or subjects. The web and realtime processes build and run independently, and HTTP messaging remains usable during realtime outages. See [the realtime guide](docs/realtime.md) for transactional publishing, recovery, permissions, provider hooks, tests and deployment.
