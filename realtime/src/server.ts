@@ -185,6 +185,9 @@ export function createRealtimeServer<Events extends EventContract<Events> = Serv
       "chat.moderation.case_changed": async () => { /* Protected audience batch below. */ },
       "chat.moderation.investigator_withdrawn": async () => { /* Exact own investigator cache batch below. */ },
       "chat.notifications.preference_changed": async () => { /* Fenced before bounded dispatcher admission. */ },
+      "chat.room.reactions_changed": async (event,routes)=>{
+        if(store.rooms?.pinViewers)await rooms.pinsChanged(event.roomId,event.messageId,store.rooms.pinViewers,routes??[event.routeId]);
+      },
       "chat.room.pins_changed": async event=>{
         if(store.rooms?.pinViewers)await rooms.pinsChanged(event.roomId,event.messageId,store.rooms.pinViewers);
       },
@@ -221,6 +224,10 @@ export function createRealtimeServer<Events extends EventContract<Events> = Serv
       const parsed = parseDatabaseRealtimeNotification(notification.channel, notification.payload);
       if (parsed.ok) {
         const event = parsed.event;
+        if(event.type==="chat.room.reactions_changed"){
+          if(process.env.CHAT_MESSAGE_REACTIONS_ENABLED==="true")dispatcher.receive(notification.channel,notification.payload);
+          return;
+        }
         if(event.type==="chat.room.pins_changed")return dispatcher.receive(notification.channel,notification.payload);
         groupNotifications.receive(event);
         moderation.receive(event);

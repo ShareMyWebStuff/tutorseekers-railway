@@ -39,6 +39,7 @@ type Options<List, Command> = {
   empty: List;
   scope?: string;
   manualReview?: boolean;
+  reactions?: boolean;
   send(signal: AbortSignal, command?: Command): Promise<Response>;
   parse(data: unknown): List | undefined;
   accepts(list: List, command: Command): boolean;
@@ -90,11 +91,11 @@ export function pinRequests<List extends object, Command extends object>(options
     if (!timer) timer = setTimeout(() => {
       timer = undefined;
       void run();
-    }, Math.max(delay, limits.current().read - Date.now()));
+    }, Math.max(delay, options.reactions && invalidated && !state.busy ? 600 : 0, limits.current().read - Date.now()));
   }
   function failure(write: boolean) {
     update({ ...options.empty, busy: false, failed: true,
-      feedback: write ? "Could not confirm the change. Check the current pins and try again." : "" });
+      feedback: write && options.reactions ? "Could not confirm the reaction. Check the current selection." : write ? "Could not confirm the change. Check the current pins and try again." : "" });
   }
   async function run(command?: Command) {
     if (!enabled || pending) return;
@@ -115,7 +116,7 @@ export function pinRequests<List extends object, Command extends object>(options
       if (pending !== owner) return;
       abort();
       failure(!!command);
-      if (dirty) { dirty = false; refresh(); }
+      if (dirty || (command && options.reactions)) { dirty = false; refresh(); }
     }, 10_000);
     if (command || options.manualReview) update({ busy: true, feedback: "" });
     try {
@@ -124,7 +125,7 @@ export function pinRequests<List extends object, Command extends object>(options
       const status = response.status;
       if (status === 401 || status === 403 || status === 404) {
         dirty = !!command && status !== 401 && !options.manualReview;
-        update({ ...options.empty, failed: true, busy: false, feedback: "Pinned messages are unavailable." });
+        update({ ...options.empty, failed: true, busy: false, feedback: options.reactions ? "Reactions are unavailable." : "Pinned messages are unavailable." });
         if (status === 401) { stop(); unauthorized?.(); }
         return;
       }
@@ -146,11 +147,16 @@ export function pinRequests<List extends object, Command extends object>(options
       if (!command) {
         const list = response.ok && options.parse(data);
         if (!list) throw new Error("Unavailable");
-        if (!dirty) update({ ...list, failed: false, busy: false });
+        // Ordinary reaction bursts may continue indefinitely. Authority
+        // invalidation uses retire(), which aborts even a decoding response.
+        if (!dirty || options.reactions) update({ ...list, failed: false, busy: false });
         return;
       }
       const maximum = data?.error?.maximum;
-      if (status === 409 && data?.error?.code === "PIN_LIMIT" && Number.isInteger(maximum) && maximum >= 1 && maximum <= 20) {
+      if (options.reactions && status===409 && data?.error?.code==="REACTION_LIMIT" && Number.isInteger(maximum) && maximum>=1 && maximum<=6) {
+        update({busy:false,feedback:`You can choose up to ${maximum} ${maximum===1?"reaction":"reactions"} per message.`});
+        dirty=true;
+      } else if (!options.reactions && status === 409 && data?.error?.code === "PIN_LIMIT" && Number.isInteger(maximum) && maximum >= 1 && maximum <= 20) {
         update({ busy: false, feedback: `This room already has ${maximum} pinned ${maximum === 1 ? "message" : "messages"}. Unpin a message before pinning another.` });
       } else if (response.ok && data?.ok === true && typeof data.changed === "boolean") {
         dirty = !options.manualReview;

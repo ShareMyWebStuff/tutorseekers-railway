@@ -43,7 +43,17 @@ export function createRoomNotificationStore(pool: Pick<Pool, "connect">) {
     },
     // Route a content-free hint only to sessions allowed to see this original.
     // No grants on the pin table or message body are needed by realtime.
-    async pinViewers(roomId:string,messageId:string,sessions:readonly string[]){
+    async pinViewers(roomId:string,messageId:string,sessions:readonly string[],routes?:readonly string[]){
+      if(routes && (!routes.length||routes.length>256))throw new Error("Room reaction batch exceeded.");
+      const routeFilter=routes?`AND EXISTS (
+        SELECT FROM chat_room_message_reaction x
+        JOIN chat_room_member rm ON rm."identityId"=x."reactorIdentityId" AND rm."roomId"=x."roomId"
+        JOIN messaging_identity ri ON ri.id=rm."identityId"
+        JOIN "user" ru ON ru.id=ri."userId" JOIN messaging_profile rp ON rp."userId"=ru.id
+        WHERE x."roomId"=$1 AND x."messageId"=$2 AND x."routeId"=ANY($4::uuid[])
+          AND ${unblockedRoomIdentitySql('x."reactorIdentityId"', 'mine."identityId"')}
+          AND ${roomReadAccessSql({room:"r",member:"rm",user:"ru",profile:"rp",owner:"owner",ownerProfile:"op",identity:'rm."identityId"'})}
+      )`:"";
       if(sessions.length>256)throw new Error("Room session batch exceeded.");
       const client=await pool.connect();
       try{
@@ -56,10 +66,10 @@ export function createRoomNotificationStore(pool: Pick<Pool, "connect">) {
           JOIN chat_room r ON r.id=mine."roomId" JOIN chat_room_message message ON message."roomId"=r.id AND message.id=$2
           LEFT JOIN messaging_identity oi ON oi.id=r."ownerIdentityId" LEFT JOIN "user" owner ON owner.id=oi."userId"
           LEFT JOIN messaging_profile op ON op."userId"=owner.id
-          WHERE s.id=ANY($3::text[]) AND s."expiresAt">clock_timestamp() AND message."messageSequence">=mine."historyStartSequence"
+          WHERE s.id=ANY($3::text[]) ${routeFilter} AND s."expiresAt">clock_timestamp() AND message."messageSequence">=mine."historyStartSequence"
             AND ${roomMessageNotRemovedSql("message")} AND ${unblockedRoomIdentitySql('message."senderIdentityId"', 'mine."identityId"')}
             AND ${roomReadAccessSql({room:"r",member:"mine",user:"me",profile:"mp",owner:"owner",ownerProfile:"op",identity:'mine."identityId"'})}`,
-          [roomId,messageId,sessions])).rows;
+          [roomId,messageId,sessions,...(routes?[routes]:[])])).rows;
       }finally{client.release();}
     },
     async unreadRecipients(batch: RoomUnreadBatch, connectedUsers: readonly string[]): Promise<readonly RoomUnreadTargets[]> {

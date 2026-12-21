@@ -7,6 +7,9 @@ export function createEventDispatcher(options: { handlers: DatabaseEventHandlers
   if (!Number.isSafeInteger(options.concurrency) || options.concurrency < 1 || options.concurrency > 8 ||
       !Number.isSafeInteger(options.queueMax) || options.queueMax < 1 || options.queueMax > 10_000) throw new Error("Invalid event processing configuration.");
   const queue = new Map<string, DatabaseRealtimeEvent>();
+  // Keep the union of changed routes for a waiting message. Keeping just
+  // the last one loses updates when a viewer has blocked that last actor.
+  const routes = new WeakMap<DatabaseRealtimeEvent, Set<string>>();
   const runningKeys = new Set<string>();
   const warnings = new Map<string, number>();
   const now = options.now ?? Date.now;
@@ -34,6 +37,7 @@ export function createEventDispatcher(options: { handlers: DatabaseEventHandlers
       case "chat.moderation.investigator_withdrawn": await options.handlers["chat.moderation.investigator_withdrawn"]?.(event); break;
       case "chat.notifications.preference_changed": await options.handlers["chat.notifications.preference_changed"]?.(event); break;
       case "chat.room.read_changed": await options.handlers["chat.room.read_changed"]?.(event); break;
+      case "chat.room.reactions_changed": await options.handlers[event.type]?.(event,Array.from(routes.get(event)??[event.routeId])); break;
       case "chat.room.pins_changed": await options.handlers["chat.room.pins_changed"]?.(event); break;
       case "chat.room.message_created": await options.handlers["chat.room.message_created"]?.(event); break;
       case "chat.room.access_changed": await options.handlers["chat.room.access_changed"]?.(event); break;
@@ -94,7 +98,8 @@ export function createEventDispatcher(options: { handlers: DatabaseEventHandlers
   };
   const enqueue = (event: DatabaseRealtimeEvent): boolean => {
     if (!accepting) return false;
-    const key = event.type === "chat.room.pins_changed" ? "pin:"+event.messageId : event.type === "chat.room.message_moderated" ? `chat-moderated:${event.messageId}` : event.type === "chat.moderation.case_changed" ? `chat-case:${event.caseId}` : event.type === "chat.moderation.investigator_withdrawn" ? `chat-investigator:${event.userId}` : event.type === "chat.notifications.preference_changed" ? `group-pref:${event.userId}:${event.roomId}` : event.type === "chat.room.read_changed" ? `chat-room-read:${event.userId}` : event.type === "chat.room.message_created" ? `chat-room-message:${event.roomId}` : event.type === "chat.room.access_changed" ? `chat-room-access:${event.roomId}` : event.type === "chat.room.membership_changed" ? `chat-room-member:${event.roomId}:${event.userId}` : event.type === "chat.room.posting_changed" ? ["chat-room-posting",event.roomId,event.userId].join(":") : event.type === "chat.room.account_changed" ? `chat-room-account:${event.userId}` : event.type === "session.revoked" ? `session:${event.sessionId}` : event.type === "user.access_changed" ? `user:${event.userId}` : event.type === "presence.preference_changed" ? `presence-preference:${event.userId}` :
+    const key = event.type==="chat.room.reactions_changed" ? "reaction:"+event.messageId :
+      event.type === "chat.room.pins_changed" ? "pin:"+event.messageId : event.type === "chat.room.message_moderated" ? `chat-moderated:${event.messageId}` : event.type === "chat.moderation.case_changed" ? `chat-case:${event.caseId}` : event.type === "chat.moderation.investigator_withdrawn" ? `chat-investigator:${event.userId}` : event.type === "chat.notifications.preference_changed" ? `group-pref:${event.userId}:${event.roomId}` : event.type === "chat.room.read_changed" ? `chat-room-read:${event.userId}` : event.type === "chat.room.message_created" ? `chat-room-message:${event.roomId}` : event.type === "chat.room.access_changed" ? `chat-room-access:${event.roomId}` : event.type === "chat.room.membership_changed" ? `chat-room-member:${event.roomId}:${event.userId}` : event.type === "chat.room.posting_changed" ? ["chat-room-posting",event.roomId,event.userId].join(":") : event.type === "chat.room.account_changed" ? `chat-room-account:${event.userId}` : event.type === "session.revoked" ? `session:${event.sessionId}` : event.type === "user.access_changed" ? `user:${event.userId}` : event.type === "presence.preference_changed" ? `presence-preference:${event.userId}` :
       event.type === "receipts.preference_changed" ? `receipt-preference:${event.userId}` : event.type === "message.receipts_changed" ? `receipts:${event.conversationId}:${event.userId}` :
       event.type === "message.created" ? `message-created:${event.messageId}` : event.type === "message.read" ? `message-read:${event.conversationId}:${event.userId}` : event.type === "conversation.archive_changed" ? `archive:${event.conversationId}:${event.userId}` : `capabilities:${event.conversationId}`;
     if (!queue.has(key) && queue.size >= options.queueMax) {
@@ -106,6 +111,17 @@ export function createEventDispatcher(options: { handlers: DatabaseEventHandlers
     }
     // A signal received while its predecessor runs remains queued for a fresh
     // check. Only waiting work for the same target can safely be coalesced.
+    if(event.type==="chat.room.reactions_changed"){
+      const previous=queue.get(key);
+      const batch=previous && routes.get(previous) || new Set<string>();
+      if(batch.size>=256 && !batch.has(event.routeId)){
+        counters.saturated++;
+        reconciliationNeeded=true;
+        pump();
+        return false;
+      }
+      routes.set(event,batch.add(event.routeId));
+    }
     queue.set(key, event);
     pump();
     return true;

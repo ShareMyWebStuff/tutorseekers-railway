@@ -51,6 +51,8 @@ export const readinessQuery = `
           ('chat_room_notification_preference','roomId'),('chat_room_notification_preference','identityId'),
           ('chat_room_notification_preference','admissionAt'),('chat_room_notification_preference','mode'),('chat_room_notification_preference','muteUntil'),
           ('chat_room_notification_preference','revision'),('chat_room_notification_preference','updatedAt'),
+          ('chat_room_message_reaction','roomId'),('chat_room_message_reaction','messageId'),
+          ('chat_room_message_reaction','routeId'),('chat_room_message_reaction','reactorIdentityId'),
           ('chat_room_message_moderation','messageId'),('chat_room_message_moderation','roomId'),('chat_room_message_moderation','removed'),
           ('chat_room_message_moderation','revision'),('chat_room_message_moderation','changeSequence'),
           ('chat_room_moderation_case','id'),('chat_room_moderation_case','roomId'),('chat_room_moderation_case','messageId'),('chat_room_moderation_case','protected'),('chat_room_moderation_case','authorAuthority'),

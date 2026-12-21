@@ -19,7 +19,7 @@ type View = { roomId: string; subscriptionId: string; revision: number; acknowle
 type Source = { identity: Identity; view?: View; tokens: number; tokenAt: number; visibilityTokens: number; visibilityTokenAt: number };
 type Entry = { view: View; revision: number; force: boolean; acknowledgementCeiling: bigint };
 type Work = { key: string; roomId: string; userId: string; sessionId: string; entries: Map<Source, Entry> };
-type Payloads = { "chat:room:pins-changed":RoomChangedEvent; "chat:room:mentions-reset":RoomChangedEvent; "chat:room:changed": RoomChangedEvent; "chat:room:access-changed": RoomChangedEvent; "chat:room:unavailable": RoomUnavailableEvent; "chat:room-message-moderated": RoomMessageModerated } & RoomOccupancyPayloads & RoomTypingPayloads;
+type Payloads = { "chat:room:reactions-changed":RoomChangedEvent; "chat:room:pins-changed":RoomChangedEvent; "chat:room:mentions-reset":RoomChangedEvent; "chat:room:changed": RoomChangedEvent; "chat:room:access-changed": RoomChangedEvent; "chat:room:unavailable": RoomUnavailableEvent; "chat:room-message-moderated": RoomMessageModerated } & RoomOccupancyPayloads & RoomTypingPayloads;
 
 /** Only active local views are indexed. One shared queue, indexed expiry heap
  * and timer serve every socket; no persistent-member fan-out or body lookup. */
@@ -412,11 +412,11 @@ export function createRoomSubscriptionManager(options: {
         delivery.publish(view, view.revision, () => emit(source, view, "chat:room-message-moderated", { ...payload(view), messageId: target.messageId, revision: target.revision, removed: target.removed }));
       }
     },
-    async pinsChanged(roomId:string,messageId:string,lookup:NonNullable<RoomNotificationStore["pinViewers"]>){
+    async pinsChanged(roomId:string,messageId:string,lookup:NonNullable<RoomNotificationStore["pinViewers"]>,reactionRoutes?:readonly string[]){
       const candidates=Array.from(byRoom.get(roomId)??[],source=>({source,view:source.view,revision:source.view?.revision}));
       for(let start=0;start<candidates.length && !stopped;start+=256){
         const batch=candidates.slice(start,start+256);
-        const grants=await lookup(roomId,messageId,batch.map(({source})=>source.identity.sessionId));
+        const grants=await lookup(roomId,messageId,batch.map(({source})=>source.identity.sessionId),reactionRoutes);
         const sessions=new Map(grants.map(grant=>[grant.sessionId,grant]));
         for(const {source,view,revision} of batch){
           const state=view?.state,grant=sessions.get(source.identity.sessionId);
@@ -424,7 +424,7 @@ export function createRoomSubscriptionManager(options: {
             !current(source,view,revision) || !options.isHealthy() || source.identity.userId!==grant.userId ||
             source.identity.role!==grant.role || state.fence!==grant.fence || grant.sessionExpiresAt<=now() ||
             state.sessionExpiresAt<=now() || (state.expiresAt!==null && state.expiresAt<=now()))continue;
-          emit(source,view,"chat:room:pins-changed",payload(view));
+          emit(source,view,reactionRoutes?"chat:room:reactions-changed":"chat:room:pins-changed",payload(view));
         }
       }
     },

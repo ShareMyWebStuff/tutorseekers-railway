@@ -1,3 +1,5 @@
+import {isReactionCode,reactionBatchSize,type ReactionCommand} from "../../../shared/chat-room-reactions";
+import {reactionBatch,changeReaction,reactionLimit,reactionRate} from "./reactions";
 import {canManagePins,changePin,nextPinRevision,orderedPinsSql,pinLimit} from "./pins";
 import type {PinCommand,PinList} from "../../../shared/chat-room-pins";
 import { mentionCodec, mentionSettings, mentionViews, type DecodedMentions } from "./mentions";
@@ -94,6 +96,7 @@ async function roomProjection(tx: ChatRoomTransaction): Promise<RoomChatRoom> {
   const activeMembers = (await tx.client.query<{ count: number }>('SELECT count(*)::int AS count FROM chat_room_member WHERE "roomId"=$1 AND "membershipStatus"=\'active\'', [room.id])).rows[0].count;
   return { id: room.id, name: room.name, description: room.description, subject: room.subject, educationLevel: room.educationLevel,
     rules: room.rules, visibility: room.visibility, audience: room.audience, status: room.status as RoomChatRoom["status"], postingMode: room.postingMode,
+    ...(reactionLimit()?{reactionLimit:reactionLimit()}:{}),
     ...(pinLimit()?{pinsEnabled:true}:{}),
     expiresAt: room.expiresAt, activeMembers, maxMembers: room.maxMembers, canSend,
     ...(tx.context.postingMute ? { postingMute: tx.context.postingMute } : {}),
@@ -174,6 +177,25 @@ export function createRoomMessageRepository(pool: Pick<Pool, "connect">, options
       departure: canLeaveRoom(tx.context).allowed ? { leaveToken: createRoomMemberActionCodec(secret()).encode(actor, roomId, "leave", { status: "active", generation: member.membershipGeneration, version: member.version }), moderator: member.membershipRole === "moderator" } : null };
   };
   return Object.freeze({
+    reactions(actor:TrustedMessagingActor,input:{roomId:string;context:string;ids:readonly string[]}){
+      validateRoomFields(input,["roomId","context","ids"]);
+      const roomId=validateRoomUuid(input.roomId);
+      if(!Array.isArray(input.ids)||!input.ids.length||input.ids.length>reactionBatchSize)throw new ChatRoomError("INVALID_INPUT");
+      const ids=Array.from(new Set(input.ids.map(id=>validateRoomUuid(id))));
+      return withChatRoomTransaction(pool,actor,{roomId,postingMute:true},async tx=>{
+        context(actor,roomId,tx,input.context);
+        return reactionBatch(tx,ids,{actor,fence:fence(tx),secret:secret()});
+      });
+    },
+    setReaction(actor:TrustedMessagingActor,input:ReactionCommand & {roomId:string;context:string}){
+      validateRoomFields(input,["roomId","context","messageId","code","selected","revision"]);
+      const roomId=validateRoomUuid(input.roomId),messageId=validateRoomUuid(input.messageId);
+      if(!isReactionCode(input.code)||typeof input.selected!=="boolean"||typeof input.revision!=="string")throw new ChatRoomError("INVALID_INPUT");
+      return withChatRoomTransaction(pool,actor,{roomId,postingMute:true},async tx=>{
+        context(actor,roomId,tx,input.context);
+        return changeReaction(tx,{...input,messageId},{actor,fence:fence(tx),secret:secret()});
+      });
+    },
     pins(actor:TrustedMessagingActor,input:{roomId:string;context:string}):Promise<PinList>{
       validateRoomFields(input,["roomId","context"]);
       const roomId=validateRoomUuid(input.roomId);
@@ -293,7 +315,9 @@ export function createRoomMessageRepository(pool: Pick<Pool, "connect">, options
       });
     },
     rateLimit(actor: TrustedMessagingActor, input: Readonly<{ action: RoomMessageRateAction }>): Promise<Readonly<{ allowed: boolean; retryAfter: number }>> {
-      validateRoomFields(input, ["action"]); const action = validateRoomEnum(input.action, ["message-read", "message-send","mention-search"] as const), maximum = action==="mention-search"?mentionSettings().searches:action === "message-read" ? readLimit : sendLimit;
+      validateRoomFields(input, ["action"]); const action = validateRoomEnum(input.action, ["message-read", "message-send","mention-search","reaction-write","reaction-read"] as const);
+      const maximum = action==="reaction-write" ? reactionRate() : action==="mention-search" ? mentionSettings().searches
+        : action==="message-send" ? sendLimit : readLimit;
       return withChatRoomTransaction(pool, actor, { write: true }, async tx => (await tx.client.query<{ allowed: boolean; retryAfter: number }>(`WITH moment AS MATERIALIZED (SELECT clock_timestamp() AS now), updated AS (
         INSERT INTO chat_room_message_rate_limit ("userId",action,"windowExpiresAt","requestCount") SELECT $1,$2,now+interval '60 seconds',1 FROM moment
         ON CONFLICT ("userId",action) DO UPDATE SET "windowExpiresAt"=CASE WHEN chat_room_message_rate_limit."windowExpiresAt"<=(SELECT now FROM moment) THEN (SELECT now FROM moment)+interval '60 seconds' ELSE chat_room_message_rate_limit."windowExpiresAt" END,
