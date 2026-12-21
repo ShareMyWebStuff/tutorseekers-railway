@@ -82,3 +82,11 @@ Publisher limits are 512 pending IDs, 4096 recent dedupe IDs, 4096 user-room aut
 For rollback, stop new preference writes by restoring compatible web, then restore compatible realtime. Preserve additive tables, preferences and migration history; do not reset mutes or read cursors or replay messages. Older binaries have no group in-app notification feature; unread/messages remain independent. A later rollback migration must be separately reviewed rather than deleting historical migrations or persisted consent choices.
 
 Run `npm run chat:test:notifications` and `npm run chat:benchmark:notifications` only with the existing guarded disposable PostgreSQL/browser environment. The [handover](ts-chat-013-handover.md) records actual commands, measured limits, three browser executions, cleanup and review findings. Synthetic benchmark clients do not establish production scalability or external browser push delivery.
+
+## Replies
+
+A reply is one accepted room message. Its authored body uses existing unread,
+notification eligibility, active-room suppression, mute and deduplication rules.
+There is no separate reply notification. Original-message text and identity are
+not added to notification payloads, tab channels, push or email. Quoted navigation
+does not advance read state. See [TS-CHAT-021](ts-chat-021-handover.md).

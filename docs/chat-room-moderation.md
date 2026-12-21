@@ -304,3 +304,13 @@ TS-CHAT-019 content controls remain out of scope.
 Use the established isolated chat/live browser environment and pass `CHAT_ROOM_MODERATION_ENABLED=true` to that fixture's web process for reporting and action scenarios. The qualification wrapper records the exact command, owned test endpoints, build and relevant source hashes; the production flag remains disabled unless the rollout prerequisites above are satisfied.
 
 See [TS-CHAT-014 handover](ts-chat-014-handover.md) for exact command results, three final browser executions, the 68-scenario map, measured targets, remaining limitations and cleanup evidence. Generated logs/screenshots/results stay under ignored `dist/` directories.
+
+## Quoted originals
+
+Removal and restoration use existing content-free moderation events, including
+when the original is outside the retained history. Clients hide affected quotes
+and selected composer previews immediately. Restoration needs a fresh authorised
+projection and never restores an abandoned composer selection. Historical context,
+own acknowledgements and late HTTP responses follow the same confidentiality
+rules. No descendant body, author, reporting reason or extra public event is
+published. See [TS-CHAT-021](ts-chat-021-handover.md).

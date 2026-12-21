@@ -1,4 +1,5 @@
 import type { Pool, PoolClient } from "pg";
+import { roomRepliesEnabled } from "./reply-policy";
 import { enforceChatContent, lockContentSender, recordChatAcceptance } from "./content-enforcement";
 import { publishRealtimeEvent } from "../../../shared/server/realtime-event-publisher";
 import { roomMessageNotRemovedSql, safeRoomMessageColumns } from "../../../shared/server/room-message-visibility-sql";
@@ -93,6 +94,7 @@ type MemberUpdate = MemberTarget & Readonly<{
 type MessageInput = MemberScope & Readonly<{
   body: string;
   clientMessageId?: string;
+  replyToMessageId?:string;
 }>;
 
 type HistoryInput = MemberScope & Readonly<{
@@ -589,7 +591,8 @@ export async function admitApprovedMemberInTransaction(
 export async function persistRoomMessageInTransaction(tx: ChatRoomTransaction, input: Readonly<{ roomId: string; generation: string; body: string; key: string | null;
   /** Only a verified continuous-admission context may supply this replay floor.
    * Public canonical operations keep their existing exact-generation rule. */
-  replayGenerationFloor?: string }>) {
+  replayGenerationFloor?: string; replyToMessageId?:string }>) {
+  const replyTo=input.replyToMessageId===undefined?null:validateRoomUuid(input.replyToMessageId);
   // A safely readable, previously committed acknowledgement does not create
   // new content or notification. Preserve its original admission/body fences.
   allow(canSendRoomMessage({ ...tx.context, postingMute: undefined, expectedGeneration: undefined }));
@@ -599,9 +602,9 @@ export async function persistRoomMessageInTransaction(tx: ChatRoomTransaction, i
   // before even an authorised replay; disabled controls keep the original path.
   if (sendNow !== undefined) allow(canSendRoomMessage({ ...tx.context, now: sendNow, postingMute: undefined, expectedGeneration: undefined }));
   if (input.key) {
-    const existing = (await tx.client.query<ChatRoomMessage & { matchesBody: boolean }>(`SELECT ${safeRoomMessageColumns()},message.body=$3 AS "matchesBody"
+    const existing = (await tx.client.query<ChatRoomMessage & { matchesBody: boolean }>(`SELECT ${safeRoomMessageColumns()},(message.body=$3 AND message."replyToMessageId" IS NOT DISTINCT FROM $4::uuid) AS "matchesBody"
       FROM chat_room_message message LEFT JOIN chat_room_message_moderation moderation ON moderation."messageId"=message.id
-      WHERE message."senderIdentityId"=$1 AND message."clientMessageId"=$2`, [tx.actor.identityId, input.key, input.body])).rows[0];
+      WHERE message."senderIdentityId"=$1 AND message."clientMessageId"=$2`, [tx.actor.identityId, input.key, input.body,replyTo])).rows[0];
     if (existing) {
       const { matchesBody, ...message } = existing;
       const sameAdmissionReplay = input.replayGenerationFloor !== undefined
@@ -613,9 +616,19 @@ export async function persistRoomMessageInTransaction(tx: ChatRoomTransaction, i
   }
   const postingMute = (await loadPostingMuteStates(tx.client, input.roomId, [tx.actor.identityId!])).get(tx.actor.identityId!)!;
   allow(canSendRoomMessage({ ...tx.context, now: sendNow ?? tx.context.now, postingMute, expectedGeneration: undefined }));
+  if(replyTo!==null){
+    if(!roomRepliesEnabled())throw new ChatRoomError("REPLIES_DISABLED");
+    // The canonical room UPDATE lock serialises removal, membership and posting
+    // changes. The caller identity SHARE lock fences bilateral block writes.
+    const target=await tx.client.query(`SELECT message.id FROM chat_room_message message WHERE message.id=$1::uuid
+      AND message."roomId"=$2::uuid AND message."messageSequence">=$3::bigint
+      AND ${roomMessageNotRemovedSql("message")} AND ${unblockedIdentityPredicate('message."senderIdentityId"','$4::uuid')}`,
+      [replyTo,input.roomId,currentMember(tx.context).historyStartSequence,tx.actor.identityId]);
+    if(!target.rows.length)throw new ChatRoomError("REPLY_TARGET_UNAVAILABLE");
+  }
   const acceptance = await enforceChatContent(tx, input.roomId, input.body);
   try {
-    const result = await tx.client.query<ChatRoomMessage>(`INSERT INTO chat_room_message ("roomId","senderIdentityId","senderMembershipGeneration",body,"clientMessageId") VALUES ($1,$2,$3,$4,$5) RETURNING ${messageColumns}`, [input.roomId, tx.actor.identityId, input.generation, input.body, input.key]);
+    const result = await tx.client.query<ChatRoomMessage>(`INSERT INTO chat_room_message ("roomId","senderIdentityId","senderMembershipGeneration",body,"clientMessageId","replyToMessageId") VALUES ($1,$2,$3,$4,$5,$6) RETURNING ${messageColumns},"replyToMessageId"`, [input.roomId, tx.actor.identityId, input.generation, input.body, input.key,replyTo]);
     await recordChatAcceptance(tx, input.roomId, result.rows[0].id, acceptance);
     return { message: { ...result.rows[0], removed: false, moderationRevision: "0" }, idempotent: false };
   } catch (error) {
@@ -920,12 +933,13 @@ export function createChatRoomRepository(pool: Pick<Pool, "connect">) {
     },
 
     persistMessage(actor: TrustedMessagingActor, input: MessageInput) {
-      fields(input, ["roomId", "expectedGeneration", "body", "clientMessageId"]);
+      fields(input, ["roomId", "expectedGeneration", "body", "clientMessageId","replyToMessageId"]);
       const roomId = validateRoomUuid(input.roomId);
       const generation = validateMembershipGeneration(input.expectedGeneration);
       const body = validateRoomMessageBody(input.body);
       const key = input.clientMessageId === undefined ? null : validateRoomUuid(input.clientMessageId);
-      return withChatRoomTransaction(pool, actor, { roomId, write: true, expectedGeneration: generation }, tx => persistRoomMessageInTransaction(tx, { roomId, generation, body, key }));
+      const replyToMessageId=input.replyToMessageId===undefined?undefined:validateRoomUuid(input.replyToMessageId);
+      return withChatRoomTransaction(pool, actor, { roomId, write: true, expectedGeneration: generation }, tx => persistRoomMessageInTransaction(tx, { roomId, generation, body, key,...(replyToMessageId?{replyToMessageId}:{}) }));
     },
 
     listMessages(actor: TrustedMessagingActor, input: HistoryInput): Promise<ChatRoomPage<ChatRoomMessage>> {

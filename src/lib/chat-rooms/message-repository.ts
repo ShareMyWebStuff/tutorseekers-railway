@@ -1,6 +1,8 @@
 import { createHmac } from "node:crypto";
 import type { Pool } from "pg";
-import { safeRoomMessageColumns } from "../../../shared/server/room-message-visibility-sql";
+import { safeRoomMessageColumns,roomMessageNotRemovedSql } from "../../../shared/server/room-message-visibility-sql";
+import { roomRepliesEnabled } from "./reply-policy";
+import { roomReplyPreview,type RoomReplyQuote } from "../../../shared/chat-room-replies";
 import { getMessagingActorIdentity, type TrustedMessagingActor } from "../messaging/actor";
 import { createRoomMemberActionCodec } from "./member-action-token";
 import { roomMessageLimits } from "./message-config";
@@ -34,14 +36,34 @@ function pageLimit(value: unknown = roomMessageLimits.initialPage): number {
   return value;
 }
 
+/** One bounded child-ID batch; originals use their existing primary key. */
+export const roomReplyProjectionSql = `SELECT child.id,
+    COALESCE(NULLIF(left(btrim(author.name),100),''),'Former member') AS "displayName",child."replyToMessageId" IS NOT NULL AS "isReply",
+    parent.id AS "parentId",COALESCE(NULLIF(left(btrim(parent_author.name),100),''),'Former member') AS "parentName",
+    left(btrim(regexp_replace(parent.body,U&'[\\0009-\\000D\\0020\\00A0\\1680\\2000-\\200A\\2028\\2029\\202F\\205F\\3000\\FEFF]+',' ','g')),160) AS preview,COALESCE(parent_state.revision,0)::text AS "parentRevision"
+    FROM unnest($1::uuid[]) requested(id)
+    JOIN LATERAL (SELECT candidate.id,candidate."senderIdentityId",candidate."replyToMessageId",candidate."roomId"
+      FROM chat_room_message candidate WHERE candidate.id=requested.id AND candidate."roomId"=$2::uuid LIMIT 1) child ON true
+    LEFT JOIN messaging_identity author_identity ON author_identity.id=child."senderIdentityId"
+    LEFT JOIN "user" author ON author.id=author_identity."userId"
+    LEFT JOIN chat_room_message_moderation child_state ON child_state."messageId"=child.id
+    LEFT JOIN LATERAL (SELECT original.id,original.body,original."senderIdentityId" FROM chat_room_message original
+      WHERE original.id=child."replyToMessageId" AND original."roomId"=child."roomId"
+      AND original."messageSequence">=$3::bigint AND NOT COALESCE(child_state.removed,false)
+      AND ${roomMessageNotRemovedSql("original")} AND ${unblockedIdentityPredicate('original."senderIdentityId"','$4::uuid')} LIMIT 1) parent ON true
+    LEFT JOIN chat_room_message_moderation parent_state ON parent_state."messageId"=parent.id
+    LEFT JOIN messaging_identity parent_identity ON parent_identity.id=parent."senderIdentityId"
+    LEFT JOIN "user" parent_author ON parent_author.id=parent_identity."userId"
+    `;
+
 export async function projectMessages(tx: ChatRoomTransaction, messages: readonly ChatRoomMessage[]): Promise<readonly RoomChatMessage[]> {
   if (!messages.length) return [];
-  const authors = (await tx.client.query<{ id: string; displayName: string }>(`SELECT i.id,
-    COALESCE(NULLIF(left(btrim(u.name),100),''),'Former member') AS "displayName"
-    FROM messaging_identity i LEFT JOIN "user" u ON u.id=i."userId" WHERE i.id=ANY($1::uuid[])`, [[...new Set(messages.map(message => message.senderIdentityId))]])).rows;
+  const projections = (await tx.client.query<{id:string;displayName:string;isReply:boolean;parentId:string|null;parentName:string;preview:string;parentRevision:string}>(roomReplyProjectionSql,[messages.map(m=>m.id),tx.context.room!.id,tx.context.membership!.historyStartSequence,tx.actor.identityId])).rows;
+  const byId=new Map(projections.map(p=>[p.id,p]));
   return messages.map(message => ({ id: message.id, body: message.body, createdAt: message.createdAt,
-    displayName: message.removed ? "Participant" : authors.find(author => author.id === message.senderIdentityId)?.displayName ?? "Former member",
-    isOwnMessage: message.senderIdentityId === tx.actor.identityId, removed: message.removed === true, moderationRevision: message.moderationRevision ?? "0" }));
+    displayName: message.removed ? "Participant" : byId.get(message.id)?.displayName ?? "Former member",
+    isOwnMessage: message.senderIdentityId === tx.actor.identityId, removed: message.removed === true, moderationRevision: message.moderationRevision ?? "0",
+    ...(!message.removed&&byId.get(message.id)?.isReply?{replyTo:byId.get(message.id)!.parentId?{status:"available" as const,id:byId.get(message.id)!.parentId!,displayName:byId.get(message.id)!.parentName,preview:byId.get(message.id)!.preview,moderationRevision:byId.get(message.id)!.parentRevision}:{status:"unavailable" as const}}:{}) }));
 }
 
 /** A retained ID can stay readable while its original body is removed. Always
@@ -53,6 +75,10 @@ async function retainedMessages(tx: ChatRoomTransaction, roomId: string, history
     WHERE message."roomId"=$1 AND message.id=ANY($2::uuid[]) AND message."messageSequence">=$3::bigint
       AND ${unblockedIdentityPredicate('message."senderIdentityId"', '$4::uuid')}`, [roomId, ids, history, tx.actor.identityId])).rows;
   return projectMessages(tx, rows);
+}
+function selectedReply(id:string|undefined,rows:readonly RoomChatMessage[]):{replyTarget?:RoomReplyQuote}{
+  if(id===undefined)return{};const target=rows.find(m=>m.id===id&&!m.removed);
+  return{replyTarget:target?{status:"available",id:target.id,displayName:target.displayName,preview:roomReplyPreview(target.body),moderationRevision:target.moderationRevision??"0"}:{status:"unavailable"}};
 }
 
 async function roomProjection(tx: ChatRoomTransaction): Promise<RoomChatRoom> {
@@ -68,7 +94,7 @@ async function roomProjection(tx: ChatRoomTransaction): Promise<RoomChatRoom> {
         : room.postingMode === "owner_only" ? "Only the room tutor can post messages." : "Only the room tutor and moderators can post messages.",
     canLeave: canLeaveRoom(tx.context).allowed, canManage: canManageRoom(tx.context).allowed,
     canManageMembers: canModerateRoom(tx.context).allowed,
-    canModerateMessages: process.env.CHAT_ROOM_MODERATION_ENABLED === "true" && canModerateRoom(tx.context).allowed };
+    canModerateMessages: process.env.CHAT_ROOM_MODERATION_ENABLED === "true" && canModerateRoom(tx.context).allowed,...(roomRepliesEnabled()?{repliesEnabled:true}:{}) };
 }
 
 export async function roomMessageVisibilityKey(actor: TrustedMessagingActor, roomId: string, tx: ChatRoomTransaction, secret: string, includeModeration = false): Promise<string> {
@@ -156,11 +182,12 @@ export function createRoomMessageRepository(pool: Pick<Pool, "connect">, options
       return withChatRoomTransaction(pool, actor, { roomId, postingMute: true }, async tx => { context(actor, roomId, tx, input.context); return page(actor, roomId, tx, input); });
     },
     reconcile(actor: TrustedMessagingActor, input: RoomMessageReconcileInput): Promise<RoomMessageReconciliation> {
-      validateRoomFields(input, ["roomId", "context", "ids", "before", "after", "limit", "visibilityKey"]);
+      validateRoomFields(input, ["roomId", "context", "ids", "before", "after", "limit", "visibilityKey","replyTargetId"]);
       const roomId = validateRoomUuid(input.roomId); pageLimit(input.limit);
       if (input.before !== undefined && input.after !== undefined || !Array.isArray(input.ids) || input.ids.length > roomMessageLimits.visibleIds
         || input.visibilityKey !== undefined && !/^[A-Za-z0-9_-]{43}$/.test(input.visibilityKey)) throw new ChatRoomError("INVALID_INPUT");
       const ids = input.ids.map(validateRoomUuid);
+      const replyTargetId=input.replyTargetId===undefined?undefined:validateRoomUuid(input.replyTargetId);
       if (new Set(ids).size !== ids.length) throw new ChatRoomError("INVALID_INPUT");
       // Canonical actor, session, identity, room and admission locks also fence
       // block writes. Retained-ID authority and paging share that transaction;
@@ -176,17 +203,19 @@ export function createRoomMessageRepository(pool: Pick<Pool, "connect">, options
           if (!sameFence(cursor, current) || BigInt(cursor.position!) < BigInt(current.history) - BigInt(1)
             || BigInt(cursor.position!) >= BigInt(tx.context.room!.nextMessageSequence)) conflict();
         }
-        const updatedMessages = await retainedMessages(tx, roomId, original.history, ids);
-        return { allowedIds: updatedMessages.map(row => row.id), updatedMessages, reset, page: await page(actor, roomId, tx, reset ? {} : input, key) };
+        const retained=await retainedMessages(tx,roomId,original.history,[...new Set([...ids,...(replyTargetId?[replyTargetId]:[])])]);
+        const updatedMessages=retained.filter(m=>ids.includes(m.id));
+        return { allowedIds: updatedMessages.map(row => row.id), updatedMessages, reset, page: await page(actor, roomId, tx, reset ? {} : input, key),...selectedReply(replyTargetId,retained) };
       });
     },
-    send(actor: TrustedMessagingActor, input: Readonly<{ roomId: string; context: string; body: string; clientMessageId: string }>): Promise<RoomMessageSendResult> {
-      validateRoomFields(input, ["roomId", "context", "body", "clientMessageId"]); const roomId = validateRoomUuid(input.roomId), body = validateRoomMessageBody(input.body), key = validateRoomUuid(input.clientMessageId);
+    send(actor: TrustedMessagingActor, input: Readonly<{ roomId: string; context: string; body: string; clientMessageId: string;replyToMessageId?:string }>): Promise<RoomMessageSendResult> {
+      validateRoomFields(input, ["roomId", "context", "body", "clientMessageId","replyToMessageId"]); const roomId = validateRoomUuid(input.roomId), body = validateRoomMessageBody(input.body), key = validateRoomUuid(input.clientMessageId);
+      const replyToMessageId=input.replyToMessageId===undefined?undefined:validateRoomUuid(input.replyToMessageId);
       return withChatRoomTransaction(pool, actor, { roomId, write: true, postingMute: true }, async tx => {
         const original = context(actor, roomId, tx, input.context);
         let saved: Awaited<ReturnType<typeof persistRoomMessageInTransaction>>;
         try {
-          saved = await persistRoomMessageInTransaction(tx, { roomId, generation: fence(tx).generation, body, key,
+          saved = await persistRoomMessageInTransaction(tx, { roomId, generation: fence(tx).generation, body, key,...(replyToMessageId?{replyToMessageId}:{}),
             ...(original.admission === undefined ? {} : { replayGenerationFloor: original.generation }) });
         } catch (error) {
           // Canonical persistence retains its internal policy-denial contract.
@@ -201,14 +230,16 @@ export function createRoomMessageRepository(pool: Pick<Pool, "connect">, options
         return { message: (await projectMessages(tx, [saved.message]))[0], idempotent: saved.idempotent };
       });
     },
-    validateVisible(actor: TrustedMessagingActor, input: Readonly<{ roomId: string; context: string; ids: readonly string[] }>): Promise<RoomMessageVisibility> {
-      validateRoomFields(input, ["roomId", "context", "ids"]); const roomId = validateRoomUuid(input.roomId);
+    validateVisible(actor: TrustedMessagingActor, input: Readonly<{ roomId: string; context: string; ids: readonly string[];replyTargetId?:string }>): Promise<RoomMessageVisibility> {
+      validateRoomFields(input, ["roomId", "context", "ids","replyTargetId"]); const roomId = validateRoomUuid(input.roomId);
       if (!Array.isArray(input.ids) || input.ids.length > roomMessageLimits.visibleIds) throw new ChatRoomError("INVALID_INPUT");
       const ids = [...new Set(input.ids.map(validateRoomUuid))];
+      const replyTargetId=input.replyTargetId===undefined?undefined:validateRoomUuid(input.replyTargetId);
       return withChatRoomTransaction(pool, actor, { roomId, postingMute: true }, async tx => {
         const original = context(actor, roomId, tx, input.context);
-        const updatedMessages = await retainedMessages(tx, roomId, original.history, ids);
-        return { allowedIds: updatedMessages.map(row => row.id), updatedMessages, visibilityKey: await visibilityKey(actor, roomId, tx), room: await roomProjection(tx) };
+        const retained=await retainedMessages(tx,roomId,original.history,[...new Set([...ids,...(replyTargetId?[replyTargetId]:[])])]);
+        const updatedMessages=retained.filter(m=>ids.includes(m.id));
+        return { allowedIds: updatedMessages.map(row => row.id), updatedMessages, visibilityKey: await visibilityKey(actor, roomId, tx), room: await roomProjection(tx),...selectedReply(replyTargetId,retained) };
       });
     },
     rateLimit(actor: TrustedMessagingActor, input: Readonly<{ action: RoomMessageRateAction }>): Promise<Readonly<{ allowed: boolean; retryAfter: number }>> {

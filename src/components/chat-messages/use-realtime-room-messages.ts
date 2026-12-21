@@ -15,7 +15,7 @@ type Options = {
   accessChanged(): void;
   unavailable(confirmed: boolean): void;
   subscriptionChanged?(source: RoomOccupancySource | null): void;
-  messageModerated?(messageId:string): void;
+  messageModerated?(messageId:string,revision?:string,removed?:boolean): void;
 };
 
 export function useRealtimeRoomMessages(options: Options) {
@@ -26,8 +26,11 @@ export function useRealtimeRoomMessages(options: Options) {
   useLayoutEffect(() => { latest.current = options; });
   const { subscribeRoom, unsubscribeRoom, subscribeEvent, scope, state } = realtime;
 
-  useEffect(() => {
+  // Retire a replaced subscription before paint. A setup that never acquired
+  // a source (including the Strict Mode rehearsal) has nothing to retire.
+  useLayoutEffect(() => {
     if (!options.enabled || !state.isConnected) return;
+    const controller = options.controller;
     let stopped = false, subscribed = false, epoch = 0, retries = 0, requesting = false, pendingRetry = false, sourceAnnounced = false;
     let retryTimer: ReturnType<typeof setTimeout> | undefined;
     const cancelRetry = () => { if (retryTimer) clearTimeout(retryTimer); retryTimer = undefined; pendingRetry = false; };
@@ -51,8 +54,19 @@ export function useRealtimeRoomMessages(options: Options) {
     };
     const connected = () => {
       subscribed = true; retries = 0; cancelRetry();
-      if (!sourceAnnounced) { sourceAnnounced = true; latest.current.subscriptionChanged?.({ ...desired, scope }); }
+      if (!sourceAnnounced) {
+        sourceAnnounced = true;
+        controller.subscriptionChanged(true);
+        latest.current.subscriptionChanged?.({ ...desired, scope });
+      }
       refresh.signal();
+    };
+    const retireSource = () => {
+      subscribed = false;
+      if (!sourceAnnounced) return;
+      sourceAnnounced = false;
+      latest.current.subscriptionChanged?.(null);
+      controller.subscriptionChanged(false);
     };
     const wakeSubscription = () => {
       if (subscribed) refresh.signal();
@@ -66,7 +80,7 @@ export function useRealtimeRoomMessages(options: Options) {
       subscribeEvent("chat:room-message-moderated", value => {
         if (stopped || !isRoomMessageModerated(value) || !matches(value)) return;
         latest.current.beforeUpdate();
-        latest.current.messageModerated?.(value.messageId);
+        latest.current.messageModerated?.(value.messageId,value.revision,value.removed);
         latest.current.controller.moderated(value);
         connected();
       }),
@@ -76,7 +90,7 @@ export function useRealtimeRoomMessages(options: Options) {
       }),
       subscribeEvent("chat:room:unavailable", value => {
         if (stopped || !isRoomUnavailableEvent(value) || !matches(value)) return;
-        epoch++; subscribed = false; sourceAnnounced = false; latest.current.subscriptionChanged?.(null); setSubscription("unavailable"); latest.current.unavailable(value.reason === "access");
+        epoch++; retireSource(); setSubscription("unavailable"); latest.current.unavailable(value.reason === "access");
         if (value.reason === "access") cancelRetry(); else retry();
       }),
     ];
@@ -106,13 +120,13 @@ export function useRealtimeRoomMessages(options: Options) {
     window.addEventListener("focus", foreground);
     return () => {
       stopped = true; epoch++; refresh.stop(); cancelRetry();
-      latest.current.subscriptionChanged?.(null);
+      retireSource();
       window.removeEventListener("focus", foreground);
       if (wake.current === wakeSubscription) wake.current = null;
       for (const cleanup of cleanups) cleanup();
       unsubscribeRoom(desired);
     };
-  }, [options.roomId, options.enabled, state.isConnected, state.connectedAt, scope, subscribeRoom, unsubscribeRoom, subscribeEvent]);
+  }, [options.roomId, options.controller, options.enabled, state.isConnected, state.connectedAt, scope, subscribeRoom, unsubscribeRoom, subscribeEvent]);
 
   useEffect(() => { if (options.ready) wake.current?.(); }, [options.ready]);
 

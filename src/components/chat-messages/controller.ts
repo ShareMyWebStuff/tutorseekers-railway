@@ -2,11 +2,12 @@ import type { RoomChatBootstrap, RoomChatMessage, RoomChatRoom, RoomMessagePage,
 import { roomRetryFallbackMs } from "./retry-after";
 import { createPostingMuteReconciler } from "./posting-mute-reconciler";
 import { normalizeChatContent } from "../../../shared/chat-content-normalization";
+import { roomReplyPreview,type RoomReplyQuote } from "../../../shared/chat-room-replies";
 
 export class RoomChatRequestError extends Error {
   constructor(readonly status: number, readonly code = "UNAVAILABLE", readonly retryAfterMs = roomRetryFallbackMs) { super("Room chat request failed."); }
 }
-export type ChatAttempt = Readonly<{ id: string; body: string }>;
+export type ChatAttempt = Readonly<{ id: string; body: string;replyToMessageId?:string }>;
 export type RoomChatSendFailure = "unknown" | "validation" | "rate-limit" | "conflict" | "posting-restricted" | "access-lost" | "infrastructure";
 export type RejectedChatAttempt = ChatAttempt & Readonly<{ kind: "validation" | "rate-limit" | "conflict" | "posting-restricted" }>;
 export const maximumRejectedMessages = 5;
@@ -24,7 +25,7 @@ export function roomChatSendFailure(error: unknown): RoomChatSendFailure {
   if (!(error instanceof RoomChatRequestError)) return "unknown";
   if (fatal(error)) return "access-lost";
   if (error.status === 429 && ["RATE_LIMITED", "SPAM_BURST", "SPAM_DUPLICATE"].includes(error.code)) return "rate-limit";
-  if ((error.status === 400 && ["INVALID_INPUT", "CONTENT_LINKS", "CONTENT_CONTACT", "CONTENT_PHRASE"].includes(error.code)) || (error.status === 413 && error.code === "PAYLOAD_TOO_LARGE")) return "validation";
+  if ((error.status === 400 && ["INVALID_INPUT", "CONTENT_LINKS", "CONTENT_CONTACT", "CONTENT_PHRASE","REPLY_TARGET_UNAVAILABLE","REPLIES_DISABLED"].includes(error.code)) || (error.status === 413 && error.code === "PAYLOAD_TOO_LARGE")) return "validation";
   if (error.status === 409 && error.code === "IDEMPOTENCY_CONFLICT") return "conflict";
   if (error.status === 403 && error.code === "POSTING_FORBIDDEN") return "posting-restricted";
   return "infrastructure";
@@ -40,10 +41,12 @@ export type RoomChatState = Readonly<{
   olderCursor: string | null; newerCursor: string | null; hasMoreNewer: boolean;
   error: string; notice: string; revision: number; movement: "initial" | "older" | "newer" | "sent" | "none";
   sendFailure: RoomChatSendFailure | null; sendCooldownUntil: number | null;
+  replyTarget:Extract<RoomReplyQuote,{status:"available"}>|null;replyInvalidated:boolean;
+  quotesReady: boolean;
 }>;
 export type ChatTransport = Readonly<{
   read(query: Readonly<{ before?: string; after?: string }>, signal: AbortSignal): Promise<RoomMessagePage>;
-  authority(ids: readonly string[], signal: AbortSignal): Promise<RoomMessageVisibility>;
+  authority(ids: readonly string[], signal: AbortSignal,replyTargetId?:string): Promise<RoomMessageVisibility>;
   reconcile?(query: Omit<RoomMessageReconcileInput, "roomId" | "context">, signal: AbortSignal): Promise<RoomMessageReconciliation>;
   send(attempt: ChatAttempt, signal: AbortSignal): Promise<RoomMessageSendResult>;
 }>;
@@ -52,6 +55,8 @@ export const removedRoomMessageText = "This message has been removed by a modera
 const projectionRevision = (message: RoomChatMessage) => BigInt(message.moderationRevision ?? "0");
 const blockFor = (page: RoomMessagePage): Block => ({ items: page.items, before: page.rangeBeforeCursor, after: page.rangeAfterCursor });
 const unique = (items: readonly RoomChatMessage[]) => [...new Map(items.map(message => [message.id, message])).values()];
+const concealQuote = (message: RoomChatMessage): RoomChatMessage =>
+  message.replyTo?.status === "available" ? {...message,replyTo:{status:"unavailable"}} : message;
 const fatal = (error: unknown) => error instanceof RoomChatRequestError && (
   (error.status === 401 && error.code === "AUTHENTICATION_REQUIRED") || (error.status === 404 && error.code === "NOT_AVAILABLE")
   || (error.status === 403 && error.code === "FORBIDDEN") || (error.status === 409 && error.code === "CONFLICT"));
@@ -59,17 +64,28 @@ const fatal = (error: unknown) => error instanceof RoomChatRequestError && (
 /** A bounded, contiguous server-ordered window. Whole-block range checkpoints
  * keep evicted history reachable in both directions. Send acknowledgements are
  * separate and never become an incremental retrieval frontier. */
-export type RoomChatSeed = Pick<RoomChatBootstrap, "context" | "departure"> & Partial<Pick<RoomChatBootstrap, "room" | "page">>;
+export type RoomChatSeed = Pick<RoomChatBootstrap, "context" | "departure"> & Partial<Pick<RoomChatBootstrap, "room" | "page">>
+  & { awaitSubscription?: boolean };
 export function createRoomChatController(initial: RoomChatSeed, transport: ChatTransport, uuid = () => crypto.randomUUID(), clock = defaultClock) {
-  let blocks: Block[] = initial.page?.items.length ? [blockFor(initial.page)] : [];
+  const seed = initial.awaitSubscription && initial.page
+    ? {...initial.page, items:initial.page.items.map(concealQuote)} : initial.page;
+  let blocks: Block[] = seed?.items.length ? [blockFor(seed)] : [];
   let visibilityKey = initial.page?.visibilityKey ?? "";
   let requiresInitialRead = false;
+  let subscribed = !initial.awaitSubscription, subscriptionEpoch = 0;
   // Only deliberate unread navigation supplies this protected server cursor.
   // The retained history remains contiguous and uses its ordinary checkpoints
   // after the first page; provisional outgoing acknowledgements never enter it.
   let unreadAfter: string | null = null, readingUnread = false;
   let stopped = false, generation = 0, sending = false, readingOlder = false, automaticPages = 0;
-  let activeAttempt: ChatAttempt | null = null;
+  let activeAttempt: ChatAttempt | null = null,replyVersion=0;
+  // A logical send owns one composer revision. The immutable attempt object is
+  // reused on every retry. No ownership or preview data goes to the transport.
+  let draftVersion = 0;
+  let owners = new WeakMap<ChatAttempt, { draft: number; selection: number }>();
+  const ownsSelection = (attempt: ChatAttempt) => owners.get(attempt)?.selection === replyVersion;
+  const ownsComposer = (attempt: ChatAttempt) => ownsSelection(attempt)
+    && owners.get(attempt)?.draft === draftVersion && !state.replyInvalidated;
   let duplicatePause: Readonly<{ body: string; until: number }> | null = null;
   let activeHistory: Promise<void> | null = null;
   type HistoryIntent = { direction: "verify" | "older" | "newer" | "initial"; silent: boolean; preserveWindow: boolean; beforeApply?: () => boolean };
@@ -77,9 +93,10 @@ export function createRoomChatController(initial: RoomChatSeed, transport: ChatT
   let deferredNewer: HistoryIntent | null = null;
   let readCooldownUntil = 0, automaticNextAt = 0, recoveringRead = false, readTimer: Timer | undefined, sendTimer: Timer | undefined;
   let state: RoomChatState = {
-    access: "checking", room: initial.room ?? null, messages: unique(initial.page?.items ?? []), ownMessages: [], draft: "", failed: [], rejected: [], sending: false, historyLoading: false, livePending: false,
+    access: "checking", room: initial.room ?? null, messages: unique(seed?.items ?? []), ownMessages: [], draft: "", failed: [], rejected: [], sending: false, historyLoading: false, livePending: false,
     olderCursor: initial.page?.olderCursor ?? null, newerCursor: initial.page?.newerCursor ?? null, hasMoreNewer: initial.page?.hasMoreNewer ?? false,
-    error: "", notice: "", revision: 0, movement: "initial", sendFailure: null, sendCooldownUntil: null,
+    error: "", notice: "", revision: 0, movement: "initial", sendFailure: null, sendCooldownUntil: null,replyTarget:null,replyInvalidated:false,
+    quotesReady: subscribed,
   };
   const listeners = new Set<() => void>(), requests = new Set<AbortController>();
   const postingExpiry = createPostingMuteReconciler(() => { void verifyHistory("verify", true, true); }, clock);
@@ -87,7 +104,9 @@ export function createRoomChatController(initial: RoomChatSeed, transport: ChatT
   let contentEpoch = 0;
   const publish = (patch: Partial<RoomChatState>) => {
     if (stopped) return;
+    if (patch.draft !== undefined && patch.draft !== state.draft) draftVersion++;
     state = { ...state, ...patch };
+    if(Object.hasOwn(patch,"room")&&state.replyTarget&&!state.room?.repliesEnabled){replyVersion++;state={...state,replyTarget:null,replyInvalidated:true};}
     if (Object.hasOwn(patch, "draft") && duplicatePause) {
       state = { ...state, sendCooldownUntil: duplicatePause.until > clock.now() && normalizeChatContent(state.draft) === duplicatePause.body ? duplicatePause.until : null };
       if (sendTimer !== undefined) clock.clearTimeout(sendTimer); sendTimer = undefined;
@@ -98,17 +117,31 @@ export function createRoomChatController(initial: RoomChatSeed, transport: ChatT
   };
   const current = (epoch: number) => !stopped && state.access !== "denied" && generation === epoch;
   const allIds = () => [...new Set([...state.messages, ...state.ownMessages].map(message => message.id))];
-  const retainModeration = () => { if (requests.size) return; const retained = new Set(allIds()); for (const id of moderation.keys()) if (!retained.has(id)) moderation.delete(id); };
+  const references=()=>new Set([...allIds(),...[...state.messages,...state.ownMessages].flatMap(m=>m.replyTo?.status==="available"?[m.replyTo.id]:[]),...(state.replyTarget?[state.replyTarget.id]:[])]);
+  const retainModeration = () => { if (requests.size) return; const retained = references(); for (const id of moderation.keys()) if (!retained.has(id)) moderation.delete(id); };
   const rememberModeration = (id: string, revision: bigint, removed: boolean) => {
     if (!moderation.has(id) && moderation.size >= 512) {
       // Retired unknown targets may still belong to a held response. Fence that
       // finite response cohort before forgetting them; current drafts survive.
-      contentEpoch++; const retained = new Set(allIds());
+      contentEpoch++; const retained = references();
       for (const key of moderation.keys()) if (!retained.has(key)) moderation.delete(key);
     }
     moderation.set(id, { revision, removed });
   };
-  const redact = (message: RoomChatMessage, revision = projectionRevision(message)): RoomChatMessage => ({ ...message, body: removedRoomMessageText, displayName: "Participant", removed: true, moderationRevision: revision.toString() });
+  const redact = (message: RoomChatMessage, revision = projectionRevision(message)): RoomChatMessage => {const safe={ ...message, body: removedRoomMessageText, displayName: "Participant", removed: true, moderationRevision: revision.toString() };delete safe.replyTo;return safe;};
+  const concealReplies = () => {
+    blocks = blocks.map(block => ({...block, items:block.items.map(concealQuote)}));
+    if (state.replyTarget) replyVersion++;
+    return {
+      quotesReady:false, messages:state.messages.map(concealQuote), ownMessages:state.ownMessages.map(concealQuote),
+      replyTarget:null, replyInvalidated:!!state.replyTarget || state.replyInvalidated,
+    };
+  };
+  // Only a response requested under the current room subscription can reopen
+  // quote presentation. The connection itself carries no visibility evidence.
+  const confirmQuotes = (source: number) => {
+    if (!state.quotesReady && subscribed && source === subscriptionEpoch) publish({quotesReady:true});
+  };
   const protect = (message: RoomChatMessage, epoch = contentEpoch): RoomChatMessage => {
     const revision = projectionRevision(message), known = moderation.get(message.id);
     if (epoch !== contentEpoch) return redact(message, known?.revision ?? revision);
@@ -117,13 +150,25 @@ export function createRoomChatController(initial: RoomChatSeed, transport: ChatT
       return canonical ?? redact(message, known.revision);
     }
     if (revision > BigInt(0) && (!known || revision > known.revision)) rememberModeration(message.id, revision, message.removed === true);
-    return message.removed ? redact(message, revision) : message;
+    if(message.removed)return redact(message,revision);
+    if(message.replyTo?.status==="available"){
+      if (!state.quotesReady) return concealQuote(message);
+      const quote=message.replyTo,parent=moderation.get(quote.id),version=BigInt(quote.moderationRevision);
+      if(parent&&(version<parent.revision||version===parent.revision&&parent.removed))return concealQuote(message);
+      if(version>BigInt(0)&&(!parent||version>parent.revision))rememberModeration(quote.id,version,false);
+    }
+    return message;
   };
   const protectMessages = (messages: readonly RoomChatMessage[]) => { const epoch = contentEpoch; return messages.map(message => protect(message, epoch)); };
   const updateRetained = (messages: readonly RoomChatMessage[]) => {
     const replacements = new Map(protectMessages(messages).map(message => [message.id, message]));
     blocks = blocks.map(block => ({ ...block, items: block.items.map(message => replacements.get(message.id) ?? protect(message)) }));
     publish({ messages: unique(blocks.flatMap(block => block.items)), ownMessages: state.ownMessages.map(message => replacements.get(message.id) ?? protect(message)) });
+  };
+  const applyReplySelection=(selection:RoomReplyQuote|undefined,version:number,id:string|undefined)=>{
+    if(!id||replyVersion!==version||state.replyTarget?.id!==id)return;
+    const known=moderation.get(id),valid=selection?.status==="available"&&selection.id===id&&(!known||BigInt(selection.moderationRevision)>known.revision||BigInt(selection.moderationRevision)===known.revision&&!known.removed);
+    if(valid)publish({replyTarget:selection});else{replyVersion++;publish({replyTarget:null,replyInvalidated:true});}
   };
   const queueHistory = (incoming: HistoryIntent, retry = false) => {
     const previous = pendingHistory;
@@ -166,19 +211,21 @@ export function createRoomChatController(initial: RoomChatSeed, transport: ChatT
   };
   const deny = () => {
     duplicatePause = null;
+    owners = new WeakMap();
     generation++; for (const request of requests) request.abort(); requests.clear(); blocks = []; moderation.clear(); contentEpoch++;
     sending = false; activeAttempt = null; activeHistory = null; pendingHistory = null; deferredNewer = null; readCooldownUntil = 0; recoveringRead = false; unreadAfter = null; readingUnread = false; clearTimers();
-    publish({ access: "denied", room: null, messages: [], ownMessages: [], draft: "", failed: [], rejected: [], sending: false, historyLoading: false, livePending: false, olderCursor: null, newerCursor: null, hasMoreNewer: false, error: "", notice: "", sendFailure: "access-lost", sendCooldownUntil: null, revision: state.revision + 1 });
+    replyVersion++;
+    publish({ access: "denied", room: null, messages: [], ownMessages: [], draft: "", failed: [], rejected: [], sending: false, historyLoading: false, livePending: false, olderCursor: null, newerCursor: null, hasMoreNewer: false, error: "", notice: "", sendFailure: "access-lost", sendCooldownUntil: null, revision: state.revision + 1,replyTarget:null,replyInvalidated:false });
   };
   const conceal = () => {
     if (state.access === "denied" || stopped) return;
     generation++; for (const request of requests) request.abort(); requests.clear(); activeHistory = null; pendingHistory = null; deferredNewer = null; sending = false; clearTimers();
     const failed = activeAttempt && !state.failed.some(item => item.id === activeAttempt?.id) ? [...state.failed, activeAttempt] : state.failed;
     activeAttempt = null;
-    publish({ access: "checking", failed, sending: false, historyLoading: false });
+    publish({ access: "checking", failed, sending: false, historyLoading: false, ...concealReplies() });
   };
   const temporary = (message = "We couldn't check room access just now. Your unsent text has been kept in this tab.") => {
-    if (state.access !== "denied") publish({ access: "temporary", error: message, historyLoading: false });
+    if (state.access !== "denied") publish({ access:"temporary", error:message, historyLoading:false, ...concealReplies() });
   };
   const trim = (edge: "oldest" | "newest") => {
     const size = () => blocks.reduce((sum, block) => sum + block.items.length, 0) + state.ownMessages.length;
@@ -249,6 +296,8 @@ export function createRoomChatController(initial: RoomChatSeed, transport: ChatT
   };
   const performHistory = async ({ direction, silent, preserveWindow, beforeApply }: HistoryIntent): Promise<void> => {
     const epoch = generation, projectionEpoch = contentEpoch;
+    const source = subscriptionEpoch;
+    const selectionVersion=replyVersion,replyTargetId=state.replyTarget?.id;
     if (silent) automaticNextAt = clock.now() + 2_100;
     const controller = new AbortController(); requests.add(controller);
     // Routine live reconciliation keeps the mounted composer and focus intact.
@@ -261,13 +310,15 @@ export function createRoomChatController(initial: RoomChatSeed, transport: ChatT
           const query = initialRead ? unreadAfter ? { after: unreadAfter } : {} : !cursor ? {} : direction === "older" ? { before: cursor } : { after: cursor };
           const requested = new Set(allIds()), known = new Set(state.messages.map(message => message.id));
           const result = await transport.reconcile({ ids: [...requested], ...query, limit: initialRead ? 50 : 100,
-            ...(initialRead ? {} : { visibilityKey }) }, controller.signal);
+            ...(initialRead ? {} : { visibilityKey }),...(replyTargetId?{replyTargetId}:{}) }, controller.signal);
           if (!current(epoch) || controller.signal.aborted) return;
           if (projectionEpoch !== contentEpoch) { queueHistory({ direction, silent, preserveWindow, beforeApply }); return; }
           if (silent && beforeApply) { preserveWindow = beforeApply(); if (!preserveWindow) readingOlder = false; }
           validateProgress(result.page, known, silent || recoveringRead);
+          confirmQuotes(source);
           const allowed = new Set(result.allowedIds);
           updateRetained((result.updatedMessages ?? []).filter(message => allowed.has(message.id)));
+          applyReplySelection(result.replyTarget,selectionVersion,replyTargetId);
           blocks = blocks.map(block => ({ ...block, items: block.items.filter(message => allowed.has(message.id)) }));
           const sameVisibility = !result.reset && result.page.visibilityKey === visibilityKey;
           const lateOwn = sameVisibility ? state.ownMessages.filter(message => !requested.has(message.id)) : [];
@@ -295,18 +346,21 @@ export function createRoomChatController(initial: RoomChatSeed, transport: ChatT
           const page = await transport.read(unreadAfter ? { after: unreadAfter } : {}, controller.signal);
           if (!current(epoch) || controller.signal.aborted) return;
           if (projectionEpoch !== contentEpoch) { queueHistory({ direction, silent, preserveWindow, beforeApply }); return; }
+          confirmQuotes(source);
           replace(page);
           publish({ access: "ready", historyLoading: false, error: "", notice: "Messages loaded." });
           return;
         }
         let continuationPage: RoomMessagePage | null = null;
         const requested = new Set(allIds());
-        const authority = await transport.authority([...requested], controller.signal);
+        const authority = await transport.authority([...requested], controller.signal,replyTargetId);
         if (!current(epoch) || controller.signal.aborted) return;
         if (projectionEpoch !== contentEpoch) { queueHistory({ direction, silent, preserveWindow, beforeApply }); return; }
         if (silent && beforeApply) { preserveWindow = beforeApply(); if (!preserveWindow) readingOlder = false; }
         const allowed = new Set(authority.allowedIds);
+        confirmQuotes(source);
         updateRetained((authority.updatedMessages ?? []).filter(message => allowed.has(message.id)));
+        applyReplySelection(authority.replyTarget,selectionVersion,replyTargetId);
         blocks = blocks.map(block => ({ ...block, items: block.items.filter(message => allowed.has(message.id)) }));
         const sameVisibility = authority.visibilityKey === visibilityKey;
         const lateOwn = () => sameVisibility ? state.ownMessages.filter(message => !requested.has(message.id)) : [];
@@ -397,7 +451,7 @@ export function createRoomChatController(initial: RoomChatSeed, transport: ChatT
     activeHistory = active;
     return active;
   };
-  const submit = async (attempt: ChatAttempt, submittedDraft: string | null) => {
+  const submit = async (attempt: ChatAttempt) => {
     if (stopped || sending || state.access !== "ready" || !state.room?.canSend) return;
     const applicablePause = duplicatePause ? normalizeChatContent(attempt.body) === duplicatePause.body ? duplicatePause.until : null : state.sendCooldownUntil;
     if (applicablePause !== null && clock.now() < applicablePause) {
@@ -408,13 +462,18 @@ export function createRoomChatController(initial: RoomChatSeed, transport: ChatT
     }
     if (state.ownMessages.length >= 20) { publish({ error: "Load newer messages before sending another message." }); return; }
     const epoch = generation, projectionEpoch = contentEpoch;
+    const retrying = state.failed.includes(attempt);
+    const source = subscriptionEpoch;
+    if (!retrying) owners.set(attempt, {draft: draftVersion, selection: replyVersion});
     const controller = new AbortController(); requests.add(controller); sending = true; activeAttempt = attempt;
     publish({ sending: true, error: "", notice: "", sendFailure: null });
     try {
       const result = await transport.send(attempt, controller.signal);
       if (!current(epoch) || controller.signal.aborted) return;
-      const message = protect(result.message, projectionEpoch);
-      updateRetained([message]);
+      const stale = source !== subscriptionEpoch;
+      const message = protect(stale ? concealQuote(result.message) : result.message, projectionEpoch);
+      // A late send can confirm persistence without replacing a newer projection.
+      if (!stale) updateRetained([message]);
       // Persisted is a terminal send outcome. History retrieval has its own
       // lifecycle and must never put an acknowledged message back in retry.
       activeAttempt = null; sending = false;
@@ -422,20 +481,23 @@ export function createRoomChatController(initial: RoomChatSeed, transport: ChatT
       // Only the canonical retrieval cursor may place that historical message;
       // appending it as a fresh bubble would put an old message below newer ones.
       const own = result.idempotent || state.messages.some(item => item.id === message.id) ? state.ownMessages : unique([...state.ownMessages, message]);
+      const clearComposer = ownsComposer(attempt);
+      owners.delete(attempt);
+      if (clearComposer) replyVersion++;
       publish({ ownMessages: own, failed: state.failed.filter(failed => failed.id !== attempt.id), sending: false,
-        draft: submittedDraft !== null && state.draft === submittedDraft ? "" : state.draft,
+        ...(clearComposer ? {draft:"",replyTarget:null} : {}),
         movement: "sent", revision: state.revision + 1, notice: "Message sent." });
       trim("oldest");
-      // The acknowledgement is deliberately not a history cursor. Fetch from
-      // the last retrieved frontier, including any intervening peer messages.
-      await verifyHistory("newer", true);
     } catch (error) {
       if (!current(epoch)) return;
       const kind = roomChatSendFailure(error);
       if (kind === "access-lost") { deny(); return; }
       const unknown = kind === "unknown" || kind === "infrastructure";
       const failed = !unknown || state.failed.some(item => item.id === attempt.id) ? state.failed : [...state.failed, attempt];
-      const needsRecovery = !unknown && !failed.some(item => item.id === attempt.id) && state.draft !== attempt.body && state.draft !== "";
+      const sameSelection = ownsSelection(attempt);
+      const recoverInPlace = !retrying && !unknown && sameSelection && !state.replyInvalidated && state.draft === "";
+      const needsRecovery = !unknown && !retrying && state.draft !== attempt.body && !recoverInPlace;
+      if (!unknown && !retrying) owners.delete(attempt);
       const rejected = needsRecovery && !state.rejected.some(item => item.id === attempt.id)
         ? [...state.rejected, { ...attempt, kind: kind as RejectedChatAttempt["kind"] }] : state.rejected;
       const errors: Record<Exclude<RoomChatSendFailure, "access-lost">, string> = {
@@ -449,8 +511,14 @@ export function createRoomChatController(initial: RoomChatSeed, transport: ChatT
       // A trusted rejection is not an unknown new submission. An earlier
       // unknown attempt being retried remains unresolved until an ACK arrives.
       activeAttempt = null; sending = false;
-      publish({ failed, rejected, draft: !unknown && state.draft === "" ? attempt.body : state.draft,
+      publish({ failed, rejected, ...(recoverInPlace ? {draft:attempt.body} : {}),
         error: (error instanceof RoomChatRequestError ? contentRejectionMessage(error.code) ?? errors[kind] : errors[kind]) + (needsRecovery ? " Your submitted text is available under Rejected messages; your newer draft is unchanged." : ""), sendFailure: kind, sending: false });
+      if(error instanceof RoomChatRequestError&&["REPLY_TARGET_UNAVAILABLE","REPLIES_DISABLED"].includes(error.code)){
+        if (sameSelection && state.replyTarget && state.replyTarget.id === attempt.replyToMessageId) {
+          replyVersion++;
+          publish({replyTarget:null,replyInvalidated:true,error:"This message is no longer available to reply to. Your text has been kept. Choose another original or cancel the reply before sending."});
+        } else publish({error:"The original for the earlier message is unavailable. Your current draft is unchanged."});
+      }
       if (kind === "rate-limit") {
         const until = clock.now() + (error instanceof RoomChatRequestError ? error.retryAfterMs : roomRetryFallbackMs);
         duplicatePause = error instanceof RoomChatRequestError && error.code === "SPAM_DUPLICATE" ? { body: normalizeChatContent(attempt.body), until } : null;
@@ -459,11 +527,15 @@ export function createRoomChatController(initial: RoomChatSeed, transport: ChatT
         armSendCooldown();
       }
       if (kind === "posting-restricted") await verifyHistory("verify", true);
+      return;
     } finally {
       requests.delete(controller);
       retainModeration();
       if (current(epoch) && activeAttempt?.id === attempt.id) { sending = false; activeAttempt = null; publish({ sending: false }); }
     }
+    // Fetch from the canonical history cursor. History failure cannot
+    // reclassify a confirmed send as uncertain.
+    if (current(epoch)) await verifyHistory("newer", true);
   };
   return Object.freeze({
     subscribe(listener: () => void) { listeners.add(listener); return () => { listeners.delete(listener); }; },
@@ -472,6 +544,24 @@ export function createRoomChatController(initial: RoomChatSeed, transport: ChatT
     verify: (preserveWindow = false) => verifyHistory("verify", false, preserveWindow),
     refresh: () => { readingOlder = false; readingUnread = false; return verifyHistory("newer"); },
     reconcileLive: (preserveWindow = false, beforeApply?: () => boolean) => verifyHistory("newer", true, preserveWindow, beforeApply),
+    subscriptionChanged(connected: boolean) {
+      if (stopped || state.access === "denied" || subscribed === connected) return;
+      subscribed = connected;
+      subscriptionEpoch++;
+      if (connected) return;
+      // Keep ordinary HTTP traffic, read checkpoints and in-flight sends alive.
+      // Scrub the backing blocks as well as both rendered collections.
+      publish({...concealReplies(), movement:"none", revision:state.revision + 1});
+    },
+    originalUnavailable(id:string){
+      // A current target-specific denial is not a moderation revision. Fence
+      // older HTTP projections, then recover through the ordinary bounded read.
+      contentEpoch++;
+      const hide=(m:RoomChatMessage)=>m.replyTo?.status==="available"&&m.replyTo.id===id?concealQuote(m):m;
+      blocks=blocks.map(b=>({...b,items:b.items.filter(m=>m.id!==id).map(hide)}));
+      const selected=state.replyTarget?.id===id;if(selected)replyVersion++;
+      publish({messages:state.messages.filter(m=>m.id!==id).map(hide),ownMessages:state.ownMessages.filter(m=>m.id!==id).map(hide),...(selected?{replyTarget:null,replyInvalidated:true}:{}),movement:"none",revision:state.revision+1});
+    },
     moderated(value: { messageId: string; revision: string; removed: boolean }) {
       if (stopped || state.access === "denied" || !/^[1-9][0-9]{0,18}$/.test(value.revision) || BigInt(value.revision) > BigInt("9223372036854775807")) return;
       const revision = BigInt(value.revision), existing = moderation.get(value.messageId);
@@ -481,8 +571,10 @@ export function createRoomChatController(initial: RoomChatSeed, transport: ChatT
       // A restore signal carries no body. Conceal old cached text until a fresh
       // canonical projection at this revision authorises its exact contents.
       const hide = (message: RoomChatMessage) => message.id === value.messageId ? redact(message, revision) : message;
-      blocks = blocks.map(block => ({ ...block, items: block.items.map(hide) }));
-      publish({ messages: state.messages.map(hide), ownMessages: state.ownMessages.map(hide), movement: "none", revision: state.revision + 1 });
+      const hideReferences=(m:RoomChatMessage)=>m.replyTo?.status==="available"&&m.replyTo.id===value.messageId?concealQuote(hide(m)):hide(m);
+      blocks = blocks.map(block => ({ ...block, items: block.items.map(hideReferences) }));
+      const selection=state.replyTarget?.id===value.messageId;if(selection)replyVersion++;
+      publish({ messages: state.messages.map(hideReferences), ownMessages: state.ownMessages.map(hideReferences), movement: "none", revision: state.revision + 1,...(selection?{replyTarget:null,replyInvalidated:true}:{}) });
     },
     older: () => { readingOlder = true; recoveringRead = false; return verifyHistory("older"); },
     latest: () => { unreadAfter = null; readingUnread = false; readingOlder = false; recoveringRead = false; return verifyHistory("initial"); },
@@ -492,21 +584,39 @@ export function createRoomChatController(initial: RoomChatSeed, transport: ChatT
     temporary,
     deny,
     setDraft(draft: string) { if (state.access === "ready") publish({ draft, error: "", ...(duplicatePause ? { notice: "" } : {}) }); },
-    send() {
-      if (!state.draft.trim() || [...state.draft].length > 10000 || /\u0000|\p{Cs}/u.test(state.draft)) { publish({ error: "Enter a message of up to 10,000 characters." }); return Promise.resolve(); }
-      if (state.failed.length >= 5 && !state.failed.some(attempt => attempt.body === state.draft)) { publish({ error: "Retry your unconfirmed messages before sending another new message." }); return Promise.resolve(); }
-      const attempt = state.failed.find(item => item.body === state.draft) ?? { id: uuid(), body: state.draft };
-      return submit(attempt, state.draft);
+    selectReply(message:RoomChatMessage){
+      if(stopped||state.access!=="ready"||!state.quotesReady||!state.room?.canSend||!state.room.repliesEnabled)return false;
+      const safe=protect(message);if(safe.removed)return false;replyVersion++;
+      publish({replyTarget:{status:"available",id:safe.id,displayName:safe.displayName,preview:roomReplyPreview(safe.body),moderationRevision:safe.moderationRevision??"0"},replyInvalidated:false,error:"",notice:"Reply selected. Your draft is unchanged.",revision:state.revision+1});return true;
     },
-    retry(id: string) { const attempt = state.failed.find(item => item.id === id); return attempt ? submit(attempt, state.draft === attempt.body ? state.draft : null) : Promise.resolve(); },
+    cancelReply(){replyVersion++;publish({replyTarget:null,replyInvalidated:false,notice:"Reply cancelled. Your draft is unchanged.",revision:state.revision+1});},
+    send() {
+      if(state.replyInvalidated){publish({error:"The original message is unavailable. Choose another original or cancel the reply before sending."});return Promise.resolve();}
+      if (!state.draft.trim() || [...state.draft].length > 10000 || /\u0000|\p{Cs}/u.test(state.draft)) { publish({ error: "Enter a message of up to 10,000 characters." }); return Promise.resolve(); }
+      const unresolved = state.failed.find(item => item.body === state.draft && item.replyToMessageId === state.replyTarget?.id);
+      if (unresolved) {
+        if (ownsComposer(unresolved)) return submit(unresolved);
+        publish({error:"This matches an unconfirmed message. Choose Retry message to check it, or Dismiss reminder before sending a new copy."});
+        return Promise.resolve();
+      }
+      if (state.failed.length >= 5) { publish({ error: "Retry your unconfirmed messages before sending another new message." }); return Promise.resolve(); }
+      return submit({ id: uuid(), body: state.draft,...(state.replyTarget?{replyToMessageId:state.replyTarget.id}:{}) });
+    },
+    retry(id: string) { const attempt = state.failed.find(item => item.id === id); return attempt ? submit(attempt) : Promise.resolve(); },
     restoreRejected(id: string): boolean {
       if (state.access !== "ready" || stopped) return false;
       const attempt = state.rejected.find(item => item.id === id);
       if (!attempt) return false;
+      if (state.replyTarget && state.replyTarget.id !== attempt.replyToMessageId) {
+        publish({error:"",notice:"Cancel the current reply before restoring text from another message."});
+        return false;
+      }
       if (state.draft && state.draft !== attempt.body) {
         publish({ error: "", notice: "Your current draft is unchanged. Copy the rejected text, or clear the editor before restoring it." }); return false;
       }
-      publish({ draft: attempt.body, rejected: state.rejected.filter(item => item.id !== id), error: "", notice: "Rejected text restored. Review it and choose Send message when ready; nothing was sent automatically." }); return true;
+      const needsTarget=attempt.replyToMessageId!==undefined&&state.replyTarget===null;
+      replyVersion++;
+      publish({ draft: attempt.body, rejected: state.rejected.filter(item => item.id !== id), error: "",...(needsTarget?{replyInvalidated:true}:{}), notice: "Rejected text restored. Review it and choose Send message when ready; nothing was sent automatically." }); return true;
     },
     dismissRejected(id: string) {
       if (state.access !== "ready" || stopped) return;
@@ -514,6 +624,8 @@ export function createRoomChatController(initial: RoomChatSeed, transport: ChatT
     },
     dismissFailed(id: string) {
       if (activeAttempt?.id === id) return;
+      const dismissed = state.failed.find(attempt => attempt.id === id);
+      if (dismissed) owners.delete(dismissed);
       publish({ failed: state.failed.filter(attempt => attempt.id !== id), error: "", sendFailure: null,
         notice: "Unconfirmed attempt dismissed in this tab. It may already have been saved; dismissing it does not delete any saved message." });
     },

@@ -44,7 +44,7 @@ export type ChatRoomMember = Readonly<{
 
 export type ChatRoomMessage = Readonly<{
   id: string; roomId: string; senderIdentityId: string; senderMembershipGeneration: string;
-  messageSequence: string; body: string; clientMessageId: string | null; createdAt: string; removed?: boolean; moderationRevision?: string;
+  messageSequence: string; body: string; clientMessageId: string | null; createdAt: string; removed?: boolean; moderationRevision?: string; replyToMessageId?:string|null;
 }>;
 /** One durable row per authority layer. Cleared rows remain to preserve their
  * protected provenance and version; a later imposition increments that version. */
@@ -131,7 +131,7 @@ export type MembershipChange = Readonly<{
 export type ChatRoomPage<Item> = Readonly<{ items: readonly Item[]; nextCursor: string | null }>;
 
 export type ChatRoomErrorCode = "AUTHENTICATION_REQUIRED" | "NOT_AUTHORIZED" | "INVALID_INPUT" | "UNAVAILABLE" |
-  "CONFLICT" | "CAPACITY_EXCEEDED" | "IDEMPOTENCY_CONFLICT";
+  "CONFLICT" | "CAPACITY_EXCEEDED" | "IDEMPOTENCY_CONFLICT" | "REPLY_TARGET_UNAVAILABLE" | "REPLIES_DISABLED";
 export class ChatRoomError extends Error {
   constructor(readonly code: ChatRoomErrorCode, readonly reason?: RoomDenialReason) {
     super("The chat room operation could not be completed.");

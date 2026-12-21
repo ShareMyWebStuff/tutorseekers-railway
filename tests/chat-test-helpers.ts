@@ -35,7 +35,8 @@ export function chatTestDatabaseURL(environment: Readonly<Record<string, string 
   return configured;
 }
 
-export async function chatFixture(t: Pick<TestContext, "after"> | undefined, options: { through016?: boolean; maxConnections?: number; statementTimeoutMs?: number } = {}) {
+export async function chatFixture(t: Pick<TestContext, "after"> | undefined, options: { through016?: boolean; throughMigration?:string; maxConnections?: number; statementTimeoutMs?: number } = {}) {
+  if(options.throughMigration){assert(!options.through016);assert.match(options.throughMigration,/^\d{3}_[a-z_]+\.sql$/);assert((await readdir(resolve(__dirname,"../db/migrations"))).includes(options.throughMigration));}
   const connectionString = chatTestDatabaseURL();
   const nonce = randomUUID(), schema = `chat_test_${nonce.replaceAll("-", "")}`;
   const admin = new Pool({ connectionString, max: 1, application_name: `chat_fixture_admin_${nonce}`, connectionTimeoutMillis: 2_000, statement_timeout: 5_000 });
@@ -67,7 +68,7 @@ export async function chatFixture(t: Pick<TestContext, "after"> | undefined, opt
     try { await admin.query(`CREATE SCHEMA "${schema}"`); await admin.query(`CREATE TABLE "${schema}".chat_fixture_owner (nonce uuid PRIMARY KEY)`); await admin.query(`INSERT INTO "${schema}".chat_fixture_owner VALUES ($1)`, [nonce]); await admin.query("COMMIT"); schemaCreated = true; }
     catch (error) { await admin.query("ROLLBACK"); throw error; }
     await admin.query("CREATE EXTENSION IF NOT EXISTS postgis WITH SCHEMA public");
-    for (const name of (await readdir(resolve(__dirname, "../db/migrations"))).filter(name => /^\d{3}_[a-z_]+\.sql$/.test(name) && (!options.through016 || name < chatMigration)).sort()) await applyMigration(name);
+    for (const name of (await readdir(resolve(__dirname, "../db/migrations"))).filter(name => /^\d{3}_[a-z_]+\.sql$/.test(name) && (!options.through016 || name < chatMigration)&&(!options.throughMigration||name<=options.throughMigration)).sort()) await applyMigration(name);
     return { pool, schema, connectionString: scoped.toString(), close, applyMigration, applyChatMigration: () => applyMigration(chatMigration) };
   } catch (error) { return withBrowserCleanup(async () => { throw error; }, [{ name: "chat-fixture", run: close }]); }
 }
