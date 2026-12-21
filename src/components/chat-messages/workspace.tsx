@@ -303,7 +303,9 @@ export function RoomChatWorkspace({ roomId, shell, scope, query }: { roomId: str
   const displayedMessages=searchState.window?.items??(searchState.historical?[]:[...state.messages,...state.ownMessages]);
   const reactionsEnabled=searchReady&&state.quotesReady&&!!state.room?.reactionLimit;
   const reactionState=useRoomReactions(reactionController,reactionsEnabled?occupancySource:null,
-    reactionsEnabled?displayedMessages.filter(message=>!message.removed).map(message=>message.id).join(","):"",()=>void verifySession());
+    reactionsEnabled?displayedMessages.filter(message=>!message.removed).map(message=>message.id).join(","):"",
+    searchState.historical?"history-"+searchState.navigationRevision:"live",
+    JSON.stringify([state.historyAuthority,state.room?.canSend,state.room?.reactionLimit]),()=>void verifySession());
   const pinsEnabled=searchReady&&state.quotesReady&&state.room?.pinsEnabled===true;
   const pins=useRoomPins(pinController,pinsEnabled?occupancySource:null,()=>void verifySession());
   const pinnedIds=new Set(pinsEnabled?pins.items.map(item=>item.id):[]);

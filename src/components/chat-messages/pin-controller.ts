@@ -35,18 +35,22 @@ function cooldowns(scope?: string) {
   return { current, defer };
 }
 
-// Window identity is a generation. It changes even on A -> B -> A, but
-// never for an ordinary invalidation. The request owner also binds the
-// current start/stop lifecycle (one verified subscription).
-export type RequestWindow = Readonly<{ids:readonly string[]}>;
+// A request keeps its original IDs. Each slot lasts only as long as the
+// message stays continuously displayed in this navigation.
+export type RequestWindow = Readonly<{
+  ids: readonly string[];
+  navigation: string;
+  slots: ReadonlyMap<string, symbol>;
+}>;
 type Options<List, Command> = {
   empty: List;
   scope?: string;
   manualReview?: boolean;
   reactions?: boolean;
   window?(): RequestWindow;
+  compatible?(requested: RequestWindow, command?: Command): boolean;
   send(signal: AbortSignal, command?: Command, window?:RequestWindow): Promise<Response>;
-  parse(data: unknown, window?:RequestWindow): List | undefined;
+  parse(data: unknown, window: RequestWindow | undefined, previous: List): List | undefined;
   accepts(list: List, command: Command): boolean;
   success(command: Command): string;
 };
@@ -60,7 +64,7 @@ export function pinRequests<List extends object, Command extends object>(options
   let state = empty, enabled = false, dirty = false, disposed = false;
   let invalidated = false;
   let unauthorized: (() => void) | undefined;
-  let pending: AbortController | undefined;
+  let pending: { owner: AbortController; window?: RequestWindow; command?: Command } | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let wake: ReturnType<typeof setTimeout> | undefined;
   let timeout: ReturnType<typeof setTimeout> | undefined;
@@ -70,7 +74,7 @@ export function pinRequests<List extends object, Command extends object>(options
   }
   function abort() {
     clearTimeout(timeout);
-    const owner = pending;
+    const owner = pending?.owner;
     pending = undefined;
     owner?.abort();
   }
@@ -118,8 +122,8 @@ export function pinRequests<List extends object, Command extends object>(options
     const refreshingHint = !command && invalidated;
     if (!command) invalidated = false;
     const owner = new AbortController();
-    pending = owner;
-    const current = () => pending===owner && window===options.window?.();
+    pending = { owner, window, command };
+    const current = () => pending?.owner === owner && window?.navigation === options.window?.().navigation;
     timeout = setTimeout(() => {
       if (!current()) return;
       abort();
@@ -153,7 +157,7 @@ export function pinRequests<List extends object, Command extends object>(options
       const data = await response.json();
       if (!current()) return;
       if (!command) {
-        const list = response.ok && options.parse(data, window);
+        const list = response.ok && options.parse(data, window, state);
         if (!list) throw new Error("Unavailable");
         // Ordinary reaction bursts may continue indefinitely. Authority
         // invalidation uses retire(), which aborts even a decoding response.
@@ -199,13 +203,20 @@ export function pinRequests<List extends object, Command extends object>(options
       if (!options.manualReview) return run();
     },
     stop,
-    windowChanged(retain: (previous:List)=>List) {
+    windowChanged(retain: (previous: List) => List, navigating: boolean) {
       if (!enabled || !options.window) return;
-      // Supersede reads and acknowledgements, never replay a command.
-      // Keep any queued timer so continuous navigation cannot postpone it.
-      abort();
-      dirty=invalidated=false;
-      update({...retain(state),busy:false,feedback:"",failed:false});
+      const obsolete = navigating || !options.window().ids.length ||
+        (pending && !(pending.window && options.compatible?.(pending.window, pending.command)));
+      if (obsolete) {
+        // Drop uncertain selections along with their owner. Never replay a write.
+        abort();
+        dirty = invalidated = false;
+        update({ ...(state.busy ? options.empty : retain(state)), busy: false, feedback: "", failed: false });
+      } else {
+        // Keep pending reads, mutations and their timeouts. refresh() either
+        // sets the single dirty bit or keeps the existing scheduled deadline.
+        update(retain(state));
+      }
       if (options.window().ids.length) refresh();
       else { clearTimeout(timer); timer=undefined; }
     },

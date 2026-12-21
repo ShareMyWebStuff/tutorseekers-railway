@@ -9,11 +9,12 @@ import {useRoomRealtime} from "@/components/realtime/realtime-bindings";
 import type {RoomOccupancySource} from "./room-occupancy-controller";
 import type {ReactionController} from "./reaction-controller";
 
-export function useRoomReactions(controller:ReactionController,source:RoomOccupancySource|null,ids:string,onUnauthorized:()=>void){
+export function useRoomReactions(controller:ReactionController,source:RoomOccupancySource|null,ids:string,
+  navigation:string,authority:string,onUnauthorized:()=>void){
   const recover=useEffectEvent(onUnauthorized);
   const {subscribeEvent,scope,state}=useRoomRealtime();
   const active=!!ids && !!source && scope===source.scope && state.isConnected;
-  useLayoutEffect(()=>{controller.setWindow(ids?ids.split(","):[]);},[controller,ids]);
+  useLayoutEffect(()=>{controller.setWindow(ids?ids.split(","):[],navigation);},[controller,ids,navigation]);
   useLayoutEffect(()=>{
     if(!active||!source)return;
     const current=(v:unknown)=>isRoomChangedEvent(v)&&v.roomId===source.roomId&&v.subscriptionId===source.subscriptionId;
@@ -23,7 +24,7 @@ export function useRoomReactions(controller:ReactionController,source:RoomOccupa
     const reset=subscribeEvent("chat:room:mentions-reset",v=>{if(current(v))controller.retire();});
     void controller.start(()=>recover());
     return ()=>{off();eligibility();access();reset();controller.stop();};
-  },[controller,scope,active,source,subscribeEvent]);
+  },[controller,scope,active,source,subscribeEvent,authority]);
   const snapshot=useSyncExternalStore(controller.subscribe,controller.getSnapshot,controller.getServerSnapshot);
   return {...snapshot,byId:new Map(active?snapshot.items.map(item=>[item.id,item]):[])};
 }

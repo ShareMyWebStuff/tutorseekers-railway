@@ -162,6 +162,24 @@ test("hundreds of hints during an active request retain only one paced final rec
   view.controller.stop();
 });
 
+test("R55 live growth preserves reaction authority but a visibility reset with identical IDs retires it", async () => {
+  const view = fixture();
+  view.rows.push(message(1));
+  await view.controller.verify();
+  const before = view.controller.getSnapshot().historyAuthority;
+  view.rows.push(message(2));
+  await view.controller.reconcileLive();
+  assert.equal(view.controller.getSnapshot().historyAuthority, before);
+  view.reconcile(async query => ({
+    page: page(view.rows, { direction: "initial", visibilityKey: "changed" }), allowedIds: query.ids, reset: true,
+  }));
+  await view.clock.advance(2100);
+  await view.controller.reconcileLive();
+  assert.deepEqual(view.controller.getSnapshot().messages, view.rows);
+  assert.equal(view.controller.getSnapshot().historyAuthority, before + 1);
+  view.controller.stop();
+});
+
 test("initial shell and visibility reset each use one consistent reconciliation without a second read", async () => {
   const clock = new Clock(); let calls = 0;
   const controller = createRoomChatController({ context: "original-context", departure: null }, {

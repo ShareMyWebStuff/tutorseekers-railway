@@ -243,21 +243,19 @@ reaction hints retain their separate, coalesced refresh behaviour.
 
 The baseline controller validated a delayed response for A against the
 current IDs for B. The deferred regression test reproduced `failed=true`
-before B loaded. Each distinct window now has a frozen snapshot of up to
-200 IDs. Object identity distinguishes A → B → A. Room, authentication and
-session scope are fixed by the controller instance. Subscription start and
-stop own the request lifecycle. A response must still own both the request
-and window after transport and JSON decoding, including failure and cleanup
-paths. The validator receives the IDs used for that request.
+before B loaded. TS-CHAT-024A gave each distinct window a frozen snapshot
+of up to 200 IDs and used object identity to distinguish A → B → A.
+The validator receives the IDs used for that request. TS-CHAT-024B
+refines when an outstanding request can still contribute results.
 
 Navigation aborts obsolete work, drops departed messages and retains only
 previously authorised overlap. It preserves the queued refresh timer.
-Identical windows do nothing. An empty window clears results and the next
-nonempty window can load again. Ordinary hints leave the generation intact,
-so ongoing input cannot starve a successful batch. Commands are never
-replayed. An already committed change can still surface on the next
-authorised read. Account or room replacement, disconnect, moderation and
-authority loss override overlap retention.
+Identical windows within a navigation do nothing. An empty window clears
+results and the next nonempty window can load again. Ordinary reaction
+hints leave the generation intact, so a successful batch can finish.
+Commands are never replayed. An already committed change can still surface
+on the next authorised read. Account or room replacement, disconnect,
+moderation and authority loss override overlap retention.
 
 ### Qualification
 
@@ -293,6 +291,99 @@ Follow the [043 deployment procedure](chat-production-deployment.md#reaction-eli
 Mixed-version listeners and browsers cannot guarantee prompt withdrawal.
 The feature should stay disabled during rollout. There are no new runtime
 grants, dependencies, configuration keys, connections or polling loops.
+
+## TS-CHAT-024B — Continuous reaction refresh and slow-connection resilience
+
+### CHAT-R55 reproduction
+
+At `bb53df2` the request owner depended on the identity of the entire
+displayed window. Each incoming message cancelled the pending batch,
+including reads for messages that remained visible.
+
+The permanent test in `tests/chat-reactions-window.test.ts` starts with
+one loaded message and appends 25 messages at 2,100 ms intervals. It
+uses a fake clock, the production controller and deferred 2,200 ms
+responses for the exact original IDs. The first append starts the
+52,500 ms measurement. Counts exclude the initial load. A completion
+means the live owner received a valid response. Late results after
+cancellation do not count.
+
+| During input | Reviewed version | Corrected version |
+| --- | ---: | ---: |
+| Batch reads started | 25 | 23 |
+| Completed | 0 | 22 |
+| Cancelled | 24 | 0 |
+| Peak active reads | 1 | 1 |
+| Messages displayed | 26 | 26 |
+| Messages with projections | 1 | 25 |
+| Messages with projections after settling | 26 | 26 |
+
+The first new projection appeared with three messages displayed.
+The final outstanding read completed without another start, bringing
+total completions to 23. With 500 ms and 7,400 ms responses, 26 and 20
+messages respectively had projections during input. Both settled at
+26 with zero cancellations. These are deterministic scheduling results.
+
+### Request ownership and withdrawal
+
+- The controller fixes the room, authenticated context and session scope.
+  Each authorised subscription starts a fresh lifecycle. A unique request
+  owner is checked after transport, after decoding and on failure or timeout.
+- Reads retain their original IDs. Each continuously displayed ID keeps a
+  token across compatible appends, older pages and trims. Leaving and later
+  returning creates a new token. The client validates the whole response
+  against the original batch before applying it. Only surviving tokens
+  accept results. An omitted item loses its controls and revision.
+  Items outside that scope keep their current projection.
+- The workspace supplies an explicit historical navigation revision.
+  Navigation, return to live history and disjoint replacements retire
+  obsolete owners even in A → B → A sequences. Already authorised overlap
+  can remain when safe. An admission or visibility reset, loss of retained
+  access or change in posting capability restarts ownership even with
+  identical IDs. Disconnect, moderation, eligibility reset and account or
+  subscription replacement still clear protected state immediately.
+- One active request and one pending refresh suffice. New arrivals retain
+  the first scheduled deadline. The trailing read uses the latest window.
+  The current and in-flight snapshots each hold at most 200 IDs. Matching,
+  filtering and replacement are linear in batch size. There is no polling,
+  extra socket, history reload for a reaction hint or new database work.
+- A selection supersedes a pending read. Appends keep a pending write busy
+  while its target survives. Acknowledgement triggers a fresh projection.
+  Loss of the target retires its UI owner. A write may already have committed
+  on the server, so the client never automatically replays it. Read and
+  write Retry-After deadlines remain independent across window changes.
+  Withdrawal clears controls even during a cooldown.
+
+The existing ten-second request timeout still applies. Continuous delivery
+requires successful responses and at least one continuously eligible target
+per batch. A timeout, server throttle or lost access can delay reconciliation.
+
+### Local validation
+
+Chromium held two consecutive live responses and the trailing batch.
+Two new arrivals required three reads in total with zero cancellations.
+A third arrival during a held write acknowledgement left the selection
+pending until confirmation. The browser verified the selected badge,
+draft, reply, mention, scroll position and unread count. It also checked
+safeguarding withdrawal, a delayed response across pinned navigation and
+recovery after throttling.
+
+| Check | Result |
+| --- | --- |
+| `npm test` | 3,364 passed |
+| Reaction and pin unit suites | 33 and 17 passed |
+| Search, replies and mentions | 71, 73 and 19 passed |
+| Reaction and pin database suites | 22 and 26 passed on disposable PostGIS |
+| Reaction, pin, live, message and unread browser suites | 1, 6, 12, 9 and 20 passed |
+| Chat, messaging, realtime, realtime client, deployment and performance typechecks | Passed |
+| Lint, Next.js build, realtime build and diff checks | Passed |
+
+The first pin browser run passed its scenarios but reported an aggregate
+cleanup error while the full unit suite was running. All three logged
+realtime shutdowns completed. The runner did not identify the failed
+cleanup step. An audit before the isolated rerun found no remaining chat
+schemas, live roles or client connections. The full pin browser suite
+then passed in isolation with unchanged timeouts and assertions.
 
 ## Manual acceptance
 

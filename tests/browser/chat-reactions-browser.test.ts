@@ -141,13 +141,90 @@ test("reactions on real authenticated history and the restricted socket",{timeou
   await page.getByRole("menuitem",{name:"Reply",exact:true}).click();
   const editor=page.locator("#room-message");
   await editor.fill("Draft @Haz");await page.getByRole("option",{name:"Fictional Hazel",exact:true}).click();
+  const retry=page.getByRole("button",{name:"Retry loading reactions"});
+  const history=page.getByRole("region",{name:"Room message history"});
+  const readerPosition=await history.evaluate(node=>{node.scrollTop=200;return node.scrollTop;});
+  assert(readerPosition>0);
+  const firstRead=reads,firstWrite=writes;
+  const holds=Array.from({length:3},()=>{
+    let release!:()=>void;
+    const gate=new Promise<void>(resolve=>{release=resolve;});
+    return {release,gate,ids:[] as string[]};
+  });
+  let intercepted=0,cancellations=0;
+  page.on("requestfailed",request=>{
+    if(new URL(request.url()).pathname===path)cancellations++;
+  });
+  // Hold two consecutive, real projections. Keep the second held until
+  // the first result is visible, so a replacement read cannot pass the test.
+  await page.route("**/reactions",async route=>{
+    const hold=holds[intercepted++];
+    const response=await route.fetch();
+    assert.equal(response.status(),200);
+    hold.ids=(await response.json()).items.map((entry:{id:string})=>entry.id);
+    await hold.gate;
+    await route.fulfill({response});
+  },{times:3});
+  const incoming:string[]=[];
+  try{
+    await change(second,"celebrate");
+    for(const [index,hold] of holds.slice(0,2).entries()){
+      await untilTutor(()=>hold.ids.includes(second),"Missing held reaction response");
+      if(index)assert(hold.ids.includes(incoming[index-1]));
+      const next=(await f.sendModerationMessage(roomId,"Live exercise "+index,"owner")).message.id;
+      incoming.push(next);
+      await article(next).waitFor({state:"attached"});
+      assert(!hold.ids.includes(next));
+      assert.equal(await picker(next).count(),0);
+      assert.equal(reads,firstRead+index+1);
+      hold.release();
+      if(index)await picker(incoming[index-1]).waitFor();
+      else await badge("Well done",1,false,second).waitFor();
+      assert.equal(await retry.count(),0);
+    }
+    await untilTutor(()=>holds[2].ids.includes(incoming[1]),"Missing latest window in the trailing read");
+    assert.equal(await picker(incoming[1]).count(),0);
+    holds[2].release();
+    await picker(incoming[1]).waitFor();
+    assert.equal(reads,firstRead+3);
+    assert.equal(cancellations,0);
+    await badge("Helpful",2).waitFor();
+    assert(Math.abs(await history.evaluate(node=>node.scrollTop)-readerPosition)<=1);
+    await page.getByText("2 unread messages",{exact:true}).waitFor();
+  }finally{for(const hold of holds)hold.release();}
+
+  // The write has committed but its acknowledgement is still in transit.
+  let acknowledge!:()=>void,committed=false;
+  const acknowledgement=new Promise<void>(resolve=>{acknowledge=resolve;});
+  await page.route("**/reactions/change",async route=>{
+    const response=await route.fetch();
+    assert.equal(response.status(),200);
+    committed=true;
+    await acknowledgement;
+    await route.fulfill({response});
+  },{times:1});
+  try{
+    await badge("Well done",1,false,second).click();
+    await untilTutor(()=>committed,"Missing reaction acknowledgement");
+    const next=(await f.sendModerationMessage(roomId,"Live exercise during selection","owner")).message.id;
+    await article(next).waitFor({state:"attached"});
+    assert(await badge("Well done",1,false,second).isDisabled());
+    acknowledge();
+    await badge("Well done",2,true,second).waitFor();
+    await picker(next).waitFor();
+    assert.equal(writes,firstWrite+1);
+    assert.equal(await retry.count(),0);
+    assert.equal(await editor.inputValue(),"Draft @Participant ");
+    await page.getByRole("button",{name:"Cancel reply"}).waitFor();
+    await page.getByRole("button",{name:/Remove mention 1 of Fictional Hazel/}).waitFor();
+    t.diagnostic("Two live extensions, three batch reads, zero cancellations and one confirmed selection");
+  }finally{acknowledge();}
   // Hold a fully authorised live response across a pinned jump. A real
   // browser may cancel the route when the controller aborts its fetch.
   let captured!:()=>void,release!:()=>void,finished!:()=>void;
   const pending=new Promise<void>(resolve=>{captured=resolve;});
   const gate=new Promise<void>(resolve=>{release=resolve;});
   const delivered=new Promise<void>(resolve=>{finished=resolve;});
-  const retry=page.getByRole("button",{name:"Retry loading reactions"});
   await page.route("**/reactions",async route=>{
     const response=await route.fetch();
     assert.equal(response.status(),200);

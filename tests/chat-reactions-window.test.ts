@@ -24,6 +24,57 @@ function setup(t:TestContext){
   return {controller,calls,answer,start,advance,state:controller.getSnapshot};
 }
 
+for(const latency of [500,2200,7400])test("R55 live appends every 2100 ms with "+latency+" ms batch reads",async t=>{
+  const {controller,calls,start,advance,state}=setup(t);
+  const ids=[a];
+  await start(a);
+  let started=0,completed=0,cancelled=0,active=0,peak=0,firstProgress=0;
+  const measure=()=>({started,completed,cancelled,peak,displayed:ids.length,loaded:state().items.length});
+  const tick=async(ms:number)=>{
+    // Step on exact scheduler and response boundaries. Flush promise continuations
+    // before advancing the fake clock again, including late responses after abort.
+    for(let elapsed=0;elapsed<ms;elapsed+=50){
+      advance(50);
+      while(started+1<calls.length){
+        const call=calls[++started];
+        const requested=call.body.ids!;
+        assert.deepEqual(requested,ids);
+        peak=Math.max(peak,++active);
+        call.signal.addEventListener("abort",()=>{cancelled++;active--;},{once:true});
+        setTimeout(()=>{
+          if(!call.signal.aborted){completed++;active--;}
+          call.resolve(Response.json({ok:true,items:requested.map(item)}));
+        },latency);
+      }
+      await turn();
+      assert(!state().failed && !state().feedback);
+      assert.deepEqual(state().items.map(entry=>entry.id),ids.slice(0,state().items.length));
+      if(!firstProgress && state().items.length>1)firstProgress=ids.length;
+    }
+  };
+  for(let i=0;i<25;i++){
+    ids.push(randomUUID());
+    controller.setWindow(ids);
+    await tick(2100);
+  }
+  const during=measure();
+  const progressDuring=firstProgress;
+  await tick(2*(latency+600));
+  t.diagnostic(JSON.stringify({latency,during,settled:measure(),firstProgress}));
+  assert.equal(during.cancelled,0);
+  assert.equal(peak,1);
+  assert(progressDuring>=2 && progressDuring<=6);
+  assert(during.completed>1 && during.started<=25);
+  assert.equal(during.displayed,26);
+  assert(during.started-during.completed<=1);
+  if(latency<=2200)assert(during.loaded>=22);
+  assert(started<=during.started+1);
+  assert.equal(completed,started);
+  assert.equal(state().items.length,26);
+  await tick(12000);
+  assert.equal(calls.length,started+1);
+});
+
 test("R54 a delayed valid refresh for A cannot fail or restore A while B is loading",async t=>{
   const {controller,calls,start,answer,advance,state}=setup(t);
   await start(a);
@@ -38,11 +89,11 @@ test("R54 a delayed valid refresh for A cannot fail or restore A while B is load
   await answer(2,b);assert.deepEqual(state().items,[item(b)]);
 });
 
-test("R54 trimming preserves overlap and coalesces rapid windows including identical assignments",async t=>{
+test("R54 navigation with trimming preserves overlap and coalesces rapid windows including identical assignments",async t=>{
   const {controller,calls,start,answer,advance,state}=setup(t);
   await start(a,b,c);
   controller.changed();advance();
-  controller.setWindow([b,c,d]);
+  controller.setWindow([b,c,d],"historical");
   assert(calls[1].signal.aborted);
   assert.deepEqual(state().items,[item(b),item(c)]);
   controller.choose(a,"love");
@@ -69,12 +120,12 @@ test("R54 A to B to C and back to A fences the earlier A generation",async t=>{
   assert.deepEqual(state().items,[]);assert(!state().failed);assert.equal(calls.length,4);
 });
 
-test("R54 a trimmed 200-message batch uses only its immutable requested IDs",async t=>{
+test("R54 navigating away from a trimmed 200-message batch uses only its immutable requested IDs",async t=>{
   const {controller,calls,advance,answer,state}=setup(t);
   const ids=Array.from({length:200},()=>randomUUID());
   controller.setWindow(ids);void controller.start();
   ids.shift();ids.push(a);
-  controller.setWindow(ids);advance();
+  controller.setWindow(ids,"historical");advance();
   assert.equal(calls.length,2);
   assert.equal(calls[0].body.ids!.length,200);
   assert(!calls[0].body.ids!.includes(a));
@@ -156,4 +207,145 @@ test("R53 a mutation in flight cannot restore protected selections or replay",as
   calls[1].resolve(Response.json({ok:true,changed:true}));await turn();
   assert.deepEqual(state().items,[]);assert(!state().busy);
   advance();await answer(2);advance(30000);assert.equal(calls.length,3);
+});
+
+test("R55 sliding 200-message batches install only continuously displayed projections",async t=>{
+  const {controller,calls,answer,advance,state}=setup(t);
+  const ids=Array.from({length:200},()=>randomUUID());
+  controller.setWindow(ids);void controller.start();
+  for(let n=0;n<8;n++){
+    const requested=ids.slice();
+    assert.deepEqual(calls[n].body.ids,requested);
+    ids.shift();ids.push(randomUUID());
+    controller.setWindow(ids);
+    assert(!calls[n].signal.aborted);
+    await answer(n,...requested);
+    assert.deepEqual(state().items.map(entry=>entry.id),ids.slice(0,199));
+    assert(!state().failed);
+    advance(150);
+    assert.equal(calls.length,n+2);
+  }
+  assert.deepEqual(calls[8].body.ids,ids);
+  await answer(8,...ids);advance(30000);
+  assert.deepEqual(state().items.map(entry=>entry.id),ids);
+  assert.equal(calls.length,9);
+});
+
+test("R55 omission withdraws controls and returning IDs need fresh authority",async t=>{
+  const {controller,calls,start,answer,advance,state}=setup(t);
+  await start(a,b,c);
+  controller.changed();advance();
+  controller.setWindow([b,c,d]);controller.setWindow([a,b,c,d]);
+  await answer(1,a,c);
+  assert.deepEqual(state().items,[item(c)]);
+  void controller.choose(a,"love");void controller.choose(b,"love");
+  advance();
+  assert.equal(calls.length,3);assert.deepEqual(calls[2].body.ids,[a,b,c,d]);
+  await answer(2,a,c,d);
+  assert.deepEqual(state().items,[item(a),item(c),item(d)]);
+});
+
+test("R55 ordinary hints and batched arrivals share one fixed deadline and one trailing refresh",async t=>{
+  const {controller,calls,start,answer,advance,state}=setup(t);
+  await start(a);
+  controller.setWindow([a,b]);advance(149);
+  controller.setWindow([a,b,c,d]);controller.changed();advance(1);
+  assert.equal(calls.length,2);
+  const latest=[a,b,c,d];
+  for(let n=0;n<100;n++){
+    controller.changed();latest.push(randomUUID());controller.setWindow(latest);
+  }
+  await answer(1,a,b,c,d);
+  assert.equal(state().items.length,4);
+  advance(599);controller.changed();assert.equal(calls.length,2);advance(1);
+  assert.deepEqual(calls[2].body.ids,latest);
+  const updated={...item(a),reactions:[{code:"love",count:2,selected:false}]};
+  calls[2].resolve(Response.json({ok:true,items:[updated,...latest.slice(1).map(item)]}));
+  await turn();advance(30000);
+  assert.deepEqual(state().items[0],updated);assert.equal(calls.length,3);
+});
+
+test("R55 overlapping navigation including identical IDs fences old generations",async t=>{
+  const {controller,calls,start,answer,advance,state}=setup(t);
+  await start(a,b);controller.changed();advance();
+  controller.setWindow([a,b],"history-1");advance();
+  controller.setWindow([a,c],"history-2");advance();
+  controller.setWindow([a,b]);advance();
+  assert(calls.slice(1,4).every(call=>call.signal.aborted));
+  await answer(4,b);await answer(1,a,b);await answer(2,a);
+  calls[3].reject(new Error("obsolete"));await turn();
+  assert.deepEqual(state().items,[item(b)]);assert(!state().failed);
+});
+
+test("R55 response is validated against the original batch even if a foreign ID has since arrived",async t=>{
+  const {controller,answer,advance,state}=setup(t);
+  controller.setWindow([a]);void controller.start();controller.setWindow([a,b]);
+  await answer(0,b);assert(state().failed);assert.deepEqual(state().items,[]);
+  advance();await answer(1,a,b);assert(!state().failed);
+});
+
+test("R55 live appends preserve mutation ownership and an old read cannot reverse the selection",async t=>{
+  const {controller,calls,start,advance,state,answer}=setup(t);
+  await start(a);
+  controller.changed();advance();
+  void controller.choose(a,"love");assert(calls[1].signal.aborted);
+  controller.setWindow([a,b]);controller.changed();
+  void controller.choose(a,"love");advance();
+  assert(state().busy);assert(!calls[2].signal.aborted);assert.equal(calls.length,3);
+  calls[2].resolve(Response.json({ok:true,changed:true}));await turn();
+  controller.setWindow([a,b,c]);void controller.choose(a,"love");
+  assert(state().busy);advance();
+  assert.deepEqual(calls[3].body.ids,[a,b,c]);
+  const selected={...item(a),reactions:[{code:"love",count:2,selected:true}]};
+  calls[3].resolve(Response.json({ok:true,items:[selected,item(b),item(c)]}));
+  await turn();await answer(1,a);advance(30000);
+  assert.deepEqual(state().items[0],selected);assert(!state().busy);assert.equal(calls.length,4);
+});
+
+test("R55 trimming a mutation target retires its acknowledgement without replay",async t=>{
+  const {controller,calls,start,advance,state,answer}=setup(t);
+  await start(a,b);void controller.choose(a,"love");
+  controller.setWindow([b,c]);assert(calls[1].signal.aborted);
+  advance();await answer(2,b,c);
+  calls[1].resolve(Response.json({ok:true,changed:true}));await turn();advance(30000);
+  assert.deepEqual(state().items,[item(b),item(c)]);
+  assert(!state().busy && !state().failed);assert.equal(calls.length,3);
+});
+
+test("R55 compatible read timeout recovers once and disposal cancels a queued follow-up",async t=>{
+  const {controller,calls,answer,advance,state}=setup(t);
+  controller.setWindow([a]);void controller.start();
+  controller.setWindow([a,b]);advance(10000);
+  assert(calls[0].signal.aborted);assert(state().failed);
+  advance();controller.setWindow([a,b,c]);await answer(1,b);await answer(0,a);
+  assert(!state().failed);assert.deepEqual(state().items,[item(b)]);
+  controller.dispose();advance(30000);assert.equal(calls.length,2);
+});
+
+test("R55 reconnect during appends fences the previous subscription and its trailing work",async t=>{
+  const {controller,calls,answer,advance,state}=setup(t);
+  controller.setWindow([]);void controller.start();advance();assert.equal(calls.length,0);
+  controller.setWindow([a]);advance();controller.setWindow([a,b]);
+  controller.stop();assert(calls[0].signal.aborted);
+  void controller.start();controller.setWindow([a,b,c]);
+  await answer(1,b);await answer(0,a);
+  assert.deepEqual(state().items,[item(b)]);
+  advance();assert.deepEqual(calls[2].body.ids,[a,b,c]);
+  await answer(2,b,c);advance(30000);assert.equal(calls.length,3);
+});
+
+test("R55 read and write deadlines survive extensions independently with no write replay",async t=>{
+  const {controller,calls,answer,advance,start,state}=setup(t);
+  const limited=async(n:number,seconds:number)=>{
+    calls[n].resolve(new Response("",{status:429,headers:{"Retry-After":String(seconds)}}));await turn();
+  };
+  await start(a);void controller.choose(a,"love");controller.setWindow([a,b]);
+  await limited(1,5);advance(150);
+  controller.setWindow([a,b,c]);await limited(2,3);
+  controller.setWindow([a,b,c,d]);controller.changed();advance(2999);
+  assert(state().readBlocked && state().sendBlocked);assert.equal(calls.length,3);
+  advance(1);assert.deepEqual(calls[3].body.ids,[a,b,c,d]);
+  await answer(3,a,b,c,d);void controller.choose(a,"love");
+  assert(!state().readBlocked && state().sendBlocked);advance(1850);
+  assert(!state().sendBlocked);advance(30000);assert.equal(calls.length,4);
 });
