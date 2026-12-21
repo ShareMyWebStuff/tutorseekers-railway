@@ -109,6 +109,8 @@ export async function withChatRoomTransaction<Result>(
      * compatibly, then the caller's membership before observing its cursor. */
     readCursor?: boolean;
     expectedGeneration?: string;
+    /** Search reads may cancel their exclusively checked-out connection. */
+    signal?: AbortSignal;
   }>,
   operation: (transaction: ChatRoomTransaction) => Promise<Result>,
 ): Promise<Result> {
@@ -129,7 +131,12 @@ export async function withChatRoomTransaction<Result>(
       throw new ChatRoomError("UNAVAILABLE");
     }
 
+    let closing:Promise<void>|null=null;
+    const abort=()=>{closing??=client.end();void closing.catch(()=>undefined);};
+    options.signal?.addEventListener("abort",abort,{once:true});
+    if(options.signal?.aborted)abort();
     try {
+      if(options.signal?.aborted)throw new ChatRoomError("UNAVAILABLE");
       await client.query("BEGIN ISOLATION LEVEL READ COMMITTED");
       await client.query("SELECT set_config('statement_timeout','5000ms',true),set_config('lock_timeout','2000ms',true),set_config('idle_in_transaction_session_timeout','10000ms',true)");
       const ownerLink = options.roomId ? (await client.query<{
@@ -232,6 +239,7 @@ export async function withChatRoomTransaction<Result>(
         ...(options.expectedGeneration !== undefined ? { expectedGeneration: options.expectedGeneration } : {}),
       };
       const result = await operation({ client, context, actor: caller, account });
+      if(options.signal?.aborted)throw new ChatRoomError("UNAVAILABLE");
       await assertMessagingSession(client, session);
       await client.query("COMMIT");
       return result;
@@ -261,7 +269,9 @@ export async function withChatRoomTransaction<Result>(
 
       throw new ChatRoomError("UNAVAILABLE");
     } finally {
-      client.release();
+      options.signal?.removeEventListener("abort",abort);
+      if(options.signal?.aborted){await Promise.resolve(closing).catch(()=>undefined);client.release(true);}
+      else client.release();
     }
   }
 }

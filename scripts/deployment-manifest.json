@@ -1,5 +1,5 @@
 {
-  "migrationDigest": "6a98d14bfc6ad0abb478177aed7268444079eaac94d7fff1700a3e1cb9ecb348",
+  "migrationDigest": "2ca4ed670836901e488f40ee55ea7c956b5eeec14d57df56e3cb958ca5d03bda",
   "catalog": {
     "column:account_group_notification_preference.content": {
       "type": "text",
@@ -823,6 +823,18 @@
     },
     "column:chat_room_restriction.version": {
       "type": "bigint",
+      "required": true
+    },
+    "column:chat_room_search_rate_limit.requestCount": {
+      "type": "integer",
+      "required": true
+    },
+    "column:chat_room_search_rate_limit.userId": {
+      "type": "text",
+      "required": true
+    },
+    "column:chat_room_search_rate_limit.windowExpiresAt": {
+      "type": "timestamp with time zone",
       "required": true
     },
     "column:chat_room_tutor_create_request.actorIdentityId": {
@@ -1892,6 +1904,21 @@
       "valid": true,
       "definition": "CHECK ((version >= 0))"
     },
+    "constraint:chat_room_search_rate_limit.chat_room_search_rate_limit_pkey": {
+      "type": "p",
+      "valid": true,
+      "definition": "PRIMARY KEY (\"userId\")"
+    },
+    "constraint:chat_room_search_rate_limit.chat_room_search_rate_limit_requestCount_check": {
+      "type": "c",
+      "valid": true,
+      "definition": "CHECK ((\"requestCount\" > 0))"
+    },
+    "constraint:chat_room_search_rate_limit.chat_room_search_rate_limit_userId_fkey": {
+      "type": "f",
+      "valid": true,
+      "definition": "FOREIGN KEY (\"userId\") REFERENCES \"user\"(id) ON DELETE CASCADE"
+    },
     "constraint:chat_room_tutor_create_request.chat_room_tutor_create_request_actorIdentityId_fkey": {
       "type": "f",
       "valid": true,
@@ -2788,6 +2815,11 @@
       "valid": true,
       "definition": "CREATE UNIQUE INDEX \"chat_room_message_roomId_messageSequence_key\" ON chat_room_message USING btree (\"roomId\", \"messageSequence\")"
     },
+    "index:chat_room_message_search_gin": {
+      "ready": true,
+      "valid": true,
+      "definition": "CREATE INDEX chat_room_message_search_gin ON chat_room_message USING gin (to_tsvector('simple'::regconfig, body))"
+    },
     "index:chat_room_message_sender_client_idx": {
       "ready": true,
       "valid": true,
@@ -2892,6 +2924,11 @@
       "ready": true,
       "valid": true,
       "definition": "CREATE UNIQUE INDEX chat_room_restriction_pkey ON chat_room_restriction USING btree (\"roomId\", \"identityId\", authority)"
+    },
+    "index:chat_room_search_rate_limit_pkey": {
+      "ready": true,
+      "valid": true,
+      "definition": "CREATE UNIQUE INDEX chat_room_search_rate_limit_pkey ON chat_room_search_rate_limit USING btree (\"userId\")"
     },
     "index:chat_room_tutor_create_request_pkey": {
       "ready": true,
@@ -3014,6 +3051,11 @@
       "forceRls": false
     },
     "table:chat_room_restriction": {
+      "rls": false,
+      "kind": "r",
+      "forceRls": false
+    },
+    "table:chat_room_search_rate_limit": {
       "rls": false,
       "kind": "r",
       "forceRls": false

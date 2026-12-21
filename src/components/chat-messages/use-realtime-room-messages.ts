@@ -15,6 +15,7 @@ type Options = {
   accessChanged(): void;
   unavailable(confirmed: boolean): void;
   subscriptionChanged?(source: RoomOccupancySource | null): void;
+  messageModerated?(messageId:string): void;
 };
 
 export function useRealtimeRoomMessages(options: Options) {
@@ -65,6 +66,7 @@ export function useRealtimeRoomMessages(options: Options) {
       subscribeEvent("chat:room-message-moderated", value => {
         if (stopped || !isRoomMessageModerated(value) || !matches(value)) return;
         latest.current.beforeUpdate();
+        latest.current.messageModerated?.(value.messageId);
         latest.current.controller.moderated(value);
         connected();
       }),

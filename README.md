@@ -1,7 +1,7 @@
 # TutorSeekers
 
 Optional group-message spam and content controls default disabled. Apply migration
-034 before enabling spam enforcement consistently across all web instances. See
+034 and 035 before enabling spam enforcement consistently across all web instances. See
 the [TS-CHAT-019 operational handover](docs/ts-chat-019-handover.md) for settings,
 bounded metadata cleanup, detection limitations and rollback.
 
@@ -172,3 +172,11 @@ The web-only `POST /api/realtime/ticket` validates the current session and brows
 TS-RT-005 adds a versioned PostgreSQL event contract, transactional server publisher, bounded dispatcher and reconnecting listener on `tutorseekers_realtime`. Migration 005 notifications remain transient signals. TS-RT-008 adds a content-free PostgreSQL recipient journal, session-bound private cursors and bounded missed-change reconciliation, including a60–90-second visible-online integrity check for silently lost notifications. Recovery preserves current authorization, draft generations and bounded inbox/history windows. Run `npm run messaging:test:recovery` against the documented isolated test database and `npm run messaging:benchmark:recovery` for the opt-in recovery workload. No extra service or message broker is required. See [the recovery handover](docs/ts-rt-008-handover.md), [database notifications](docs/realtime.md#postgresql-notifications), [the browser integration](docs/realtime.md#browser-provider-and-hooks) and [the benchmarks](docs/messaging-recovery-benchmark.md).
 
 Follow the [complete Railway realtime instructions](docs/realtime.md#railway-deployment) for service settings, public HTTPS networking, watch paths and the supplied `railway.realtime.json`. Railway has [deprecated Config as Code for new services](https://docs.railway.com/infrastructure-as-code), so use the documented dashboard settings for a new service; the JSON manifest is a legacy/reference configuration.
+
+## Group chat message search
+
+Joined members can search their current room, filter by UTC dates or My messages
+only, and open bounded historical context without losing their draft or marking
+intervening messages read. See the [TS-CHAT-020 handover](docs/ts-chat-020-handover.md)
+for full-text semantics, migration 036, narrow grants, performance qualification,
+deployment and rollback.

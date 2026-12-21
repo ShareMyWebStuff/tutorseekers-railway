@@ -36,7 +36,7 @@ constraints/FKs, indexes, function bodies/settings and trigger bindings, operati
 and enablement. This includes 028's limits, 029's targeted membership publisher,
 030's admission-scoped preference guards, 031's removal/audit controls, 032's
 append-only receipts, 033's posting guards/notification/index, 034's acceptance
-metadata and 035's immutable metadata guard. Ordinary-origin
+metadata, 035's immutable metadata guard and 036's search index/budget. Ordinary-origin
 and ALWAYS triggers are accepted; disabled/replica-only enforcement fails.
 
 `migrations.history` checks membership/gaps independently of `migrations.order`.
@@ -74,7 +74,7 @@ trigger NEW fields does not independently require UPDATE on those fields.
 | --- | --- |
 | Room configuration/lifecycle and message sequence | Room INSERT and specific configuration/sequence UPDATE columns |
 | Membership, restrictions and read state | Member INSERT/UPDATE; restriction INSERT/UPDATE, including invoker synchronization |
-| Admin/member/tutor/workflow rate limits | INSERT keys/counters/windows and UPDATE counters/windows |
+| Admin/member/tutor/workflow/message/search rate limits | INSERT keys/counters/windows and UPDATE counters/windows |
 | Admin/tutor creation idempotency | Creation-request INSERT; no UPDATE/DELETE required |
 | Invitations and membership requests | INSERT and decision/status/admission UPDATE columns |
 | Messages and reports | Message INSERT; report INSERT and active UPDATE |
@@ -233,3 +233,16 @@ Rollback flags on every writer first and retain migrations 034/035 and metadata.
 Keep the narrow locking grant while any cleanup-capable old/new writer runs.
 Never disable the immutable guard to restore broad metadata mutation. Re-run
 preflight with each actual runtime role after migrations and grants.
+
+## Current-room search rollout (TS-CHAT-020)
+
+Migration 036 adds the native GIN message-search index and a separate account
+search-budget table. Its transactional index build blocks message writes during
+construction: plan a controlled write-maintenance window, apply it with the
+migration owner, apply the narrow web-writer grants and run deployment preflight
+using each actual runtime principal before rolling out the web build. Realtime
+and notification readers receive no search-budget or message-body grant. Keep
+proxy/body and PostgreSQL bind-parameter logging disabled for search privacy.
+Rollback the web build while retaining the additive database objects and message
+history. See [search handover](ts-chat-020-handover.md) for exact grants, limits,
+qualified plans and index-build considerations.

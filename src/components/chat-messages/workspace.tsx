@@ -2,7 +2,11 @@
 
 import { Component, useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode, type RefObject } from "react";
 import { flushSync } from "react-dom";
-import { ArrowLeft, ArrowDown, RefreshCw, Send, Users } from "lucide-react";
+import { ArrowLeft, ArrowDown, RefreshCw, Send, Users, Search } from "lucide-react";
+import { createRoomSearchController } from "./search-controller";
+import { createRoomSearchTransport } from "./search-transport";
+import { RoomSearchPanel } from "./search-panel";
+import type { RoomSearchResult } from "../../lib/chat-rooms/search-types";
 import { authClient } from "@/lib/auth-client";
 import type { RoomChatShell } from "@/lib/chat-rooms/message-types";
 import type { DirectoryQuery } from "@/lib/chat-rooms/directory-types";
@@ -61,6 +65,10 @@ class UnreadDividerViewport extends Component<DividerViewportProps, object, Divi
 export function RoomChatWorkspace({ roomId, shell, scope, query }: { roomId: string; shell: RoomChatShell; scope: string; query: DirectoryQuery }) {
   const [controller] = useState(() => createRoomChatController(shell, createRoomChatTransport(roomId, shell.context)));
   const [unreadController] = useState(() => createRoomUnreadController(createRoomUnreadTransport(roomId, shell.context)));
+  const [searchController]=useState(()=>createRoomSearchController(createRoomSearchTransport(roomId,shell.context)));
+  const searchState=useSyncExternalStore(searchController.subscribe,searchController.getSnapshot,searchController.getServerSnapshot);
+  const searchTrigger=useRef<HTMLButtonElement>(null);
+  const latestAfterSearch=useRef(false);
   const unreadOpened = useRef(false), unreadPositionMessage = useRef<string | null>(null), unreadPositionPending = useRef(false);
   const state = useSyncExternalStore(controller.subscribe, controller.getSnapshot, controller.getServerSnapshot);
   const session = authClient.useSession();
@@ -95,6 +103,7 @@ export function RoomChatWorkspace({ roomId, shell, scope, query }: { roomId: str
     return !scroll.current.nearBottom;
   };
   const conceal = () => {
+    searchController.setReady(false);
     capture("verify");
     unreadController.pause();
     const element = protectedContent.current;
@@ -125,7 +134,8 @@ export function RoomChatWorkspace({ roomId, shell, scope, query }: { roomId: str
     if (work.timeout !== null) clearTimeout(work.timeout);
     work.timeout = null;
   };
-  const deny = () => { invalidateVerification(); verification.current.pending = false; suspended.current = true; unreadController.clear(); controller.deny(); };
+  const deny = () => { searchController.deny(); invalidateVerification(); verification.current.pending = false; suspended.current = true; unreadController.clear(); controller.deny(); };
+  useLayoutEffect(()=>{searchController.setDenied(deny);});
   const verifySession = async () => {
     const work = verification.current;
     if (!work.mounted || controller.getSnapshot().access === "denied") return;
@@ -166,7 +176,8 @@ export function RoomChatWorkspace({ roomId, shell, scope, query }: { roomId: str
   };
   const liveStatus = useRealtimeRoomMessages({
     roomId, controller, enabled: state.access !== "denied", ready: state.access === "ready",
-    subscriptionChanged: setOccupancySource,
+    subscriptionChanged: source=>{if(!source)searchController.setReady(false);setOccupancySource(source);},
+    messageModerated: id=>{flushSync(()=>searchController.moderated(id));},
     canRefresh: () => !suspended.current && document.visibilityState !== "hidden" && controller.getSnapshot().access === "ready",
     beforeUpdate: () => capture("newer", true),
     accessChanged: () => {
@@ -220,7 +231,7 @@ export function RoomChatWorkspace({ roomId, shell, scope, query }: { roomId: str
       // These lifecycle counters intentionally remain live across StrictMode's
       // setup/cleanup rehearsal; only the final unmount disposes the store.
       // eslint-disable-next-line react-hooks/exhaustive-deps
-      queueMicrotask(() => { if (mountEpoch.current === mounted) { authEpoch.current++; controller.stop(); } });
+      queueMicrotask(() => { if (mountEpoch.current === mounted) { authEpoch.current++; searchController.dispose(); controller.stop(); } });
     };
     // Event handlers deliberately read the live controller and lifecycle refs.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -266,10 +277,12 @@ export function RoomChatWorkspace({ roomId, shell, scope, query }: { roomId: str
   }, [state.draft, state.access]);
 
   const ready = state.access === "ready";
+  const searchReady=ready&&occupancySource!==null;
+  useLayoutEffect(()=>{searchController.setReady(searchReady);},[searchReady,searchController]);
   // Historical readers retain the existing Jump to latest indicator instead of
   // another toast. This signal never supplies automatic read evidence.
-  useActiveNotificationRoom(roomId, ready, !jump && !state.hasMoreNewer);
-  const unreadState = useRoomUnreadProgress({ roomId, controller: unreadController, chat: controller, ready: ready && !reportingOpen, history, workspace: protectedContent, denied: deny });
+  useActiveNotificationRoom(roomId, ready, !searchState.historical && !jump && !state.hasMoreNewer);
+  const unreadState = useRoomUnreadProgress({ roomId, controller: unreadController, chat: controller, ready: ready && !reportingOpen && !searchState.readPaused, history, workspace: protectedContent, denied: deny });
   // Entry/navigation positioning is historical. The rendered divider always
   // follows the latest authoritative boundary in the current authorised page.
   const unreadId = ready && unreadState.unread?.count !== "0" ? unreadState.unread?.firstUnreadMessageId : null;
@@ -279,6 +292,19 @@ export function RoomChatWorkspace({ roomId, shell, scope, query }: { roomId: str
   const checkingTyping = () => state.access === "checking" && !pending && !failedSession && !suspended.current && validated.current === JSON.stringify([userId, sessionId]);
   const typing = useRoomTyping({ roomId, source: occupancySource, enabled: occupancyEligible, canPost: ready && state.room?.canSend === true && !state.sending, checking: checkingTyping });
   const canAct = () => controller.getSnapshot().access === "ready" && !suspended.current;
+  const focusSearchTarget=useCallback(()=>{
+    const id=searchController.getSnapshot().selectedId;
+    const node=[...(history.current?.querySelectorAll<HTMLElement>("article[data-message-id]")??[])].find(n=>n.dataset.messageId===id);
+    if(node){node.tabIndex=-1;node.focus({preventScroll:true});node.scrollIntoView({block:"center",behavior:window.matchMedia?.("(prefers-reduced-motion: reduce)").matches?"instant":"smooth"});}
+  },[searchController]);
+  useEffect(()=>{if(searchState.historical&&!searchState.contextBusy)focusSearchTarget();},[searchState.historical,searchState.contextBusy,searchState.window,focusSearchTarget]);
+  const viewSearchResult=async(result:RoomSearchResult)=>{
+    if(!canAct())return;
+    await searchController.view(result.id);
+    if(searchController.getSnapshot().window?.targetId===result.id&&!searchController.getSnapshot().contextBusy) {searchController.close(true);focusSearchTarget();}
+  };
+  const returnToLatest=async()=>{if(!canAct())return;latestAfterSearch.current=true;capture("initial");await controller.latest();if(canAct())searchController.latest();else latestAfterSearch.current=false;};
+  useLayoutEffect(()=>{if(ready&&!searchState.historical&&latestAfterSearch.current){latestAfterSearch.current=false;const element=history.current;if(element){element.scrollTop=element.scrollHeight;element.focus({preventScroll:true});}}},[ready,searchState.historical,state.revision]);
   const changeDraft = (value: string) => {
     if (!canAct()) return;
     const changed = value !== controller.getSnapshot().draft;
@@ -289,6 +315,7 @@ export function RoomChatWorkspace({ roomId, shell, scope, query }: { roomId: str
   const run = (kind: ScrollPosition["kind"], action: () => Promise<void>) => { if (!canAct()) return; capture(kind); void action(); };
   const goToUnread = async () => {
     if (!canAct()) return;
+    searchController.close(); searchController.latest();
     const unread = await unreadController.load();
     if (!canAct() || !unread) return;
     unreadPositionMessage.current = unread.firstUnreadMessageId;
@@ -320,6 +347,7 @@ export function RoomChatWorkspace({ roomId, shell, scope, query }: { roomId: str
     <div ref={protectedContent} hidden={!ready} inert={!ready} aria-hidden={!ready ? true : undefined}>
       {room && <section className="mx-auto flex h-[calc(100dvh-5.25rem)] min-h-0 max-w-7xl flex-col gap-3 px-3 py-3 sm:px-6 sm:py-5 lg:h-[calc(100dvh-7rem)]" aria-label="Room chat workspace">
         <header className="max-h-[38dvh] shrink-0 space-y-3 overflow-y-auto overscroll-contain rounded-2xl border border-border bg-card p-3 sm:p-5">
+          <Button ref={searchTrigger} type="button" variant="outline" className="min-h-11" disabled={!searchReady} onClick={()=>{setPeopleOpen(false);searchController.open();}}><Search className="size-4" aria-hidden="true" />Search messages</Button>
           <div className="flex min-w-0 flex-col items-start justify-between gap-3 sm:flex-row"><div className="min-w-0 flex-1"><a href={backHref} className="mb-2 inline-flex min-h-9 items-center gap-2 rounded text-xs font-medium underline-offset-4 hover:underline"><ArrowLeft className="size-4" aria-hidden="true" />Back to Chat Rooms</a><h1 className="break-words text-xl leading-tight font-semibold [overflow-wrap:anywhere] sm:text-2xl">{room.name}</h1><p className="mt-1 break-words text-xs text-muted-foreground [overflow-wrap:anywhere]">{[room.subject, room.educationLevel].filter(Boolean).join(" · ") || "Group discussion"}</p></div><Button type="button" variant="outline" className="min-h-11 shrink-0 self-start" disabled={state.sending || state.historyLoading} onClick={() => run("newer", controller.refresh)}><RefreshCw className="size-4" aria-hidden="true" /><span>Refresh messages</span></Button></div>
           <div className="flex flex-wrap items-center justify-between gap-2"><p className="flex items-center gap-1.5 text-xs text-muted-foreground"><Users className="size-4" aria-hidden="true" />{room.activeMembers} of {room.maxMembers} members<span className="ml-2 rounded-full border px-2 py-0.5 capitalize">{room.status}</span></p><details className="group w-full rounded-lg border border-border bg-secondary/35 p-2.5"><summary className="min-h-7 cursor-pointer text-sm font-semibold focus-visible:outline-2 focus-visible:outline-offset-2">Room information</summary><div className="space-y-3 pt-3 text-sm leading-relaxed"><p className="break-words whitespace-pre-wrap [overflow-wrap:anywhere]">{room.description || "No description provided."}</p><dl className="grid gap-3 sm:grid-cols-2"><div><dt className="text-xs text-muted-foreground">Subject</dt><dd>{room.subject || "General discussion"}</dd></div><div><dt className="text-xs text-muted-foreground">Education level</dt><dd>{room.educationLevel || "All levels"}</dd></div><div><dt className="text-xs text-muted-foreground">Membership capacity</dt><dd>{room.activeMembers} of {room.maxMembers} members</dd></div><div><dt className="text-xs text-muted-foreground">Visibility</dt><dd className="capitalize">{room.visibility.replaceAll("_", " ")}</dd></div><div><dt className="text-xs text-muted-foreground">Posting permissions</dt><dd>{room.postingMode === "all_members" ? "All members" : room.postingMode === "owner_only" ? "Room owner only" : "Tutor and moderators"}</dd></div></dl><div><h2 className="font-semibold">Room rules</h2><p className="mt-1 break-words whitespace-pre-wrap [overflow-wrap:anywhere]">{room.rules || "No additional room rules have been provided."}</p></div><div className="flex flex-wrap gap-3">{room.canManage && <Button asChild variant="outline" className="min-h-11"><a href={`/tutor/chat-rooms/${room.id}`}>Manage room</a></Button>}{room.canLeave && shell.departure && <LeaveRoomButton roomId={roomId} roomName={room.name} token={shell.departure.leaveToken} moderator={shell.departure.moderator} requiresInvitation={room.visibility !== "public"} returnHref={departureHref} />}</div></div></details></div>
           {occupancyEligible && <RoomOnlineButton occupancy={occupancy} open={peopleOpen} onClick={() => changePeopleOpen(!peopleOpen)} trigger={peopleTrigger} />}
@@ -335,13 +363,17 @@ export function RoomChatWorkspace({ roomId, shell, scope, query }: { roomId: str
         <div className="flex min-h-0 flex-1 gap-3">
         <div className="flex min-h-0 min-w-0 flex-1 flex-col gap-3">
         <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden rounded-2xl border border-border bg-card shadow-sm">
-          <div ref={history} role="region" aria-label="Room message history" tabIndex={0} className="min-h-0 flex-1 space-y-3 overflow-y-auto overscroll-contain p-3 focus-visible:outline-2 focus-visible:outline-inset sm:p-5" onScroll={() => { const element = history.current; if (element) setJump(element.scrollHeight - element.scrollTop - element.clientHeight > 90); }}>
-            {state.olderCursor && <div className="text-center"><Button type="button" variant="outline" className="min-h-11" disabled={state.sending || state.historyLoading} onClick={() => run("older", controller.older)}>Load older messages</Button></div>}
-            {!state.messages.length && !state.ownMessages.length && <p className="py-10 text-center text-sm text-muted-foreground">No messages are available in your current history.</p>}
-            <UnreadDividerViewport history={history} boundary={visibleUnreadBoundary} ready={ready} revision={state.revision}><RoomMessageHistory messages={state.messages} clock={clock} firstUnreadId={visibleUnreadBoundary} actions={message => <MessageReportAction roomId={roomId} roomName={room.name} context={shell.context} message={message} ready={ready} reporting={reporting} userId={userId} sessionId={sessionId} />} /><RoomMessageHistory messages={state.ownMessages} clock={clock} provisional /></UnreadDividerViewport>
-            {state.hasMoreNewer && <div className="text-center"><Button type="button" variant="outline" className="min-h-11" disabled={state.sending || state.historyLoading} onClick={() => run("newer", controller.refresh)}>Load newer messages</Button></div>}
+          <div ref={history} role="region" aria-label="Room message history" tabIndex={0} className={`min-h-0 flex-1 space-y-3 overflow-y-auto overscroll-contain p-3 focus-visible:outline-2 focus-visible:outline-inset sm:p-5 ${searchState.selectedId?'[&_article:focus]:outline-2 [&_article:focus]:outline-beacon-gold':''}`} onPointerDown={()=>searchController.resumeReading()} onKeyDown={()=>searchController.resumeReading()} onScroll={() => { const element = history.current; if (element) setJump(element.scrollHeight - element.scrollTop - element.clientHeight > 90); }}>
+            {searchState.historical&&<div className="space-y-2"><p role="status" className="text-sm">{searchState.contextBusy?"Checking historical message access…":searchState.window?"Historical messages. Return to latest to resume live reading.":"The selected message is unavailable. Return to latest or search again."}</p><Button type="button" variant="outline" className="min-h-11" disabled={state.historyLoading||searchState.contextBusy} onClick={()=>void returnToLatest()}>Return to latest messages</Button></div>}
+            {searchState.readPaused&&!searchState.historical&&!searchState.open&&<div className="space-y-2"><p className="text-xs text-muted-foreground">Search hasn’t marked messages as read. Resume live reading when you’re ready.</p><Button type="button" variant="outline" className="min-h-11" onClick={()=>void returnToLatest()}>Resume live reading</Button></div>}
+            {searchState.window?.olderCursor&&<Button type="button" variant="outline" className="min-h-11" disabled={searchState.contextBusy} onClick={()=>void searchController.view(searchState.window!.targetId,searchState.window!.olderCursor!)}>Earlier context messages</Button>}
+            {!searchState.historical&&state.olderCursor && <div className="text-center"><Button type="button" variant="outline" className="min-h-11" disabled={state.sending || state.historyLoading} onClick={() => run("older", controller.older)}>Load older messages</Button></div>}
+            {!searchState.historical&&!state.messages.length && !state.ownMessages.length && <p className="py-10 text-center text-sm text-muted-foreground">No messages are available in your current history.</p>}
+            <UnreadDividerViewport history={history} boundary={searchState.historical?null:visibleUnreadBoundary} ready={ready} revision={state.revision}><RoomMessageHistory messages={searchState.window?.items??(searchState.historical&&!searchState.contextBusy?[]:state.messages)} clock={clock} firstUnreadId={searchState.historical?null:visibleUnreadBoundary} actions={message => <MessageReportAction roomId={roomId} roomName={room.name} context={shell.context} message={message} ready={ready} reporting={reporting} userId={userId} sessionId={sessionId} />} /><RoomMessageHistory messages={searchState.historical?[]:state.ownMessages} clock={clock} provisional /></UnreadDividerViewport>
+            {searchState.window?.newerCursor&&<Button type="button" variant="outline" className="min-h-11" disabled={searchState.contextBusy} onClick={()=>void searchController.view(searchState.window!.targetId,searchState.window!.newerCursor!)}>Later context messages</Button>}
+            {!searchState.historical&&state.hasMoreNewer && <div className="text-center"><Button type="button" variant="outline" className="min-h-11" disabled={state.sending || state.historyLoading} onClick={() => run("newer", controller.refresh)}>Load newer messages</Button></div>}
           </div>
-          {(jump || state.hasMoreNewer || state.livePending) && <Button type="button" variant="secondary" className="absolute right-4 bottom-3 min-h-11 shadow-md" disabled={state.sending || state.historyLoading} onClick={() => run("initial", controller.latest)}><ArrowDown className="size-4" aria-hidden="true" />Jump to latest</Button>}
+          {(jump || state.hasMoreNewer || state.livePending) && <Button type="button" variant="secondary" className="absolute right-4 bottom-3 min-h-11 shadow-md" disabled={state.sending || state.historyLoading || searchState.contextBusy} onClick={() => { if(searchState.historical || searchState.readPaused)void returnToLatest();else run("initial", controller.latest); }}><ArrowDown className="size-4" aria-hidden="true" />Jump to latest</Button>}
         </div>
         <div className="shrink-0 space-y-2 rounded-2xl border border-border bg-card p-3 sm:p-4">
           <div role="status" aria-live="polite" className="text-xs text-muted-foreground">{state.error || state.notice}</div>
@@ -355,6 +387,7 @@ export function RoomChatWorkspace({ roomId, shell, scope, query }: { roomId: str
         </div>
         </div>
         <RoomParticipantsPanel occupancy={occupancy} open={peopleOpen} ready={occupancyEligible} changeOpen={changePeopleOpen} trigger={peopleTrigger} />
+        <RoomSearchPanel controller={searchController} ready={searchReady} trigger={searchTrigger} view={result=>void viewSearchResult(result)} focusSelection={focusSearchTarget} />
         </div>
       </section>}
     </div>

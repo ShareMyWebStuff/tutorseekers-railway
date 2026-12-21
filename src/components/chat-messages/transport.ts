@@ -10,7 +10,7 @@ const errorCodes: Readonly<Record<number, readonly string[]>> = {
   404: ["NOT_AVAILABLE"], 409: ["CONFLICT", "IDEMPOTENCY_CONFLICT"], 413: ["PAYLOAD_TOO_LARGE"],
   429: ["RATE_LIMITED", "SPAM_BURST", "SPAM_DUPLICATE"], 503: ["UNAVAILABLE"],
 };
-function message(value: unknown): value is RoomChatMessage {
+export function isRoomChatMessage(value: unknown): value is RoomChatMessage {
   return record(value) && typeof value.id === "string" && typeof value.body === "string" && [...value.body].length <= 10000
     && typeof value.displayName === "string" && value.displayName.length <= 500 && typeof value.isOwnMessage === "boolean"
     && typeof value.createdAt === "string" && Number.isFinite(Date.parse(value.createdAt))
@@ -18,6 +18,7 @@ function message(value: unknown): value is RoomChatMessage {
     && (value.moderationRevision === undefined || typeof value.moderationRevision === "string" && /^(0|[1-9][0-9]{0,18})$/.test(value.moderationRevision) && BigInt(value.moderationRevision) <= BigInt("9223372036854775807"))
     && (value.removed !== true || value.body === removedRoomMessageText && value.displayName === "Participant");
 }
+const message = isRoomChatMessage;
 function room(value: unknown): value is RoomChatRoom {
   return record(value) && typeof value.id === "string" && typeof value.name === "string"
     && typeof value.canSend === "boolean" && typeof value.canLeave === "boolean" && typeof value.canManage === "boolean"
