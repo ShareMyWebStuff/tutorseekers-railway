@@ -62,9 +62,13 @@ bypasses current room/session/admission reading authority.
 
 Unknown submissions retain only original UUID, authored text and optional target
 ID in the existing bounded recovery collection. Retry keeps that exact identity.
-Later drafts and selections are versioned independently and survive old successes,
-rejections, retries and authority responses, including identical text with a new
-target. Failed attempts never cache an original body or author.
+[TS-CHAT-021A](ts-chat-021a-handover.md) corrects the original ownership check.
+Local draft and selection revisions are captured at first submission and survive
+retries. Reselecting the same original or editing text away and back creates a
+new intent. Resolve any matching unconfirmed message with Retry message or
+Dismiss reminder before sending a new copy. Acknowledging a prior send cannot
+release an invalidated selection. Failed attempts never cache an original body
+or author.
 
 ## Viewer-specific projection and safeguarding
 
@@ -98,8 +102,11 @@ fences prevent older HTTP responses from restoring removed content. Restore even
 carry no body: recovery needs fresh authorised projections and never automatically
 restores a cancelled/invalidated composer selection.
 
-Blocking, account/session/admission changes and uncertain transport use existing
-concealment and authority epochs. The existing reconcile/authority request can
+TS-CHAT-021A also corrects foreground socket loss. Losing an established room
+subscription conceals retained and provisional quotes, invalidates a selected
+reply and discards protected search context. Ordinary HTTP messaging stays
+available under current authority. Quote recovery needs a fresh server response
+started under the new subscription. The existing reconcile/authority request can
 check one optional composer `replyTargetId` outside the retained page. It is united
 into the same SQL batch, returned separately as a safe `replyTarget`, and excluded
 from normal `allowedIds`/`updatedMessages` unless the caller already requested it.

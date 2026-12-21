@@ -63,7 +63,7 @@ class UnreadDividerViewport extends Component<DividerViewportProps, object, Divi
 /** All protected metadata and bodies arrive through the client transport. The
  * server shell contains neither, so a confirmed loss removes every DOM copy. */
 export function RoomChatWorkspace({ roomId, shell, scope, query }: { roomId: string; shell: RoomChatShell; scope: string; query: DirectoryQuery }) {
-  const [controller] = useState(() => createRoomChatController(shell, createRoomChatTransport(roomId, shell.context)));
+  const [controller] = useState(() => createRoomChatController({...shell, awaitSubscription:true}, createRoomChatTransport(roomId, shell.context)));
   const [unreadController] = useState(() => createRoomUnreadController(createRoomUnreadTransport(roomId, shell.context)));
   const [searchController]=useState(()=>createRoomSearchController(createRoomSearchTransport(roomId,shell.context)));
   const searchState=useSyncExternalStore(searchController.subscribe,searchController.getSnapshot,searchController.getServerSnapshot);
@@ -178,7 +178,13 @@ export function RoomChatWorkspace({ roomId, shell, scope, query }: { roomId: str
   };
   const liveStatus = useRealtimeRoomMessages({
     roomId, controller, enabled: state.access !== "denied", ready: state.access === "ready",
-    subscriptionChanged: source=>{if(!source)searchController.setReady(false);setOccupancySource(source);},
+    subscriptionChanged: source => {
+      if (!source) {
+        capture("verify", true);
+        searchController.setReady(false);
+      }
+      setOccupancySource(source);
+    },
     messageModerated: (id,_revision,removed)=>{flushSync(()=>searchController.moderated(id));if(removed===false)void searchController.refreshWindow();},
     canRefresh: () => !suspended.current && document.visibilityState !== "hidden" && controller.getSnapshot().access === "ready",
     beforeUpdate: () => capture("newer", true),
@@ -357,7 +363,7 @@ export function RoomChatWorkspace({ roomId, shell, scope, query }: { roomId: str
   };
   if (state.access === "denied") return <RoomChatUnavailable href={backHref} />;
   const room = state.room;
-  const renderMessageActions=(message:RoomChatMessage)=><MessageReportAction roomId={roomId} roomName={room?.name??""} context={shell.context} message={message} ready={ready} reporting={reporting} userId={userId} sessionId={sessionId} reply={searchReady&&room?.canSend&&room.repliesEnabled?()=>chooseReply(message):undefined} />;
+  const renderMessageActions=(message:RoomChatMessage)=><MessageReportAction roomId={roomId} roomName={room?.name??""} context={shell.context} message={message} ready={ready} reporting={reporting} userId={userId} sessionId={sessionId} reply={searchReady&&state.quotesReady&&room?.canSend&&room.repliesEnabled?()=>chooseReply(message):undefined} />;
   const originalNavigation=searchReady&&!searchState.limited?(id:string)=>void navigateMessage(id,true):undefined;
   return <DirectorySessionActionsContext.Provider value={{ ready, canAct, clearProtectedRoom: () => flushSync(deny), announce: controller.announce, notice: state.notice, membershipChanged: false }}>
     {!ready && <div role="status" className="mx-auto max-w-xl space-y-4 px-5 py-12"><h1 className="text-2xl font-semibold">Room chat</h1><p>{state.access === "temporary" ? state.error || "We couldn't check room access just now. Your unsent text has been kept in this tab." : "Checking your room access…"}</p><Button type="button" className="min-h-11" onClick={() => void verifySession()}>Check access again</Button><a className="block py-2 text-sm underline" href={backHref}>Back to Chat Rooms</a></div>}

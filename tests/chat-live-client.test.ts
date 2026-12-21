@@ -220,3 +220,43 @@ test("confirmed live access loss clears messages and draft and ignores a stale s
   await act(async () => view.realtime.emit("chat:room:unavailable", { version: 1, ...current, reason: "access" }));
   assert.equal(view.controller.getSnapshot().access, "denied"); assert.equal(view.controller.getSnapshot().draft, ""); assert.equal(view.controller.getSnapshot().messages.length, 0);
 });
+
+test("R45 StrictMode retires only established sources and ignores callbacks from a replaced connection", async t => {
+  const view = await fixture(t);
+  t.mock.timers.enable({apis:["Date","setTimeout"],now:Date.now()});
+  const quoted = page(101);
+  view.page({...quoted,items:[{...quoted.items[0],replyTo:{status:"available",id:roomId,displayName:"Original sender",preview:"Sensitive quote",moderationRevision:"0"}}]});
+  const tick = async (ms:number) => act(async()=>{t.mock.timers.tick(ms); await flushWork();});
+  await view.render();
+  await tick(150);
+  const snapshot = view.controller.getSnapshot;
+  assert.equal(snapshot().messages.at(-1)?.replyTo?.status,"available");
+  assert.equal(view.reads.length,1);
+  const original=view.realtime.requests.at(-1)!;
+  const oldEvents=[...view.realtime.events.get("chat:room:changed")!];
+  await act(async()=>view.realtime.connection(false));
+  assert.equal(view.realtime.eventCount,0);
+  assert.deepEqual(snapshot().messages.at(-1)?.replyTo,{status:"unavailable"});
+  assert(!snapshot().quotesReady);
+  const late=deferred<RoomSubscriptionAcknowledgement>();
+  view.realtime.acknowledge=()=>late.promise;
+  await act(async()=>view.realtime.connection(true));
+  const replaced=view.realtime.requests.at(-1)!;
+  await act(async()=>view.realtime.connection(false));
+  view.realtime.acknowledge=async value=>({ok:true,...value});
+  await act(async()=>view.realtime.connection(true));
+  await act(async()=>{
+    for(const callback of oldEvents)callback({version:1,...original});
+    late.resolve({ok:true,...replaced}); await flushWork();
+  });
+  assert(!snapshot().quotesReady);
+  assert.deepEqual(snapshot().messages.at(-1)?.replyTo,{status:"unavailable"});
+  await tick(150); await tick(2100);
+  assert.equal(view.reads.length,2);
+  assert.equal(view.realtime.eventCount,4);
+  assert.equal(snapshot().messages.at(-1)?.replyTo?.status,"available");
+  await act(async()=>view.root.unmount());
+  await tick(60000);
+  assert.equal(view.reads.length,2); assert.equal(view.realtime.eventCount,0);
+  assert.deepEqual(snapshot().messages.at(-1)?.replyTo,{status:"unavailable"});
+});

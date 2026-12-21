@@ -53,3 +53,315 @@ test("authorised group replies preserve drafts, retry identity, context navigati
  await t.test("real logout and account replacement discard selected original, draft and protected composer cache",async()=>{await select(parents[124].id);const secretDraft='A fictional draft belonging only to the first account';await editor.fill(secretDraft);await page.getByRole('button',{name:'Sign Out',exact:true}).click();await page.waitForURL(u=>u.pathname==='/account');await f.authenticate(page,'guardian');await f.openChat(page,room.id);assert.equal(await preview().count(),0);assert.equal(await editor.inputValue(),'');assert(!(await page.locator('body').innerText()).includes(secretDraft));assert.equal(await page.evaluate(text=>[...Object.values(localStorage),...Object.values(sessionStorage)].some(v=>v.includes(text)),secretDraft),false);});
  assert.equal(f.diagnostics.pageErrors,0);assert.deepEqual(f.directoryPageErrors,[]);
 });
+
+test("R45 foreground socket loss hides quotes and fences an accepted response until fresh reconciliation", async t => {
+  replyEnvironment(t);
+  const f = await moderationBrowserFixture(t), room = f.moderationRooms.ordinary;
+  const admin = await f.signInPersona("admin");
+  await f.signInPersona("owner");
+  const removed = (await f.sendModerationMessage(room.id, "Private fictional original for removal", "owner")).message;
+  const retained = (await f.sendModerationMessage(room.id, "Eligible fictional original for recovery", "owner")).message;
+  const peer = (await f.repository.persistMessage(f.members.guardian.actor, {
+    roomId: room.id, expectedGeneration: "0", body: "An independently readable peer response", replyToMessageId: retained.id,
+  })).message;
+  const {page} = await f.signInPersona("student");
+  await f.openChat(page, room.id);
+  const endpoint = f.web.origin + "/api/chat-rooms/" + room.id + "/messages";
+  const editor = page.getByRole("textbox", {name:"Message", exact:true});
+  const preview = page.getByRole("region", {name:"Reply preview"});
+  const article = (id:string) => page.locator('article[data-message-id="' + id + '"]');
+  const quoted = (id:string) => article(id).locator("[data-message-quote]");
+  const search = page.getByRole("button", {name:"Search messages", exact:true});
+  const select = async () => {
+    await article(removed.id).getByRole("button", {name:"Message actions"}).click();
+    await page.getByRole("menuitem", {name:"Reply",exact:true}).click();
+    await preview.getByText(removed.body, {exact:true}).waitFor();
+  };
+  await f.reportMessage(page,room.id,removed.id);
+  const caseId = (await f.pool.query('SELECT id FROM chat_room_moderation_case WHERE "messageId"=$1',[removed.id])).rows[0].id;
+  await select();
+  await editor.fill("First accepted fictional reply");
+  const saved = page.waitForResponse(r => r.url() === endpoint && r.request().method() === "POST");
+  await editor.press("Enter");
+  const own = (await (await saved).json()).result.message;
+  await quoted(own.id).getByText(removed.body,{exact:true}).waitFor();
+  await quoted(peer.id).getByText(retained.body,{exact:true}).waitFor();
+  const protectedAuthor = own.replyTo.displayName;
+  assert(protectedAuthor && (await quoted(own.id).innerText()).includes(protectedAuthor));
+  await select();
+  const held = Promise.withResolvers<void>(), reconnect = Promise.withResolvers<void>(), fresh = Promise.withResolvers<void>();
+  let delayedId = "", freshChecks = 0;
+  await page.route(endpoint, async route => {
+    const response = await route.fetch(), message = (await response.json()).result.message;
+    assert.equal(message.replyTo.preview, removed.body);
+    delayedId = message.id;
+    await held.promise;
+    await route.fulfill({response});
+  });
+  await page.route("**/api/realtime/ticket", async route => { await reconnect.promise; await route.continue(); });
+  try {
+    await editor.fill("Delayed authorised response");
+    await editor.press("Enter");
+    await untilTutor(() => !!delayedId, "The valid pre-disconnection acknowledgement was not captured.");
+    const draft = "Keep my independent work";
+    await editor.fill(draft);
+    const socket = [...f.service().io.sockets.sockets.values()].find(s => s.data.userId === f.members.student.userId);
+    assert(socket);
+    socket.conn.close();
+    await untilTutor(() => search.isDisabled(), "The room subscription was not retired.");
+    const exposure = async () => {
+      const protectedText = (await page.locator('[data-message-quote], [aria-label="Reply preview"]').allTextContents()).join(" ");
+      return {
+        live: await page.locator("[data-message-quote] button").count(),
+        selected: await preview.locator("blockquote").count(),
+        containsOriginal: [protectedAuthor,removed.body,retained.body].some(value=>protectedText.includes(value)),
+      };
+    };
+    const disconnected = await exposure();
+    assert(await page.evaluate(() => document.hasFocus() && document.visibilityState === "visible"));
+    await f.action(admin.context,caseId,{action:"remove",reason:"Fictional offline removal check."});
+    const moderated = await exposure();
+    held.resolve();
+    await article(delayedId).waitFor();
+    await page.getByRole("button",{name:"Send message",exact:true}).waitFor();
+    const late = await exposure();
+    console.log("Foreground quote and selection counts", {disconnected,moderated,late});
+    const concealed = {live:0,selected:0,containsOriginal:false};
+    for (const sample of [disconnected,moderated,late]) assert.deepEqual(sample,concealed);
+    for (const id of [own.id,peer.id,delayedId]) assert.equal(await quoted(id).innerText(),"Original message unavailable");
+    assert.match(await preview.innerText(),/Original message unavailable/);
+    assert.equal(await editor.inputValue(),draft);
+    await page.route(endpoint+"/reconcile", async route => {
+      const response = await route.fetch();
+      freshChecks++;
+      await fresh.promise;
+      await route.fulfill({response});
+    });
+    reconnect.resolve();
+    await untilTutor(() => search.isEnabled(), "The replacement subscription did not establish.");
+    await untilTutor(() => freshChecks > 0, "No fresh reconciliation after resubscription.");
+    assert.deepEqual(await exposure(),concealed);
+    fresh.resolve();
+    await quoted(peer.id).getByText(retained.body,{exact:true}).waitFor();
+    for (const id of [own.id,delayedId]) assert.equal(await quoted(id).innerText(),"Original message unavailable");
+    assert.match(await preview.innerText(),/Original message unavailable/);
+    assert.equal(await editor.inputValue(),draft);
+    assert(await page.getByRole("button",{name:"Send message",exact:true}).isDisabled());
+    assert(freshChecks <= 2);
+    assert.equal(f.diagnostics.pageErrors,0);
+  } finally {
+    held.resolve(); reconnect.resolve(); fresh.resolve();
+    await page.unrouteAll({behavior:"wait"});
+  }
+});
+
+test("R43 and R44 lost acknowledgements preserve independent mobile composer choices", async t => {
+  // The shared fixture seeds 62 messages in one burst. Use the content-control
+  // suite's fixture allowance and exercise the real default duplicate policy.
+  replyEnvironment(t,{CHAT_SPAM_CONTROLS_ENABLED:"true",CHAT_SPAM_FINGERPRINT_KEY:"a".repeat(64),CHAT_SPAM_BURST_LIMIT:"100"});
+  const f = await moderationBrowserFixture(t), room = f.moderationRooms.ordinary;
+  const admin = await f.signInPersona("admin");
+  const removed = (await f.sendModerationMessage(room.id,"Fictional moderated question","owner")).message;
+  const target = (await f.sendModerationMessage(room.id,"Fictional second question","owner")).message;
+  const {page,context} = await f.signInPersona("student");
+  await f.openChat(page,room.id);
+  const path = "/api/chat-rooms/"+room.id+"/messages", endpoint = f.web.origin+path;
+  const editor = page.getByRole("textbox",{name:"Message",exact:true});
+  const button = (name:string) => page.getByRole("button",{name,exact:true});
+  const preview = page.getByRole("region",{name:"Reply preview"});
+  const requests: Array<{body:string;clientMessageId:string;replyToMessageId?:string}> = [];
+  page.on("request",r => { if(r.url() === endpoint && r.method() === "POST") requests.push(r.postDataJSON()); });
+  const rows = async (body:string) => (await f.pool.query(
+    'SELECT "clientMessageId","replyToMessageId" FROM chat_room_message WHERE "roomId"=$1 AND body=$2',[room.id,body])).rows;
+  const select = async (id:string) => {
+    await page.locator('article[data-message-id="'+id+'"]').getByRole("button",{name:"Message actions"}).click();
+    await page.getByRole("menuitem",{name:"Reply",exact:true}).press("Enter");
+    await preview.locator("blockquote").waitFor();
+    await untilTutor(() => editor.evaluate(n => document.activeElement === n),"No keyboard focus after Reply.");
+  };
+  const lose = async (body:string) => {
+    const count = requests.length;
+    await editor.fill(body);
+    await page.route(endpoint,async route => {
+      const response = await route.fetch();
+      assert.equal(response.status(),200);
+      assert.equal((await response.json()).result.idempotent,false);
+      await route.abort("failed");
+    },{times:1});
+    await editor.press("Enter");
+    await button("Retry message").waitFor();
+    assert.equal(requests.length,count+1);
+    assert.equal(requests[count].body,body);
+    return requests[count];
+  };
+  const waitForSend = () => page.waitForResponse(r => r.url() === endpoint && r.request().method() === "POST");
+  const retry = async (first:typeof requests[number]) => {
+    const count = requests.length, ack = waitForSend();
+    await button("Retry message").click();
+    const response = await ack;
+    assert.equal(response.status(),200);
+    assert.equal((await response.json()).result.idempotent,true);
+    await button("Retry message").waitFor({state:"detached"});
+    assert.equal(requests.length,count+1);
+    assert.deepEqual(requests[count],first);
+    assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  };
+  await t.test("R43 ordinary retry leaves an invalidated draft protected until explicit keyboard cancellation at 320px",async()=>{
+    await page.setViewportSize({width:320,height:844});
+    const old = await lose("An earlier ordinary submission");
+    assert.equal(old.replyToMessageId,undefined);
+    await select(removed.id);
+    await f.reportMessage(page,room.id,removed.id);
+    const caseId = (await f.pool.query('SELECT id FROM chat_room_moderation_case WHERE "messageId"=$1',[removed.id])).rows[0].id;
+    await f.action(admin.context,caseId,{action:"remove",reason:"Fictional retry protection test."});
+    await preview.getByText(/Original message unavailable/).waitFor();
+    const body = "A deliberately protected draft";
+    await editor.fill(body);
+    await retry(old);
+    assert.equal(await editor.inputValue(),body);
+    assert.match(await preview.innerText(),/Original message unavailable/);
+    assert(await button("Send message").isDisabled());
+    await editor.press("Enter");
+    assert.equal(requests.length,2);
+    assert.deepEqual(await rows(body),[]);
+    await f.screenshot(page,"reply-invalidated-retry-320");
+    await button("Cancel reply").press("Enter");
+    assert.equal(await editor.inputValue(),body);
+    const saved=waitForSend(); await editor.press("Enter");
+    assert.equal((await saved).status(),200);
+    assert.equal(requests.length,3);
+    assert.deepEqual(await rows(body),[{clientMessageId:requests[2].clientMessageId,replyToMessageId:null}]);
+    assert.deepEqual(await rows(old.body),[{clientMessageId:old.clientMessageId,replyToMessageId:null}]);
+  });
+  for (const identical of [false,true]) await t.test(`R44 same original and ${identical?"identical":"different"} text survive retry`, async()=>{
+    const width = identical ? 320 : 390;
+    await page.setViewportSize({width,height:844});
+    const oldBody = identical ? "An identical classroom response" : "A first reply";
+    const newer = identical ? oldBody : "A different new response";
+    await select(target.id);
+    const old = await lose(oldBody);
+    assert.equal(old.replyToMessageId,target.id);
+    await editor.press("Escape"); await preview.waitFor({state:"detached"});
+    await select(target.id); await editor.fill(newer);
+    if (identical) {
+      const count=requests.length;
+      await editor.press("Enter");
+      await page.getByText(/This matches an unconfirmed message/).waitFor();
+      assert.equal(requests.length,count);
+    }
+    await retry(old);
+    assert.equal(await editor.inputValue(),newer);
+    assert.equal(await preview.locator("blockquote").innerText(),target.body);
+    assert.deepEqual(await rows(oldBody),[{clientMessageId:old.clientMessageId,replyToMessageId:target.id}]);
+    await f.screenshot(page,"reply-reselected-retry-"+width);
+    const saved=waitForSend(); await editor.press("Enter");
+    const response=await saved;
+    assert.equal(response.status(),200);
+    const current=response.request().postDataJSON();
+    assert.notEqual(current.clientMessageId,old.clientMessageId);
+    assert.equal(current.body,newer); assert.equal(current.replyToMessageId,target.id);
+    assert.equal((await response.json()).result.message.replyTo.id,target.id);
+    const persisted=await rows(newer);
+    assert.deepEqual(persisted.map(row=>row.clientMessageId).sort(),(identical?[old.clientMessageId,current.clientMessageId]:[current.clientMessageId]).sort());
+    if (identical) {
+      const token=await f.chatContext(page,room.id);
+      const repeat=()=>f.request(context,"POST",path,{body:newer,clientMessageId:randomUUID(),replyToMessageId:target.id},token);
+      assert.equal((await repeat()).status(),200);
+      // Use the native request directly so the fixture cannot retry a real 429.
+      const limited=await page.evaluate(async ({path,token,body,replyToMessageId})=>{
+        const result=await fetch(path,{method:"POST",headers:{"Content-Type":"application/json","X-Chat-Context":token},
+          body:JSON.stringify({body,replyToMessageId,clientMessageId:crypto.randomUUID()})});
+        return [result.status,(await result.json()).error?.code];
+      },{path,token,body:newer,replyToMessageId:target.id});
+      assert.deepEqual(limited,[429,"SPAM_DUPLICATE"]);
+      assert.equal((await rows(newer)).length,3);
+    }
+  });
+  assert.equal(f.diagnostics.pageErrors,0);
+});
+
+test("R45 offline moderation, blocking, membership loss and session expiry use current authority", async t => {
+  replyEnvironment(t);
+  const f = await moderationBrowserFixture(t), room = f.moderationRooms.ordinary;
+  const admin = await f.signInPersona("admin");
+  const blocked = (await f.sendModerationMessage(room.id,"Hidden by a new block","guardian")).message;
+  const restored = (await f.sendModerationMessage(room.id,"Restored by independent moderator","owner")).message;
+  const reply = async (body:string,replyToMessageId:string) => (await f.repository.persistMessage(f.members.tutor.actor,{
+    roomId:room.id,expectedGeneration:"0",clientMessageId:randomUUID(),body,replyToMessageId,
+  })).message;
+  const first = await reply("First independent answer",blocked.id), second = await reply("Second independent answer",restored.id);
+  const {page} = await f.signInPersona("student");
+  const quote = (id:string) => page.locator('article[data-message-id="'+id+'"] [data-message-quote]');
+  const editor = page.getByRole("textbox",{name:"Message",exact:true});
+  const drop = async (work:()=>Promise<void>) => {
+    const ticket = "**/api/realtime/ticket";
+    // Fail each reconnect immediately while offline. A pending ticket can
+    // time out independently or be aborted when session ownership ends.
+    const hold = (route:Route) => route.abort("failed");
+    await page.route(ticket,hold);
+    try {
+      const socket = [...f.service().io.sockets.sockets.values()].find(s => s.data.userId === f.members.student.userId);
+      assert(socket);
+      socket.conn.close();
+      await untilTutor(() => page.getByRole("button",{name:"Search messages",exact:true}).isDisabled(),"Subscription still active.");
+      assert.equal(await page.locator("[data-message-quote] button").count(),0);
+      await work();
+    } finally { await page.unroute(ticket,hold); }
+  };
+  await f.openChat(page,room.id);
+  await f.reportMessage(page,room.id,restored.id);
+  const caseId = (await f.pool.query('SELECT id FROM chat_room_moderation_case WHERE "messageId"=$1',[restored.id])).rows[0].id;
+  await f.action(admin.context,caseId,{action:"remove",reason:"Fictional pre-disconnection decision."});
+  await quote(second.id).getByText("Original message unavailable").waitFor();
+  await editor.fill("Student work kept during historical navigation");
+  await quote(first.id).getByRole("button").click();
+  await page.getByText("Historical messages.",{exact:false}).waitFor();
+  await quote(first.id).getByText(blocked.body).waitFor();
+  const messaging = createMessagingRepository(f.pool);
+  await drop(async()=>{
+    assert.equal(await page.locator("article[data-message-id]").count(),0);
+    await f.action(admin.context,caseId,{action:"restore",reason:"Fictional offline restoration."});
+    await messaging.blockUser(f.members.guardian.actor,f.members.student.userId);
+  });
+  await page.getByText("Live updates connected",{exact:true}).waitFor();
+  assert.equal(await page.locator("article[data-message-id]").count(),0);
+  await page.getByRole("button",{name:"Return to latest messages",exact:true}).click();
+  await quote(second.id).getByText(restored.body).waitFor();
+  assert.equal(await quote(first.id).innerText(),"Original message unavailable");
+  assert.equal(await page.getByText(blocked.body,{exact:true}).count(),0);
+  assert.equal(await editor.inputValue(),"Student work kept during historical navigation");
+  await drop(async()=>{
+    const member = await f.moderationMember(room.id,"student");
+    await f.repository.changeMembership(f.members.admin.actor,{roomId:room.id,userId:f.members.student.userId,
+      expectedGeneration:member.membershipGeneration,expectedVersion:member.version,membershipStatus:"removed"});
+  });
+  await page.getByRole("heading",{name:"Room chat unavailable",exact:true}).waitFor();
+  assert.equal(await editor.count(),0);
+  assert(!(await page.content()).includes(restored.body));
+
+  const otherRoom = f.moderationRooms.continuity;
+  const original = (await f.sendModerationMessage(otherRoom.id,"Original before session expiry","owner")).message;
+  const child = (await f.repository.persistMessage(f.members.tutor.actor,{roomId:otherRoom.id,expectedGeneration:"0",
+    clientMessageId:randomUUID(),body:"Answer before expiry",replyToMessageId:original.id})).message;
+  await f.openChat(page,otherRoom.id);
+  await quote(child.id).getByText(original.body).waitFor();
+  await editor.fill("A private expiring draft");
+  await drop(async()=>{
+    // Expire at the HTTP boundary. Otherwise a concurrent unread check can
+    // correctly remove the whole workspace before the refresh click lands.
+    const check = f.web.origin+"/api/chat-rooms/"+otherRoom.id+"/messages/reconcile";
+    await page.route(check,async route=>{
+      const expired=await f.pool.query('UPDATE session SET "expiresAt"=clock_timestamp() WHERE "userId"=$1',[f.members.student.userId]);
+      assert(expired.rowCount);
+      await route.continue();
+    },{times:1});
+    const denied=page.waitForResponse(r=>r.url()===check);
+    await page.getByRole("button",{name:"Refresh messages",exact:true}).click();
+    assert.equal((await denied).status(),401);
+    await page.getByRole("heading",{name:"Room chat unavailable",exact:true}).waitFor();
+    assert.equal(await editor.count(),0);
+    const html=await page.content();
+    for (const value of [original.body,child.body,"A private expiring draft"]) assert(!html.includes(value));
+  });
+  assert.equal(f.diagnostics.pageErrors,0);
+});

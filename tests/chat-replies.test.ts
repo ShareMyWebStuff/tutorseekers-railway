@@ -109,3 +109,247 @@ test("repeated restore hints occupy one follow-up authority operation and releas
  const held=deferred<RoomMessageVisibility>();let calls=0;const value:RoomMessageVisibility={allowedIds:[child.id],room,visibilityKey:"same",updatedMessages:[child],replyTarget:quote(child)};
  const c=searchFixture(t,{revalidate:()=>++calls===1?held.promise:Promise.resolve(value)});await c.view(child.id);const first=c.refreshWindow();for(let i=0;i<100;i++)void c.refreshWindow();held.resolve(value);await first;for(let i=0;i<10;i++)await Promise.resolve();assert.equal(calls,2);assert.equal(c.getSnapshot().contextBusy,false);assert.equal(c.getSnapshot().window?.items[0].replyTo?.status,"available");
 });
+
+type SendResult = Awaited<ReturnType<ChatTransport["send"]>>;
+const lost: ChatTransport["send"] = async () => { throw new TypeError("lost response"); };
+const acknowledged = (idempotent = true): ChatTransport["send"] => async attempt => ({
+  idempotent, message: {...message(attempt.body,true), ...(attempt.replyToMessageId ? {replyTo:quote(attempt.replyToMessageId === other.id ? other : original)} : {})},
+});
+const invalidate = (f:ReturnType<typeof fixture>) => {
+  assert(f.c.selectReply(original));
+  f.c.moderated({messageId:original.id,revision:"1",removed:true});
+  assert(f.c.getSnapshot().replyInvalidated);
+};
+
+for (const outcome of ["replay","accepted","rejected","lost","dismiss"] as const) {
+  for (const newer of ["New","Old"]) test(`R43 ${outcome} of ordinary attempt cannot unlock invalidated ${newer} draft`, async t => {
+    const f = fixture(t);
+    await f.c.verify();
+    f.c.setDraft("Old"); f.send(lost); await f.c.send();
+    const first = f.attempts[0];
+    assert.deepEqual(first,{id:first.id,body:"Old"});
+    assert.deepEqual(f.c.getSnapshot().failed,[first]);
+    invalidate(f);
+    f.c.setDraft("Editing"); f.c.setDraft(newer);
+    if (outcome === "dismiss") f.c.dismissFailed(first.id);
+    else {
+      f.send(outcome === "lost" ? lost : outcome === "rejected" ? async () => { throw new RoomChatRequestError(400,"INVALID_INPUT"); } : acknowledged(outcome === "replay"));
+      await f.c.retry(first.id);
+    }
+    await f.c.verify();
+    assert.equal(f.c.getSnapshot().draft,newer);
+    assert.equal(f.c.getSnapshot().replyTarget,null);
+    assert(f.c.getSnapshot().replyInvalidated);
+    assert.deepEqual(f.c.getSnapshot().failed,["lost","rejected"].includes(outcome) ? [first] : []);
+    await f.c.send();
+    assert.deepEqual(f.attempts,outcome === "dismiss" ? [first] : [first,first]);
+    if (outcome === "lost" || outcome === "rejected") f.c.dismissFailed(first.id);
+    assert(f.c.getSnapshot().replyInvalidated);
+    if (newer === "New") f.c.cancelReply(); else assert(f.c.selectReply(other));
+    const count = f.attempts.length;
+    f.send(acknowledged(false)); await f.c.send();
+    assert.equal(f.attempts.length,count + 1);
+    const next = f.attempts[count];
+    assert.notEqual(next.id,first.id);
+    assert.deepEqual(next,{id:next.id, body:newer, ...(newer === "New" ? {} : {replyToMessageId:other.id})});
+  });
+}
+test("R43 arriving ordinary ACK after moderation cannot release the invalidated selection",async t=>{
+  const f=fixture(t), held=deferred<SendResult>();
+  await f.c.verify(); f.c.setDraft("Old"); f.send(()=>held.promise);
+  const work=f.c.send(); invalidate(f); f.c.setDraft("New");
+  held.resolve({message:message("Old",true),idempotent:false}); await work;
+  await f.c.send();
+  assert.equal(f.attempts.length,1); assert(f.c.getSnapshot().replyInvalidated); assert.equal(f.c.getSnapshot().draft,"New");
+});
+
+for (const change of ["reselect","other","switch back","ordinary","edit back","ordinary to reply"] as const) {
+  for (const newer of ["Old","New"]) test(`R44 retry after ${change} preserves ${newer} composer and allocates a distinct next UUID`,async t=>{
+    const f=fixture(t);
+    await f.c.verify();
+    const prior = change === "ordinary to reply" ? undefined : original;
+    if (prior) f.c.selectReply(prior);
+    f.c.setDraft("Old"); f.send(lost); await f.c.send();
+    const first=f.attempts[0];
+    assert.deepEqual(first,{id:first.id,body:"Old",...(prior ? {replyToMessageId:prior.id} : {})});
+    const target = change === "ordinary" ? undefined : change === "other" ? other : original;
+    if (change === "reselect" || change === "ordinary") f.c.cancelReply();
+    if (change === "switch back") f.c.selectReply(other);
+    if (change === "edit back") f.c.setDraft("Temporary edit");
+    else if (target) assert(f.c.selectReply(target));
+    f.c.setDraft(newer);
+    f.send(acknowledged());
+    await f.c.retry(first.id);
+    assert.deepEqual(f.attempts,[first,first]); assert.deepEqual(f.c.getSnapshot().failed,[]);
+    assert.equal(f.c.getSnapshot().draft,newer); assert.equal(f.c.getSnapshot().replyTarget?.id,target?.id);
+    assert(!f.c.getSnapshot().replyInvalidated);
+    f.send(acknowledged(false)); await f.c.send();
+    assert.equal(f.attempts.length,3);
+    const next=f.attempts[2];
+    assert.notEqual(next.id,first.id);
+    assert.deepEqual(next,{id:next.id,body:newer,...(target?{replyToMessageId:target.id}:{})});
+    assert.equal(f.c.getSnapshot().draft,""); assert.equal(f.c.getSnapshot().replyTarget,null);
+  });
+}
+for (const error of [null,"REPLY_TARGET_UNAVAILABLE","REPLIES_DISABLED","INVALID_INPUT"]) {
+  test(`R44 delayed ${error ?? "ACK"} cannot own a reselected original even with identical text`,async t=>{
+    const f=fixture(t), held=deferred<SendResult>();
+    await f.c.verify(); f.c.selectReply(original); f.c.setDraft("Old"); f.send(()=>held.promise);
+    const work=f.c.send(); f.c.cancelReply(); f.c.selectReply(original); f.c.setDraft("New"); f.c.setDraft("Old");
+    if (error) held.reject(new RoomChatRequestError(400,error)); else held.resolve({message:child,idempotent:false});
+    await work;
+    assert.equal(f.c.getSnapshot().draft,"Old"); assert.equal(f.c.getSnapshot().replyTarget?.id,original.id);
+    assert(!f.c.getSnapshot().replyInvalidated); assert.equal(f.attempts.length,1);
+  });
+}
+test("R44 ambiguous identical text requires explicit resolution, preserving independent failed attempts",async t=>{
+  const f=fixture(t); await f.c.verify(); f.send(lost); f.c.setDraft("One"); await f.c.send();
+  f.c.selectReply(original); f.c.setDraft("Two"); await f.c.send();
+  const [first,second]=f.attempts;
+  f.c.cancelReply(); f.c.selectReply(original); await f.c.send();
+  assert.match(f.c.getSnapshot().error,/retry message.*dismiss reminder/i);
+  assert.deepEqual(f.attempts,[first,second]);
+  f.c.dismissFailed(first.id); assert.deepEqual(f.c.getSnapshot().failed,[second]);
+  f.send(acknowledged()); await f.c.retry(second.id);
+  assert.deepEqual(f.attempts,[first,second,second]); assert.equal(f.c.getSnapshot().draft,"Two");
+  assert.equal(f.c.getSnapshot().replyTarget?.id,original.id);
+});
+for (const explicit of [true,false]) test(`R44 unchanged composer reuses exact attempt and clears on replay (explicit=${explicit})`,async t=>{
+  const f=fixture(t); await f.c.verify(); f.c.selectReply(original); f.c.setDraft("Old"); f.send(lost); await f.c.send();
+  const first=f.attempts[0]; f.send(acknowledged());
+  if(explicit)await f.c.retry(first.id);else await f.c.send();
+  assert.deepEqual(f.attempts,[first,first]); assert.equal(f.c.getSnapshot().draft,"");
+  assert.equal(f.c.getSnapshot().replyTarget,null); assert.deepEqual(f.c.getSnapshot().failed,[]);
+});
+for (const reply of [true,false]) test(`R44 rejected text cannot silently inherit another target (reply=${reply})`,async t=>{
+  const f=fixture(t), held=deferred<SendResult>(); await f.c.verify();
+  if(reply) f.c.selectReply(original);
+  f.c.setDraft("Rejected"); f.send(()=>held.promise); const work=f.c.send();
+  f.c.setDraft("New"); f.c.selectReply(other); held.reject(new RoomChatRequestError(400,"INVALID_INPUT")); await work;
+  f.c.setDraft(""); const id=f.attempts[0].id;
+  assert(!f.c.restoreRejected(id)); assert.equal(f.c.getSnapshot().replyTarget?.id,other.id);
+  assert.equal(f.c.getSnapshot().draft,""); f.c.cancelReply(); assert(f.c.restoreRejected(id));
+  assert.equal(f.c.getSnapshot().draft,"Rejected"); assert.equal(f.c.getSnapshot().replyInvalidated,reply);
+  if(reply)await f.c.send();
+  assert.equal(f.attempts.length,1);
+});
+
+test("R45 offline live and provisional quotes stay hidden across HTTP refreshes and ordinary sends",async t=>{
+  const f=fixture(t);
+  await f.c.verify(); f.c.selectReply(original); f.c.setDraft("Provisional");
+  f.send(acknowledged(false)); await f.c.send();
+  const own=f.c.getSnapshot().ownMessages[0];
+  assert.equal(own.replyTo?.status,"available");
+  f.c.selectReply(original); f.c.setDraft("Protected draft");
+  const before=f.c.getSnapshot();
+  f.c.subscriptionChanged(false);
+  const masked=()=>{
+    const s=f.c.getSnapshot();
+    assert.equal(s.access,"ready"); assert.equal(s.newerCursor,before.newerCursor);
+    assert.deepEqual(s.messages.find(m=>m.id===child.id)?.replyTo,{status:"unavailable"});
+    assert.deepEqual(s.ownMessages.find(m=>m.id===own.id)?.replyTo,{status:"unavailable"});
+    assert.equal(s.replyTarget,null);
+  };
+  masked();
+  assert(!f.c.selectReply(other)); assert(f.c.getSnapshot().replyInvalidated);
+  f.authority(async ids=>({allowedIds:ids,room,visibilityKey:"same",updatedMessages:[own,child]}));
+  await f.c.refresh(); masked(); await f.c.send();
+  assert.equal(f.attempts.length,1); assert.equal(f.c.getSnapshot().draft,"Protected draft");
+  f.c.cancelReply(); f.c.setDraft("Ordinary offline submission"); await f.c.send();
+  masked(); assert.equal(f.attempts.length,2); assert.equal(f.attempts[1].replyToMessageId,undefined);
+  f.c.subscriptionChanged(true); masked(); assert(!f.c.selectReply(original));
+  await f.c.verify();
+  assert.deepEqual(f.c.getSnapshot().ownMessages[0].replyTo,quote());
+  assert.deepEqual(f.c.getSnapshot().messages.find(m=>m.id===child.id)?.replyTo,quote());
+  assert.equal(f.c.getSnapshot().replyTarget,null); assert(!f.c.getSnapshot().replyInvalidated);
+});
+
+for(const outcome of ["removed","blocked by viewer","blocked by author","restored","unchanged"] as const) {
+  test(`R45 delayed history cannot recover quotes across subscription replacement (${outcome})`,async t=>{
+    const f=fixture(t,[child]), held=deferred<RoomMessageVisibility>();
+    await f.c.verify(); f.c.selectReply(original); f.c.setDraft("Keep this");
+    let calls=0;
+    const visible=outcome==="restored" || outcome==="unchanged";
+    const fresh=visible ? {...child,replyTo:{...quote(),moderationRevision:outcome==="restored"?"2":"0"}} : {...child,replyTo:{status:"unavailable" as const}};
+    f.authority(async ids=>++calls===1?held.promise:{allowedIds:ids,room,visibilityKey:"same",updatedMessages:[fresh]});
+    const work=f.c.reconcileLive(true);
+    for(let i=0;i<50;i++){ f.c.subscriptionChanged(false); f.c.subscriptionChanged(true); }
+    held.resolve({allowedIds:[child.id],room,visibilityKey:"same",updatedMessages:[child],replyTarget:quote()});
+    await work;
+    assert.equal(calls,1); assert.deepEqual(f.c.getSnapshot().messages[0].replyTo,{status:"unavailable"});
+    assert(!f.c.getSnapshot().quotesReady);
+    await f.c.verify(true);
+    const s=f.c.getSnapshot();
+    assert.equal(calls,2); assert.deepEqual(s.messages,[fresh]);
+    assert(s.replyInvalidated); assert.equal(s.replyTarget,null); assert.equal(s.draft,"Keep this");
+    await f.c.send(); assert.deepEqual(f.attempts,[]);
+  });
+}
+for(const [status,code] of [[401,"AUTHENTICATION_REQUIRED"],[404,"NOT_AVAILABLE"],[409,"CONFLICT"]] as const) {
+  test(`R45 reconnection after session or admission loss clears protected state (${code})`,async t=>{
+    const f=fixture(t);
+    await f.c.verify(); f.c.selectReply(original); f.c.setDraft("Sensitive draft");
+    f.send(lost); await f.c.send(); f.c.subscriptionChanged(false);
+    f.authority(async()=>{throw new RoomChatRequestError(status,code);});
+    f.c.subscriptionChanged(true); await f.c.verify();
+    const s=f.c.getSnapshot();
+    assert.equal(s.access,"denied"); assert.equal(s.draft,""); assert.equal(s.replyTarget,null);
+    assert.deepEqual([...s.messages,...s.ownMessages,...s.failed,...s.rejected],[]);
+    f.c.subscriptionChanged(true); await f.c.retry(f.attempts[0].id); assert.equal(f.attempts.length,1);
+  });
+}
+for(const established of [true,false]) test(`R45 disconnect discards protected context and aborts navigation (established=${established})`,async t=>{
+  let calls=0, signal:AbortSignal|undefined;
+  const held=deferred<RoomSearchWindow>();
+  const c=searchFixture(t,{context:async(_id,_cursor,s)=>{
+    signal=s;
+    if(established && ++calls===1) return window;
+    return held.promise;
+  }});
+  if(established){await c.view(child.id);assert.equal(c.getSnapshot().window?.items[0].replyTo?.status,"available");}
+  const navigation=c.view(original.id,undefined,true);
+  c.setReady(false); assert(signal?.aborted); assert.equal(c.getSnapshot().window,null);
+  c.setReady(true); held.resolve({...window,targetId:original.id});
+  assert.equal(await navigation,false);
+  assert.equal(c.getSnapshot().window,null); assert(c.getSnapshot().readPaused);
+  assert.equal(c.getSnapshot().selectedId,null); assert.equal(c.getSnapshot().contextBusy,false);
+});
+
+test("R45 late ACK after fresh reconciliation cannot replace a newly unavailable quote or unlock the editor",async t=>{
+  const f=fixture(t,[child]), held=deferred<SendResult>();
+  await f.c.verify(); f.c.selectReply(original); f.c.setDraft("Keep"); f.send(()=>held.promise);
+  const work=f.c.send(); f.c.subscriptionChanged(false); f.c.subscriptionChanged(true);
+  f.authority(async ids=>({allowedIds:ids,room,visibilityKey:"same",updatedMessages:[{...child,replyTo:{status:"unavailable"}}]}));
+  await f.c.verify();
+  held.resolve({message:child,idempotent:true}); await work;
+  assert.deepEqual(f.c.getSnapshot().messages[0].replyTo,{status:"unavailable"});
+  assert.deepEqual(f.c.getSnapshot().failed,[]); assert(f.c.getSnapshot().replyInvalidated);
+  assert.equal(f.c.getSnapshot().draft,"Keep");
+});
+
+test("R45 initial HTTP load waits for a subscribed projection and duplicate connection signals preserve a fresh selection", async t=>{
+  let checks = 0;
+  const c = createRoomChatController({context:"opaque",departure:null,awaitSubscription:true},{
+    read:async()=>page(),
+    authority:async ids=>({allowedIds:ids,room,visibilityKey:"same"}),
+    reconcile:async query=>{
+      checks++;
+      return {allowedIds:query.ids,updatedMessages:[child],page:page(),reset:false};
+    },
+    send:async()=>{throw Error("unexpected send");},
+  });
+  t.after(()=>c.stop());
+  await c.verify();
+  assert.equal(c.getSnapshot().access,"ready");
+  assert.deepEqual(c.getSnapshot().messages.at(-1)?.replyTo,{status:"unavailable"});
+  assert(!c.selectReply(original));
+  c.subscriptionChanged(true);
+  assert(!c.getSnapshot().quotesReady);
+  await c.verify();
+  assert.deepEqual(c.getSnapshot().messages.at(-1)?.replyTo,quote());
+  assert(c.selectReply(original));
+  c.subscriptionChanged(true);
+  assert.deepEqual(c.getSnapshot().replyTarget,quote());
+  assert(!c.getSnapshot().replyInvalidated);
+  assert.equal(checks,2);
+});
