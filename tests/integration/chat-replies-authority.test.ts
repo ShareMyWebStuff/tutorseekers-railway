@@ -85,8 +85,13 @@ test("native restricted web LOGIN creates and projects replies using reviewed co
  const guarded=(await f.send(f.p,room.id,"Restricted safeguarding retirement")).message.id;
  const {revision}=await repo.pins(f.o,scope);assert(revision);
  await repo.setPin(f.o,{...scope,messageId:guarded,revision,pinned:true});
+ const protectedTarget={roomId:room.id,context,ids:[guarded]};
+ const prior=(await repo.reactions(f.v,protectedTarget)).items[0].revision;assert(prior);
+ await repo.setReaction(f.v,{roomId:room.id,context,messageId:guarded,code:"love",selected:true,revision:prior});
  await moderation.report(f.v,{roomId:room.id,context,messageId:guarded,report:{
    category:"child_safeguarding",information:"Fictional restricted escalation",clientReportId:randomUUID()}});
+ assert.equal((await restricted.query('SELECT active FROM chat_room_message_reaction WHERE "messageId"=$1',[guarded])).rows[0].active,false);
+ assert.deepEqual((await repo.reactions(f.v,protectedTarget)).items,[]);
  assert.equal((await restricted.query('SELECT active FROM chat_room_message_pin WHERE "messageId"=$1',[guarded])).rows[0].active,false);
  assert.equal((await restricted.query(`SELECT 1 FROM chat_room_audit_event WHERE "eventType"='pin_retired' AND "actorIdentityId" IS NULL`)).rowCount,1);
  await assert.rejects(restricted.query('UPDATE chat_room_message_pin SET active=true WHERE "messageId"=$1',[guarded]),{code:"23514"});

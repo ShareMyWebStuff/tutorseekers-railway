@@ -101,8 +101,8 @@ read lane. Feature-off clients issue no reaction requests.
 The initial, paged, live and navigated windows use one bounded companion
 batch. Keeping this separate avoids charging history for aggregation and
 allows reaction-only reconciliation. A current mutation queues PostgreSQL
-`chat.room.reactions_changed` in its transaction. Protection groups retired
-rows under one random route. Removal uses its existing moderation hint.
+`chat.room.reactions_changed` in its transaction. Migration 043 separates eligibility changes
+from ordinary reaction routes. Removal uses its existing moderation hint.
 The internal event carries room, message and a routing UUID alongside its
 versioned envelope. The dispatcher merges waiting routes for one message,
 retaining up to 256 before requesting existing overload recovery. The
@@ -194,6 +194,105 @@ The final fixture audit found zero leftover schemas, temporary roles,
 prepared transactions or other clients. Cleanup removed the dedicated
 container, its volume and temporary credentials and verified all three
 ports could be rebound. Existing containers and volumes were preserved.
+
+## TS-CHAT-024A — Safeguarding withdrawal and reaction window recovery
+
+### CHAT-R53
+
+On the reviewed baseline, Chromium showed an open picker after a protected
+report committed against an unreacted message. The database observer saw
+zero reaction signals. Migration 042 only notified after updating active
+rows. Even when a row existed, the ordinary route check excluded viewers
+who could not see its reactor.
+
+Migration 043 keeps the original AFTER triggers, invoker privileges, room
+lock order, atomic retirement, remaining-row check and route rotation.
+On the first persisted protected transition it queues
+`chat.room.reaction_eligibility_changed` with the room and message IDs on
+the existing PostgreSQL channel. This covers an insert, a report upgrade
+or manual escalation. A rollback cannot deliver the notification. Later
+updates to an already protected case do not publish a second reset.
+Retirement works with creation disabled. The original message stays under
+its existing moderation policy. Migrations 041 and 042 are unchanged.
+
+The bounded dispatcher gives the eligibility check priority and a separate
+key from ordinary activity. For eligibility it uses the existing original
+visibility lookup, checking the current session, membership, history,
+sender block and subscription fence. The presence or visibility of a
+reactor is irrelevant. Ordinary counts still require an authorised reaction
+route. The client receives `chat:room:reactions-reset` with only version,
+room ID and subscription ID. Visibility, posting authority and recovery
+changes use this same reset. There is no message ID, identity, route, case,
+reason, content or total on the wire to the browser.
+
+The HTTP contract remains unchanged. A protected target is omitted from
+the batch, as for other unavailable targets. This avoids introducing a
+distinguishable protected state or issuing a mutation token. A readable
+body may remain visible after its actions disappear. A user can observe
+that eligibility changed but receives no explanation.
+
+A reset immediately clears the current reaction projection and closes any
+picker. It cancels request ownership and schedules one authoritative read
+subject to the existing Retry-After deadline. Since the hint carries no
+message ID, other badges can briefly disappear until that read completes.
+The reaction reset alone does not reload history or change the draft,
+reply, mentions, search window, read cursor or notifications. Ordinary
+reaction hints retain their separate, coalesced refresh behaviour.
+
+### CHAT-R54
+
+The baseline controller validated a delayed response for A against the
+current IDs for B. The deferred regression test reproduced `failed=true`
+before B loaded. Each distinct window now has a frozen snapshot of up to
+200 IDs. Object identity distinguishes A → B → A. Room, authentication and
+session scope are fixed by the controller instance. Subscription start and
+stop own the request lifecycle. A response must still own both the request
+and window after transport and JSON decoding, including failure and cleanup
+paths. The validator receives the IDs used for that request.
+
+Navigation aborts obsolete work, drops departed messages and retains only
+previously authorised overlap. It preserves the queued refresh timer.
+Identical windows do nothing. An empty window clears results and the next
+nonempty window can load again. Ordinary hints leave the generation intact,
+so ongoing input cannot starve a successful batch. Commands are never
+replayed. An already committed change can still surface on the next
+authorised read. Account or room replacement, disconnect, moderation and
+authority loss override overlap retention.
+
+### Qualification
+
+The corrected Chromium run observed exactly one eligibility signal for
+zero reactions. It verified an open picker closed, a stale option could
+not submit, the readable body remained visible and no case information
+appeared. A held live response arrived across a pinned jump. The browser
+also checked draft, reply and mention continuity and a single recovery
+read after the three-second Retry-After deadline. The database suite
+verified the real subscription manager delivered the same content-free
+reset to a viewer who had blocked the only reactor. Ordinary hints from
+that reactor remained suppressed.
+
+| Local check | Result |
+| --- | --- |
+| `chat:test:reactions`, `:db`, `:browser` | 20 unit, 22 database and 1 Chromium scenario passed |
+| `chat:test:pins`, `:db`, `:browser` | 17 unit, 26 database and 6 browser checks passed |
+| Moderation, safeguarding, notifications | 21, 1 and 16 browser checks passed |
+| Search, replies, mentions | 71, 73 and 19 passed |
+| Migration, restricted web role, preflight, message moderation, moderation realtime and live notifications | 177 passed |
+| `npm test` | 3,350 passed |
+| Chat, messaging, realtime, realtime client, deploy and performance typechecks | All passed |
+| Lint, web build, realtime build and diff checks | Passed |
+
+One initial admin pin fixture timed out opening its database connection.
+The entire pin database suite passed in isolation with the same limits.
+The 1,001-member fixture still used indexed lookups on 50,000 reactions.
+Median history times were 31.37 ms disabled and 30.01 ms enabled, with
+89.34 ms for the separate heavy aggregate. These measurements include
+concurrent local typechecking and should not be used as production targets.
+
+Follow the [043 deployment procedure](chat-production-deployment.md#reaction-eligibility-correction-043).
+Mixed-version listeners and browsers cannot guarantee prompt withdrawal.
+The feature should stay disabled during rollout. There are no new runtime
+grants, dependencies, configuration keys, connections or polling loops.
 
 ## Manual acceptance
 

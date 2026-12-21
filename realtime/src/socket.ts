@@ -66,6 +66,7 @@ export function createSocketServer<Events extends EventContract<Events> = Server
     },
   });
   const rooms = createRoomSubscriptionManager({
+    reactionsEnabled:process.env.CHAT_MESSAGE_REACTIONS_ENABLED==="true",
     lookup: (roomId, userId, sessionId) => store.rooms?.lookup(roomId, userId, sessionId) ?? Promise.resolve(null),
     occupancyLookup: (roomId, candidates) => store.rooms?.lookupOccupancy(roomId, candidates) ?? Promise.resolve(null),
     isHealthy: () => !isShuttingDown() && typingHealthy(),

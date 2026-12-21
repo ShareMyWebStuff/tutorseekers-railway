@@ -253,6 +253,7 @@ test("deployment preflight qualifies isolated catalog, roles, read-only executio
   for (const [name, sql] of [
     ["missing protection retirement", "DROP TRIGGER chat_room_retire_protected_pin ON chat_room_moderation_case"],
     ["missing reaction guard", "DROP TRIGGER chat_room_guard_active_reaction ON chat_room_message_reaction"],
+    ["missing reaction eligibility publication", "CREATE OR REPLACE FUNCTION chat_room_retire_reactions() RETURNS trigger LANGUAGE plpgsql SET search_path=pg_catalog AS $$ BEGIN RETURN NEW; END $$"],
     ["missing protected reaction retirement", "DROP TRIGGER chat_room_retire_protected_reactions ON chat_room_moderation_case"],
     ["missing protected pin guard", "DROP TRIGGER chat_room_active_pin_guard ON chat_room_message_pin"],
     ["missing pin retirement guard", "DROP TRIGGER chat_room_retire_removed_pin ON chat_room_message_moderation"],

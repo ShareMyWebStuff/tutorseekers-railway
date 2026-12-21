@@ -1,5 +1,5 @@
 import {reactions,reactionBatchSize,type ReactionBatch,type ReactionCommand,type ReactionCode} from "../../../shared/chat-room-reactions";
-import {pinRequests} from "./pin-controller";
+import {pinRequests,type RequestWindow} from "./pin-controller";
 
 function record(value:unknown,keys:string[]):value is Record<string,unknown>{
   return !!value && typeof value==="object" && !Array.isArray(value) && Object.keys(value).every(k=>keys.includes(k));
@@ -25,16 +25,19 @@ export function parseReactions(value:unknown,ids:readonly string[]):ReactionBatc
 }
 
 export function createReactionController(roomId:string,context:string,scope:string,request:typeof fetch=fetch){
-  let ids:readonly string[]=[];
+  // Room, authenticated context and session scope are fixed by this closure.
+  // Every distinct displayed window owns a new immutable object.
+  let window:RequestWindow={ids:[]};
   const requests=pinRequests<ReactionBatch,ReactionCommand>({
     empty:{items:[]},scope:"chat-reactions:"+scope,reactions:true,
-    send:(signal,command)=>request(`/api/chat-rooms/${roomId}/reactions${command?"/change":""}`,{
+    window:()=>window,
+    send:(signal,command,requested)=>request(`/api/chat-rooms/${roomId}/reactions${command?"/change":""}`,{
       method:"POST",cache:"no-store",credentials:"same-origin",redirect:"error",signal,
       headers:{"Content-Type":"application/json","X-Chat-Context":context},
-      body:JSON.stringify(command??{ids})
+      body:JSON.stringify(command??{ids:requested!.ids})
     }),
-    parse:data=>parseReactions(data,ids),
-    accepts:(list,command)=>ids.includes(command.messageId)&&list.items.some(item=>item.id===command.messageId&&
+    parse:(data,requested)=>parseReactions(data,requested!.ids),
+    accepts:(list,command)=>window.ids.includes(command.messageId)&&list.items.some(item=>item.id===command.messageId&&
       item.revision===command.revision&&(command.selected?item.canAdd:true)&&
       !!item.reactions.find(r=>r.code===command.code)?.selected!==command.selected),
     success:()=>"",
@@ -42,9 +45,11 @@ export function createReactionController(roomId:string,context:string,scope:stri
   return {
     ...requests,
     setWindow(next:readonly string[]){
-      ids=next.slice(0,reactionBatchSize);
-      if(ids.length)requests.changed();
-      else requests.stop();
+      const ids=Object.freeze(next.slice(0,reactionBatchSize));
+      if(ids.length===window.ids.length && ids.every((id,index)=>id===window.ids[index]))return;
+      window=Object.freeze({ids});
+      const retained=new Set(ids);
+      requests.windowChanged(previous=>({items:previous.items.filter(item=>retained.has(item.id))}));
     },
     choose(messageId:string,code:ReactionCode){
       const item=requests.getSnapshot().items.find(item=>item.id===messageId);

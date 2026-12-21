@@ -118,6 +118,22 @@ test("100 reaction routes for one message produce one in-flight and one unioned 
   assert.deepEqual(batches,[1,99]);
 });
 
+test("R53 eligibility and ordinary routes never replace each other in the bounded dispatcher",async()=>{
+  const eligibility=createDatabaseRealtimeEvent({type:"chat.room.reaction_eligibility_changed",roomId,messageId});
+  const ordinary=createDatabaseRealtimeEvent({type:"chat.room.reactions_changed",roomId,messageId,routeId:randomUUID()});
+  for(const extra of [{routeId:randomUUID()},{caseId:randomUUID()},{reason:"private"},{reactorIdentityId:randomUUID()}])
+    assert(!parseDatabaseRealtimeNotification(realtimeNotificationChannel,JSON.stringify({...eligibility,...extra})).ok);
+  const calls:string[]=[];
+  const dispatcher=createEventDispatcher({concurrency:1,queueMax:3,logger:createLogger("error"),async reconcile(){assert.fail();},
+    handlers:{"session.revoked":async()=>{},"user.access_changed":async()=>{},
+      "chat.room.reaction_eligibility_changed":async()=>{calls.push("reset");},
+      "chat.room.reactions_changed":async()=>{calls.push("ordinary");}}});
+  for(const event of [ordinary,ordinary,eligibility,ordinary,eligibility])assert(dispatcher.dispatch(event));
+  assert.equal(dispatcher.getDiagnostics().pending,2);
+  await turn();await dispatcher.stop();
+  assert.deepEqual(calls,["ordinary","reset","ordinary"]);
+});
+
 test("strict internal events and batched session routing exclude revoked, expired and replaced grants",async t=>{
   const event=createDatabaseRealtimeEvent({type:"chat.room.reactions_changed",roomId,messageId,routeId:randomUUID()});
   assert.deepEqual(parseDatabaseRealtimeNotification(realtimeNotificationChannel,JSON.stringify(event)),{ok:true,event});

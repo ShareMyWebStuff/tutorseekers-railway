@@ -18,10 +18,11 @@ export function useRoomReactions(controller:ReactionController,source:RoomOccupa
     if(!active||!source)return;
     const current=(v:unknown)=>isRoomChangedEvent(v)&&v.roomId===source.roomId&&v.subscriptionId===source.subscriptionId;
     const off=subscribeEvent("chat:room:reactions-changed",v=>{if(current(v))controller.changed();});
+    const eligibility=subscribeEvent("chat:room:reactions-reset",v=>{if(current(v))controller.retire();});
     const access=subscribeEvent("chat:room:access-changed",v=>{if(current(v))controller.retire();});
     const reset=subscribeEvent("chat:room:mentions-reset",v=>{if(current(v))controller.retire();});
     void controller.start(()=>recover());
-    return ()=>{off();access();reset();controller.stop();};
+    return ()=>{off();eligibility();access();reset();controller.stop();};
   },[controller,scope,active,source,subscribeEvent]);
   const snapshot=useSyncExternalStore(controller.subscribe,controller.getSnapshot,controller.getServerSnapshot);
   return {...snapshot,byId:new Map(active?snapshot.items.map(item=>[item.id,item]):[])};

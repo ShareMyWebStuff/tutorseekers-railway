@@ -210,7 +210,7 @@ export async function liveRoomBrowserFixture(t: TestContext) {
       if(event==="chat:room:mentions-reset")wire.mentionResets++;
       wire.roomEvents++;
       outgoing.set(socket.data.userId!, (outgoing.get(socket.data.userId!) ?? 0) + 1);
-      wire.minimalEvents &&= args.length === 1 && (event === "chat:room:unavailable" ? isRoomUnavailableEvent(args[0]) : ["chat:room:changed", "chat:room:access-changed", "chat:room:mentions-reset", "chat:room:pins-changed", "chat:room:reactions-changed"].includes(event) && isRoomChangedEvent(args[0]));
+      wire.minimalEvents &&= args.length === 1 && (event === "chat:room:unavailable" ? isRoomUnavailableEvent(args[0]) : ["chat:room:changed", "chat:room:access-changed", "chat:room:mentions-reset", "chat:room:pins-changed", "chat:room:reactions-changed", "chat:room:reactions-reset"].includes(event) && isRoomChangedEvent(args[0]));
       });
     });
     await instance.listen();

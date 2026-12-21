@@ -25,6 +25,7 @@ test("reactions on real authenticated history and the restricted socket",{timeou
   await f.pool.query(`INSERT INTO chat_room_message("roomId","senderIdentityId","senderMembershipGeneration",body)
     SELECT $1,$2,0,'Context '||n FROM generate_series(1,55) n`,[roomId,f.members.student.identityId]);
   const recent=(await f.sendModerationMessage(roomId,"Revision guide\nhttps://example.test/"+"a".repeat(220),"guardian")).message.id;
+  const empty=(await f.sendModerationMessage(roomId,"Unanswered exercise","guardian")).message.id;
   const second=(await f.sendModerationMessage(roomId,"📚","owner")).message.id;
   const member=await f.moderationMember(roomId,"student");
   await f.repository.advanceRead(f.members.student.actor,{roomId,expectedGeneration:member.membershipGeneration,sequence:(await f.messages(roomId)).at(-1)!.messageSequence});
@@ -56,9 +57,42 @@ test("reactions on real authenticated history and the restricted socket",{timeou
   assert(reads>0&&reads<5);
   const peer=await f.connectPeer(getMessagingActorIdentity(f.members.guardian.actor));
   const input=await f.subscribe(peer,roomId),hints:unknown[]=[],alerts:unknown[]=[];
+  const resets:unknown[]=[];
+  peer.on("chat:room:reactions-reset",v=>resets.push(v));
   peer.on("chat:room:reactions-changed",v=>hints.push(v));
   peer.on("chat:notification",v=>alerts.push(v));
   peer.on("chat:unread-changed",v=>alerts.push(v));
+  await picker(empty).click();await option("Understood").waitFor();
+  const staleOption=await option("Understood").elementHandle();
+  assert(staleOption);
+  const beforeProtection=writes;
+  const selection=await post(path,{ids:[empty]});
+  const target=(await selection.json()).items[0];
+  assert.deepEqual(target.reactions,[]);assert(target.canAdd);
+  const observer=await f.pool.connect(),signals:string[]=[];
+  try{
+    await observer.query("LISTEN tutorseekers_realtime");
+    observer.on("notification",({payload})=>{
+      if(payload?.includes(empty)&&payload.includes("reaction"))signals.push(JSON.parse(payload).type);
+    });
+    await f.reportMessage(owner.page,roomId,empty,"child_safeguarding","Fictional confidential review");
+    assert.equal((await f.pool.query('SELECT protected FROM chat_room_moderation_case WHERE "messageId"=$1',[empty])).rows[0].protected,true);
+    assert.equal((await f.pool.query('SELECT FROM chat_room_message_reaction WHERE "messageId"=$1',[empty])).rowCount,0);
+    await picker(empty).waitFor({state:"detached"});
+    await option("Understood").waitFor({state:"detached"});
+    await staleOption.evaluate(node=>(node as HTMLElement).click());
+    assert.equal(writes,beforeProtection);
+    await untilTutor(()=>resets.length>0,"Eligibility reset did not reach a current peer");
+    assert.deepEqual(resets,[{version:1,...input}]);
+    assert.deepEqual(signals,["chat.room.reaction_eligibility_changed"]);
+    await article(empty).getByText("Unanswered exercise").waitFor();
+    assert(!(await page.locator("body").innerText()).includes("Fictional confidential review"));
+    assert.equal((await post(path+"/change",{messageId:empty,selected:true,code:"love",revision:target.revision})).status(),404);
+    assert.equal((await f.pool.query('SELECT FROM chat_room_message_reaction WHERE "messageId"=$1',[empty])).rowCount,0);
+  }finally{
+    t.diagnostic("Zero-reaction protection signals "+JSON.stringify(signals));
+    await observer.query("UNLISTEN *");observer.release(true);
+  }
   await picker().press("Enter");await option("Understood").waitFor();
   await page.keyboard.press("Escape");
   await untilTutor(()=>picker().evaluate(el=>el===document.activeElement),"Picker focus was lost");
@@ -107,8 +141,33 @@ test("reactions on real authenticated history and the restricted socket",{timeou
   await page.getByRole("menuitem",{name:"Reply",exact:true}).click();
   const editor=page.locator("#room-message");
   await editor.fill("Draft @Haz");await page.getByRole("option",{name:"Fictional Hazel",exact:true}).click();
-  await page.getByRole("button",{name:"Pinned messages (1)",exact:true}).click();
-  await page.getByRole("button",{name:"View original message"}).click();
+  // Hold a fully authorised live response across a pinned jump. A real
+  // browser may cancel the route when the controller aborts its fetch.
+  let captured!:()=>void,release!:()=>void,finished!:()=>void;
+  const pending=new Promise<void>(resolve=>{captured=resolve;});
+  const gate=new Promise<void>(resolve=>{release=resolve;});
+  const delivered=new Promise<void>(resolve=>{finished=resolve;});
+  const retry=page.getByRole("button",{name:"Retry loading reactions"});
+  await page.route("**/reactions",async route=>{
+    const response=await route.fetch();
+    assert.equal(response.status(),200);
+    assert((await response.json()).items.some((entry:{id:string})=>entry.id===recent));
+    captured();await gate;
+    try{await route.fulfill({response});}finally{finished();}
+  },{times:1});
+  try{
+    await change(second,"love");
+    await pending;
+    await page.getByRole("button",{name:"Pinned messages (1)",exact:true}).click();
+    await page.getByRole("button",{name:"View original message"}).click();
+    await article(old).waitFor();
+    await picker(old).waitFor();
+  }finally{release();}
+  await delivered;
+  assert.equal(await retry.count(),0);
+  assert.equal(await picker().count(),0);
+  assert.equal(await editor.inputValue(),"Draft @Participant ");
+  await page.getByRole("button",{name:"Cancel reply"}).waitFor();
   await picker(old).click();await option("Helpful").click();
   await badge("Helpful",1,true,old).waitFor();
   await page.getByRole("button",{name:"Return to latest messages"}).click();
@@ -124,8 +183,24 @@ test("reactions on real authenticated history and the restricted socket",{timeou
   assert(await badge("Helpful",2).isDisabled());assert.equal(writes,total+1);
   await page.getByText(/Please wait before trying reactions/).waitFor({state:"detached"});
   assert.equal(writes,total+1);
+  // The read deadline survives the withdrawal. Observe the first recovery
+  // request in the browser and check that no other read slipped through.
+  let deadline=0;
+  await page.route("**/reactions",route=>{
+    deadline=Date.now()+3000;
+    return route.fulfill({status:429,headers:{"Retry-After":"3"}});
+  },{times:1});
+  await change(second,"love",false);
+  await page.getByText(/Please wait before trying reactions/).waitFor();
+  const throttled=reads;
+  const recovery=page.waitForRequest(request=>new URL(request.url()).pathname===path).then(()=>Date.now());
   await f.reportMessage(owner.page,roomId,recent,"child_safeguarding","Confidential example");
   await picker().waitFor({state:"detached"});
+  assert.equal(reads,throttled);
+  assert(await recovery>=deadline);
+  await picker(second).waitFor();
+  assert.equal(reads,throttled+1);
+  assert.equal(await picker().count(),0);
   assert.equal(await article().locator("[aria-pressed]").count(),0);
   assert(!(await page.locator("body").innerText()).includes("Confidential example"));
   await change(second,"thinking");

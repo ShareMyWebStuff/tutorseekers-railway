@@ -376,6 +376,8 @@ GRANT INSERT ("pinMessageId")
 
 ## Group message reactions (042)
 
+For TS-CHAT-024A, include the [043 rollout](#reaction-eligibility-correction-043) before enabling reactions.
+
 1. Keep `CHAT_MESSAGE_REACTIONS_ENABLED=false` on Railway web and realtime.
    Set `CHAT_MESSAGE_MAX_REACTIONS_PER_USER=3` and
    `CHAT_MESSAGE_REACTION_LIMIT_PER_MINUTE=60` on web. Drain writers, take a
@@ -408,3 +410,21 @@ GRANT SELECT ("roomId","messageId","reactorIdentityId","routeId")
    sessions and then disable realtime handling. Keep 042, grants, stored
    rows and withdrawal triggers in place. Drain before reverting binaries
    and use a reviewed forward migration for any database correction.
+
+## Reaction eligibility correction (043)
+
+Keep reactions disabled on web and realtime during the transition. For an
+existing rollout, disable web first, refresh active clients and drain writers.
+Follow the backup and database before-migration checks above. Apply
+`043_chat_room_reaction_eligibility.sql` through the migration service after
+042. It replaces the invoker function used by the existing triggers. Keep
+the same restricted grants. The deployment manifest checks its new body.
+
+Run the database, realtime and web after-migration checks. Roll out all
+realtime instances before web, then refresh old clients. Older listeners
+cannot interpret the new internal event and older browsers ignore the new
+reset. Confirm readiness and test a readable message with no selections
+and one with only a blocked reactor in staging. Enable realtime first and
+then web. If rollback is necessary, disable web, refresh sessions and
+disable realtime. Leave 043 and all retirement guards in place. Use a
+forward fix before re-enabling. No new configuration is needed.

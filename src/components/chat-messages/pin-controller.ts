@@ -35,13 +35,18 @@ function cooldowns(scope?: string) {
   return { current, defer };
 }
 
+// Window identity is a generation. It changes even on A -> B -> A, but
+// never for an ordinary invalidation. The request owner also binds the
+// current start/stop lifecycle (one verified subscription).
+export type RequestWindow = Readonly<{ids:readonly string[]}>;
 type Options<List, Command> = {
   empty: List;
   scope?: string;
   manualReview?: boolean;
   reactions?: boolean;
-  send(signal: AbortSignal, command?: Command): Promise<Response>;
-  parse(data: unknown): List | undefined;
+  window?(): RequestWindow;
+  send(signal: AbortSignal, command?: Command, window?:RequestWindow): Promise<Response>;
+  parse(data: unknown, window?:RequestWindow): List | undefined;
   accepts(list: List, command: Command): boolean;
   success(command: Command): string;
 };
@@ -99,6 +104,8 @@ export function pinRequests<List extends object, Command extends object>(options
   }
   async function run(command?: Command) {
     if (!enabled || pending) return;
+    const window=options.window?.();
+    if (window && !window.ids.length) return;
     const lane = command ? "send" : "read";
     syncLimits();
     if (limits.current()[lane] > Date.now()) {
@@ -112,16 +119,17 @@ export function pinRequests<List extends object, Command extends object>(options
     if (!command) invalidated = false;
     const owner = new AbortController();
     pending = owner;
+    const current = () => pending===owner && window===options.window?.();
     timeout = setTimeout(() => {
-      if (pending !== owner) return;
+      if (!current()) return;
       abort();
       failure(!!command);
       if (dirty || (command && options.reactions)) { dirty = false; refresh(); }
     }, 10_000);
     if (command || options.manualReview) update({ busy: true, feedback: "" });
     try {
-      const response = await options.send(owner.signal, command);
-      if (owner !== pending) return;
+      const response = await options.send(owner.signal, command, window);
+      if (!current()) return;
       const status = response.status;
       if (status === 401 || status === 403 || status === 404) {
         dirty = !!command && status !== 401 && !options.manualReview;
@@ -143,9 +151,9 @@ export function pinRequests<List extends object, Command extends object>(options
         return;
       }
       const data = await response.json();
-      if (owner !== pending) return;
+      if (!current()) return;
       if (!command) {
-        const list = response.ok && options.parse(data);
+        const list = response.ok && options.parse(data, window);
         if (!list) throw new Error("Unavailable");
         // Ordinary reaction bursts may continue indefinitely. Authority
         // invalidation uses retire(), which aborts even a decoding response.
@@ -167,12 +175,12 @@ export function pinRequests<List extends object, Command extends object>(options
         if (status === 409 && !options.manualReview) dirty = true;
       }
     } catch {
-      if (owner === pending) {
+      if (current()) {
         failure(!!command);
         if (command && !options.manualReview) dirty = true;
       }
     } finally {
-      if (owner === pending) {
+      if (current()) {
         clearTimeout(timeout);
         pending = undefined;
         if (dirty) { dirty = false; refresh(); }
@@ -191,6 +199,16 @@ export function pinRequests<List extends object, Command extends object>(options
       if (!options.manualReview) return run();
     },
     stop,
+    windowChanged(retain: (previous:List)=>List) {
+      if (!enabled || !options.window) return;
+      // Supersede reads and acknowledgements, never replay a command.
+      // Keep any queued timer so continuous navigation cannot postpone it.
+      abort();
+      dirty=invalidated=false;
+      update({...retain(state),busy:false,feedback:"",failed:false});
+      if (options.window().ids.length) refresh();
+      else { clearTimeout(timer); timer=undefined; }
+    },
     dispose() { disposed = true; stop(); listeners.clear(); },
     retire() {
       if (!enabled) return;

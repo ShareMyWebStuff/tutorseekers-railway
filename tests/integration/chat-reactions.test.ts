@@ -4,6 +4,8 @@ import {test,type TestContext} from "node:test";
 import {replyEnvironment,replyFixture,replySecret} from "../chat-reply-test-helpers";
 import {createMemberManagementRepository} from "../../src/lib/chat-rooms/member-management-repository";
 import {createMessagingRepository} from "../../src/lib/messaging/repository";
+import {createRoomSubscriptionManager} from "../../realtime/src/messaging/room-manager";
+import type {RoomSubscriptionAcknowledgement} from "../../shared/realtime";
 import {createRoomNotificationStore} from "../../realtime/src/notifications/room-store";
 import {ReactionCapacityError,reactionBatchSql} from "../../src/lib/chat-rooms/reactions";
 import {parseDatabaseRealtimeNotification,realtimeNotificationChannel} from "../../shared/realtime/database-events";
@@ -186,7 +188,7 @@ test("commit-only hints exclude retries and a rolled back protection transition"
     await observer.query("LISTEN tutorseekers_realtime");
     observer.on("notification",({payload})=>{
       const parsed=parseDatabaseRealtimeNotification(realtimeNotificationChannel,payload??"");
-      if(parsed.ok&&parsed.event.type==="chat.room.reactions_changed"&&parsed.event.roomId===f.roomId)events.push(parsed.event);
+      if(parsed.ok&&(parsed.event.type==="chat.room.reactions_changed"||parsed.event.type==="chat.room.reaction_eligibility_changed")&&parsed.event.roomId===f.roomId)events.push(parsed.event);
     });
     const marker=randomUUID();
     const flushed=new Promise<void>(resolve=>observer.on("notification",({payload})=>{if(payload===marker)resolve();}));
@@ -202,6 +204,93 @@ test("commit-only hints exclude retries and a rolled back protection transition"
     assert.equal((await f.read())[0].reactions.length,1);
   }finally{await observer.query("UNLISTEN *");observer.release(true);}
 });
+
+for(const mode of ["empty","hidden","multiple","upgrade","manual","withdraw"] as const){
+  test("R53 one committed eligibility invalidation for "+mode,{timeout:30000},async t=>{
+    const f=await fixture(t),store=createRoomNotificationStore(f.pool);
+    const messageId=mode==="hidden"?(await f.send(f.o,f.roomId,"Original visible to both peers")).message.id:f.messageId;
+    const viewer=await f.scope(f.v);
+    const projected=async()=>(await f.read(f.v,[messageId]))[0];
+    const revision=(await projected()).revision;assert(revision);
+    const write=(actor:typeof f.v,selected:boolean,token:string)=>f.scope(actor).then(scope=>f.web.setReaction(actor,{
+      ...scope,messageId,revision:token,selected,code:"helpful"}));
+    const report=async(category:"harassment"|"child_safeguarding")=>f.moderation.report(f.v,{...viewer,messageId,
+      report:{category,clientReportId:randomUUID(),information:"Private test concern"}});
+    const act=async(action:"escalate"|"resolve_no_action")=>{
+      const row=(await f.pool.query('SELECT id,revision FROM chat_room_moderation_case WHERE "messageId"=$1',[messageId])).rows[0];
+      return f.moderation.act(f.a,{caseId:row.id,input:{action,revision:row.revision,clientActionId:randomUUID(),reason:"Fictional case decision"}});
+    };
+    const sessions=[f.owner,f.viewer,f.peer,f.outside,f.admin].map(m=>m.sessionId);
+    const targets=async(routes?:string[])=>(await store.pinViewers(f.roomId,messageId,sessions,routes)).map(r=>r.userId);
+    if(mode==="hidden"||mode==="multiple"){
+      const token=(await f.read(f.p,[messageId]))[0].revision;assert(token);
+      if(mode==="hidden")await createMessagingRepository(f.pool).blockUser(f.v,f.peer.userId);
+      await write(f.p,true,token);
+      const route=(await f.pool.query('SELECT "routeId" FROM chat_room_message_reaction WHERE "messageId"=$1',[messageId])).rows[0].routeId;
+      assert.equal((await targets([route])).includes(f.viewer.userId),mode!=="hidden");
+    }
+    if(mode!=="empty"&&mode!=="hidden")await write(f.v,true,revision);
+    assert.equal((await projected()).reactions[0]?.count??0,mode==="multiple"?2:mode==="hidden"||mode==="empty"?0:1);
+    assert((await projected()).canAdd);
+    await f.core.joinRoom(f.x,{roomId:f.roomId});
+    const eligible=await targets();
+    assert(eligible.includes(f.viewer.userId));assert(!eligible.includes(f.outside.userId));assert(!eligible.includes(f.admin.userId));
+    const delivered:unknown[]=[],subscriptionId=randomUUID();
+    const manager=createRoomSubscriptionManager({
+      isHealthy:()=>true,lookup:store.lookup,async join(){},async leave(){},
+      emit(_socket,name,payload){if(name.startsWith("chat:room:reactions-"))delivered.push({name,payload});}
+    });
+    t.after(()=>manager.stop());
+    manager.register({userId:f.viewer.userId,socketId:"reader",sessionId:f.viewer.sessionId,role:"student",isCurrent:()=>true});
+    const subscribed=await new Promise<RoomSubscriptionAcknowledgement>(done=>manager.subscribe("reader",{roomId:f.roomId,subscriptionId},done));
+    assert(subscribed.ok);
+    if(mode==="hidden"){
+      const route=(await f.pool.query('SELECT "routeId" FROM chat_room_message_reaction WHERE "messageId"=$1',[messageId])).rows[0].routeId;
+      await manager.pinsChanged(f.roomId,messageId,store.pinViewers,[route]);
+      assert.deepEqual(delivered,[]);
+    }
+    const observer=await f.pool.connect(),signals:unknown[]=[];
+    try{
+      await observer.query("LISTEN tutorseekers_realtime");
+      observer.on("notification",({payload})=>{
+        const result=parseDatabaseRealtimeNotification(realtimeNotificationChannel,payload??"");
+        if(result.ok&&result.event.type==="chat.room.reaction_eligibility_changed"&&result.event.messageId===messageId)signals.push(result.event);
+      });
+      const barrier=async()=>{
+        const marker=randomUUID();
+        const notified=new Promise<void>(resolve=>{
+          const receive=({payload}:{payload?:string})=>{if(payload===marker){observer.off("notification",receive);resolve();}};
+          observer.on("notification",receive);
+        });
+        await f.pool.query("SELECT pg_notify('tutorseekers_realtime',$1)",[marker]);await notified;
+      };
+      if(mode==="upgrade"||mode==="manual"){
+        await report("harassment");await barrier();assert.equal(signals.length,0);
+        assert((await projected()).canAdd);
+      }
+      if(mode==="manual")await act("escalate");
+      else if(mode==="withdraw"){
+        const token=(await projected()).revision!;
+        const [decision]=await Promise.allSettled([report("child_safeguarding"),write(f.v,false,token)]);
+        assert.equal(decision.status,"fulfilled");
+      }else await report("child_safeguarding");
+      await barrier();assert.equal(signals.length,1);
+      assert.deepEqual(Object.keys(signals[0] as object).sort(),["eventId","messageId","occurredAt","roomId","type","version"]);
+      await manager.pinsChanged(f.roomId,messageId,store.pinViewers,"eligibility");
+      assert.deepEqual(delivered,[{name:"chat:room:reactions-reset",payload:{version:1,roomId:f.roomId,subscriptionId}}]);
+      assert.equal(await projected(),undefined);
+      assert((await targets()).includes(f.viewer.userId));
+      assert.equal((await f.pool.query('SELECT FROM chat_room_message_reaction WHERE active AND "messageId"=$1',[messageId])).rowCount,0);
+      await assert.rejects(write(f.v,true,revision));
+      await act("resolve_no_action");await barrier();
+      assert.equal(signals.length,1);
+      if(mode==="empty"){
+        await createMessagingRepository(f.pool).blockUser(f.v,f.peer.userId);
+        assert(!(await targets()).includes(f.viewer.userId));
+      }
+    }finally{await observer.query("UNLISTEN *");observer.release(true);}
+  });
+}
 
 test("indexed production projection with 1001 members, 10000 messages and 50000 reactions",{timeout:180000},async t=>{
   const f=await fixture(t);
