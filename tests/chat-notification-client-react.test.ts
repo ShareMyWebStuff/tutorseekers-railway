@@ -127,6 +127,31 @@ test("safeguarding session expiry clears counts and focus cannot renew an expire
   await f.foreground(true); await f.tick(100); assert(!f.container.textContent?.includes("35"));
   assert.equal(f.container.querySelector('[aria-label="Safeguarding notifications"]'), null);
 });
+
+test("R33 actual notification presentation withdraws obsolete urgency before the throttle expires", async t => {
+  const f = await fixture(t, true, undefined, false, true);
+  f.summaryResponse(async () => Response.json({ ok: true, summary: { ...alertSummary, urgent: "1", change: "b".repeat(32) } }));
+  await f.emit("chat:moderation-changed", { version: 1, reset: false }); await f.tick(100);
+  assert.match(f.container.querySelector('[aria-label="Safeguarding notifications"]')?.textContent ?? "", /Urgent/);
+  f.summaryResponse(async () => Response.json({ ok: true, summary: { ...alertSummary, outstanding: "34", change: "c".repeat(32) } }));
+  await f.emit("chat:moderation-changed", { version: 1, reset: false }); await f.tick(500);
+  assert.equal(f.container.querySelector('[aria-label="Safeguarding notifications"]'), null);
+});
+
+test("combined C: replacing an urgent owner during a scheduled retry clears the old card and timer", async t => {
+  const f = await fixture(t, true, undefined, false, true);
+  f.summaryResponse(async () => Response.json({ ok: true, summary: { ...alertSummary, urgent: "1", change: "b".repeat(32) } }));
+  await f.emit("chat:moderation-changed", { version: 1, reset: false }); await f.tick(100);
+  assert.match(f.container.querySelector('[aria-label="Safeguarding notifications"]')?.textContent ?? "", /Urgent/);
+  f.summaryResponse(async () => Response.json({}, { status: 429, headers: { "Retry-After": "5" } }));
+  await f.emit("chat:moderation-changed", { version: 1, reset: false }); await f.tick(100);
+  const before = f.requests.filter(request => request.path.includes("/moderation/safeguarding")).length;
+  f.summaryResponse(async () => Response.json({ ok: true, summary: { ...alertSummary, outstanding: "2", unassigned: "2", change: "c".repeat(32) } }));
+  await f.accountSwitch(); await f.tick(5100);
+  assert.equal(f.container.querySelector('[aria-label="Safeguarding notifications"]'), null);
+  assert.deepEqual([...f.container.querySelectorAll("[data-safeguarding-summary]")].map(element => element.textContent), ["2", "2"]);
+  assert.equal(f.requests.filter(request => request.path.includes("/moderation/safeguarding")).length, before + 1);
+});
 test("global controls have safe defaults and save independently of unread state", async t => {
   const f = await fixture(t); assert(f.checkbox("Group chat in-app notifications").checked); assert(!f.checkbox("Group chat notification sounds").checked);
   await f.click(f.checkbox("Group chat in-app notifications")); await f.click(f.button("Save group notification preferences")); assert.equal(f.stored().enabled, false); assert.match(f.container.textContent!, /Group notification preferences saved/); assert(f.requests.every(request => request.path.includes("notifications/preferences")));

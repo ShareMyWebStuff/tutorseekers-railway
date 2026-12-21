@@ -219,3 +219,36 @@ test("CHAT-R31 preserves unrelated moderation success notices and clears notices
   f.controller.refresh(); f.advance(); await flush(); assert.equal(f.controller.getSnapshot().notice, "Protected inspection recorded.");
   f.controller.deny(); assert.equal(f.controller.getSnapshot().notice, ""); f.controller.stop();
 });
+
+test("reminder reconciliation conceals obsolete empty rows and coalesces running work into one follow-up", async () => {
+  const f = fixture(null), old = deferred<RoomModerationQueue>(); let calls = 0;
+  const query = { view: "safeguarding", reminder: "attention", assignment: "mine", priority: "high", category: "grooming", sort: "oldest", roomId: id(2) } as const;
+  f.api.queue = async () => { calls++; return calls === 1 ? old.promise : safeQueue(); };
+  f.controller.query(query); await f.start(); f.controller.reconcileReminders(); f.controller.invalidate(); f.controller.reconcileReminders();
+  assert.equal(f.controller.getSnapshot().access, "checking"); assert.equal(f.controller.getSnapshot().queue, null); assert.equal(calls, 1);
+  old.resolve({ ...safeQueue(), items: [], total: "0" }); await flush();
+  assert.equal(f.controller.getSnapshot().queue, null, "A pre-deadline empty read must not be presented as current");
+  f.advance(); await flush(); assert.equal(calls, 2); assert.equal(f.controller.getSnapshot().queue?.items.length, 1);
+  assert.deepEqual(f.controller.getQuery(), query); assert.equal(f.calls.action, 0); f.controller.stop(); assert.equal(f.timers.size, 0);
+});
+
+test("reminder reconciliation respects queue cooldown and retains scoped filters through typed stale-cursor recovery", async () => {
+  const f = fixture(null); let calls = 0;
+  const query = { view: "safeguarding", reminder: "high_unassigned", roomId: id(2), assignment: "unassigned", priority: "high", category: "grooming", status: "under_review", sort: "priority", cursor: "verified-stale" } as const;
+  f.api.queue = async input => { calls++; if (calls === 1) throw new MessagingClientError(429, 5000); if (input.cursor) throw new StaleModerationCursorClientError(); return safeQueue(); };
+  f.controller.query(query); await f.start(); f.controller.reconcileReminders();
+  f.advance(4999); await flush(); assert.equal(calls, 1); f.advance(1); await flush(); assert.equal(calls, 2);
+  f.advance(); await flush(); assert.equal(calls, 3); assert.deepEqual(f.controller.getQuery(), { ...query, cursor: undefined });
+  assert.equal(f.controller.getSnapshot().access, "ready"); assert.equal(f.calls.action, 0); f.controller.stop();
+});
+
+test("reminder reconciliation cannot act on an unfiltered, replaced or concealed queue", async () => {
+  const f = fixture(null); await f.start(); const initial = f.calls.queue;
+  f.controller.reconcileReminders(); f.advance(); await flush(); assert.equal(f.calls.queue, initial);
+  const held = deferred<RoomModerationQueue>(); f.api.queue = async () => held.promise;
+  f.controller.query({ view: "safeguarding", reminder: "attention" }); f.advance(); await flush(); f.controller.reconcileReminders();
+  f.api.queue = async () => safeQueue("2"); f.controller.query({ view: "safeguarding", priority: "urgent" }); f.advance(); await flush();
+  held.resolve(safeQueue("999")); await flush(); assert.equal(f.controller.getSnapshot().queue?.safeguarding?.outstanding, "2");
+  const timers = f.timers.size; f.controller.reconcileReminders(); assert.equal(f.timers.size, timers);
+  f.controller.deny(); f.controller.reconcileReminders(); f.advance(); await flush(); assert.equal(f.controller.getSnapshot().queue, null); f.controller.stop();
+});

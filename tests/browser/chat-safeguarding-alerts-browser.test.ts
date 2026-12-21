@@ -50,6 +50,44 @@ test("administrator alert badge outside dashboard, controlled case-age reminders
   await untilTutor(async () => await badge().getAttribute("data-safeguarding-count") === "0", "Resolved case did not leave outstanding workload");
   await f.action(admin.context, id, { action: "reopen", reason: "Fictional new review information" });
   await untilTutor(async () => await badge().getAttribute("data-safeguarding-count") === "1", "Reopened case did not return to workload");
+  // Controlled priority transitions use the disposable case's normal guards.
+  // No new priority-changing application operation is introduced.
+  await f.pool.query("UPDATE chat_room_moderation_case SET priority='urgent' WHERE id=$1", [id]);
+  const urgentAlert = admin.page.getByText("Urgent safeguarding investigations require attention.", { exact: true }); await urgentAlert.waitFor();
+  await f.pool.query("UPDATE chat_room_moderation_case SET priority='high' WHERE id=$1", [id]);
+  await untilTutor(async () => await urgentAlert.count() === 0, "An obsolete urgent notification survived its authoritative downgrade");
+
+  // Give the scoped browser controller an authorised controlled pre-threshold
+  // baseline, then let its deadline read and queue follow-up use the real API.
+  // The underlying fictional case is already old enough, so no operational wait
+  // or database mutation/realtime hint is needed during this transition.
+  let summaryReads = 0, queueReads = 0;
+  await admin.page.route("**/api/chat-rooms/moderation/**", async route => {
+    const url = new URL(route.request().url());
+    if (url.searchParams.get("roomId") !== room.id) { await route.continue(); return; }
+    if (url.pathname === "/api/chat-rooms/moderation/safeguarding") {
+      summaryReads++;
+      if (summaryReads === 1) {
+        const response = await route.fetch(); assert.equal(response.status(), 200); const body = await response.json();
+        const asOf = body.summary.asOf;
+        await route.fulfill({ response, json: { ok: true, summary: { ...body.summary, urgentUnassigned: "0", highUnassigned: "0", longRunning: "0", attention: "0", nextReminderAt: new Date(Date.parse(asOf) + 1000).toISOString() } } }); return;
+      }
+    } else if (url.pathname === "/api/chat-rooms/moderation/cases" && url.searchParams.get("reminder") === "attention") {
+      queueReads++;
+      if (summaryReads < 2) {
+        const response = await route.fetch(); assert.equal(response.status(), 200); const body = await response.json();
+        await route.fulfill({ response, json: { ok: true, queue: { ...body.queue, items: [], total: "0", nextCursor: null } } }); return;
+      }
+    }
+    await route.continue();
+  });
+  await f.navigate(admin.page, `/admin/chat-rooms/reports?view=safeguarding&reminder=attention&roomId=${room.id}`);
+  await admin.page.getByText("No safeguarding cases match the selected filters.", { exact: true }).waitFor();
+  await admin.page.locator(`[data-moderation-case="${id}"]`).waitFor();
+  assert(summaryReads >= 2); assert(queueReads >= 2 && queueReads <= 3, "Deadline reconciliation must stay bounded");
+  assert.equal(new URL(admin.page.url()).searchParams.get("reminder"), "attention"); assert.equal(new URL(admin.page.url()).searchParams.get("roomId"), room.id);
+  await f.screenshot(admin.page, "safeguarding-deadline-reconciled");
+  await admin.page.unroute("**/api/chat-rooms/moderation/**");
   const denied = await f.request(student.context, "GET", "/api/chat-rooms/moderation/safeguarding"); assert.equal(denied.status(), 403); assert(!(await denied.text()).includes("outstanding"));
   await admin.page.getByRole("button", { name: "Sign Out", exact: true }).click();
   await untilTutor(async () => await admin.page.locator("[data-safeguarding-count]").count() === 0 && await admin.page.getByRole("complementary", { name: "Safeguarding notifications" }).count() === 0, "Sign-out retained protected state");

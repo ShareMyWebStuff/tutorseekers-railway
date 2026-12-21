@@ -24,6 +24,7 @@ export function createModerationController(options: { api: ModerationApi; caseId
   let query = options.query ?? { ...(options.roomId ? { roomId: options.roomId } : {}) };
   let timer: unknown = null, pending = false, metadata: AbortController | null = null, operation: AbortController | null = null;
   let cooldownUntil = 0;
+  let reminderRevision = 0;
   const rateLimit = (error: unknown) => { if (error instanceof MessagingClientError && error.status === 429) cooldownUntil = Math.max(cooldownUntil, clock.now() + Math.max(1000, Math.min(300000, Number.isFinite(error.retryAfterMs) ? error.retryAfterMs : 1000))); };
   const publish = (patch: Partial<ModerationClientState>) => { if (!active) return; state = { ...state, ...patch }; for (const listener of listeners) listener(); };
   const clearSensitive = () => { sensitiveGeneration++; operation?.abort(); operation = null; publish({ evidence: null, reporters: null, candidates: [], busy: metadata ? "load" : null }); };
@@ -37,11 +38,12 @@ export function createModerationController(options: { api: ModerationApi; caseId
   const load = async () => {
     if (!active || suspended || metadata || operation) { if (active && !suspended) pending = true; return; }
     pending = false;
-    const abort = new AbortController(), ownGeneration = generation; metadata = abort;
+    const abort = new AbortController(), ownGeneration = generation, ownReminderRevision = reminderRevision; metadata = abort;
     publish({ busy: "load", error: "" });
     try {
       const result = options.caseId ? await options.api.detail(options.caseId, abort.signal, options.roomId) : await options.api.queue(query, abort.signal);
       if (!active || suspended || abort.signal.aborted || generation !== ownGeneration || metadata !== abort) return;
+      if (ownReminderRevision !== reminderRevision) { pending = true; return; }
       publish({ access: "ready", ...(options.caseId ? { detail: result as RoomModerationCaseDetail } : { queue: result as RoomModerationQueue }), error: "",
         ...(recoveringPagination ? { notice: "The investigation list has changed. You have been returned to the first matching page." } : {}) });
       if (recoveringPagination) { recoveringPagination = false; paginationNotice = true; }
@@ -86,6 +88,11 @@ export function createModerationController(options: { api: ModerationApi; caseId
     suspend: () => conceal(false), deny: () => conceal(true),
     resume() { if (!active || state.access === "denied") return; suspended = false; pending = true; schedule(); },
     invalidate,
+    reconcileReminders() {
+      if (!active || suspended || options.caseId || query.view !== "safeguarding" || !query.reminder) return;
+      reminderRevision++; pending = true;
+      publish({ queue: null, access: "checking" }); schedule();
+    },
     refresh() { if (!active) return; if (paginationNotice && !recoveringPagination) { paginationNotice = false; publish({ notice: "" }); } invalidate(); },
     query(value: RoomModerationQueueInput) { if (paginationNotice) { recoveringPagination = false; paginationNotice = false; publish({ notice: "" }); } query = { ...value, ...(options.roomId ? { roomId: options.roomId } : {}) }; generation++; metadata?.abort(); metadata = null; clearSensitive(); publish({ queue: null, access: "checking" }); pending = true; schedule(); },
     inspect(reason: string, cursor?: string) { return run("inspect", async (signal, detail) => { if (!detail.capabilities.inspect) return; const epoch = sensitiveGeneration, value = await options.api.inspect(detail.case.id, { revision: detail.case.revision, reason, ...(cursor ? { cursor } : {}) }, signal); if (value.message.id !== detail.case.messageId) throw new MessagingClientError(503); if (current(signal, epoch)) { const previous = state.evidence; const actions = cursor && previous?.revision === value.revision ? [...new Map([...previous.actions, ...value.actions].map(action => [action.id, action])).values()].slice(-90) : value.actions; publish({ evidence: { ...value, actions }, notice: "Protected inspection recorded." }); } }); },

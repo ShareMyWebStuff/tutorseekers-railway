@@ -1,6 +1,6 @@
 "use client";
 
-import { createContext, useContext, useEffect, useLayoutEffect, useMemo, useSyncExternalStore } from "react";
+import { createContext, useContext, useEffect, useLayoutEffect, useMemo, useRef, useSyncExternalStore } from "react";
 import { authClient } from "../../lib/auth-client";
 import { createSafeguardingSummaryApi } from "../../lib/chat-rooms/client/moderation-api";
 import { createSafeguardingController, type SafeguardingController } from "../../lib/chat-rooms/client/safeguarding-controller";
@@ -69,13 +69,23 @@ export function SafeguardingNotificationViewport() {
   </aside>;
 }
 
-export function SafeguardingAttention({ roomId, select }: { roomId?: string; select?(filter: SafeguardingReminderFilter): void }) {
+export function SafeguardingAttention({ roomId, select, reminder, queryKey = "", reconcile }: { roomId?: string; select?(filter: SafeguardingReminderFilter): void; reminder?: SafeguardingReminderFilter; queryKey?: string; reconcile?(): void }) {
   const session = authClient.useSession(), global = useSafeguardingAlerts();
   const identity = session.data ? JSON.stringify([session.data.user.id, session.data.session.id]) : null;
   const expiresAt = session.data?.session.expiresAt ? new Date(session.data.session.expiresAt).getTime() : 0;
   const scoped = useSafeguardingOwner(identity, !!roomId && session.data?.user.role === "admin", !!session.error || session.isPending || session.isRefetching, () => false, roomId, expiresAt);
   const local = useSyncExternalStore(scoped.subscribe, scoped.getSnapshot, scoped.getServerSnapshot), state = roomId ? local : global;
   const summary = state.summary;
+  const processed = useRef<{ owner: string | null; query: string; revision: number } | null>(null), hasSummary = summary !== null;
+  useLayoutEffect(() => {
+    if (!reminder || !state.verified || state.access === "denied") { processed.current = null; return; }
+    if (!hasSummary || state.access !== "ready") return;
+    const previous = processed.current;
+    processed.current = { owner: identity, query: queryKey, revision: state.reminderRevision };
+    // Initial ownership/query binding establishes a baseline. Subsequent
+    // accepted eligibility transitions reconcile only the still-applied queue.
+    if (previous?.owner === identity && previous.query === queryKey && previous.revision !== state.reminderRevision) reconcile?.();
+  }, [reminder, state.verified, state.access, state.reminderRevision, hasSummary, identity, queryKey, reconcile]);
   if (!summary) return <section aria-label="Safeguarding attention" className="rounded-xl border border-border p-4"><p role="status">{state.access === "temporary" ? "Investigation reminder information is temporarily unavailable." : "Checking investigation reminder settings…"}</p><Button variant="outline" onClick={roomId ? scoped.refresh : global.refresh}>Refresh reminders</Button></section>;
   return <section aria-label="Safeguarding attention" className="space-y-2 rounded-xl border border-border bg-card p-4"><h2 className="text-xl font-semibold">Requires attention</h2>
     {summary.reminderStatus !== "enabled" ? <p>{summary.reminderStatus === "disabled" ? "Investigation reminders are disabled." : "Investigation reminders are unavailable. An administrator must configure valid reminder thresholds."} Outstanding investigation access and counts remain available.</p> : <>

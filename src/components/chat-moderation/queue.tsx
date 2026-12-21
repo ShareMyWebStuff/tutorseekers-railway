@@ -27,7 +27,7 @@ export function ModerationQueue({ controller, query, roomId, baseHref, administr
   const card = (selection: Partial<RoomModerationQueueInput>) => apply({ view: "safeguarding", roomId: applied.roomId, status: "outstanding", assignment: "all", sort: "priority", ...selection });
   const overview = page?.safeguarding;
   return <>
-    {safeguarding && <SafeguardingAttention roomId={applied.roomId} select={reminder => apply({ ...applied, status: "outstanding", reminder })} />}
+    {safeguarding && <SafeguardingAttention roomId={applied.roomId} reminder={applied.reminder} queryKey={appliedSearch} reconcile={controller.reconcileReminders} select={reminder => apply({ ...applied, status: "outstanding", reminder })} />}
     {applied.reminder && <p className="text-sm">Case-age reminder filter: {applied.reminder.replaceAll("_", " ")}. <Button variant="ghost" onClick={() => apply({ ...filters, reminder: undefined })}>Clear reminder filter</Button></p>}
     {administrator && <nav aria-label="Report views" className="flex flex-wrap gap-3"><a className="inline-flex min-h-11 items-center rounded-lg border px-4 font-medium underline focus-visible:outline-2 aria-[current=page]:bg-muted aria-[current=page]:font-semibold" aria-current={!safeguarding ? "page" : undefined} href={baseHref}>All reports</a><a className="inline-flex min-h-11 items-center rounded-lg border px-4 font-medium underline focus-visible:outline-2" aria-current={safeguarding ? "page" : undefined} href={`${baseHref}?view=safeguarding`}>Safeguarding</a></nav>}
     {safeguarding && overview && <section aria-label="Safeguarding summary" className="space-y-3">

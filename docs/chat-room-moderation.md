@@ -225,6 +225,24 @@ wall clock for eligibility. The same already-attempted deadline cannot loop.
 Existing authentication expiry guards have their separate bounded security timer.
 Manual refresh remains available after automatic recovery is exhausted.
 
+TS-CHAT-018A: accepted summary reconciliations advance an internal eligibility
+revision when the authorised case fingerprint/reminder categories change or a
+scheduled threshold has been processed successfully. The active reminder-filtered
+queue observes this revision after its initial baseline and reconciles the same
+applied query, including room, other filters and cursor. Initial loads and asOf-only
+refreshes do not duplicate queue reads. An older in-flight queue response cannot
+restore obsolete empty rows; one coalesced follow-up honours existing Retry-After
+and stale-cursor recovery. Scope/owner changes retire the previous binding.
+
+Notification kinds (activity, urgent, reminder) define validity independently of
+translated text. Every successful summary withdraws invalid alerts before applying
+presentation throttles/deduplication; an urgent card cannot survive a zero urgent
+count. Every HTTP 429, including the last exhausted retry, extends the monotonic
+cooldown independently of the two-retry budget. Manual refresh requests coalesce
+until that deadline; a new manual budget starts only when its request is eligible.
+Same-owner suspension/security recovery preserves the cooldown; owner replacement
+discards it. Cancelled timer generations cannot revive retired work.
+
 ### Notification ownership and confidentiality
 
 Within a mounted account/session owner, a single opaque baseline and one visible

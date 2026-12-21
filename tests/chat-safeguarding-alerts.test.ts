@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { isSafeguardingAlertSummary, type SafeguardingAlertSummary } from "../shared/chat-safeguarding-alerts";
 import { readSafeguardingReminderConfig, safeguardingReminderSettings, SafeguardingReminderConfigError } from "../src/lib/chat-rooms/safeguarding-reminders";
-import { createSafeguardingController, type SafeguardingClock } from "../src/lib/chat-rooms/client/safeguarding-controller";
+import { createSafeguardingController, safeguardingNotificationApplies, type SafeguardingClock } from "../src/lib/chat-rooms/client/safeguarding-controller";
 import { MessagingClientError } from "../src/lib/messaging/client/errors";
 import { createSafeguardingSummaryApi } from "../src/lib/chat-rooms/client/moderation-api";
 import { validateModerationQueue } from "../src/lib/chat-rooms/moderation-validation";
@@ -89,7 +89,9 @@ test("429 respects cooldown across deadlines and invalidations, then automatic r
   for (let i = 0; i < 20; i++) f.controller.invalidate(); await f.advance(4999); assert.equal(f.calls(), 1);
   await f.advance(1); assert.equal(f.calls(), 2); await f.advance(5000); assert.equal(f.calls(), 3);
   assert.equal(f.timers.size, 0); assert.equal(f.controller.getSnapshot().summary, null); assert.equal(f.controller.getSnapshot().access, "temporary");
-  f.response(async () => base); f.controller.refresh(); await f.advance(5000); assert.equal(f.controller.getSnapshot().access, "ready"); f.controller.stop();
+  f.response(async () => base); f.controller.refresh(); await f.advance(100); assert.equal(f.calls(), 3);
+  await f.advance(4899); assert.equal(f.calls(), 3); await f.advance(1); assert.equal(f.calls(), 4);
+  assert.equal(f.controller.getSnapshot().access, "ready"); f.controller.stop();
 });
 
 for (const kind of ["suspend", "stop", "reset"] as const) test(`ignored cancellation cannot restore protected counts after ${kind}`, async () => {
@@ -114,4 +116,121 @@ test("summary API shares owner headers, no-store, abort handling and strict proj
   assert.deepEqual(await api(new AbortController().signal, "fictional-room"), base); assert(path.includes("roomId=fictional-room")); assert(headers);
   const invalid = createSafeguardingSummaryApi({ userId: "owner", sessionId: "session" }, async () => Response.json({ ok: true, summary: { ...base, notes: "hidden" } }));
   await assert.rejects(invalid(new AbortController().signal), MessagingClientError);
+});
+
+test("CHAT-R33 withdraws an obsolete urgent alert inside the presentation throttle", async () => {
+  const f = fixture(); f.response(async () => ({ ...base, urgent: "0" })); await f.start();
+  f.response(async () => ({ ...base, urgent: "1", change: "b".repeat(32) })); f.controller.invalidate(); await f.advance();
+  assert.equal(f.controller.getSnapshot().notification?.text, "Urgent safeguarding investigations require attention.");
+  f.response(async () => ({ ...base, outstanding: "34", urgent: "0", change: "c".repeat(32) })); f.controller.invalidate(); await f.advance(500);
+  assert.equal(f.controller.getSnapshot().summary?.urgent, "0");
+  assert.equal(f.controller.getSnapshot().notification, null); f.controller.stop();
+});
+
+test("CHAT-R34 final 429 cooldown survives exhausted retries and immediate manual refresh", async () => {
+  const f = fixture(); f.response(async () => { throw new MessagingClientError(429, 5000); }); await f.start();
+  await f.advance(5000); await f.advance(5000); assert.equal(f.calls(), 3); assert.equal(f.timers.size, 0);
+  f.response(async () => base); f.controller.refresh(); await f.advance(100);
+  assert.equal(f.calls(), 3, "Manual refresh must retain the final Retry-After deadline");
+  await f.advance(4899); assert.equal(f.calls(), 3); await f.advance(1);
+  assert.equal(f.calls(), 4); assert.equal(f.controller.getSnapshot().access, "ready"); f.controller.stop(); assert.equal(f.timers.size, 0);
+});
+
+test("R32 eligibility revision ignores asOf-only refreshes and consumes deadlines even when totals stay equal", async () => {
+  const f = fixture(); f.response(async () => ({ ...base, attention: "1", highUnassigned: "1", nextReminderAt: "2026-12-20T12:00:01Z" })); await f.start();
+  assert.equal(f.controller.getSnapshot().reminderRevision, 0);
+  f.response(async () => ({ ...base, attention: "1", highUnassigned: "1", asOf: "2026-12-20T12:00:00.100Z", nextReminderAt: "2026-12-20T12:00:01Z" }));
+  f.controller.invalidate(); await f.advance(); assert.equal(f.controller.getSnapshot().reminderRevision, 0);
+  f.response(async () => ({ ...base, attention: "1", highUnassigned: "1", nextReminderAt: null })); await f.advance(1000);
+  assert.equal(f.controller.getSnapshot().reminderRevision, 1, "A consumed deadline cannot rely on changes to aggregate counts");
+  f.controller.invalidate(); await f.advance(); assert.equal(f.controller.getSnapshot().reminderRevision, 1);
+  f.response(async () => ({ ...base, attention: "1", longRunning: "1" })); f.controller.invalidate(); await f.advance();
+  assert.equal(f.controller.getSnapshot().reminderRevision, 2, "Category changes matter even at the same distinct total"); f.controller.stop();
+});
+
+for (const [kind, patch, valid] of [
+  ["urgent", { urgent: "0" }, false], ["urgent", { urgent: "1" }, true],
+  ["reminder", { attention: "0" }, false], ["reminder", { attention: "1" }, true],
+  ["reminder", { reminderStatus: "disabled", attention: "0" }, false],
+  ["reminder", { reminderStatus: "unavailable", attention: "0" }, false],
+  ["activity", { outstanding: "0" }, false], ["activity", { outstanding: "1" }, true],
+] as const) test(`R33 typed ${kind} validity with ${JSON.stringify(patch)} is ${valid}`, () => {
+  // Deliberately misleading text proves semantics never depend on translations.
+  assert.equal(safeguardingNotificationApplies({ id: "opaque", kind, text: "Unrelated translated wording" }, { ...base, ...patch }), valid);
+});
+
+for (const status of ["disabled", "unavailable", "enabled"] as const) test(`R33 withdraws reminder notification when its condition ends (${status})`, async () => {
+  const f = fixture(); f.response(async () => ({ ...base, urgent: "0" })); await f.start();
+  f.response(async () => ({ ...base, urgent: "0", attention: "1", highUnassigned: "1" })); f.controller.invalidate(); await f.advance();
+  assert.equal(f.controller.getSnapshot().notification?.kind, "reminder");
+  f.response(async () => ({ ...base, urgent: "0", reminderStatus: status })); f.controller.invalidate(); await f.advance(500);
+  assert.equal(f.controller.getSnapshot().notification, null); f.controller.stop();
+});
+
+test("R33 retains a valid notification without another claim and honours dismissal through late reads", async () => {
+  const f = fixture(); await f.start(); f.response(async () => ({ ...base, change: "b".repeat(32) })); f.controller.invalidate(); await f.advance();
+  const notification = f.controller.getSnapshot().notification; assert.equal(notification?.kind, "urgent");
+  f.controller.invalidate(); await f.advance(); assert.equal(f.controller.getSnapshot().notification, notification); assert.equal(f.claims.length, 1);
+  let resolve!: (value: unknown) => void; f.response(() => new Promise(yes => { resolve = yes; })); f.controller.invalidate(); await f.advance(11000); f.controller.dismiss();
+  resolve({ ...base, change: "c".repeat(32) }); await flush(); assert.equal(f.controller.getSnapshot().notification, null); assert.equal(f.claims.length, 1); f.controller.stop();
+});
+
+for (const recovery of ["invalidate", "recover", "suspend", "security", "manual"] as const) test(`R34 ${recovery} signals cannot bypass an exhausted cooldown`, async () => {
+  const f = fixture(); f.response(async () => { throw new MessagingClientError(429, 5000); }); await f.start(); await f.advance(5000); await f.advance(5000);
+  f.response(async () => base);
+  for (let i = 0; i < 20; i++) {
+    if (recovery === "manual") f.controller.refresh();
+    else if (recovery === "suspend") { f.controller.suspend(); f.controller.recover(); }
+    else if (recovery === "security") f.controller.invalidate(true);
+    else f.controller[recovery]();
+  }
+  await f.advance(4999); assert.equal(f.calls(), 3); assert.equal(f.timers.size, 1);
+  await f.advance(1); assert.equal(f.calls(), 4); assert.equal(f.controller.getSnapshot().access, "ready"); assert.equal(f.timers.size, 0); f.controller.stop();
+});
+
+test("R34 varying retry delays extend the final deadline without resets from ordinary hints", async () => {
+  const f = fixture(); const delays = [1000, 3000, 7000]; let attempt = 0;
+  f.response(async () => { throw new MessagingClientError(429, delays[attempt++]); }); await f.start(); await f.advance(1000); await f.advance(3000);
+  f.response(async () => base); f.controller.refresh(); f.controller.invalidate();
+  await f.advance(6999); assert.equal(f.calls(), 3); await f.advance(1); assert.equal(f.calls(), 4); assert.equal(f.controller.diagnostics().failures, 0); f.controller.stop();
+});
+
+for (const delay of [NaN, Infinity, -10, 0]) test(`R34 invalid retry value ${String(delay)} uses the minimum safe cooldown`, async () => {
+  const f = fixture(); f.response(async () => { throw new MessagingClientError(429, delay); }); await f.start();
+  f.response(async () => base); f.controller.refresh(); await f.advance(999); assert.equal(f.calls(), 1); await f.advance(1); assert.equal(f.calls(), 2); f.controller.stop();
+});
+
+test("R34 an obsolete cancelled timer cannot revive a stopped or replaced owner", async () => {
+  const f = fixture(); f.response(async () => { throw new MessagingClientError(429, 5000); }); await f.start();
+  const obsolete = [...f.timers.values()][0].work; f.controller.stop(); obsolete(); await f.advance(5000); assert.equal(f.calls(), 1); assert.equal(f.timers.size, 0);
+  f.response(async () => base); f.controller.start(); f.controller.recover(); obsolete(); await f.advance();
+  assert.equal(f.calls(), 2); assert.equal(f.controller.getSnapshot().access, "ready"); f.controller.stop();
+});
+
+test("combined deadline, 429 and urgent withdrawal preserve eligibility reconciliation through manual cooldown recovery", async () => {
+  const f = fixture(); f.response(async () => ({ ...base, urgent: "0" })); await f.start();
+  f.response(async () => ({ ...base, urgent: "1", change: "b".repeat(32), nextReminderAt: "2026-12-20T12:00:01Z" })); f.controller.invalidate(); await f.advance();
+  assert.equal(f.controller.getSnapshot().notification?.kind, "urgent");
+  f.response(async () => { throw new MessagingClientError(429, 5000); }); await f.advance(1000); const calls = f.calls();
+  f.controller.refresh(); await f.advance(100); assert.equal(f.calls(), calls);
+  f.response(async () => ({ ...base, urgent: "0", outstanding: "34", highUnassigned: "1", attention: "1", change: "c".repeat(32) }));
+  await f.advance(4900); assert.equal(f.calls(), calls + 1); assert.notEqual(f.controller.getSnapshot().notification?.kind, "urgent");
+  assert(f.controller.getSnapshot().reminderRevision >= 2); assert.equal(f.timers.size, 0); f.controller.stop();
+});
+
+test("R33 urgency upgrades remain eligible while positive urgency changes retain the existing valid card", async () => {
+  const f = fixture(); f.response(async () => ({ ...base, urgent: "0" })); await f.start();
+  f.response(async () => ({ ...base, urgent: "0", change: "b".repeat(32) })); f.controller.invalidate(); await f.advance(); assert.equal(f.controller.getSnapshot().notification?.kind, "activity");
+  f.response(async () => ({ ...base, urgent: "2", change: "c".repeat(32) })); f.controller.invalidate(); await f.advance(); const urgent = f.controller.getSnapshot().notification; assert.equal(urgent?.kind, "urgent");
+  f.response(async () => ({ ...base, urgent: "1", change: "d".repeat(32) })); f.controller.invalidate(); await f.advance(); assert.equal(f.controller.getSnapshot().notification, urgent);
+  f.response(async () => ({ ...base, urgent: "0", change: "e".repeat(32) })); f.controller.invalidate(); await f.advance(); assert.equal(f.controller.getSnapshot().notification, null);
+  f.response(async () => ({ ...base, urgent: "1", change: "f".repeat(32) })); f.controller.invalidate(); await f.advance(10000); assert.equal(f.controller.getSnapshot().notification?.kind, "urgent");
+  assert.equal(f.claims.length, 3); f.controller.stop();
+});
+
+test("R34 a deadline-triggered exhausted cooldown remains effective at intermediate manual timestamps", async () => {
+  const f = fixture(); f.response(async () => ({ ...base, nextReminderAt: "2026-12-20T12:00:01Z" })); await f.start();
+  f.response(async () => { throw new MessagingClientError(429, 5000); }); await f.advance(1000); await f.advance(5000); await f.advance(5000); assert.equal(f.calls(), 4);
+  f.response(async () => base); f.controller.refresh(); f.controller.recover(); f.controller.invalidate();
+  await f.advance(100); assert.equal(f.calls(), 4); await f.advance(4899); assert.equal(f.calls(), 4); await f.advance(1); assert.equal(f.calls(), 5); f.controller.stop();
 });
