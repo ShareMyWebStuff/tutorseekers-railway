@@ -63,6 +63,16 @@ test("fixed labels and histogram storage exclude sensitive or unbounded metadata
   observer.stop();
 });
 
+test("content outcomes reuse the existing process metrics timer with only fixed counters", () => {
+  const clock = scheduler(), lines: Readonly<Record<string, unknown>>[] = [];
+  const observer = createWebObservability({ enabled: true, schedule: clock.schedule, cancel: clock.cancel,
+    logger(event, fields) { if (event === "web_process_metrics") lines.push(fields); },
+    createProcessSampler: () => ({ sample: () => ({ cpuCorePercent: 0, rssBytes: 0, heapUsedBytes: 0, eventLoopP95Ms: 0, eventLoopP99Ms: 0 }), stop() {} }) });
+  observer.start(); clock.fire(); assert.equal(clock.size, 1);
+  assert.deepEqual(lines[0].chatContent, { allowed: 0, SPAM_BURST: 0, SPAM_DUPLICATE: 0, CONTENT_LINKS: 0, CONTENT_CONTACT: 0, CONTENT_PHRASE: 0, configuration_failure: 0, enforcement_failure: 0 });
+  observer.stop(); assert.equal(clock.size, 0);
+});
+
 test("one periodic sampler is bounded, survives logger failure and removes timers/hooks on stop", () => {
   const clock = scheduler(); let samplers = 0, stopped = 0, samples = 0;
   const beforeExit = process.listenerCount("beforeExit"), exit = process.listenerCount("exit");

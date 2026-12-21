@@ -1,4 +1,5 @@
 import type { TrustedMessagingActor } from "../messaging/actor";
+import { ContentPolicyError } from "./content-policy";
 import { MessagingError } from "../messaging/types";
 import type { createRoomMessageRepository } from "./message-repository";
 import { roomMessageLimits } from "./message-config";
@@ -13,6 +14,11 @@ export type RoomMessageApiService = Readonly<{
 }>;
 type Dependencies = Readonly<{ getService(headers: Headers): Promise<RoomMessageApiService>; trustedOrigins(): readonly string[] }>;
 const messages = {
+  SPAM_BURST: "You're sending messages too quickly. Please wait before sending another message.",
+  SPAM_DUPLICATE: "You've already sent this message several times. Please wait before sending it again.",
+  CONTENT_LINKS: "Please reduce the number of links in your message.",
+  CONTENT_CONTACT: "For everyone's safety, please keep contact details out of the chat.",
+  CONTENT_PHRASE: "Your message could not be sent. Please review the wording and try again.",
   AUTHENTICATION_REQUIRED: "Please sign in again to open this conversation.",
   FORBIDDEN: "This conversation is unavailable for your account.",
   NOT_AVAILABLE: "This room conversation is unavailable or you no longer have access.",
@@ -31,6 +37,7 @@ class MessageHttpError extends Error {
 const json = (body: unknown, status = 200) => Response.json(body, { status, headers: managementResponseHeaders });
 function mapError(error: unknown, sending: boolean): MessageHttpError {
   if (error instanceof MessageHttpError) return error;
+  if (sending && error instanceof ContentPolicyError) return new MessageHttpError(error.decision.action === "COOLDOWN" ? 429 : 400, error.decision.reason, error.decision.retryAfter || undefined);
   if (error instanceof ManagementRequestError) return new MessageHttpError(error.status, error.code);
   if ((error instanceof MessagingError || error instanceof ChatRoomError) && error.code === "AUTHENTICATION_REQUIRED") return new MessageHttpError(401, "AUTHENTICATION_REQUIRED");
   if (!(error instanceof ChatRoomError)) return new MessageHttpError(503, "UNAVAILABLE");

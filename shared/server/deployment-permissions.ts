@@ -12,6 +12,7 @@ export const webWrites: Readonly<Record<string, Writes>> = {
   chat_room: { insert: fields("ownershipType ownerIdentityId createdByIdentityId name description rules subject educationLevel visibility audience status postingMode maxMembers expiresAt"), update: fields("name description rules subject educationLevel visibility audience status postingMode maxMembers expiresAt nextMessageSequence") },
   chat_room_member: { insert: fields("roomId identityId membershipRole"), update: fields("membershipRole membershipStatus restrictionRevision lastReadSequence") },
   chat_room_message: { insert: fields("roomId senderIdentityId senderMembershipGeneration body clientMessageId") },
+  chat_room_content_acceptance: { insert: fields("messageId identityId roomId fingerprint acceptedAt expiresAt"), update: ["messageId"], delete: true },
   chat_room_audit_event: { insert: fields("roomId actorIdentityId eventType targetIdentityId metadata") },
   chat_room_restriction: { insert: fields("roomId identityId authority restrictionStatus imposedByIdentityId source"), update: fields("restrictionStatus active imposedByIdentityId source clearedByIdentityId") },
   chat_room_admin_rate_limit: rate("userId action"),
@@ -56,6 +57,7 @@ const columns = (table: string, names: string, category: string): Protection[] =
  * identifiers, protected/authorAuthority, removed/revision/changeSequence available.
  * This is an explicit sensitivity inventory, not the complement of a column list. */
 export const realtimeProtected: readonly Protection[] = [
+  ...columns("chat_room_content_acceptance", "messageId identityId roomId fingerprint acceptedAt expiresAt", "accepted-message policy metadata"),
   ...columns("chat_room_moderation_action", "protectedText reasonCode authority previousStatus resultingStatus reportId correlationId clientActionId requestFingerprint createdAt", "moderation evidence"),
   ...columns("chat_room_message_report", "information category clientReportId requestFingerprint id messageId active createdAt", "report evidence"),
   ...columns("chat_room_moderation_case", "category priority status reportCount assignedIdentityId duplicateOfCaseId decisionAuthority createdAt updatedAt resolvedAt revision", "case investigation metadata"),

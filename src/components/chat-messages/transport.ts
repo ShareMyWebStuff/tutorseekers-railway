@@ -6,9 +6,9 @@ import { isPostingMuteStatus } from "../../lib/chat-rooms/client/posting-mutes";
 const record = (value: unknown): value is Record<string, unknown> => !!value && typeof value === "object" && !Array.isArray(value);
 const token = (value: unknown) => value === null || (typeof value === "string" && value.length <= 4096);
 const errorCodes: Readonly<Record<number, readonly string[]>> = {
-  400: ["INVALID_INPUT"], 401: ["AUTHENTICATION_REQUIRED"], 403: ["FORBIDDEN", "POSTING_FORBIDDEN"],
+  400: ["INVALID_INPUT", "CONTENT_LINKS", "CONTENT_CONTACT", "CONTENT_PHRASE"], 401: ["AUTHENTICATION_REQUIRED"], 403: ["FORBIDDEN", "POSTING_FORBIDDEN"],
   404: ["NOT_AVAILABLE"], 409: ["CONFLICT", "IDEMPOTENCY_CONFLICT"], 413: ["PAYLOAD_TOO_LARGE"],
-  429: ["RATE_LIMITED"], 503: ["UNAVAILABLE"],
+  429: ["RATE_LIMITED", "SPAM_BURST", "SPAM_DUPLICATE"], 503: ["UNAVAILABLE"],
 };
 function message(value: unknown): value is RoomChatMessage {
   return record(value) && typeof value.id === "string" && typeof value.body === "string" && [...value.body].length <= 10000

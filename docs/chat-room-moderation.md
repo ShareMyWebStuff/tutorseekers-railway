@@ -1,5 +1,10 @@
 # Group message reporting and moderation
 
+TS-CHAT-019 adds optional [send-time content and spam controls](ts-chat-019-handover.md).
+Confirmed rejections create no message, sequence, report, investigation or delivery.
+Report intake, evidence review, safeguarding and moderator decisions retain their
+existing policies; content controls do not scan report explanations or review notes.
+
 TS-CHAT-014 adds reporting and case-scoped moderation to group chat. It does not add account bans, member sanctions, message editing, external safeguarding referrals, group push or email notifications. Existing room participation, bilateral blocking, history boundaries and private messaging remain separate authorities.
 
 ## Reporting

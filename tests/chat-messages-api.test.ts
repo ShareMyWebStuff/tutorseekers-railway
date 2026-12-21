@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { test } from "node:test";
 import { createRoomMessageApi, type RoomMessageApiService } from "../src/lib/chat-rooms/message-api.js";
 import { ChatRoomError } from "../src/lib/chat-rooms/types.js";
+import { ContentPolicyError } from "../src/lib/chat-rooms/content-policy";
 import { createMessagingActorResolver, type TrustedMessagingActor } from "../src/lib/messaging/actor.js";
 import { MessagingError } from "../src/lib/messaging/types.js";
 
@@ -32,6 +33,14 @@ async function fixture(postingMute?: Readonly<{ muted: boolean; expiresAt: strin
   const post = (body: unknown = { body: message.body, clientMessageId }, headers: Record<string, string> = {}, suffix = "") => new Request(`${origin}/api/chat-rooms/${roomId}/messages${suffix}`, { method: "POST", headers: { Origin: origin, "Content-Type": "application/json", "X-Chat-Context": context, ...headers }, body: JSON.stringify(body) });
   return { actor, api, calls, get, post, fail(value: unknown) { operationError = value; }, boundaryFail(value: unknown) { boundaryError = value; }, limit(value: typeof rate) { rate = value; }, repeated() { idempotent = true; }, corruptAllowedIds() { extraAllowedId = true; } };
 }
+for (const reason of ["SPAM_BURST", "SPAM_DUPLICATE", "CONTENT_LINKS", "CONTENT_CONTACT", "CONTENT_PHRASE"] as const) test(`policy ${reason} has an exact safe private HTTP projection`, async () => {
+  const f = await fixture(), cooldown = reason.startsWith("SPAM_");
+  f.fail(new ContentPolicyError({ action: cooldown ? "COOLDOWN" : "REJECT", reason, retryAfter: cooldown ? 7 : 0 }));
+  const response = await f.api.send(f.post(), roomId); assert.equal(response.status, cooldown ? 429 : 400); privateResponse(response);
+  const value = await response.json(); assert.deepEqual(Object.keys(value.error).sort(), ["code", "message"]); assert.equal(value.error.code, reason);
+  assert.equal(response.headers.get("Retry-After"), cooldown ? "7" : null); safeProjection(value);
+});
+
 function privateResponse(response: Response) {
   assert.equal(response.headers.get("Cache-Control"), "private, no-store"); assert.equal(response.headers.get("Vary"), "Cookie"); assert.equal(response.headers.get("X-Content-Type-Options"), "nosniff");
 }

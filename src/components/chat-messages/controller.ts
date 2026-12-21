@@ -1,6 +1,7 @@
 import type { RoomChatBootstrap, RoomChatMessage, RoomChatRoom, RoomMessagePage, RoomMessageReconcileInput, RoomMessageReconciliation, RoomMessageSendResult, RoomMessageVisibility } from "@/lib/chat-rooms/message-types";
 import { roomRetryFallbackMs } from "./retry-after";
 import { createPostingMuteReconciler } from "./posting-mute-reconciler";
+import { normalizeChatContent } from "../../../shared/chat-content-normalization";
 
 export class RoomChatRequestError extends Error {
   constructor(readonly status: number, readonly code = "UNAVAILABLE", readonly retryAfterMs = roomRetryFallbackMs) { super("Room chat request failed."); }
@@ -10,11 +11,20 @@ export type RoomChatSendFailure = "unknown" | "validation" | "rate-limit" | "con
 export type RejectedChatAttempt = ChatAttempt & Readonly<{ kind: "validation" | "rate-limit" | "conflict" | "posting-restricted" }>;
 export const maximumRejectedMessages = 5;
 export const maximumAutomaticPages = 64;
+function contentRejectionMessage(code: string): string | undefined {
+  switch (code) {
+    case "SPAM_BURST": return "You're sending messages too quickly. Please wait before sending another message.";
+    case "SPAM_DUPLICATE": return "You've already sent this message several times. Please wait before sending it again.";
+    case "CONTENT_LINKS": return "Please reduce the number of links in your message.";
+    case "CONTENT_CONTACT": return "For everyone's safety, please keep contact details out of the chat.";
+    case "CONTENT_PHRASE": return "Your message could not be sent. Please review the wording and try again.";
+  }
+}
 export function roomChatSendFailure(error: unknown): RoomChatSendFailure {
   if (!(error instanceof RoomChatRequestError)) return "unknown";
   if (fatal(error)) return "access-lost";
-  if (error.status === 429 && error.code === "RATE_LIMITED") return "rate-limit";
-  if ((error.status === 400 && error.code === "INVALID_INPUT") || (error.status === 413 && error.code === "PAYLOAD_TOO_LARGE")) return "validation";
+  if (error.status === 429 && ["RATE_LIMITED", "SPAM_BURST", "SPAM_DUPLICATE"].includes(error.code)) return "rate-limit";
+  if ((error.status === 400 && ["INVALID_INPUT", "CONTENT_LINKS", "CONTENT_CONTACT", "CONTENT_PHRASE"].includes(error.code)) || (error.status === 413 && error.code === "PAYLOAD_TOO_LARGE")) return "validation";
   if (error.status === 409 && error.code === "IDEMPOTENCY_CONFLICT") return "conflict";
   if (error.status === 403 && error.code === "POSTING_FORBIDDEN") return "posting-restricted";
   return "infrastructure";
@@ -60,6 +70,7 @@ export function createRoomChatController(initial: RoomChatSeed, transport: ChatT
   let unreadAfter: string | null = null, readingUnread = false;
   let stopped = false, generation = 0, sending = false, readingOlder = false, automaticPages = 0;
   let activeAttempt: ChatAttempt | null = null;
+  let duplicatePause: Readonly<{ body: string; until: number }> | null = null;
   let activeHistory: Promise<void> | null = null;
   type HistoryIntent = { direction: "verify" | "older" | "newer" | "initial"; silent: boolean; preserveWindow: boolean; beforeApply?: () => boolean };
   let pendingHistory: HistoryIntent | null = null;
@@ -77,6 +88,11 @@ export function createRoomChatController(initial: RoomChatSeed, transport: ChatT
   const publish = (patch: Partial<RoomChatState>) => {
     if (stopped) return;
     state = { ...state, ...patch };
+    if (Object.hasOwn(patch, "draft") && duplicatePause) {
+      state = { ...state, sendCooldownUntil: duplicatePause.until > clock.now() && normalizeChatContent(state.draft) === duplicatePause.body ? duplicatePause.until : null };
+      if (sendTimer !== undefined) clock.clearTimeout(sendTimer); sendTimer = undefined;
+      armSendCooldown();
+    }
     if (Object.hasOwn(patch, "room") || Object.hasOwn(patch, "access")) postingExpiry.observe(state.access === "ready" ? state.room?.postingMute : null);
     for (const listener of listeners) listener();
   };
@@ -149,6 +165,7 @@ export function createRoomChatController(initial: RoomChatSeed, transport: ChatT
     }, Math.max(0, state.sendCooldownUntil - clock.now()));
   };
   const deny = () => {
+    duplicatePause = null;
     generation++; for (const request of requests) request.abort(); requests.clear(); blocks = []; moderation.clear(); contentEpoch++;
     sending = false; activeAttempt = null; activeHistory = null; pendingHistory = null; deferredNewer = null; readCooldownUntil = 0; recoveringRead = false; unreadAfter = null; readingUnread = false; clearTimers();
     publish({ access: "denied", room: null, messages: [], ownMessages: [], draft: "", failed: [], rejected: [], sending: false, historyLoading: false, livePending: false, olderCursor: null, newerCursor: null, hasMoreNewer: false, error: "", notice: "", sendFailure: "access-lost", sendCooldownUntil: null, revision: state.revision + 1 });
@@ -382,7 +399,8 @@ export function createRoomChatController(initial: RoomChatSeed, transport: ChatT
   };
   const submit = async (attempt: ChatAttempt, submittedDraft: string | null) => {
     if (stopped || sending || state.access !== "ready" || !state.room?.canSend) return;
-    if (state.sendCooldownUntil !== null && clock.now() < state.sendCooldownUntil) {
+    const applicablePause = duplicatePause ? normalizeChatContent(attempt.body) === duplicatePause.body ? duplicatePause.until : null : state.sendCooldownUntil;
+    if (applicablePause !== null && clock.now() < applicablePause) {
       publish({ notice: "Please wait briefly, then choose Send message to try again." }); return;
     }
     if (state.rejected.length >= maximumRejectedMessages && !state.failed.some(item => item.id === attempt.id)) {
@@ -432,10 +450,12 @@ export function createRoomChatController(initial: RoomChatSeed, transport: ChatT
       // unknown attempt being retried remains unresolved until an ACK arrives.
       activeAttempt = null; sending = false;
       publish({ failed, rejected, draft: !unknown && state.draft === "" ? attempt.body : state.draft,
-        error: errors[kind] + (needsRecovery ? " Your submitted text is available under Rejected messages; your newer draft is unchanged." : ""), sendFailure: kind, sending: false });
+        error: (error instanceof RoomChatRequestError ? contentRejectionMessage(error.code) ?? errors[kind] : errors[kind]) + (needsRecovery ? " Your submitted text is available under Rejected messages; your newer draft is unchanged." : ""), sendFailure: kind, sending: false });
       if (kind === "rate-limit") {
-        publish({ sendCooldownUntil: clock.now() + (error instanceof RoomChatRequestError ? error.retryAfterMs : roomRetryFallbackMs),
-          notice: "Sending is paused briefly. Choose Send message when the pause ends; nothing will be sent automatically." });
+        const until = clock.now() + (error instanceof RoomChatRequestError ? error.retryAfterMs : roomRetryFallbackMs);
+        duplicatePause = error instanceof RoomChatRequestError && error.code === "SPAM_DUPLICATE" ? { body: normalizeChatContent(attempt.body), until } : null;
+        publish({ sendCooldownUntil: duplicatePause && normalizeChatContent(state.draft) !== duplicatePause.body ? null : until,
+          notice: duplicatePause && normalizeChatContent(state.draft) !== duplicatePause.body ? "The repeated message is paused. Your different draft can be sent." : "Sending is paused briefly. Choose Send message when the pause ends; nothing will be sent automatically." });
         armSendCooldown();
       }
       if (kind === "posting-restricted") await verifyHistory("verify", true);
@@ -471,7 +491,7 @@ export function createRoomChatController(initial: RoomChatSeed, transport: ChatT
     announce(message: string) { if (state.access === "ready") publish({ notice: message, error: "" }); },
     temporary,
     deny,
-    setDraft(draft: string) { if (state.access === "ready") publish({ draft, error: "" }); },
+    setDraft(draft: string) { if (state.access === "ready") publish({ draft, error: "", ...(duplicatePause ? { notice: "" } : {}) }); },
     send() {
       if (!state.draft.trim() || [...state.draft].length > 10000 || /\u0000|\p{Cs}/u.test(state.draft)) { publish({ error: "Enter a message of up to 10,000 characters." }); return Promise.resolve(); }
       if (state.failed.length >= 5 && !state.failed.some(attempt => attempt.body === state.draft)) { publish({ error: "Retry your unconfirmed messages before sending another new message." }); return Promise.resolve(); }
