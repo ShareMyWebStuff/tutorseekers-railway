@@ -7,6 +7,7 @@ import { ModerationRateLimitError, type createRoomModerationRepository } from ".
 import { validateModerationAction, validateModerationInspection, validateModerationQueue, validateRoomReport } from "./moderation-validation";
 import { ChatRoomError } from "./types";
 import { StaleModerationCursorError } from "./moderation-pagination";
+import { isSafeguardingAlertSummary } from "../../../shared/chat-safeguarding-alerts";
 import { validateRoomUuid } from "./validation";
 
 export type RoomModerationApiService = Readonly<{ actor: TrustedMessagingActor; repository: ReturnType<typeof createRoomModerationRepository> }>;
@@ -61,6 +62,12 @@ export function createRoomModerationApi(dependencies: Readonly<{ getService(head
     }
   };
   return Object.freeze({
+    safeguardingSummary: (request: Request) => execute(request, "GET", async service => {
+      const roomId = managementSearchParameters(request, ["roomId"]).get("roomId");
+      const summary = await service.repository.safeguardingSummary(service.actor, roomId === null ? undefined : target(roomId));
+      if (!isSafeguardingAlertSummary(summary)) throw new ModerationHttpError(503, "UNAVAILABLE");
+      return json({ ok: true, summary });
+    }),
     report: (request: Request, roomId: string, messageId: string) => execute(request, "POST", async service => {
       managementSearchParameters(request, []);
       const context = request.headers.get("X-Chat-Context");
@@ -69,7 +76,7 @@ export function createRoomModerationApi(dependencies: Readonly<{ getService(head
       return json({ ok: true, report: { id: receipt.id, createdAt: receipt.createdAt, idempotent: receipt.idempotent } });
     }),
     queue: (request: Request) => execute(request, "GET", async service => {
-      const query = managementSearchParameters(request, ["view", "roomId", "status", "assignment", "category", "priority", "sort", "cursor"]);
+      const query = managementSearchParameters(request, ["view", "roomId", "status", "assignment", "category", "priority", "sort", "cursor", "reminder"]);
       const input = validateModerationQueue(Object.fromEntries(query)), result = await service.repository.queue(service.actor, input);
       const dashboard = result.safeguarding;
       return json({ ok: true, queue: { items: result.items.map(projectCase), total: result.total, outstanding: result.outstanding, nextCursor: result.nextCursor,

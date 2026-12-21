@@ -23,6 +23,7 @@ async function fixture(safeguarding = false) {
   const detail = { case: { ...row, ...hidden }, removed: false, moderationRevision: "0", capabilities: { inspect: true, reporterDetails: true, actions: ["remove" as const] },
     actions: [{ id: randomUUID(), kind: "report_submitted", actorName: "SECRETreporterName", authority: "room_owner" as const, reason: "SECRETnote", createdAt: date }], ...hidden };
   const repository = {
+    async safeguardingSummary() { record("safeguardingSummary"); return { outstanding: "1", urgent: "0", unassigned: "1", urgentUnassigned: "0", highUnassigned: "0", longRunning: "0", attention: "0", reminderStatus: "disabled", nextReminderAt: null, asOf: date, change: "a".repeat(32) }; },
     async rateLimit(_actor: unknown, write: unknown) { record("rate", write); return { allowed, retryAfter: 9 }; },
     async report(_actor: unknown, input: unknown) { record("report", input); return { id: randomUUID(), createdAt: date, idempotent: false, ...hidden }; },
     async queue(_actor: unknown, input: unknown) { record("queue", input); return { items: [{ ...row, ...hidden }], total: "1", outstanding: "1", nextCursor: null, ...(safeguarding ? { safeguarding: { outstanding: "15", unassigned: "7", urgent: "3", underReview: "5", oldestCreatedAt: date, asOf: date, ...hidden } } : {}), ...hidden }; },
@@ -47,6 +48,16 @@ test("stale anchors preserve public INVALID_INPUT while supplying a non-sensitiv
     assert.equal(value.error.retryFirstPage, stale ? true : undefined); noSensitive(value);
     assert.deepEqual(Object.keys(value.error).sort(), stale ? ["code", "message", "retryFirstPage"] : ["code", "message"]);
   }
+});
+
+test("safeguarding summary uses private minimal responses, owner fences and the existing rate budget", async () => {
+  const f = await fixture();
+  const response = await f.api.safeguardingSummary(f.get()); assert.equal(response.status, 200);
+  assert.match(response.headers.get("Cache-Control") ?? "", /no-store/); const result = await response.json();
+  assert.equal(result.summary.outstanding, "1"); assert.equal(Object.keys(result.summary).length, 11); noSensitive(result);
+  const owner = await f.api.safeguardingSummary(f.get("", { [messagingExpectedUserHeader]: "other", [messagingExpectedSessionHeader]: "other" })); assert.equal(owner.status, 401); assert(!("summary" in await owner.json()));
+  const duplicate = await f.api.safeguardingSummary(f.get(`?roomId=${roomId}&roomId=${roomId}`)); assert.equal(duplicate.status, 400);
+  f.limit(); const limited = await f.api.safeguardingSummary(f.get()); assert.equal(limited.status, 429); assert(limited.headers.get("Retry-After")); assert(!("summary" in await limited.json()));
 });
 
 test("report categories and meaningful plain-text validation preserve every explicit intake choice", () => {

@@ -1,5 +1,21 @@
 # Group chat notifications
 
+Administrator safeguarding awareness now reuses this owner, foreground tab
+coordination and viewport. Its workload badge and case-age reminders are independent
+of ordinary group unread/preferences and never mark messages read. Only opaque
+change claims use the existing tab channel; protected counts remain inside the
+authenticated summary/controller. See [safeguarding alerts and configuration](chat-room-moderation.md#administrator-alerts-and-case-age-reminders-ts-chat-018).
+
+Safeguarding card validity is checked from its typed kind on every authoritative
+summary, independently of the new-card throttle. Reminder queue reconciliation uses
+accepted eligibility transitions rather than total counts alone. Exhausting the
+automatic retry budget preserves the latest Retry-After deadline for manual,
+realtime and focus recovery; no cross-tab payload or delivery guarantee changes.
+An initial temporary summary failure also retains a recovery requirement: its
+first successful read reconciles an already bound reminder queue without
+presenting historical investigations as new alerts. A queue opened after that
+recovery uses its normal initial read, avoiding a duplicate request.
+
 TS-CHAT-013 adds account-private in-app alerts, optional original Web Audio tones and persistent global/room preferences. Private messages, external browser push and email keep their independent settings and delivery. There is no notification inbox, external provider, recipient outbox or additional socket.
 
 ## Message moderation integration (TS-CHAT-014)

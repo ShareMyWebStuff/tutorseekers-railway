@@ -9,6 +9,9 @@ import { RealtimeControllerProvider, type RealtimeReactController } from "../src
 import { connectionState } from "../src/lib/realtime/connection-state";
 import { publishLocalAuthInvalidation } from "../src/components/realtime/auth-invalidation";
 import { isRoomNotificationEvent, type RoomNotificationEvent } from "../shared/realtime/room-notification-events";
+import type { SafeguardingAlertSummary } from "../shared/chat-safeguarding-alerts";
+
+const alertSummary: SafeguardingAlertSummary = { outstanding: "35", urgent: "0", unassigned: "10", urgentUnassigned: "0", highUnassigned: "0", longRunning: "0", attention: "0", reminderStatus: "enabled", nextReminderAt: null, asOf: "2026-12-20T12:00:00Z", change: "a".repeat(32) };
 
 const flush = async () => { for (let index = 0; index < 30; index++) await Promise.resolve(); };
 const noop = () => undefined;
@@ -18,7 +21,7 @@ function notificationEvent(values: Partial<Omit<RoomNotificationEvent, "issuedAt
   assert(isRoomNotificationEvent(event), "The React fixture must deliver the same strictly valid timestamp contract as the production publisher.");
   return event;
 }
-async function fixture(t: TestContext, strict = false, conversation?: { roomId: string; latest: boolean }, delayOwnership = false) {
+async function fixture(t: TestContext, strict = false, conversation?: { roomId: string; latest: boolean }, delayOwnership = false, administrator = false) {
   const dom = new JSDOM("<html><body><div id='root'></div></body></html>", { url: "http://localhost:3000/account", pretendToBeVisual: true });
   const globals = { window: dom.window, self: dom.window, document: dom.window.document, navigator: dom.window.navigator, HTMLElement: dom.window.HTMLElement, Node: dom.window.Node, Event: dom.window.Event, IS_REACT_ACT_ENVIRONMENT: true };
   const previous = new Map(Object.keys(globals).map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
@@ -47,11 +50,13 @@ async function fixture(t: TestContext, strict = false, conversation?: { roomId: 
     return callback({});
   } } });
   const userId = "fictional-notification-reader", sessionId = "fictional-notification-session";
-  const data = { user: { id: userId, name: "Reader", email: "notifications@example.test", emailVerified: true, createdAt: new Date(), updatedAt: new Date() }, session: { id: sessionId, userId, token: "fictional", expiresAt: new Date(now + 3600000), createdAt: new Date(), updatedAt: new Date() } };
+  const data = { user: { id: userId, role: administrator ? "admin" : "student", name: "Reader", email: "notifications@example.test", emailVerified: true, createdAt: new Date(), updatedAt: new Date() }, session: { id: sessionId, userId, token: "fictional", expiresAt: new Date(now + 3600000), createdAt: new Date(), updatedAt: new Date() } };
+  if (administrator) { t.mock.method(performance, "now", () => now); t.mock.method(Date, "now", () => now); }
+  let summaryResponse = async () => Response.json({ ok: true, summary: alertSummary });
   let stored: GroupNotificationPreferences = { enabled: true, sound: false, content: "generic", revision: "0", serverNow: new Date(now).toISOString() };
   const requests: { path: string; method: string; signal: AbortSignal | null | undefined; body?: unknown }[] = [];
   let fetchResponse = async (init?: RequestInit) => { if (init?.method === "PATCH") { const body = JSON.parse(String(init.body)); stored = { ...stored, ...body, revision: String(BigInt(stored.revision) + BigInt(1)) }; } return Response.json({ ok: true, preferences: stored }); };
-  t.mock.method(globalThis, "fetch", async (input: RequestInfo | URL, init?: RequestInit) => { const path = String(input); if (path.includes("get-session")) return Response.json(data); requests.push({ path, method: init?.method ?? "GET", signal: init?.signal, ...(init?.body ? { body: JSON.parse(String(init.body)) } : {}) }); return fetchResponse(init); });
+  t.mock.method(globalThis, "fetch", async (input: RequestInfo | URL, init?: RequestInit) => { const path = String(input); if (path.includes("get-session")) return Response.json(data); requests.push({ path, method: init?.method ?? "GET", signal: init?.signal, ...(init?.body ? { body: JSON.parse(String(init.body)) } : {}) }); return path.includes("/moderation/safeguarding") ? summaryResponse() : fetchResponse(init); });
   const { authClient } = await import("../src/lib/auth-client");
   const atom = authClient.$store.atoms.session; atom.set({ ...atom.get(), data, error: null, isPending: false, isRefetching: false });
   const { GroupNotificationsProvider, GroupNotificationViewport, useActiveNotificationRoom } = await import("../src/components/chat-notifications/notification-provider");
@@ -61,8 +66,10 @@ async function fixture(t: TestContext, strict = false, conversation?: { roomId: 
   const realtime: RealtimeReactController<ServerToClientEvents> = { start: noop, stop: noop, setAuthentication: noop, reconnect: noop, suspendForSignOut: noop, recoverAfterSignOutFailure: async () => undefined, getSnapshot: () => state, getServerSnapshot: () => state, subscribe: listener => { listeners.add(listener); return () => { listeners.delete(listener); }; }, getScope: () => 0, subscribeScope: () => noop, subscribeEvent: (name, listener) => { const list = events.get(name) ?? new Set(); events.set(name, list); const callback = listener as (event: unknown) => void; list.add(callback); return () => { list.delete(callback); }; } };
   const { createRoot } = await import("react-dom/client");
   const root = createRoot(dom.window.document.getElementById("root")!), container = dom.window.document.getElementById("root")!;
+  const { useSafeguardingAlerts } = await import("../src/components/chat-notifications/safeguarding-alerts");
+  function SummaryProbe() { const state = useSafeguardingAlerts(); return createElement("output", { "data-safeguarding-summary": true }, state.summary?.outstanding ?? state.access); }
   function ActiveConversation() { useActiveNotificationRoom(conversation!.roomId, true, conversation!.latest); return null; }
-  const tree = createElement(RealtimeControllerProvider, { controller: realtime, authentication: { status: "authenticated", userId, sessionId, expiresAt: now + 3600000 } }, createElement(GroupNotificationsProvider, null, createElement(GroupNotificationViewport), createElement(GroupNotificationSettings, { accountUserId: userId, accountSessionId: sessionId }), createElement("textarea", { "aria-label": "Unrelated draft" }), conversation ? createElement(ActiveConversation) : null));
+  const tree = createElement(RealtimeControllerProvider, { controller: realtime, authentication: { status: "authenticated", userId, sessionId, expiresAt: now + 3600000 } }, createElement(GroupNotificationsProvider, null, createElement(GroupNotificationViewport), administrator ? createElement(SummaryProbe) : null, administrator ? createElement(SummaryProbe) : null, createElement(GroupNotificationSettings, { accountUserId: userId, accountSessionId: sessionId }), createElement("textarea", { "aria-label": "Unrelated draft" }), conversation ? createElement(ActiveConversation) : null));
   await act(async () => { root.render(strict ? createElement(StrictMode, null, tree) : tree); await flush(); });
   const tick = async (ms: number) => { await act(async () => { const end = now + ms; for (;;) { const next = [...timers].filter(([, value]) => value.at <= end).sort((a, b) => a[1].at - b[1].at)[0]; if (!next) break; timers.delete(next[0]); now = next[1].at; next[1].callback(); await flush(); } now = end; await flush(); }); };
   await tick(100);
@@ -72,7 +79,7 @@ async function fixture(t: TestContext, strict = false, conversation?: { roomId: 
   const checkbox = (text: string) => [...container.querySelectorAll("label")].find(label => label.textContent === text)!.querySelector<HTMLInputElement>("input")!;
   const click = async (element: HTMLElement) => { await act(async () => { element.click(); await flush(); }); };
   const emit = async (name: string, value: unknown) => { if (name === "chat:notification") assert(isRoomNotificationEvent(value), "Do not silently treat malformed fixture events as an eligibility or audio failure."); await act(async () => { for (const listener of events.get(name) ?? []) listener(value); await flush(); }); };
-  return { container, button, checkbox, click, emit, tick, requests, timers, events, channels, listeners, unmount, stored: () => stored, response: (callback: typeof fetchResponse) => { fetchResponse = callback; }, atom,
+  return { container, button, checkbox, click, emit, tick, requests, timers, events, channels, listeners, unmount, stored: () => stored, summaryResponse: (callback: typeof summaryResponse) => { summaryResponse = callback; }, response: (callback: typeof fetchResponse) => { fetchResponse = callback; }, atom,
     grantOwnership: async () => { await act(async () => { deferredOwnership = false; grant?.(); grant = null; await flush(); }); },
     peerClaim: async (event: { roomId: string; messageId: string }) => { await act(async () => { for (const channel of channels) if (channel.name.startsWith("tutorseekers:group-notifications:")) (channel as Channel).deliver({ version: 1, type: "seen", ids: [`${event.roomId}:${event.messageId}`] }); await flush(); }); },
     foreground: async (value: boolean) => { await act(async () => { focused = value; Object.defineProperty(dom.window.document, "visibilityState", { configurable: true, value: value ? "visible" : "hidden" }); window.dispatchEvent(new Event(value ? "focus" : "blur")); document.dispatchEvent(new Event("visibilitychange")); await flush(); }); },
@@ -85,6 +92,65 @@ test("notification fixture expiry bounds use one clock sample even while millise
   let now = 1797680000000, samples = 0;
   t.mock.method(Date, "now", () => { samples++; return now++; });
   const event = notificationEvent(); assert.equal(samples, 1); assert.equal(event.expiresAt - event.issuedAt, 6000); assert.equal(event.authorityExpiresAt - event.issuedAt, 30000); assert(isRoomNotificationEvent(event));
+});
+
+test("safeguarding shares the existing notification owner under StrictMode and multiple subscribers", async t => {
+  const f = await fixture(t, true, undefined, false, true);
+  assert.equal(f.requests.filter(request => request.path.includes("/moderation/safeguarding")).length, 1);
+  assert.deepEqual([...f.container.querySelectorAll("[data-safeguarding-summary]")].map(element => element.textContent), ["35", "35"]);
+  assert.equal(f.container.querySelector('[aria-label="Safeguarding notifications"]'), null);
+  f.summaryResponse(async () => Response.json({ ok: true, summary: { ...alertSummary, change: "b".repeat(32) } }));
+  await f.emit("chat:moderation-changed", { version: 1, reset: false }); await f.tick(100);
+  assert.match(f.container.querySelector('[aria-label="Safeguarding notifications"]')?.textContent ?? "", /Safeguarding investigations have changed/);
+  await f.click(f.button("Dismiss safeguarding notification"));
+  for (let i = 0; i < 20; i++) await f.emit("chat:moderation-changed", { version: 1, reset: false }); await f.tick(100);
+  assert.equal(f.container.querySelector('[aria-label="Safeguarding notifications"]'), null);
+  assert.equal(f.requests.filter(request => request.path.includes("/moderation/safeguarding")).length, 3);
+  await f.foreground(false); assert(!f.container.textContent?.includes("35"));
+  await f.foreground(true); await f.tick(100); assert.equal(f.container.querySelector('[aria-label="Safeguarding notifications"]'), null);
+  await f.unmount(); assert.equal(f.events.get("chat:moderation-changed")?.size ?? 0, 0);
+});
+
+test("administrator summary uncertainty and account replacement fence late protected notifications", async t => {
+  const f = await fixture(t, true, undefined, false, true); let resolve!: (value: Response) => void;
+  f.summaryResponse(() => new Promise(yes => { resolve = yes; }));
+  await f.emit("chat:moderation-changed", { version: 1, reset: false }); await f.tick(100);
+  await f.accountSwitch(); assert(!f.container.textContent?.includes("35"));
+  resolve(Response.json({ ok: true, summary: { ...alertSummary, outstanding: "999", change: "f".repeat(32) } })); await act(flush);
+  assert(!f.container.textContent?.includes("999")); assert.equal(f.container.querySelector('[aria-label="Safeguarding notifications"]'), null);
+  await f.authError(503); assert(!f.container.textContent?.includes("35"));
+});
+
+test("safeguarding session expiry clears counts and focus cannot renew an expired owner", async t => {
+  const f = await fixture(t, true, undefined, false, true); assert(f.container.textContent?.includes("35"));
+  await f.tick(3600000); assert(!f.container.textContent?.includes("35"));
+  await f.foreground(true); await f.tick(100); assert(!f.container.textContent?.includes("35"));
+  assert.equal(f.container.querySelector('[aria-label="Safeguarding notifications"]'), null);
+});
+
+test("R33 actual notification presentation withdraws obsolete urgency before the throttle expires", async t => {
+  const f = await fixture(t, true, undefined, false, true);
+  f.summaryResponse(async () => Response.json({ ok: true, summary: { ...alertSummary, urgent: "1", change: "b".repeat(32) } }));
+  await f.emit("chat:moderation-changed", { version: 1, reset: false }); await f.tick(100);
+  assert.match(f.container.querySelector('[aria-label="Safeguarding notifications"]')?.textContent ?? "", /Urgent/);
+  f.summaryResponse(async () => Response.json({ ok: true, summary: { ...alertSummary, outstanding: "34", change: "c".repeat(32) } }));
+  await f.emit("chat:moderation-changed", { version: 1, reset: false }); await f.tick(500);
+  assert.equal(f.container.querySelector('[aria-label="Safeguarding notifications"]'), null);
+});
+
+test("combined C: replacing an urgent owner during a scheduled retry clears the old card and timer", async t => {
+  const f = await fixture(t, true, undefined, false, true);
+  f.summaryResponse(async () => Response.json({ ok: true, summary: { ...alertSummary, urgent: "1", change: "b".repeat(32) } }));
+  await f.emit("chat:moderation-changed", { version: 1, reset: false }); await f.tick(100);
+  assert.match(f.container.querySelector('[aria-label="Safeguarding notifications"]')?.textContent ?? "", /Urgent/);
+  f.summaryResponse(async () => Response.json({}, { status: 429, headers: { "Retry-After": "5" } }));
+  await f.emit("chat:moderation-changed", { version: 1, reset: false }); await f.tick(100);
+  const before = f.requests.filter(request => request.path.includes("/moderation/safeguarding")).length;
+  f.summaryResponse(async () => Response.json({ ok: true, summary: { ...alertSummary, outstanding: "2", unassigned: "2", change: "c".repeat(32) } }));
+  await f.accountSwitch(); await f.tick(5100);
+  assert.equal(f.container.querySelector('[aria-label="Safeguarding notifications"]'), null);
+  assert.deepEqual([...f.container.querySelectorAll("[data-safeguarding-summary]")].map(element => element.textContent), ["2", "2"]);
+  assert.equal(f.requests.filter(request => request.path.includes("/moderation/safeguarding")).length, before + 1);
 });
 test("global controls have safe defaults and save independently of unread state", async t => {
   const f = await fixture(t); assert(f.checkbox("Group chat in-app notifications").checked); assert(!f.checkbox("Group chat notification sounds").checked);

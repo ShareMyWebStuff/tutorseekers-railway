@@ -7,7 +7,7 @@ export function moderationAssigneeLabel(identityId: string | null, name: string 
 /** URLs contain only supported filter context, never evidence or redirect targets. */
 export function moderationQueryString(query: RoomModerationQueueInput, includeCursor = true): string {
   const params = new URLSearchParams();
-  for (const key of ["view", "roomId", "status", "assignment", "priority", "category", "sort", ...(includeCursor ? ["cursor"] as const : [])] as const) {
+  for (const key of ["view", "roomId", "status", "assignment", "priority", "category", "sort", "reminder", ...(includeCursor ? ["cursor"] as const : [])] as const) {
     const value = query[key]; if (value) params.set(key, value);
   }
   return params.toString();

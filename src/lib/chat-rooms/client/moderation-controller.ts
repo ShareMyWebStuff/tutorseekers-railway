@@ -18,15 +18,18 @@ const denied = (error: unknown) => error instanceof MessagingClientError && [401
  * Security hints clear evidence immediately; ordinary updates retain running work
  * and a single fixed-deadline follow-up rather than starving its completion. */
 export function createModerationController(options: { api: ModerationApi; caseId?: string; roomId?: string; query?: RoomModerationQueueInput; clock?: ModerationClientClock }) {
+  let recoveringPagination = false, paginationNotice = false;
   const clock = options.clock ?? defaultClock, listeners = new Set<() => void>();
   let state = empty, active = false, suspended = false, generation = 0, sensitiveGeneration = 0;
   let query = options.query ?? { ...(options.roomId ? { roomId: options.roomId } : {}) };
   let timer: unknown = null, pending = false, metadata: AbortController | null = null, operation: AbortController | null = null;
   let cooldownUntil = 0;
+  let reminderRevision = 0;
   const rateLimit = (error: unknown) => { if (error instanceof MessagingClientError && error.status === 429) cooldownUntil = Math.max(cooldownUntil, clock.now() + Math.max(1000, Math.min(300000, Number.isFinite(error.retryAfterMs) ? error.retryAfterMs : 1000))); };
   const publish = (patch: Partial<ModerationClientState>) => { if (!active) return; state = { ...state, ...patch }; for (const listener of listeners) listener(); };
   const clearSensitive = () => { sensitiveGeneration++; operation?.abort(); operation = null; publish({ evidence: null, reporters: null, candidates: [], busy: metadata ? "load" : null }); };
   const conceal = (confirmed: boolean) => {
+    recoveringPagination = false; paginationNotice = false;
     generation++; sensitiveGeneration++; suspended = true; pending = false;
     metadata?.abort(); metadata = null; operation?.abort(); operation = null;
     if (timer !== null) clock.clearTimeout(timer); timer = null;
@@ -35,20 +38,24 @@ export function createModerationController(options: { api: ModerationApi; caseId
   const load = async () => {
     if (!active || suspended || metadata || operation) { if (active && !suspended) pending = true; return; }
     pending = false;
-    const abort = new AbortController(), ownGeneration = generation; metadata = abort;
+    const abort = new AbortController(), ownGeneration = generation, ownReminderRevision = reminderRevision; metadata = abort;
     publish({ busy: "load", error: "" });
     try {
       const result = options.caseId ? await options.api.detail(options.caseId, abort.signal, options.roomId) : await options.api.queue(query, abort.signal);
       if (!active || suspended || abort.signal.aborted || generation !== ownGeneration || metadata !== abort) return;
-      publish({ access: "ready", ...(options.caseId ? { detail: result as RoomModerationCaseDetail } : { queue: result as RoomModerationQueue }), error: "" });
+      if (ownReminderRevision !== reminderRevision) { pending = true; return; }
+      publish({ access: "ready", ...(options.caseId ? { detail: result as RoomModerationCaseDetail } : { queue: result as RoomModerationQueue }), error: "",
+        ...(recoveringPagination ? { notice: "The investigation list has changed. You have been returned to the first matching page." } : {}) });
+      if (recoveringPagination) { recoveringPagination = false; paginationNotice = true; }
     } catch (error) {
       if (!active || abort.signal.aborted || generation !== ownGeneration || isAbort(error)) return;
       if (denied(error)) conceal(true);
       else if (error instanceof StaleModerationCursorClientError && query.cursor && !options.caseId) {
+        recoveringPagination = true; paginationNotice = true;
         query = { ...query, cursor: undefined }; pending = true;
         publish({ queue: null, access: "checking", notice: "This report page changed. Returning to the first matching page." });
       }
-      else { rateLimit(error); clearSensitive(); publish({ access: "temporary", error: error instanceof MessagingClientError && error.status === 429 ? "Report access is temporarily rate limited. Wait before refreshing." : "We couldn’t check report access. Your unsaved review text is kept in this tab. Try again." }); }
+      else { if (recoveringPagination) { recoveringPagination = false; paginationNotice = false; publish({ notice: "" }); } rateLimit(error); clearSensitive(); publish({ access: "temporary", error: error instanceof MessagingClientError && error.status === 429 ? "Report access is temporarily rate limited. Wait before refreshing." : "We couldn’t check report access. Your unsaved review text is kept in this tab. Try again." }); }
     } finally { if (metadata === abort) { metadata = null; publish({ busy: null }); if (pending) schedule(); } }
   };
   const schedule = () => {
@@ -81,8 +88,13 @@ export function createModerationController(options: { api: ModerationApi; caseId
     suspend: () => conceal(false), deny: () => conceal(true),
     resume() { if (!active || state.access === "denied") return; suspended = false; pending = true; schedule(); },
     invalidate,
-    refresh() { if (!active) return; invalidate(); },
-    query(value: RoomModerationQueueInput) { query = { ...value, ...(options.roomId ? { roomId: options.roomId } : {}) }; generation++; metadata?.abort(); metadata = null; clearSensitive(); publish({ queue: null, access: "checking" }); pending = true; schedule(); },
+    reconcileReminders() {
+      if (!active || suspended || options.caseId || query.view !== "safeguarding" || !query.reminder) return;
+      reminderRevision++; pending = true;
+      publish({ queue: null, access: "checking" }); schedule();
+    },
+    refresh() { if (!active) return; if (paginationNotice && !recoveringPagination) { paginationNotice = false; publish({ notice: "" }); } invalidate(); },
+    query(value: RoomModerationQueueInput) { if (paginationNotice) { recoveringPagination = false; paginationNotice = false; publish({ notice: "" }); } query = { ...value, ...(options.roomId ? { roomId: options.roomId } : {}) }; generation++; metadata?.abort(); metadata = null; clearSensitive(); publish({ queue: null, access: "checking" }); pending = true; schedule(); },
     inspect(reason: string, cursor?: string) { return run("inspect", async (signal, detail) => { if (!detail.capabilities.inspect) return; const epoch = sensitiveGeneration, value = await options.api.inspect(detail.case.id, { revision: detail.case.revision, reason, ...(cursor ? { cursor } : {}) }, signal); if (value.message.id !== detail.case.messageId) throw new MessagingClientError(503); if (current(signal, epoch)) { const previous = state.evidence; const actions = cursor && previous?.revision === value.revision ? [...new Map([...previous.actions, ...value.actions].map(action => [action.id, action])).values()].slice(-90) : value.actions; publish({ evidence: { ...value, actions }, notice: "Protected inspection recorded." }); } }); },
     reporters(reason: string, cursor?: string) { return run("reporters", async (signal, detail) => { if (!detail.capabilities.reporterDetails) return; const epoch = sensitiveGeneration, value = await options.api.reporters(detail.case.id, { revision: detail.case.revision, reason, ...(cursor ? { cursor } : {}) }, signal); if (current(signal, epoch)) publish({ reporters: value, notice: "Protected reporter inspection recorded." }); }); },
     candidates() { return run("candidates", async (signal, detail) => { const epoch = sensitiveGeneration, value = await options.api.candidates(detail.case.id, signal); if (current(signal, epoch)) publish({ candidates: value }); }); },

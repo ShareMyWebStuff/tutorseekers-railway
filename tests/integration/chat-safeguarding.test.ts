@@ -9,6 +9,8 @@ import type { RoomModerationActionInput, RoomModerationQueueInput, RoomReportCat
 import { chatActorFor, chatFixture, ownChatMembership, seedChatMember } from "../chat-test-helpers";
 import { ChatRoomError, type ChatRoom } from "../../src/lib/chat-rooms/types";
 import { StaleModerationCursorError } from "../../src/lib/chat-rooms/moderation-pagination";
+import { isSafeguardingAlertSummary } from "../../shared/chat-safeguarding-alerts";
+import { readSafeguardingReminderConfig, safeguardingDeadlineSql, safeguardingLongDeadlineSql } from "../../src/lib/chat-rooms/safeguarding-reminders";
 
 const secret = "safeguarding-disposable-fixture-secret";
 test("safeguarding uses canonical protection, authorisation, snapshot totals and scoped priority cursors", { timeout: 180000 }, async t => {
@@ -76,6 +78,37 @@ test("safeguarding uses canonical protection, authorisation, snapshot totals and
     await assert.rejects(safe({ roomId: rooms[0].id, cursor: first.nextCursor }), StaleModerationCursorError);
     const recovered = await safe({ roomId: rooms[0].id }); assert.equal(recovered.items.length, 25); assert.equal(recovered.total, first.total); noEvidence(recovered);
   });
+  await t.test("minimal alert summary counts all authorised cases, distinct reminders and server deadlines without evidence", async () => {
+    const enabled = { enabled: true, urgentMinutes: 15, highMinutes: 60, outstandingMinutes: 1440 } as const;
+    const reminders = createRoomModerationRepository(f.pool, { secret, enabled: true, reminderConfig: () => enabled });
+    const disabled = await repository.safeguardingSummary(admin); assert(isSafeguardingAlertSummary(disabled));
+    assert.equal(disabled.reminderStatus, "disabled"); assert.equal(disabled.attention, "0"); assert.equal(disabled.outstanding, "36");
+    const all = await reminders.safeguardingSummary(admin), scoped = await reminders.safeguardingSummary(admin, rooms[0].id);
+    assert(isSafeguardingAlertSummary(all)); noEvidence(all); assert.equal(Object.keys(all).length, 11);
+    assert.equal(all.outstanding, "36"); assert.equal(scoped.outstanding, "35"); assert.equal(all.attention, "35"); assert.equal(all.longRunning, "35");
+    assert.equal(scoped.urgentUnassigned, "9"); assert.equal(scoped.highUnassigned, "18"); assert.equal(scoped.attention, "35"); assert.equal(scoped.nextReminderAt, null); assert(all.nextReminderAt);
+    for (const [filter, count] of [["attention", "35"], ["urgent_unassigned", "9"], ["high_unassigned", "18"], ["long_running", "35"]] as const) {
+      const queue = await reminders.queue(admin, { view: "safeguarding", roomId: rooms[0].id, reminder: filter }); assert.equal(queue.total, count); assert(queue.items.length <= 25);
+      if (queue.nextCursor) await assert.rejects(reminders.queue(admin, { view: "safeguarding", roomId: rooms[0].id, reminder: "urgent_unassigned", cursor: queue.nextCursor }), error => error instanceof ChatRoomError && !(error instanceof StaleModerationCursorError));
+    }
+    await act(ids[0], "note", { text: "A note cannot reset case-age reminder eligibility" });
+    const after = await reminders.safeguardingSummary(admin); assert.equal(after.attention, all.attention); assert.notEqual(after.change, all.change);
+    const invalid = createRoomModerationRepository(f.pool, { secret, enabled: true, reminderConfig: () => readSafeguardingReminderConfig({ SAFEGUARDING_REMINDERS_ENABLED: "true" }) });
+    const degraded = await invalid.safeguardingSummary(admin); assert.equal(degraded.reminderStatus, "unavailable"); assert.equal(degraded.outstanding, "36"); assert.equal(degraded.attention, "0");
+    for (const actor of [o, a, r]) {
+      await assert.rejects(reminders.safeguardingSummary(actor), error => error instanceof ChatRoomError && error.code === "NOT_AUTHORIZED");
+      const api = createRoomModerationApi({ trustedOrigins: () => ["https://web.example.test"], getService: async () => ({ actor, repository: reminders }) });
+      const response = await api.safeguardingSummary(new Request("https://web.example.test/api/chat-rooms/moderation/safeguarding")); assert.equal(response.status, 403); const body = JSON.stringify(await response.json()); assert(!body.includes("outstanding")); assert(!body.includes("change"));
+    }
+  });
+  await t.test("native reminder arithmetic is inclusive at thresholds, timezone independent and excludes assigned deadlines", async () => {
+    for (const priority of ["urgent", "high"] as const) for (const offsetMs of [-1, 0, 1]) for (const assigned of [false, true]) {
+      const moment = new Date(Date.parse("2026-12-01T12:00:00Z") + (priority === "urgent" ? 15 : 60) * 60000 + offsetMs).toISOString();
+      const result = (await f.pool.query(`WITH permitted AS (SELECT $8::text AS priority,$1::uuid AS "assignedIdentityId",$2::timestamptz AS "createdAt")
+        SELECT (${safeguardingDeadlineSql})<=$7::timestamptz AS due,(${safeguardingLongDeadlineSql})<=$7::timestamptz AS long FROM permitted`, [assigned ? administrator.identityId : null, "2026-12-01T13:00:00+01:00", true, 15, 60, 1440, moment, priority])).rows[0];
+      assert.equal(result.due, assigned ? null : offsetMs >= 0); assert.equal(result.long, false);
+    }
+  });
   await t.test("only verified stale anchors permit recovery, including changed filter eligibility and lost visibility", async () => {
     const query = { view: "safeguarding", roomId: rooms[0].id, status: "outstanding", assignment: "all", sort: "priority" } as const;
     const page = await repository.queue(admin, query); assert(page.nextCursor);
@@ -114,6 +147,7 @@ test("safeguarding uses canonical protection, authorisation, snapshot totals and
     const target = (await repository.getCase(admin, { caseId: elsewhere })).case;
     await f.pool.query('INSERT INTO chat_room_message_report("caseId","messageId","reporterIdentityId",category,information,"clientReportId","requestFingerprint") VALUES($1,$2,$3,\'sexual_inappropriate\',\'Fictional conflict report\',$4,$5)', [target.id, target.messageId, administrator.identityId, randomUUID(), "a".repeat(64)]);
     assert.equal(Number((await safe()).safeguarding!.outstanding), before - 1);
+    assert.equal(Number((await repository.safeguardingSummary(admin)).outstanding), before - 1);
     await assert.rejects(repository.getCase(admin, { caseId: elsewhere }), ChatRoomError);
     const inspections = async () => (await f.pool.query("SELECT count(*)::int AS n FROM chat_room_moderation_action WHERE kind IN ('evidence_inspected','reporter_details_accessed')")).rows[0].n;
     assert.equal(await inspections(), 0); await safe(); assert.equal(await inspections(), 0);
@@ -122,6 +156,7 @@ test("safeguarding uses canonical protection, authorisation, snapshot totals and
     try {
       const own = await repository.queue(a, { view: "safeguarding" }); assert.equal(own.total, "0"); assert.equal(own.items.length, 0);
       assert.deepEqual({ ...own.safeguarding, asOf: "snapshot" }, { outstanding: "0", unassigned: "0", urgent: "0", underReview: "0", oldestCreatedAt: null, asOf: "snapshot" });
+      assert.equal((await repository.safeguardingSummary(a)).outstanding, "0");
     } finally { await f.pool.query('UPDATE "user" SET role=\'student\' WHERE id=$1', [author.userId]); }
   });
   await t.test("non-administrators, banned/demoted administrators and expired/revoked sessions receive no protected results", async () => {
@@ -133,12 +168,13 @@ test("safeguarding uses canonical protection, authorisation, snapshot totals and
     }
     for (const change of ["ban", "demote"] as const) {
       await f.pool.query(change === "ban" ? 'UPDATE "user" SET banned=true WHERE id=$1' : 'UPDATE "user" SET role=\'student\' WHERE id=$1', [administrator.userId]);
-      try { await assert.rejects(safe(), ChatRoomError); } finally { await f.pool.query('UPDATE "user" SET banned=false,role=\'admin\' WHERE id=$1', [administrator.userId]); }
+      try { await assert.rejects(safe(), ChatRoomError); await assert.rejects(repository.safeguardingSummary(admin), ChatRoomError); } finally { await f.pool.query('UPDATE "user" SET banned=false,role=\'admin\' WHERE id=$1', [administrator.userId]); }
     }
     for (const expired of [false, true]) {
       const person = await seedChatMember(f.pool, { role: "admin", noProfile: true }), actor = await chatActorFor(person);
       await f.pool.query(expired ? 'UPDATE session SET "expiresAt"=clock_timestamp()-interval \'1 second\' WHERE id=$1' : 'DELETE FROM session WHERE id=$1', [person.sessionId]);
       await assert.rejects(repository.queue(actor, { view: "safeguarding" }), ChatRoomError);
+      await assert.rejects(repository.safeguardingSummary(actor), ChatRoomError);
     }
   });
   await t.test("representative native plan hydrates one bounded page after authorised aggregation", async () => {
@@ -163,5 +199,11 @@ test("safeguarding uses canonical protection, authorisation, snapshot totals and
     const flatten = (node: Node): Node[] => [node, ...(node.Plans ?? []).flatMap(flatten)]; const nodes = flatten(plan.Plan);
     assert(nodes.some(node => node["Node Type"] === "Limit" && node["Actual Rows"] <= 26));
     console.log("Safeguarding fictional fixture plan:", JSON.stringify({ executionMs: plan["Execution Time"], pageLimit: 26, aggregationStatements: statements, indexes: [...new Set(nodes.flatMap(node => node["Index Name"] ? [node["Index Name"]] : []))] }));
+    await createRoomModerationRepository(measuredPool, { secret, enabled: true, reminderConfig: () => ({ enabled: true, urgentMinutes: 15, highMinutes: 60, outstandingMinutes: 1440 }) }).safeguardingSummary(admin);
+    assert.equal(statements, 2); assert(captured);
+    const summaryQuery: { text: string; values: unknown[] } = captured;
+    const summaryPlan = (await f.pool.query<{ "QUERY PLAN": [{ Plan: Node; "Execution Time": number }] }>(`EXPLAIN (ANALYZE,BUFFERS,FORMAT JSON) ${summaryQuery.text}`, summaryQuery.values)).rows[0]["QUERY PLAN"][0];
+    assert.equal(summaryPlan.Plan["Actual Rows"], 1);
+    console.log("Safeguarding native alert summary plan:", JSON.stringify({ executionMs: summaryPlan["Execution Time"], outputRows: 1, aggregateStatements: 1, indexes: [...new Set(flatten(summaryPlan.Plan).flatMap(node => node["Index Name"] ? [node["Index Name"]] : []))] }));
   });
 });
