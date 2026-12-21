@@ -1,5 +1,5 @@
 {
-  "migrationDigest": "3176b4dcd4a378cb33a380cafacfcb25c32d39eddf36da86d1d51e6747e0c71c",
+  "migrationDigest": "ea25300ada9fa0eef6756f2d199cf8f66a39f00e5ffc3e4f7468b9d141dc1328",
   "catalog": {
     "column:account_group_notification_preference.content": {
       "type": "text",
@@ -1092,7 +1092,7 @@
     "constraint:chat_room_audit_event.chat_room_audit_event_eventType_check": {
       "type": "c",
       "valid": true,
-      "definition": "CHECK ((\"eventType\" = ANY (ARRAY['room_created'::text, 'room_updated'::text, 'room_status_changed'::text, 'member_added'::text, 'member_status_changed'::text, 'member_role_changed'::text, 'restriction_imposed'::text, 'restriction_strengthened'::text, 'restriction_cleared'::text, 'membership_restored'::text, 'moderator_assigned'::text, 'moderator_removed'::text, 'membership_removed'::text, 'voluntary_departure'::text, 'membership_integrity_corrected'::text, 'membership_requested'::text, 'membership_request_cancelled'::text, 'membership_request_approved'::text, 'membership_request_declined'::text, 'invitation_created'::text, 'invitation_accepted'::text, 'invitation_declined'::text, 'invitation_revoked'::text, 'invitation_expired'::text, 'membership_workflow_resolved'::text, 'membership_workflow_invalidated'::text, 'posting_mute_applied'::text, 'posting_mute_extended'::text, 'posting_mute_revoked'::text, 'message_pinned'::text, 'message_unpinned'::text, 'pin_retired'::text])))"
+      "definition": "CHECK ((\"eventType\" = ANY (ARRAY['room_created'::text, 'room_updated'::text, 'room_status_changed'::text, 'member_added'::text, 'member_status_changed'::text, 'member_role_changed'::text, 'restriction_imposed'::text, 'restriction_strengthened'::text, 'restriction_cleared'::text, 'membership_restored'::text, 'moderator_assigned'::text, 'moderator_removed'::text, 'membership_removed'::text, 'voluntary_departure'::text, 'membership_integrity_corrected'::text, 'membership_requested'::text, 'membership_request_cancelled'::text, 'membership_request_approved'::text, 'membership_request_declined'::text, 'invitation_created'::text, 'invitation_accepted'::text, 'invitation_declined'::text, 'invitation_revoked'::text, 'invitation_expired'::text, 'membership_workflow_resolved'::text, 'membership_workflow_invalidated'::text, 'posting_mute_applied'::text, 'posting_mute_extended'::text, 'posting_mute_revoked'::text, 'message_pinned'::text, 'message_unpinned'::text, 'pin_retired'::text, 'platform_pin_review'::text])))"
     },
     "constraint:chat_room_audit_event.chat_room_audit_event_metadata_check": {
       "type": "c",

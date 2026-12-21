@@ -4,6 +4,7 @@ import type { AdminAuditEvent, AdminCreateRoomInput, AdminCreateRoomResult, Admi
 import { getAdminRoomAvailability, isAdminRoomOwnerEligible, presentAdminAuditEvent } from "./admin-presentation";
 import { adminRoomPageSize, decodeAdminAuditCursor, decodeAdminRoomCursor, encodeAdminAuditCursor, encodeAdminRoomCursor, validateAdminPageLimit, validateAdminRoomQuery } from "./admin-validation";
 import { canChangeRoomStatus, canCreatePlatformRoom } from "./permissions";
+import { platformPinOperations } from "./platform-pins";
 import { changeRoomStatusInTransaction, createRoomInTransaction, updateRoomInTransaction } from "./repository";
 import { loadRoom, withChatRoomTransaction, type ChatRoomTransaction } from "./transactions";
 import { ChatRoomError, roomStatuses, type ChatRoom, type ChatRoomPage, type RoomStatus } from "./types";
@@ -56,8 +57,9 @@ async function membershipSummary(tx: ChatRoomTransaction, room: ChatRoom): Promi
  * session independently. Management authority never invokes participant body
  * permissions or enrolls the administrator. No room/member/message list is
  * loaded to authorize one operation. */
-export function createChatRoomAdminRepository(pool: Pick<Pool, "connect">) {
+export function createChatRoomAdminRepository(pool: Pick<Pool, "connect">, secret = process.env.BETTER_AUTH_SECRET ?? "") {
   return Object.freeze({
+    ...platformPinOperations(pool, secret),
     assertAdministrator(actor: TrustedMessagingActor): Promise<void> {
       return withChatRoomTransaction(pool, actor, {}, async tx => requireAdministrator(tx));
     },

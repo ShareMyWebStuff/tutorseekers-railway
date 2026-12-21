@@ -1,84 +1,224 @@
-import {isPinList,type PinList,type PinCommand} from "../../../shared/chat-room-pins";
+import { isPinList, type PinList, type PinCommand } from "../../../shared/chat-room-pins";
+import { roomRetryAfterMs } from "./retry-after";
 
-type State=PinList & {busy:boolean;feedback:string;failed:boolean};
-const empty:State={items:[],busy:false,feedback:"",failed:false};
+type Lane = "read" | "send";
+type Deadlines = Record<Lane, number>;
+type Status = { busy: boolean; feedback: string; failed: boolean; readBlocked: boolean; sendBlocked: boolean };
+const idle: Status = { busy: false, feedback: "", failed: false, readBlocked: false, sendBlocked: false };
 
-export function createPinController(roomId:string,context:string,request:typeof fetch=fetch){
-  const listeners=new Set<()=>void>();
-  let state=empty,enabled=false,dirty=false;
-  let pending:AbortController|undefined,timer:ReturnType<typeof setTimeout>|undefined;
-  const update=(changes:Partial<State>)=>{
-    state={...state,...changes};
-    for(const listener of listeners)listener();
-  };
-  function stop(){
-    enabled=dirty=false;
-    clearTimeout(timer);timer=undefined;
-    pending?.abort();pending=undefined;
-    update({...empty,revision:undefined});
+// Only deadlines survive remounts. Never persist content, contexts or selections.
+// The scope is a session-specific digest, and admin and participant lanes differ.
+const deadlines = new Map<string, Deadlines>();
+function cooldowns(scope?: string) {
+  const local = { read: 0, send: 0 };
+  function current() {
+    if (!scope) return local;
+    const saved = deadlines.get(scope);
+    for (const lane of ["read", "send"] as const) {
+      local[lane] = Math.max(local[lane], saved?.[lane] ?? 0);
+      try {
+        const stored = Number(sessionStorage.getItem(scope + lane));
+        if (Number.isSafeInteger(stored) && stored <= Date.now() + 300_000) local[lane] = Math.max(local[lane], stored);
+      } catch { /* Storage can be disabled. */ }
+    }
+    return local;
   }
-  // One request and one trailing read. An invalidated snapshot is never
-  // installed. Authority loss and moderation also retire the visible copy.
-  function refresh(delay=150){
-    if(!enabled)return;
-    if(pending){dirty=true;return;}
-    if(!timer)timer=setTimeout(()=>{timer=undefined;void run();},delay);
+  function defer(lane: Lane, value: string | null) {
+    const now = Date.now();
+    local[lane] = Math.max(current()[lane], now + roomRetryAfterMs(value, now));
+    if (!scope) return;
+    for (const [key, entry] of deadlines) if (Math.max(entry.read, entry.send) <= now) deadlines.delete(key);
+    if (deadlines.size >= 32) deadlines.delete(deadlines.keys().next().value!);
+    deadlines.set(scope, local);
+    try { sessionStorage.setItem(scope + lane, String(local[lane])); } catch { /* In-memory fallback. */ }
   }
-  async function run(command?:PinCommand){
-    if(!enabled||pending)return;
-    clearTimeout(timer);timer=undefined;
-    const owner=new AbortController();
-    pending=owner;
-    const timeout=setTimeout(()=>owner.abort(),10000);
-    if(command)update({busy:true,feedback:""});
-    let delay=150;
-    try{
-      const response=await request(`/api/chat-rooms/${roomId}/pins`,{
-        method:command?"POST":"GET",cache:"no-store",credentials:"same-origin",redirect:"error",
-        headers:{"X-Chat-Context":context,...(command?{"Content-Type":"application/json"}:{})},
-        body:command?JSON.stringify(command):undefined,signal:owner.signal
-      });
-      const data=await response.json();
-      if(owner!==pending)return;
-      if(response.status===429)delay=Math.min(60000,Math.max(1000,Number(response.headers.get("Retry-After"))*1000||1000));
-      if(command){
-        const maximum=data?.error?.maximum;
-        const capacity=data?.error?.code==="PIN_LIMIT" && Number.isInteger(maximum) && maximum>=1 && maximum<=20;
-        const feedback=response.ok && data?.ok===true && typeof data.changed==="boolean"
-          ?command.pinned?"Message pinned.":"Message unpinned."
-          :capacity?`This room already has ${maximum} pinned ${maximum===1?"message":"messages"}. Unpin a message before pinning another.`
-          :response.status===429?"Please wait before changing pinned messages.":"Could not confirm the change. Check the current pins and try again.";
-        dirty=true;
-        update({feedback});
-      }else{
-        if(!response.ok || data?.ok!==true || !isPinList(data.pins))throw new Error("Unavailable");
-        if(!dirty)update({items:data.pins.items,revision:data.pins.revision,failed:false,busy:false});
+  return { current, defer };
+}
+
+type Options<List, Command> = {
+  empty: List;
+  scope?: string;
+  manualReview?: boolean;
+  send(signal: AbortSignal, command?: Command): Promise<Response>;
+  parse(data: unknown): List | undefined;
+  accepts(list: List, command: Command): boolean;
+  success(command: Command): string;
+};
+
+// One owner for both reads and writes. Retiring the owner fences even fetch
+// implementations that resolve after abort, including during body decoding.
+export function pinRequests<List extends object, Command extends object>(options: Options<List, Command>) {
+  const listeners = new Set<() => void>();
+  const empty = { ...options.empty, ...idle };
+  const limits = cooldowns(options.scope);
+  let state = empty, enabled = false, dirty = false, disposed = false;
+  let unauthorized: (() => void) | undefined;
+  let pending: AbortController | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let wake: ReturnType<typeof setTimeout> | undefined;
+  let timeout: ReturnType<typeof setTimeout> | undefined;
+  function update(changes: Partial<Status> | List) {
+    state = { ...state, ...changes };
+    for (const listener of listeners) listener();
+  }
+  function abort() {
+    clearTimeout(timeout);
+    const owner = pending;
+    pending = undefined;
+    owner?.abort();
+  }
+  function stop() {
+    enabled = dirty = false;
+    clearTimeout(timer);
+    clearTimeout(wake);
+    timer = undefined;
+    abort();
+    update(empty);
+  }
+  function syncLimits() {
+    clearTimeout(wake);
+    const now = Date.now(), { read, send } = limits.current();
+    const next = Math.min(read > now ? read : Infinity, send > now ? send : Infinity);
+    if (enabled && Number.isFinite(next)) wake = setTimeout(syncLimits, next - now);
+    if (state.readBlocked !== (read > now) || state.sendBlocked !== (send > now))
+      update({ readBlocked: read > now, sendBlocked: send > now });
+  }
+  function refresh(delay = 150) {
+    if (!enabled) return;
+    if (pending) { dirty = true; return; }
+    if (!timer) timer = setTimeout(() => {
+      timer = undefined;
+      void run();
+    }, Math.max(delay, limits.current().read - Date.now()));
+  }
+  function failure(write: boolean) {
+    update({ ...options.empty, busy: false, failed: true,
+      feedback: write ? "Could not confirm the change. Check the current pins and try again." : "" });
+  }
+  async function run(command?: Command) {
+    if (!enabled || pending) return;
+    const lane = command ? "send" : "read";
+    syncLimits();
+    if (limits.current()[lane] > Date.now()) {
+      if (!command && !options.manualReview) refresh(0);
+      return;
+    }
+    if (timer && command) dirty = true;
+    clearTimeout(timer);
+    timer = undefined;
+    const owner = new AbortController();
+    pending = owner;
+    timeout = setTimeout(() => {
+      if (pending !== owner) return;
+      abort();
+      failure(!!command);
+      if (dirty) { dirty = false; refresh(); }
+    }, 10_000);
+    if (command || options.manualReview) update({ busy: true, feedback: "" });
+    try {
+      const response = await options.send(owner.signal, command);
+      if (owner !== pending) return;
+      const status = response.status;
+      if (status === 401 || status === 403 || status === 404) {
+        dirty = !!command && status !== 401 && !options.manualReview;
+        update({ ...options.empty, failed: true, busy: false, feedback: "Pinned messages are unavailable." });
+        if (status === 401) { stop(); unauthorized?.(); }
+        return;
       }
-    }catch{
-      if(owner!==pending)return;
-      update({...empty,revision:undefined,feedback:command?"Could not confirm the change.":"",failed:true});
-      if(command)dirty=true;
-    }finally{
-      clearTimeout(timeout);
-      if(owner===pending){
-        pending=undefined;
-        if(dirty){dirty=false;refresh(delay);}
+      if (status === 429) {
+        limits.defer(lane, response.headers.get("Retry-After"));
+        syncLimits();
+        // A confirmed write waiting for its new revision cannot keep using
+        // the old one when reconciliation itself is throttled.
+        if (!command && state.busy) update(options.empty);
+        update({ busy: false, failed: !command, feedback: "" });
+        return;
+      }
+      const data = await response.json();
+      if (owner !== pending) return;
+      if (!command) {
+        const list = response.ok && options.parse(data);
+        if (!list) throw new Error("Unavailable");
+        if (!dirty) update({ ...list, failed: false, busy: false });
+        return;
+      }
+      const maximum = data?.error?.maximum;
+      if (status === 409 && data?.error?.code === "PIN_LIMIT" && Number.isInteger(maximum) && maximum >= 1 && maximum <= 20) {
+        update({ busy: false, feedback: `This room already has ${maximum} pinned ${maximum === 1 ? "message" : "messages"}. Unpin a message before pinning another.` });
+      } else if (response.ok && data?.ok === true && typeof data.changed === "boolean") {
+        dirty = !options.manualReview;
+        if (options.manualReview) update(options.empty);
+        update({ busy: dirty, failed: false, feedback: options.success(command) });
+      } else {
+        failure(true);
+        if (status === 409 && !options.manualReview) dirty = true;
+      }
+    } catch {
+      if (owner === pending) {
+        failure(!!command);
+        if (command && !options.manualReview) dirty = true;
+      }
+    } finally {
+      if (owner === pending) {
+        clearTimeout(timeout);
+        pending = undefined;
+        if (dirty) { dirty = false; refresh(); }
       }
     }
   }
   return {
-    subscribe(listener:()=>void){listeners.add(listener);return ()=>{listeners.delete(listener);};},
-    getSnapshot:()=>state,getServerSnapshot:()=>empty,
-    start(){stop();enabled=true;return run();},stop,
-    changed:()=>refresh(),
-    retire(){if(enabled){stop();enabled=true;refresh();}},
-    retry:()=>refresh(0),
-    toggle(messageId:string){
-      const revision=state.revision;
-      if(!revision || state.busy)return;
-      if(pending){pending.abort();pending=undefined;}
-      return run({messageId,pinned:!state.items.some(item=>item.id===messageId),revision});
+    subscribe(listener: () => void) { listeners.add(listener); return () => { listeners.delete(listener); }; },
+    getSnapshot: () => state, getServerSnapshot: () => empty,
+    start(onUnauthorized?: () => void) {
+      if (disposed) return;
+      stop();
+      enabled = true;
+      unauthorized = onUnauthorized;
+      syncLimits();
+      if (!options.manualReview) return run();
+    },
+    stop,
+    dispose() { disposed = true; stop(); listeners.clear(); },
+    retire() {
+      if (!enabled) return;
+      stop();
+      enabled = true;
+      syncLimits();
+      if (!options.manualReview) refresh();
+    },
+    changed: () => refresh(),
+    retry: () => { if (!pending && (!options.manualReview || limits.current().read <= Date.now())) refresh(0); },
+    submit(command: Command) {
+      if (!enabled || state.busy || !options.accepts(state, command)) return;
+      syncLimits();
+      if (state.sendBlocked) return;
+      if (pending) { abort(); dirty = true; }
+      return run(command);
+    },
+  };
+}
+
+export function createPinController(roomId: string, context: string, request: typeof fetch = fetch, scope?: string) {
+  const controller = pinRequests<PinList, PinCommand>({
+    empty: { items: [], revision: undefined }, scope: scope && "chat-pins:" + scope,
+    send: (signal, command) => request(`/api/chat-rooms/${roomId}/pins`, {
+      method: command ? "POST" : "GET", cache: "no-store", credentials: "same-origin", redirect: "error",
+      headers: { "X-Chat-Context": context, ...(command ? { "Content-Type": "application/json" } : {}) },
+      body: command ? JSON.stringify(command) : undefined, signal
+    }),
+    parse(data) {
+      if (data && typeof data === "object" && "ok" in data && data.ok === true && "pins" in data && isPinList(data.pins))
+        return { items: data.pins.items, revision: data.pins.revision };
+    },
+    accepts: (list, command) => !!list.revision && command.revision === list.revision,
+    success: command => command.pinned ? "Message pinned." : "Message unpinned.",
+  });
+  return {
+    ...controller,
+    toggle(messageId: string) {
+      const { revision, items } = controller.getSnapshot();
+      if (revision) return controller.submit({ messageId, pinned: !items.some(item => item.id === messageId), revision });
     }
   };
 }
-export type PinController=ReturnType<typeof createPinController>;
+export type PinController = ReturnType<typeof createPinController>;

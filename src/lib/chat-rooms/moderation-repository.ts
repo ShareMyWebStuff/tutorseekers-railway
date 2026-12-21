@@ -309,7 +309,7 @@ export function createRoomModerationRepository(pool: Pick<Pool, "connect">, opti
         const token=createRoomMessageTokenCodec(secret()).decode(actor,row.roomId+"/"+row.id,"pins",input.revision);
         if(token.generation!==row.revision || token.revision!==row.moderationRevision)conflict();
         try{
-          await changePin(tx,row.messageId,input.pinned,token.position!,true);
+          await changePin(tx,row.messageId,input.pinned,token.position!,"evidence");
           return {maximum:null};
         }catch(error){
           if(error instanceof PinCapacityError)return {maximum:error.maximum};

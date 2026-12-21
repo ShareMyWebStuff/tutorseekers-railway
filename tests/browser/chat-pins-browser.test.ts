@@ -136,3 +136,51 @@ test("authorised pinned messages in real web and restricted realtime services",{
     assert(!await reader.evaluate(()=>[...Object.values(localStorage),...Object.values(sessionStorage)].some(text=>text.includes("Lesson resources"))));
   });
 });
+
+test("platform management reviews ordinary pins without moderation, membership or message side effects", { timeout: 180000 }, async t => {
+  replyEnvironment(t, { CHAT_ROOM_PINS_ENABLED: "true", CHAT_ROOM_MODERATION_ENABLED: "false" });
+  const f = await moderationBrowserFixture(t);
+  const { admin, student } = f.members;
+  const room = await f.repository.createPlatformRoom(admin.actor, { name: "Platform workshop", status: "active", visibility: "public" });
+  const roomId = room.id, path = "/admin/chat-rooms/" + roomId;
+  await f.repository.joinRoom(student.actor, { roomId });
+  const text = "Ordinary workshop announcement";
+  await f.sendModerationMessage(roomId, text, "student");
+  const socket = await f.connectPeer(getMessagingActorIdentity(student.actor));
+  const input = await f.subscribe(socket, roomId), events: unknown[] = [], notifications: unknown[] = [];
+  socket.on("chat:room:pins-changed", value => events.push(value));
+  socket.on("chat:notification", value => notifications.push(value));
+  socket.on("chat:unread-changed", value => notifications.push(value));
+  const { page } = await f.signInPersona("admin");
+  await f.navigate(page, "/admin/chat-rooms/" + f.moderationRooms.ordinary.id);
+  await page.getByRole("heading", { name: "Room status" }).waitFor();
+  const panel = page.getByRole("region", { name: "Pinned messages", exact: true });
+  assert.equal(await panel.count(), 0);
+  await f.navigate(page, path);
+  const review = panel.getByRole("button", { name: "Review messages to manage pins" });
+  await review.waitFor();
+  assert.equal(await page.getByText(text).count(), 0);
+  for (const pinned of [true, false]) {
+    const response = page.waitForResponse(r => new URL(r.url()).pathname === "/api" + path + "/pins" && r.request().method() === "POST");
+    await review.click();
+    const inspected = await response;
+    assert.equal(inspected.status(), 200);
+    assert.match(inspected.headers()["cache-control"], /no-store/);
+    await panel.getByText(text).waitFor();
+    await panel.getByRole("button", { name: pinned ? "Pin message" : "Unpin message", exact: true }).press("Enter");
+    await panel.getByText(pinned ? "Message pinned." : "Message unpinned.", { exact: true }).waitFor();
+    assert.equal(await panel.getByText(text).count(), 0);
+    await untilTutor(() => events.length === (pinned ? 1 : 2), "Missing platform pin hint");
+    assert.deepEqual(events.at(-1), { version: 1, ...input });
+  }
+  assert.deepEqual(notifications, []);
+  assert.equal((await f.pool.query('SELECT 1 FROM chat_room_moderation_case WHERE "roomId"=$1', [roomId])).rowCount, 0);
+  assert.equal((await f.pool.query('SELECT 1 FROM chat_room_member WHERE "roomId"=$1 AND "identityId"=$2', [roomId, admin.identityId])).rowCount, 0);
+  await review.click();
+  await panel.getByText(text).waitFor();
+  await page.route("**/pins", route => route.fulfill({ status: 403 }));
+  await panel.getByRole("button", { name: "Pin message", exact: true }).click();
+  await panel.getByText("Pinned messages are unavailable.").waitFor();
+  assert.equal(await panel.getByText(text).count(), 0);
+  socket.disconnect();
+});

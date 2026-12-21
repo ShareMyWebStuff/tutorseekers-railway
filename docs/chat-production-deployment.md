@@ -331,8 +331,12 @@ additional pins until space is available and preserves existing pins.
    and drain writes, including moderation. Migration 039 takes locks on
    existing audit and message tables. Its invoker trigger runs on moderation
    removal even with the feature disabled.
-2. Apply `039_chat_room_message_pins.sql` after 038 using the migration
-   service. Retain all previous restricted grants. Replace the schema and
+2. Apply `039_chat_room_message_pins.sql` after 038, then
+   `040_chat_room_platform_pin_review.sql` using the migration service.
+   Migration 040 extends the audit event check for the explicit administrative
+   review purpose. Allow for a lock and validation scan of the audit table.
+   It needs no additional grants. Retain all previous restricted grants.
+   Replace the schema and
    role below with the actual application identifiers before resuming writes.
 
 ```sql
@@ -355,6 +359,6 @@ GRANT INSERT ("pinMessageId")
    Test owner, ordinary reader, blocked and newly admitted accounts in a
    fictional room. Check recovery and moderation before wider rollout.
 5. To roll back, disable the flag on all web instances and refresh clients.
-   Leave migration 039, grants, retirement trigger and audit rows in place.
+   Leave migrations 039 and 040, grants, retirement trigger and audit rows in place.
    Drain writers before reverting binaries and use a forward migration for
    any schema correction. See the [handover](ts-chat-023-handover.md).

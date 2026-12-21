@@ -48,6 +48,7 @@ export function presentAdminAuditEvent(eventType: string, previousStatus: string
     if (status === "draft") return "Room restored as draft";
   }
   const labels: Readonly<Record<string, string>> = {
+    platform_pin_review: "Reviewed eligible messages for platform pin management",
     message_pinned:"Message pinned", message_unpinned:"Message unpinned", pin_retired:"Pin retired through moderation",
     room_created: "Room created", room_updated: "Room settings updated",
     member_added: "Member added", member_status_changed: "Membership status changed",

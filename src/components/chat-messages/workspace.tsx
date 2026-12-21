@@ -68,7 +68,7 @@ class UnreadDividerViewport extends Component<DividerViewportProps, object, Divi
 export function RoomChatWorkspace({ roomId, shell, scope, query }: { roomId: string; shell: RoomChatShell; scope: string; query: DirectoryQuery }) {
   const [controller] = useState(() => createRoomChatController({...shell, awaitSubscription:true}, createRoomChatTransport(roomId, shell.context)));
   const [unreadController] = useState(() => createRoomUnreadController(createRoomUnreadTransport(roomId, shell.context)));
-  const [pinController]=useState(()=>createPinController(roomId,shell.context));
+  const [pinController]=useState(()=>createPinController(roomId,shell.context,fetch,scope));
   const [searchController]=useState(()=>createRoomSearchController(createRoomSearchTransport(roomId,shell.context)));
   const searchState=useSyncExternalStore(searchController.subscribe,searchController.getSnapshot,searchController.getServerSnapshot);
   const searchTrigger=useRef<HTMLButtonElement>(null);
@@ -295,7 +295,7 @@ export function RoomChatWorkspace({ roomId, shell, scope, query }: { roomId: str
   const ready = state.access === "ready";
   const searchReady=ready&&occupancySource!==null;
   const pinsEnabled=searchReady&&state.quotesReady&&state.room?.pinsEnabled===true;
-  const pins=useRoomPins(pinController,pinsEnabled?occupancySource:null);
+  const pins=useRoomPins(pinController,pinsEnabled?occupancySource:null,()=>void verifySession());
   const pinnedIds=new Set(pinsEnabled?pins.items.map(item=>item.id):[]);
   useLayoutEffect(()=>{searchController.setReady(searchReady);},[searchReady,searchController]);
   // Historical readers retain the existing Jump to latest indicator instead of
@@ -376,7 +376,7 @@ export function RoomChatWorkspace({ roomId, shell, scope, query }: { roomId: str
   if (state.access === "denied") return <RoomChatUnavailable href={backHref} />;
   const room = state.room;
   const renderMessageActions=(message:RoomChatMessage)=><MessageReportAction roomId={roomId} roomName={room?.name??""} context={shell.context} message={message} ready={ready} reporting={reporting} userId={userId} sessionId={sessionId}
-    pin={pinsEnabled&&room?.canSend&&pins.revision?{pinned:pinnedIds.has(message.id),busy:pins.busy,toggle:()=>{if(canAct())void pinController.toggle(message.id);}}:undefined}
+    pin={pinsEnabled&&room?.canSend&&pins.revision?{pinned:pinnedIds.has(message.id),busy:pins.busy||pins.sendBlocked,toggle:()=>{if(canAct())void pinController.toggle(message.id);}}:undefined}
     reply={searchReady&&state.quotesReady&&room?.canSend&&room.repliesEnabled?()=>chooseReply(message):undefined} />;
   const originalNavigation=searchReady&&!searchState.limited?(id:string)=>void navigateMessage(id,true):undefined;
   return <DirectorySessionActionsContext.Provider value={{ ready, canAct, clearProtectedRoom: () => flushSync(deny), announce: controller.announce, notice: state.notice, membershipChanged: false }}>

@@ -13,8 +13,35 @@ The original stays in chronological order. No new message or alert is created.
 | Tutor owner | Ordinary history rules | Active room with current management, read and posting permission |
 | Other tutor or room moderator | Ordinary history rules | No management by role or moderation assignment alone |
 | Student or parent/guardian | Ordinary history rules | No |
-| Platform administrator | Existing audited case evidence only | Only the exact inspected message of an accessible, unprotected case in an eligible active room |
+| Platform administrator managing a platform room | Purpose-limited review of eligible current pins and recent previews | Exact selected action in an active, unexpired, non-supervised platform room |
+| Platform administrator inspecting moderation evidence | Existing audited case evidence | Only the exact inspected message of an accessible, unprotected case in an eligible active room |
 | Signed out, invalid session, excluded participant or nonmember | No member projection | No member actions |
+
+### TS-CHAT-023A administrative review (CHAT-R49)
+
+Open **Admin > Chat rooms > Manage** on a platform room. Select **Review
+messages to manage pins** to confirm the displayed purpose. The administration
+page itself contains no participant previews. The explicit request records the
+administrator, room, time and fixed `platform_pin_review` purpose in the
+append-only room audit before returning any content. No free text, credentials,
+previews or tokens enter the audit. A failed audit prevents disclosure.
+
+The selection window contains up to 20 active pins plus the latest ten room
+messages from the past 24 hours, deduplicated. Filtering happens after the
+limit, so exclusions never backfill older history. There is no query, cursor,
+message ID lookup or membership grant. Each eligible choice shows a date,
+pin state and plain-text preview of up to 160 code points. Removed messages,
+bilateral blocks and **all** moderation cases are excluded, including while
+moderation is disabled. Review excludes tutor-owned and supervised rooms.
+
+A selection expires within two minutes or at room expiry, whichever comes
+first. Authenticated encryption binds the account, session, room, platform
+operation, room version, message, intended action and pin revision fence.
+The server reloads current authority, checks expiry and verifies content
+eligibility inside the canonical room write transaction. A message newly
+associated with a case immediately fails that check. The existing command
+handles capacity, idempotency, mutation audit and realtime delivery. A
+successful command closes the review. Another review requires a new audit.
 
 Ordinary history explicitly excludes administrators. The existing inspection
 flow provides a separate capability bound to the admin, session, room, case,
@@ -66,6 +93,8 @@ part of a pin command.
 
 | Request | Contract |
 | --- | --- |
+| `POST /api/admin/chat-rooms/[roomId]/pins` | Audited review. Requires exactly `purpose` set to `platform_pin_review` and the administration scope. Uses `admin-read`. |
+| `PATCH /api/admin/chat-rooms/[roomId]/pins` | Requires only the opaque `selection` and the administration scope. Uses `admin-write`. |
 | `GET /api/chat-rooms/[roomId]/pins` | Private, no-store. Returns `ok` and `pins.items` containing only `id`, `displayName`, `preview` and `createdAt`. An eligible manager also gets `pins.revision`. |
 | `POST /api/chat-rooms/[roomId]/pins` | JSON `messageId`, desired boolean `pinned` and opaque `revision`. Returns `ok` and `changed`. Capacity returns HTTP 409 with `PIN_LIMIT` and `maximum`. |
 | `POST /api/chat-rooms/moderation/cases/[caseId]/pin` | Uses existing authenticated moderation headers, evidence `revision` and boolean `pinned`. Returns `ok` and `maximum`, null on success or the configured limit if full. Inspect again for a fresh capability. |
@@ -92,14 +121,31 @@ Loss of the verified live source clears the projection. A new subscription
 reads PostgreSQL again, including after a missed event or restart. Moderation
 retires the visible projection and cancels old work before refreshing.
 Navigation rechecks the original and pauses read progress. Pin controls
-do not supply read evidence. No additional connection, polling or local
-storage is used. Existing clients can ignore the new event.
+do not supply read evidence. Existing clients can ignore the new event.
+
+### Recovery and throttling (CHAT-R50 and CHAT-R51)
+
+Both surfaces retire protected projections and capabilities on 401, 403 or
+404 before consuming a response body. A 401 invokes session recovery.
+Participant authority and stale-revision failures require a fresh read.
+Administrators must explicitly review again. Capacity conflicts keep authorised
+content visible. Each request checks ownership after fetch and body decoding.
+A stopped or superseded request cannot restore state. Failure never triggers
+automatic mutation replay. Pin-only recovery leaves composer state untouched.
+
+Read and send deadlines are independent and follow the server lanes
+(`message-read` and `message-send` for participants). Only deadlines keyed
+by a session digest and surface survive reopening in tab session storage.
+A bounded memory fallback covers storage failures. Retry hints use the shared
+parser, bounded to 1 to 300 seconds with a five-second fallback. A later shorter
+deadline cannot bring a request forward. Pending invalidations coalesce into
+one read when permitted. No polling or new connection is involved.
 
 ## Configuration and Railway
 
 Use the [deployment guide](chat-production-deployment.md#ts-chat-023-room-message-pins)
 for exact column grants. Back up and rehearse, drain writes, apply migration
-039 after 038, apply the restricted grants and run preflight before resuming
+039 after 038 and then 040, apply the restricted grants and run preflight before resuming
 moderation. The web role needs limited pin reads, inserts and updates, the
 audit insert column and the existing report category update. Realtime needs
 no access to the pin table. Deploy compatible realtime first and then web
@@ -123,7 +169,38 @@ projection through `chat_room_message_id_room_unique` (0.340 ms). These
 are local observations. Tests enforce the plan shape without a latency gate.
 History rendering uses an in-memory set of at most 20 visible IDs.
 
-## Validation
+## TS-CHAT-023A validation
+
+Node 24.10.0, Chromium 157 and disposable loopback PostGIS 17. Counts
+include parent tests and overlap with the full suite.
+
+| Check | Result |
+| --- | --- |
+| `npm run chat:test:pins` | 16 passed, including immediate retirement and deterministic 29,999 ms and 30,000 ms boundaries |
+| `npm run chat:test:pins:db` | 15 passed, including concurrent selections, audit rollback, expiry, revocation, moderation and HTTP boundaries |
+| `npm run chat:test:pins:browser` | 5 passed in isolation, including the admin workflow with moderation disabled and realtime delivery without alerts |
+| `npm run chat:test:admin` and `npm run chat:test:moderation` | 17 and 21 passed |
+| `npm run chat:test:safeguarding` and `npm run chat:test:notifications` | 1 and 16 passed |
+| Migration, deployment preflight and admin management integration suites | 114 passed |
+| `npm test` | 3,329 passed, zero skipped |
+| `npm run lint`, `npm run build`, `npm run realtime:build` | Passed |
+| `chat:typecheck`, `messaging:typecheck`, `realtime:typecheck`, `realtime:client:typecheck`, `deploy:typecheck` and `perf:typecheck` | All passed |
+
+The first combined browser run saw an unexpected unread reset in the tutor
+test while the 10,000-message database workload ran in another schema.
+Both schemas share the database notification channel. The pin handler
+bypasses unread dispatch. The same browser suite passed with the load
+fixture stopped and the assertion unchanged. Run these two suites serially
+when they share a database. The admin scenario passed in both runs.
+
+Preflight uses the regenerated deployment catalog for migration 040.
+The event check previously had no inspection purpose for ordinary messages.
+The existing append-only privileges suffice. No new configuration is required.
+Cleanup verified zero leftover schemas, temporary roles or active clients
+in all three test databases, then removed the disposable container, its
+anonymous volume and the temporary credentials.
+
+## Original TS-CHAT-023 validation
 
 Local runs used disposable loopback databases and Chromium 157. Test counts
 include parent tests where reported by Node. The rows overlap and should
@@ -173,8 +250,9 @@ and temporary credentials were removed. All pre-existing resources remained.
 ## Limitations and manual acceptance
 
 The participant pin interface requires a verified live subscription.
-An unavailable read offers a retry. An administrator without authorised case
-evidence cannot browse the room to select a message. Sign-off on production
+An unavailable read offers a retry. The bounded administrative review is a
+snapshot. It does not subscribe administrators to participant events. Server
+checks apply again at mutation, including after removal. Sign-off on production
 grants, real device accessibility and deployment remains an operator task.
 
 - [ ] Check the default disabled state and confirm no pin requests.
@@ -183,6 +261,8 @@ grants, real device accessibility and deployment remains an operator task.
 - [ ] Fill the configured limit and confirm accurate feedback and no eviction.
 - [ ] Verify a new joiner and a blocked reader receive no hidden card or hint.
 - [ ] Verify a student cannot mutate and an unrelated tutor cannot manage.
+- [ ] Review platform pins with moderation disabled. Confirm audit entries,
+  expiry, pin and unpin, and the absence of controls in tutor-owned rooms.
 - [ ] Inspect an eligible case as admin. Confirm protected evidence has no action.
 - [ ] Remove and restore an original, reconnect and verify it stays unpinned.
 - [ ] Check a long URL, multiline text, emoji, reply and mention. Confirm focus,

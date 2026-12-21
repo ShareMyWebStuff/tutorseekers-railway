@@ -1,6 +1,6 @@
 "use client";
 
-import {useId,useLayoutEffect,useRef,useState,useSyncExternalStore} from "react";
+import {useEffectEvent,useId,useLayoutEffect,useRef,useState,useSyncExternalStore} from "react";
 import {ChevronDown,Pin,PinOff} from "lucide-react";
 import {isRoomChangedEvent} from "../../../shared/realtime/room-events";
 import {useRoomRealtime} from "@/components/realtime/realtime-bindings";
@@ -8,7 +8,8 @@ import {Button} from "@/components/ui/button";
 import type {RoomOccupancySource} from "./room-occupancy-controller";
 import type {PinController} from "./pin-controller";
 
-export function useRoomPins(controller:PinController,source:RoomOccupancySource|null){
+export function useRoomPins(controller:PinController,source:RoomOccupancySource|null,onUnauthorized:()=>void){
+  const recover=useEffectEvent(onUnauthorized);
   const {subscribeEvent,scope,state}=useRoomRealtime();
   useLayoutEffect(()=>{
     if(!source || scope!==source.scope || !state.isConnected)return;
@@ -16,7 +17,7 @@ export function useRoomPins(controller:PinController,source:RoomOccupancySource|
       if(isRoomChangedEvent(value) && value.roomId===source.roomId && value.subscriptionId===source.subscriptionId)
         controller.changed();
     });
-    void controller.start();
+    void controller.start(()=>recover());
     return ()=>{unsubscribe();controller.stop();};
   },[controller,scope,source,state.isConnected,subscribeEvent]);
   return useSyncExternalStore(controller.subscribe,controller.getSnapshot,controller.getServerSnapshot);
@@ -38,7 +39,7 @@ export function RoomPins({pins,controller,view}:{pins:ReturnType<typeof useRoomP
           <p dir="auto">{item.preview}</p>
           <div className="flex flex-wrap gap-2">
             <Button type="button" variant="outline" className="min-h-11" disabled={!view} onClick={()=>{setOpen(false);view?.(item.id);}}>View original message</Button>
-            {pins.revision && <Button type="button" variant="ghost" className="min-h-11" disabled={pins.busy} onClick={()=>{
+            {pins.revision && <Button type="button" variant="ghost" className="min-h-11" disabled={pins.busy||pins.sendBlocked} onClick={()=>{
               if(pins.items.length===1)status.current?.focus({preventScroll:true});else trigger.current?.focus();
               void controller.toggle(item.id);
             }}><PinOff aria-hidden="true" className="size-4"/>Unpin</Button>}
@@ -46,7 +47,7 @@ export function RoomPins({pins,controller,view}:{pins:ReturnType<typeof useRoomP
         </li>)}
       </ul>
     </section>}
-    {pins.failed && <div className="text-sm">Pinned messages unavailable. <Button variant="outline" type="button" onClick={controller.retry}>Retry pins</Button></div>}
-    <p ref={status} tabIndex={-1} role="status" className="text-sm empty:sr-only">{pins.feedback}</p>
+    {pins.failed && <div className="text-sm">Pinned messages unavailable. <Button variant="outline" type="button" disabled={pins.readBlocked} onClick={controller.retry}>Retry pins</Button></div>}
+    <p ref={status} tabIndex={-1} role="status" className="text-sm empty:sr-only">{[pins.feedback,pins.readBlocked && "Please wait before loading pins again.",pins.sendBlocked && "Please wait before changing pins again."].filter(Boolean).join(" ")}</p>
   </>;
 }

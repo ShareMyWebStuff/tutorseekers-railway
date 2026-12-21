@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import {canManageEvidencePin} from "../src/lib/chat-rooms/permissions";
+import {canManagePlatformPins,canManageEvidencePin} from "../src/lib/chat-rooms/permissions";
 import {canManagePins} from "../src/lib/chat-rooms/pins";
 import { canApproveMembership, canArchiveRoom, canChangeMembership, canChangeRoomStatus, canCreatePlatformRoom, canCreateTutorRoom, canDiscoverRoom, canInviteMember,
   canJoinRoom, canLeaveRoom, canManageRoom, canModerateRoom, canParticipateInRoom, canReadRoomMessages, canRequestMembership, canSendRoomMessage, canSuspendRoom, canViewRoomDetails } from "../src/lib/chat-rooms/permissions.js";
@@ -31,6 +31,15 @@ const moderator = () => context({ membership: member({ membershipRole: "moderato
 test("pin controls require current room management and posting or a separate audited admin inspection",()=>{
   assert(canManagePins(owner()));
   assert(canManageEvidencePin(admin()));
+  const platform = { ...admin(), owner: null, room: room({ ownershipType: "platform", ownerIdentityId: null }) };
+  assert(canManagePlatformPins(platform));
+  assert(!canParticipateInRoom(platform).allowed);
+  assert(!canReadRoomMessages(platform).allowed);
+  assert(!canManagePlatformPins(admin()));
+  for (const role of ["student", "parent_guardian", "tutor"] as const)
+    assert(!canManagePlatformPins({ ...platform, actor: account(role) }));
+  for (const changes of [{ audience: "supervised" }, { status: "suspended" }, { expiresAt: new Date(now).toISOString() }] as const)
+    assert(!canManagePlatformPins({ ...platform, room: { ...platform.room, ...changes } }));
   for(const viewer of [context(),moderator(),admin(),context({actor:account("tutor")}),context({actor:account("parent_guardian")}),
     {...owner(),room:room({status:"locked"})},{...owner(),room:room({status:"archived"})},{...owner(),actor:null},
     {...owner(),blockConflict:true},{...owner(),postingMute:{muted:true,expiresAt:null,serverNow:new Date(now).toISOString()}}])

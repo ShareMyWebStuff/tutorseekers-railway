@@ -1,6 +1,6 @@
 import {publishRealtimeEvent} from "../../../shared/server/realtime-event-publisher";
 import {roomMessageNotRemovedSql} from "../../../shared/server/room-message-visibility-sql";
-import {canManageRoom,canSendRoomMessage,canManageEvidencePin} from "./permissions";
+import {canManageRoom,canSendRoomMessage,canManageEvidencePin,canManagePlatformPins} from "./permissions";
 import {unblockedIdentityPredicate,type ChatRoomTransaction} from "./transactions";
 import {ChatRoomError,type RoomPolicyContext} from "./types";
 
@@ -34,12 +34,13 @@ export async function pinTarget(tx:ChatRoomTransaction,messageId:string,history:
   return result.rows[0];
 }
 
-export async function changePin(tx:ChatRoomTransaction,messageId:string,pinned:boolean,position:string,viaEvidence=false){
+export async function changePin(tx:ChatRoomTransaction,messageId:string,pinned:boolean,position:string,source:"participant"|"evidence"|"platform"="participant"){
   const limit=pinLimit();
-  if(!limit || !(viaEvidence?canManageEvidencePin(tx.context):canManagePins(tx.context)))
+  const permitted=source==="platform"?canManagePlatformPins:source==="evidence"?canManageEvidencePin:canManagePins;
+  if(!limit || !permitted(tx.context))
     throw new ChatRoomError("NOT_AUTHORIZED");
   const roomId=tx.context.room!.id;
-  const target=await pinTarget(tx,messageId,viaEvidence?"1":tx.context.membership!.historyStartSequence);
+  const target=await pinTarget(tx,messageId,source==="participant"?tx.context.membership!.historyStartSequence:"1");
   if(!target)throw new ChatRoomError("UNAVAILABLE","ROOM_UNAVAILABLE");
   if(target.active===pinned)return false;
   if(BigInt(target.revision)>=BigInt(position))throw new ChatRoomError("CONFLICT");
