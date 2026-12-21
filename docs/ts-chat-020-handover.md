@@ -4,6 +4,15 @@ Baseline: `76e6aba77c541a2d2b5d67d2d87e1c632b9ac18a` on origin/main.
 Branch: `feature/ts-chat-020-chat-message-search`. Main is not a work branch for
 this ticket. Unrelated local environment-example edits remain outside its commit.
 
+TS-CHAT-020A corrects cooldown preservation and the distinction between pending
+context and accepted historical navigation. See the [corrective handover](ts-chat-020a-handover.md)
+for root causes, request ownership, timer lifecycle and fresh validation evidence.
+Pending navigation retains the previously authorised conversation; cancellation
+does not establish an empty historical mode. Clear/Close preserve a same-owner
+cooldown, and its one timer restores availability without submitting anything.
+Explicit Return/Jump to latest closes search and resumes through canonical live
+reading; ordinary cancellation keeps read observation paused.
+
 ## Behaviour and user experience
 
 Search messages in the current room from the conversation header. Desktop uses

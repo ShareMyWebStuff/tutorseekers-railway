@@ -23,16 +23,16 @@ function Results({controller,view}:{controller:RoomSearchController;view(result:
       <div className="grid min-w-0 grid-cols-1 gap-2 min-[375px]:grid-cols-2">{(["fromDate","toDate"] as const).map(key=><div key={key} className="min-w-0"><label htmlFor={`room-search-${key}`} className="text-xs font-medium">{key==="fromDate"?"From date (UTC)":"To date (UTC)"}</label><input id={`room-search-${key}`} type="date" value={state[key]} className="mt-1 min-h-11 w-full min-w-0 max-w-full rounded-lg border border-input bg-background px-2 text-sm" onChange={e=>controller.edit({[key]:e.target.value})} /></div>)}</div>
       <p className="text-xs text-muted-foreground">Date filters use UTC days, including the entire To date. Result times use your local timezone.</p>
       <label className="flex min-h-11 items-center gap-2 text-sm"><input type="checkbox" checked={state.mineOnly} onChange={e=>controller.edit({mineOnly:e.target.checked})} />My messages only</label>
-      <div className="flex flex-wrap gap-2"><Button type="submit" className="min-h-11" disabled={busy}>Search</Button><Button type="button" variant="outline" className="min-h-11" onClick={()=>{controller.clear();input.current?.focus();}}>Clear search</Button></div>
+      <div className="flex flex-wrap gap-2"><Button type="submit" className="min-h-11" disabled={busy||state.limited}>Search</Button><Button type="button" variant="outline" className="min-h-11" onClick={()=>{controller.clear();input.current?.focus();}}>Clear search</Button></div>
     </form>
-    <p role="status" aria-live="polite" className="text-sm">{state.notice||"Search messages available in your current room history."}</p>
+    <p role="status" aria-live="polite" className="text-sm">{state.limited?"Please wait before searching or opening message context. Your search can be edited or cleared. Actions become available when the cooldown ends; nothing retries automatically.":state.notice||"Search messages available in your current room history."}</p>
     <ul aria-label="Message search results" aria-busy={busy} className="space-y-3">{state.items.map(item=><li key={item.id} className="min-w-0 rounded-xl border border-border p-3">
       <p className="break-words text-sm font-semibold [overflow-wrap:anywhere]">{item.displayName}{item.isOwnMessage?" · You":""}</p>
       <time dateTime={item.createdAt} className="text-xs text-muted-foreground">{new Intl.DateTimeFormat("en-GB",{dateStyle:"medium",timeStyle:"short"}).format(new Date(item.createdAt))}</time>
       <p className="mt-2 break-words text-sm whitespace-pre-wrap [overflow-wrap:anywhere]"><SearchPreview text={item.preview} query={state.submitted?.query??""} /></p>
-      <Button type="button" variant="ghost" className="mt-1 min-h-11 max-w-full whitespace-normal" disabled={state.contextBusy} onClick={()=>view(item)}>View message in context</Button>
+      <Button type="button" variant="ghost" className="mt-1 min-h-11 max-w-full whitespace-normal" disabled={state.contextBusy||state.limited} onClick={()=>view(item)}>View message in context</Button>
     </li>)}</ul>
-    {state.cursor&&state.items.length<100?<Button type="button" variant="outline" className="min-h-11" disabled={busy} onClick={()=>void controller.submit(true)}>Load more results</Button>:state.status==="results"&&<p className="text-xs text-muted-foreground">{state.items.length>=100?"Showing up to 100 results. Refine your search to find more.":"No additional results."}</p>}
+    {state.cursor&&state.items.length<100?<Button type="button" variant="outline" className="min-h-11" disabled={busy||state.limited} onClick={()=>void controller.submit(true)}>Load more results</Button>:state.status==="results"&&<p className="text-xs text-muted-foreground">{state.items.length>=100?"Showing up to 100 results. Refine your search to find more.":"No additional results."}</p>}
   </div>;
 }
 export function RoomSearchPanel({controller,ready,trigger,view,focusSelection}:{controller:RoomSearchController;ready:boolean;trigger:RefObject<HTMLButtonElement|null>;view(result:RoomSearchResult):void;focusSelection():void}) {
