@@ -52,7 +52,13 @@ export function evaluateChatContent(policy: ContentPolicy, normalized: string, r
     try { const url = new URL(match[0].startsWith("www.") ? `https://${match[0]}` : match[0]); if (url.hostname.includes(".") && ++links > policy.maxLinks) return reject("CONTENT_LINKS"); } catch { /* Plain text without a recognised URL. */ }
   }
   if (policy.contact === "everyone" || policy.contact === "students" && role === "student") {
-    for (const token of normalized.split(/[\s<>"(),;:\[\]]+/u)) {
+    for (const raw of normalized.split(/[\s<>"(),;:\[\]]+/u)) {
+      // Trim sentence/quotation boundaries only; punctuation inside the local
+      // part remains intact (for example plus tags, apostrophes and ! or ?).
+      let start = 0, end = raw.length;
+      while (start < end && '“”‘’"\''.includes(raw[start])) start++;
+      while (end > start && '.!?,:;“”‘’"\''.includes(raw[end - 1])) end--;
+      const token = raw.slice(start, end);
       if (token.length <= 320 && /^[a-z0-9.!#$%&'*+/=?^_`{|}~-]{1,64}@[a-z0-9-]{1,63}(?:\.[a-z0-9-]{1,63}){1,4}\.?$/u.test(token)
         && !/@(?:[^@]+\.)?(?:example\.(?:com|net|org)|test)\.?$/u.test(token)) return reject("CONTENT_CONTACT");
     }

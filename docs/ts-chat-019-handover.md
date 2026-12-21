@@ -134,12 +134,15 @@ reviewed configuration, then enable independently and consistently. Old writers
 must be drained before enforcement is relied upon. No production change was made
 as part of implementation. Restricted realtime roles need no new table permission.
 If the web database principal uses explicit grants rather than owning the schema,
-grant it only SELECT, INSERT and DELETE on `chat_room_content_acceptance` in addition
-to its existing canonical grants. No UPDATE, sequence or privileged function grant
-is needed. Never grant this metadata table to realtime or notification readers.
+grant it SELECT, INSERT, DELETE and column-only `UPDATE("messageId")` on
+`chat_room_content_acceptance` in addition to its existing canonical grants.
+PostgreSQL requires an UPDATE privilege for row locking. Migration 035 rejects
+actual metadata UPDATEs, including primary-key changes. The earlier claim that
+UPDATE was unnecessary was incorrect; see the [019A correction](ts-chat-019a-handover.md).
+Never grant this metadata table to realtime or notification readers.
 
 Rollback by setting both flags false on all writers, then rolling back application
-code if needed. Keep migration 034; do not edit historical migrations or drop active
+code if needed. Keep migrations 034 and 035; do not edit historical migrations or drop active
 message data. After the maximum window, run bounded cleanup to drain metadata.
 
 ## Validation evidence

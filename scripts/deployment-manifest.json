@@ -1,5 +1,5 @@
 {
-  "migrationDigest": "cb63445abb79cb73fc21d6cd14a877b9c3a938b7cbe45fa17e724074e8d55f94",
+  "migrationDigest": "6a98d14bfc6ad0abb478177aed7268444079eaac94d7fff1700a3e1cb9ecb348",
   "catalog": {
     "column:account_group_notification_preference.content": {
       "type": "text",
@@ -92,6 +92,30 @@
     "column:chat_room_audit_event.targetIdentityId": {
       "type": "uuid",
       "required": false
+    },
+    "column:chat_room_content_acceptance.acceptedAt": {
+      "type": "timestamp with time zone",
+      "required": true
+    },
+    "column:chat_room_content_acceptance.expiresAt": {
+      "type": "timestamp with time zone",
+      "required": true
+    },
+    "column:chat_room_content_acceptance.fingerprint": {
+      "type": "text",
+      "required": false
+    },
+    "column:chat_room_content_acceptance.identityId": {
+      "type": "uuid",
+      "required": true
+    },
+    "column:chat_room_content_acceptance.messageId": {
+      "type": "uuid",
+      "required": true
+    },
+    "column:chat_room_content_acceptance.roomId": {
+      "type": "uuid",
+      "required": true
     },
     "column:chat_room_invitation.admittedGeneration": {
       "type": "bigint",
@@ -1032,6 +1056,36 @@
       "type": "f",
       "valid": true,
       "definition": "FOREIGN KEY (\"targetIdentityId\") REFERENCES messaging_identity(id)"
+    },
+    "constraint:chat_room_content_acceptance.chat_room_content_acceptance_check": {
+      "type": "c",
+      "valid": true,
+      "definition": "CHECK (((\"expiresAt\" > \"acceptedAt\") AND (\"expiresAt\" <= (\"acceptedAt\" + '00:05:00'::interval))))"
+    },
+    "constraint:chat_room_content_acceptance.chat_room_content_acceptance_fingerprint_check": {
+      "type": "c",
+      "valid": true,
+      "definition": "CHECK (((fingerprint IS NULL) OR (fingerprint ~ '^[a-f0-9]{64}$'::text)))"
+    },
+    "constraint:chat_room_content_acceptance.chat_room_content_acceptance_identityId_fkey": {
+      "type": "f",
+      "valid": true,
+      "definition": "FOREIGN KEY (\"identityId\") REFERENCES messaging_identity(id) ON DELETE CASCADE"
+    },
+    "constraint:chat_room_content_acceptance.chat_room_content_acceptance_messageId_fkey": {
+      "type": "f",
+      "valid": true,
+      "definition": "FOREIGN KEY (\"messageId\") REFERENCES chat_room_message(id) ON DELETE CASCADE"
+    },
+    "constraint:chat_room_content_acceptance.chat_room_content_acceptance_pkey": {
+      "type": "p",
+      "valid": true,
+      "definition": "PRIMARY KEY (\"messageId\")"
+    },
+    "constraint:chat_room_content_acceptance.chat_room_content_acceptance_roomId_fkey": {
+      "type": "f",
+      "valid": true,
+      "definition": "FOREIGN KEY (\"roomId\") REFERENCES chat_room(id) ON DELETE CASCADE"
     },
     "constraint:chat_room_invitation.chat_room_invitation_check": {
       "type": "c",
@@ -2094,6 +2148,15 @@
       "volatility": "v",
       "securityDefiner": false
     },
+    "function:chat_room_guard_content_acceptance()": {
+      "body": "\nBEGIN\n  RAISE EXCEPTION 'Accepted message metadata cannot be rewritten.' USING ERRCODE='42501';\nEND;\n",
+      "result": "trigger",
+      "settings": [
+        "search_path=pg_catalog"
+      ],
+      "volatility": "v",
+      "securityDefiner": false
+    },
     "function:chat_room_guard_member_moderation_operation()": {
       "body": "\nDECLARE matching integer; owner_id uuid; valid_member boolean; canonical_event boolean; valid_mute boolean;\nBEGIN\n  IF TG_OP<>'INSERT' THEN RAISE EXCEPTION USING ERRCODE='23514',MESSAGE='Membership moderation evidence is append only.'; END IF;\n  IF cardinality(NEW.\"auditIds\")<>(SELECT count(DISTINCT audit_id) FROM unnest(NEW.\"auditIds\") audit_id) THEN\n    RAISE EXCEPTION USING ERRCODE='23514',MESSAGE='Membership moderation requires distinct canonical audit references.';\n  END IF;\n  EXECUTE format('SELECT \"ownerIdentityId\" FROM %I.chat_room WHERE id=$1',TG_TABLE_SCHEMA) INTO owner_id USING NEW.\"roomId\";\n  IF owner_id IS NOT DISTINCT FROM NEW.\"targetIdentityId\" THEN RAISE EXCEPTION USING ERRCODE='23514',MESSAGE='Compulsory owner membership is protected.'; END IF;\n  EXECUTE format('SELECT \"membershipStatus\"=$3 AND \"membershipGeneration\"=$4 AND version=$5 AND \"restrictionRevision\"=$6 AND \"joinedAt\"=$7 FROM %I.chat_room_member WHERE \"roomId\"=$1 AND \"identityId\"=$2',TG_TABLE_SCHEMA)\n    INTO valid_member USING NEW.\"roomId\",NEW.\"targetIdentityId\",NEW.\"resultingStatus\",NEW.\"resultingGeneration\",NEW.\"resultingVersion\",NEW.\"resultingRestrictionRevision\",NEW.\"resultingAdmission\";\n  IF valid_member IS NOT TRUE THEN RAISE EXCEPTION USING ERRCODE='23514',MESSAGE='Membership moderation receipt must match committed canonical state.'; END IF;\n  IF NEW.action IN ('posting_mute_applied','posting_mute_extended','posting_mute_revoked') THEN\n    EXECUTE format('SELECT version=$4 AND \"expiresAt\" IS NOT DISTINCT FROM $5 AND (\"revokedAt\" IS NOT NULL)=$6 FROM %I.chat_room_posting_mute WHERE \"roomId\"=$1 AND \"identityId\"=$2 AND authority=$3',TG_TABLE_SCHEMA)\n      INTO valid_mute USING NEW.\"roomId\",NEW.\"targetIdentityId\",NEW.\"restrictionAuthority\",NEW.\"postingMuteVersion\",NEW.\"postingMuteExpiresAt\",NEW.action='posting_mute_revoked';\n    IF valid_mute IS NOT TRUE THEN RAISE EXCEPTION USING ERRCODE='23514',MESSAGE='Posting moderation receipt must match its authority layer.'; END IF;\n    EXECUTE format('SELECT count(*)::int FROM %I.chat_room_audit_event WHERE id=ANY($1) AND \"roomId\"=$2 AND \"actorIdentityId\"=$3 AND \"targetIdentityId\"=$4 AND \"eventType\"=$5',TG_TABLE_SCHEMA)\n      INTO matching USING NEW.\"auditIds\",NEW.\"roomId\",NEW.\"actorIdentityId\",NEW.\"targetIdentityId\",NEW.action;\n    IF matching<>cardinality(NEW.\"auditIds\") THEN RAISE EXCEPTION USING ERRCODE='23514',MESSAGE='Posting moderation requires matching canonical audit evidence.'; END IF;\n  ELSE\n    EXECUTE format('SELECT count(*)::int,bool_or(\"eventType\" IN (''restriction_imposed'',''restriction_strengthened'',''restriction_cleared'',''membership_restored'')) FROM %I.chat_room_audit_event WHERE id=ANY($1) AND \"roomId\"=$2 AND \"actorIdentityId\"=$3 AND \"targetIdentityId\"=$4',TG_TABLE_SCHEMA)\n      INTO matching,canonical_event USING NEW.\"auditIds\",NEW.\"roomId\",NEW.\"actorIdentityId\",NEW.\"targetIdentityId\";\n    IF matching<>cardinality(NEW.\"auditIds\") OR canonical_event IS NOT TRUE THEN RAISE EXCEPTION USING ERRCODE='23514',MESSAGE='Membership moderation requires matching canonical audit evidence.'; END IF;\n  END IF;\n  NEW.\"createdAt\":=clock_timestamp(); RETURN NEW;\nEND ",
       "result": "trigger",
@@ -2540,6 +2603,26 @@
       "valid": true,
       "definition": "CREATE UNIQUE INDEX account_group_notification_preference_pkey ON account_group_notification_preference USING btree (\"userId\")"
     },
+    "index:chat_content_burst": {
+      "ready": true,
+      "valid": true,
+      "definition": "CREATE INDEX chat_content_burst ON chat_room_content_acceptance USING btree (\"identityId\", \"acceptedAt\" DESC)"
+    },
+    "index:chat_content_duplicate": {
+      "ready": true,
+      "valid": true,
+      "definition": "CREATE INDEX chat_content_duplicate ON chat_room_content_acceptance USING btree (\"identityId\", \"roomId\", fingerprint, \"acceptedAt\" DESC) WHERE (fingerprint IS NOT NULL)"
+    },
+    "index:chat_content_expiry": {
+      "ready": true,
+      "valid": true,
+      "definition": "CREATE INDEX chat_content_expiry ON chat_room_content_acceptance USING btree (\"expiresAt\", \"messageId\")"
+    },
+    "index:chat_content_room": {
+      "ready": true,
+      "valid": true,
+      "definition": "CREATE INDEX chat_content_room ON chat_room_content_acceptance USING btree (\"roomId\")"
+    },
     "index:chat_room_admin_create_request_pkey": {
       "ready": true,
       "valid": true,
@@ -2564,6 +2647,11 @@
       "ready": true,
       "valid": true,
       "definition": "CREATE INDEX chat_room_audit_history_idx ON chat_room_audit_event USING btree (\"roomId\", \"createdAt\" DESC, id DESC)"
+    },
+    "index:chat_room_content_acceptance_pkey": {
+      "ready": true,
+      "valid": true,
+      "definition": "CREATE UNIQUE INDEX chat_room_content_acceptance_pkey ON chat_room_content_acceptance USING btree (\"messageId\")"
     },
     "index:chat_room_discovery_idx": {
       "ready": true,
@@ -2850,6 +2938,11 @@
       "kind": "r",
       "forceRls": false
     },
+    "table:chat_room_content_acceptance": {
+      "rls": false,
+      "kind": "r",
+      "forceRls": false
+    },
     "table:chat_room_invitation": {
       "rls": false,
       "kind": "r",
@@ -3009,6 +3102,15 @@
       "function": "chat_room_guard_audit",
       "arguments": "",
       "condition": "CREATE TRIGGER chat_room_audit_guard BEFORE INSERT OR DELETE OR UPDATE ON __schema__.chat_room_audit_event FOR EACH ROW EXECUTE FUNCTION chat_room_guard_audit()",
+      "attributes": "",
+      "localFunction": true
+    },
+    "trigger:chat_room_content_acceptance.chat_room_content_acceptance_immutable": {
+      "type": 19,
+      "enabled": "O",
+      "function": "chat_room_guard_content_acceptance",
+      "arguments": "",
+      "condition": "CREATE TRIGGER chat_room_content_acceptance_immutable BEFORE UPDATE ON __schema__.chat_room_content_acceptance FOR EACH ROW EXECUTE FUNCTION chat_room_guard_content_acceptance()",
       "attributes": "",
       "localFunction": true
     },

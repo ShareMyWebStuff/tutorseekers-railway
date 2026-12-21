@@ -1,4 +1,5 @@
 import { createHmac } from "node:crypto";
+import { contentAllowanceSql, contentCleanupDelete } from "../../../shared/server/chat-content-sql.mjs";
 import type { ChatRoomTransaction } from "./transactions";
 import { ChatRoomError } from "./types";
 import { ContentConfigurationError, ContentPolicyError, evaluateChatContent, normalizeChatContent, readContentPolicy, type ContentPolicy, type ContentReason } from "./content-policy";
@@ -30,10 +31,7 @@ export async function enforceChatContent(tx: ChatRoomTransaction, roomId: string
     const now = (await tx.client.query<{ now: string }>("SELECT clock_timestamp()::text AS now")).rows[0].now;
     // Each indexed query reads at most its configured allowance, never history.
     const check = async (reason: ContentReason, limit: number, seconds: number, duplicate: boolean) => {
-      const result = (await tx.client.query<{ acceptedAt: string }>(`SELECT "acceptedAt"::text FROM chat_room_content_acceptance
-        WHERE "identityId"=$1 AND "acceptedAt">$2::timestamptz-($3::int*interval '1 second')
-        ${duplicate ? 'AND "roomId"=$5 AND fingerprint=$6' : ''}
-        ORDER BY "acceptedAt" DESC LIMIT $4`, duplicate ? [tx.actor.identityId, now, seconds, limit, roomId, fingerprint] : [tx.actor.identityId, now, seconds, limit])).rows;
+      const result = (await tx.client.query<{ acceptedAt: string }>(contentAllowanceSql(duplicate), duplicate ? [tx.actor.identityId, now, seconds, limit, roomId, fingerprint] : [tx.actor.identityId, now, seconds, limit])).rows;
       if (result.length === limit) {
         const retryAfter = Math.max(1, Math.min(300, Math.ceil((Date.parse(result.at(-1)!.acceptedAt) + seconds * 1000 - Date.parse(now)) / 1000)));
         observe(reason); throw new ContentPolicyError({ action: "COOLDOWN", reason, retryAfter });
@@ -51,8 +49,7 @@ export async function recordChatAcceptance(tx: ChatRoomTransaction, roomId: stri
   await tx.client.query(`INSERT INTO chat_room_content_acceptance ("messageId","identityId","roomId",fingerprint,"acceptedAt","expiresAt") VALUES ($1,$2,$3,$4,$5::timestamptz,$5::timestamptz+($6::int*interval '1 second'))`, [messageId, tx.actor.identityId, roomId, fingerprint, now, Math.max(policy.burstSeconds, policy.duplicateSeconds)]);
   // Bounded opportunistic global reclamation. Skip locked rows, avoiding cycles
   // with concurrent owners. Expired metadata is never used for admission.
-  await tx.client.query(`DELETE FROM chat_room_content_acceptance WHERE "messageId" IN
-    (SELECT "messageId" FROM chat_room_content_acceptance WHERE "expiresAt"<=clock_timestamp() ORDER BY "expiresAt","messageId" LIMIT 32 FOR UPDATE SKIP LOCKED)`);
+  await tx.client.query(contentCleanupDelete, [32]);
   observe("allowed");
   } catch (error) { observe("enforcement_failure"); throw error; }
 }

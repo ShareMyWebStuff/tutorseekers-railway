@@ -35,7 +35,8 @@ then compares the migration-derived reference catalog with actual tables, column
 constraints/FKs, indexes, function bodies/settings and trigger bindings, operations
 and enablement. This includes 028's limits, 029's targeted membership publisher,
 030's admission-scoped preference guards, 031's removal/audit controls, 032's
-append-only receipts and 033's posting guards/notification/index. Ordinary-origin
+append-only receipts, 033's posting guards/notification/index, 034's acceptance
+metadata and 035's immutable metadata guard. Ordinary-origin
 and ALWAYS triggers are accepted; disabled/replica-only enforcement fails.
 
 `migrations.history` checks membership/gaps independently of `migrations.order`.
@@ -196,3 +197,39 @@ Blind old-binary rollback or reversing additive migrations can reintroduce discl
 Prefer a compatible forward fix or controlled shutdown. Database restoration is an
 approved incident procedure with reconciled writes/evidence, never an automatic
 preflight action. Production state remains unverified by local/CI evidence.
+
+## Content metadata grants and retention (TS-CHAT-019A)
+
+Apply additive migrations 034 and 035 before deploying corrected writers. The
+manifest is generated from both migrations; never hand-edit its fingerprints.
+Use reviewed identifiers for the application schema and roles in the following
+operator template (these are placeholders, not auto-executed grants):
+
+```sql
+GRANT SELECT, INSERT, DELETE ON application_schema.chat_room_content_acceptance TO web_writer;
+GRANT UPDATE("messageId") ON application_schema.chat_room_content_acceptance TO web_writer;
+GRANT SELECT("messageId", "expiresAt"), DELETE, UPDATE("messageId")
+  ON application_schema.chat_room_content_acceptance TO content_maintenance;
+```
+
+Retain schema USAGE and existing canonical web grants. No table-wide UPDATE,
+ownership, superuser or SECURITY DEFINER grant is required. Row locking requires
+column UPDATE; migration 035 rejects actual updates, even no-op primary-key
+updates. Neither role needs an explicit EXECUTE grant for the trigger function:
+PostgreSQL checks trigger-function EXECUTE at trigger creation. Do not give
+realtime, push, email or other readers access to this table. Web preflight checks
+the narrow locking privilege and rejects realtime metadata disclosure.
+
+With the maintenance principal's existing private DATABASE_URL, run
+`npm run chat:content:cleanup`; repeat until the count is zero when draining.
+Each operation fixes database `statement_timestamp()` once, selects at most 1,000
+indexed expiry candidates and locks them with SKIP LOCKED. Inline cleanup uses 32.
+Locked head candidates can reduce progress until their transaction releases;
+cleanup never searches arbitrarily far past them or deletes unexpired metadata.
+No service, timer or global lock is added. Physical retention still depends on
+traffic or the established operational maintenance schedule.
+
+Rollback flags on every writer first and retain migrations 034/035 and metadata.
+Keep the narrow locking grant while any cleanup-capable old/new writer runs.
+Never disable the immutable guard to restore broad metadata mutation. Re-run
+preflight with each actual runtime role after migrations and grants.

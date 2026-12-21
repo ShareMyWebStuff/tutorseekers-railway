@@ -8,6 +8,7 @@ import { createChatRoomRepository } from "../../src/lib/chat-rooms/repository";
 import { createRoomMessageRepository } from "../../src/lib/chat-rooms/message-repository";
 import { ContentPolicyError, type ContentReason } from "../../src/lib/chat-rooms/content-policy";
 import { chatContentMetrics } from "../../src/lib/chat-rooms/content-enforcement";
+import { contentAllowanceSql } from "../../shared/server/chat-content-sql.mjs";
 import { ChatRoomError, type ChatRoom } from "../../src/lib/chat-rooms/types";
 import { chatActorFor, chatFixture, seedChatMember } from "../chat-test-helpers";
 
@@ -24,6 +25,11 @@ test("durable content controls use authoritative transactions and exact accepted
   const send = (body: string, room = 0, clientMessageId = randomUUID()) => messages.send(s, { roomId: rooms[room].id, context: contexts[room].context, body, clientMessageId });
   const rejected = (reason: ContentReason) => (error: unknown) => error instanceof ContentPolicyError && error.decision.reason === reason;
   const reset = async () => { await f.pool.query("DELETE FROM chat_room_content_acceptance"); Object.assign(process.env, settings); };
+  // Metadata is immutable after 035. Model elapsed time by replacing owned
+  // fictional fixture rows atomically, without weakening the production guard.
+  const age = (seconds: number) => f.pool.query(`WITH old AS (DELETE FROM chat_room_content_acceptance RETURNING *)
+    INSERT INTO chat_room_content_acceptance SELECT "messageId","identityId","roomId",fingerprint,
+    "acceptedAt"-($1::int*interval '1 second'),"expiresAt"-($1::int*interval '1 second') FROM old`, [seconds]);
   await t.test("eight accepted short messages across rooms, ninth rejected without sequence or read side effects; expiry renews admission", async () => {
     for (let i = 0; i < 8; i++) await send(String(i), i % 2);
     const before = (await f.pool.query('SELECT "nextMessageSequence"::text FROM chat_room WHERE id=$1', [rooms[0].id])).rows;
@@ -32,7 +38,7 @@ test("durable content controls use authoritative transactions and exact accepted
     assert.deepEqual((await f.pool.query('SELECT "nextMessageSequence"::text FROM chat_room WHERE id=$1', [rooms[0].id])).rows, before);
     assert.deepEqual((await f.pool.query('SELECT "lastReadSequence"::text FROM chat_room_member WHERE "roomId"=$1 ORDER BY "identityId"', [rooms[0].id])).rows, read);
     assert.equal((await f.pool.query('SELECT count(*)::int AS n FROM chat_room_content_acceptance')).rows[0].n, 8);
-    await f.pool.query(`UPDATE chat_room_content_acceptance SET "acceptedAt"="acceptedAt"-interval '11 seconds',"expiresAt"="expiresAt"-interval '11 seconds'`);
+    await age(11);
     await send("OK");
   });
   await t.test("three normalised duplicates allowed, fourth rejected; room/account separation and UUID replay remain correct", async () => {
@@ -82,7 +88,7 @@ test("durable content controls use authoritative transactions and exact accepted
     for (let i = 0; i < 10; i++) await send("A repeated disabled control lesson");
     assert.equal((await f.pool.query('SELECT count(*)::int AS n FROM chat_room_content_acceptance')).rows[0].n, 0);
     Object.assign(process.env, settings); await send("Renewable accepted state");
-    await f.pool.query(`UPDATE chat_room_content_acceptance SET "acceptedAt"="acceptedAt"-interval '301 seconds',"expiresAt"="expiresAt"-interval '301 seconds'`);
+    await age(301);
     await send("Fresh accepted state"); assert.equal((await f.pool.query('SELECT count(*)::int AS n FROM chat_room_content_acceptance')).rows[0].n, 1);
   });
   await t.test("current account and membership authority is checked before any content policy information", async () => {
@@ -122,9 +128,7 @@ test("durable content controls use authoritative transactions and exact accepted
     const now = (await f.pool.query<{ now: string }>("SELECT clock_timestamp()::text AS now")).rows[0].now;
     type Plan = { "Node Type": string; "Index Name"?: string; Plans?: Plan[] };
     for (const duplicate of [false, true]) {
-      const result = await f.pool.query<{ "QUERY PLAN": { Plan: Plan; "Execution Time": number }[] }>(`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)
-        SELECT "acceptedAt" FROM chat_room_content_acceptance WHERE "identityId"=$1 AND "acceptedAt">$2::timestamptz-interval '60 seconds'
-        ${duplicate ? 'AND "roomId"=$3 AND fingerprint=$4' : ''} ORDER BY "acceptedAt" DESC LIMIT 8`, duplicate ? [student.identityId, now, rooms[0].id, "e".repeat(64)] : [student.identityId, now]);
+      const result = await f.pool.query<{ "QUERY PLAN": { Plan: Plan; "Execution Time": number }[] }>(`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${contentAllowanceSql(duplicate)}`, duplicate ? [student.identityId, now, 60, 8, rooms[0].id, "e".repeat(64)] : [student.identityId, now, 60, 8]);
       const plan = result.rows[0]["QUERY PLAN"][0], indexes: string[] = [];
       const visit = (node: Plan) => { if (node["Index Name"]) indexes.push(node["Index Name"]!); for (const child of node.Plans ?? []) visit(child); }; visit(plan.Plan);
       assert(indexes.includes(duplicate ? "chat_content_duplicate" : "chat_content_burst"));

@@ -4,7 +4,10 @@ Group message spam and content controls (TS-CHAT-019) are independently disabled
 by default. See [configuration, enforcement and rollout](ts-chat-019-handover.md).
 They cover both canonical persistence and the web send API, preserve original
 message text and authorised UUID retries, and never apply to reports or review
-notes. Apply migration 034 before enabling spam controls on every web instance.
+notes. Apply migrations 034 and 035 and the reviewed restricted grants before
+enabling spam controls on every web instance. See the
+[deployment and cleanup correction](ts-chat-019a-handover.md) for the narrow
+locking privilege, immutable metadata guard and bounded indexed retention query.
 
 ## Message reporting and moderation (TS-CHAT-014)
 

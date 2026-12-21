@@ -6,6 +6,23 @@ import { roomChatSendFailure, RoomChatRequestError } from "../src/components/cha
 const enabled = { CHAT_CONTENT_CONTROLS_ENABLED: "true", CHAT_CONTENT_CONTACT_POLICY: "everyone", CHAT_CONTENT_PROHIBITED_PHRASES_JSON: '["violet badger","glimmer"]' };
 const policy = readContentPolicy(enabled);
 const decision = (body: string) => evaluateChatContent(policy, normalizeChatContent(body), "student");
+
+const contactSentences = ["student@school.invalid", "student@school.invalid!", "student@school.invalid?", "student@school.invalid.", "student@school.invalid,", "student@school.invalid;", "student@school.invalid:", "(student@school.invalid)", "[student@school.invalid]", '"student@school.invalid"', "'student@school.invalid'", "student@school.invalid?!", "student.name+lesson@school.invalid", "Please email student@school.invalid!", "My address is student@school.invalid?", "“student@school.invalid”", "‘student@school.invalid’", "\t“student.name+lesson@school.invalid?!”\n", "lesson!tag?name@school.invalid!", "o'lesson@school.invalid?"];
+test("CHAT-R39 sentence punctuation preserves contact detection across the policy matrix", () => {
+  for (const body of contactSentences) for (const contact of ["disabled", "students", "everyone"] as const) for (const role of ["student", "tutor", "parent", "admin", null]) for (const content of [false, true]) {
+    const p = readContentPolicy({ CHAT_CONTENT_CONTROLS_ENABLED: String(content), CHAT_CONTENT_CONTACT_POLICY: contact });
+    const expected = content && (contact === "everyone" || contact === "students" && role === "student") ? "REJECT" : "ALLOW";
+    assert.equal(evaluateChatContent(p, normalizeChatContent(body), role).action, expected, `Policy ${contact}, role ${role}, enabled ${content}, case ${contactSentences.indexOf(body)}`);
+  }
+});
+test("R39 sentence punctuation around reserved examples and classroom syntax remains allowed", () => {
+  for (const body of ["@decorator", "@Override", "@media", "x² + y² = 4", "1.25 + 3.5", "a != b && a >= 2", "Ordinary classroom discussion.", "student@example.com?!", "‘student@example.org’", '"student@example.net!"', "lesson@school.test?", "const email = 'student@example.com';"]) assert.equal(decision(body).action, "ALLOW");
+});
+
+test("R39 long punctuation boundaries remain bounded and preserve classroom text", () => {
+  for (const body of [".".repeat(9999)+"a", "!".repeat(9999)+"a", "?".repeat(10000), "'".repeat(9999)+"a"]) assert.equal(decision(body).action,"ALLOW");
+  assert.equal(decision("'".repeat(4000)+"student@school.invalid"+"?!".repeat(2000)).action,"REJECT");
+});
 test("controls default disabled and validate independently without publishing private configuration", () => {
   assert.equal(readContentPolicy({}).content, false); assert.equal(readContentPolicy({}).spam, false);
   assert.equal(readContentPolicy({ CHAT_CONTENT_CONTROLS_ENABLED: "false", CHAT_CONTENT_MAX_LINKS: "invalid" }).maxLinks, 3);
