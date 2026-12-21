@@ -1,5 +1,5 @@
 {
-  "migrationDigest": "2ca4ed670836901e488f40ee55ea7c956b5eeec14d57df56e3cb958ca5d03bda",
+  "migrationDigest": "2720eb5dbc10df27c3958dd90ba628f40b38a07f2604ac6f72250c376854449e",
   "catalog": {
     "column:account_group_notification_preference.content": {
       "type": "text",
@@ -532,6 +532,10 @@
     "column:chat_room_message.messageSequence": {
       "type": "bigint",
       "required": true
+    },
+    "column:chat_room_message.replyToMessageId": {
+      "type": "uuid",
+      "required": false
     },
     "column:chat_room_message.roomId": {
       "type": "uuid",
@@ -1559,6 +1563,11 @@
       "valid": true,
       "definition": "PRIMARY KEY (id)"
     },
+    "constraint:chat_room_message.chat_room_message_replyToMessageId_fkey": {
+      "type": "f",
+      "valid": true,
+      "definition": "FOREIGN KEY (\"replyToMessageId\") REFERENCES chat_room_message(id)"
+    },
     "constraint:chat_room_message.chat_room_message_roomId_fkey": {
       "type": "f",
       "valid": true,
@@ -2195,6 +2204,15 @@
     },
     "function:chat_room_guard_member()": {
       "body": "\nDECLARE room_next bigint; room_owner uuid; room_status text; room_expiry timestamptz;\n  capacity integer; active_members bigint; existing_read boolean; rejoining boolean;\n  changed boolean; effective_status text; pure_cursor boolean;\nBEGIN\n  IF TG_OP='DELETE' THEN RAISE EXCEPTION USING ERRCODE='23514',MESSAGE='Chat membership history cannot be hard deleted.'; END IF;\n  -- This decision comes only from the actual OLD/NEW rows. A caller flag or\n  -- session setting cannot turn a membership, restriction or history-boundary\n  -- mutation into a compatible cursor write. Database timestamps are managed\n  -- below, regardless of supplied values. Canonical cursor transactions first\n  -- take the room SHARE lock, then lock their own membership row FOR UPDATE.\n  pure_cursor:=TG_OP='UPDATE' AND NEW.\"lastReadSequence\" IS DISTINCT FROM OLD.\"lastReadSequence\"\n    AND ROW(NEW.\"roomId\",NEW.\"identityId\",NEW.\"membershipRole\",NEW.\"membershipStatus\",NEW.\"joinedAt\",NEW.\"leftAt\",\n      NEW.\"membershipGeneration\",NEW.version,NEW.\"restrictionRevision\",NEW.\"historyStartSequence\",NEW.\"createdAt\")\n    IS NOT DISTINCT FROM ROW(OLD.\"roomId\",OLD.\"identityId\",OLD.\"membershipRole\",OLD.\"membershipStatus\",OLD.\"joinedAt\",OLD.\"leftAt\",\n      OLD.\"membershipGeneration\",OLD.version,OLD.\"restrictionRevision\",OLD.\"historyStartSequence\",OLD.\"createdAt\");\n  EXECUTE pg_catalog.format('SELECT \"nextMessageSequence\",\"ownerIdentityId\",status,\"expiresAt\",\"maxMembers\" FROM %I.chat_room WHERE id=$1 FOR %s',\n      TG_TABLE_SCHEMA,CASE WHEN pure_cursor THEN 'SHARE' ELSE 'UPDATE' END)\n    INTO room_next,room_owner,room_status,room_expiry,capacity USING NEW.\"roomId\";\n  IF room_next IS NULL THEN RAISE EXCEPTION USING ERRCODE='23503',MESSAGE='Chat room membership requires its room.'; END IF;\n  EXECUTE pg_catalog.format('SELECT \"restrictionStatus\" FROM %I.chat_room_restriction WHERE \"roomId\"=$1 AND \"identityId\"=$2 AND active ORDER BY CASE \"restrictionStatus\" WHEN ''banned'' THEN 3 WHEN ''restricted'' THEN 2 ELSE 1 END DESC LIMIT 1',TG_TABLE_SCHEMA)\n    INTO effective_status USING NEW.\"roomId\",NEW.\"identityId\";\n  IF (effective_status IS NOT NULL AND NEW.\"membershipStatus\" IS DISTINCT FROM effective_status)\n    OR (effective_status IS NULL AND NEW.\"membershipStatus\" IN ('removed','restricted','banned')) THEN\n    RAISE EXCEPTION USING ERRCODE='23514',MESSAGE='Chat membership status must preserve its active restriction layers.';\n  END IF;\n  rejoining:=TG_OP='UPDATE' AND OLD.\"membershipStatus\"<>'active' AND NEW.\"membershipStatus\"='active';\n  IF TG_OP='UPDATE' THEN\n    IF NEW.\"roomId\" IS DISTINCT FROM OLD.\"roomId\" OR NEW.\"identityId\" IS DISTINCT FROM OLD.\"identityId\" OR NEW.\"createdAt\" IS DISTINCT FROM OLD.\"createdAt\" THEN\n      RAISE EXCEPTION USING ERRCODE='23514',MESSAGE='Immutable chat membership fields cannot be rewritten.';\n    END IF;\n    -- Only the restriction synchronization trigger advances this private fence.\n    -- A direct member UPDATE cannot forge a layer change or reset its revision.\n    IF NEW.\"restrictionRevision\" IS DISTINCT FROM OLD.\"restrictionRevision\"\n      AND (pg_catalog.pg_trigger_depth()<2 OR NEW.\"restrictionRevision\" IS DISTINCT FROM OLD.\"restrictionRevision\"+1) THEN\n      RAISE EXCEPTION USING ERRCODE='23514',MESSAGE='Chat restriction revision is database managed.';\n    END IF;\n    IF OLD.\"identityId\"=room_owner AND NEW.\"membershipStatus\"<>'active' THEN\n      RAISE EXCEPTION USING ERRCODE='23514',MESSAGE='A tutor owner cannot leave their room without an ownership lifecycle operation.';\n    END IF;\n    IF OLD.\"membershipStatus\" IN ('removed','restricted','banned') AND NEW.\"membershipStatus\"='left' THEN\n      RAISE EXCEPTION USING ERRCODE='23514',MESSAGE='Restricted chat membership requires an explicit authorised restoration.';\n    END IF;\n    IF NOT rejoining AND (NEW.\"joinedAt\" IS DISTINCT FROM OLD.\"joinedAt\" OR NEW.\"historyStartSequence\" IS DISTINCT FROM OLD.\"historyStartSequence\") THEN\n      RAISE EXCEPTION USING ERRCODE='23514',MESSAGE='Chat membership history boundary cannot be rewritten.';\n    END IF;\n    IF NOT rejoining AND NEW.\"lastReadSequence\"<OLD.\"lastReadSequence\" THEN\n      RAISE EXCEPTION USING ERRCODE='23514',MESSAGE='Chat read position cannot move backwards.';\n    END IF;\n    changed:=NEW.\"membershipStatus\" IS DISTINCT FROM OLD.\"membershipStatus\"\n      OR NEW.\"membershipRole\" IS DISTINCT FROM OLD.\"membershipRole\"\n      OR NEW.\"restrictionRevision\" IS DISTINCT FROM OLD.\"restrictionRevision\";\n    NEW.\"membershipGeneration\":=OLD.\"membershipGeneration\"+CASE WHEN changed THEN 1 ELSE 0 END;\n    NEW.version:=OLD.version+CASE WHEN changed THEN 1 ELSE 0 END;\n  ELSE\n    IF NEW.\"membershipStatus\"<>'active' THEN RAISE EXCEPTION USING ERRCODE='23514',MESSAGE='New chat memberships start active.'; END IF;\n    NEW.\"createdAt\":=pg_catalog.clock_timestamp(); NEW.\"membershipGeneration\":=0; NEW.version:=0; NEW.\"restrictionRevision\":=0;\n  END IF;\n  IF TG_OP='INSERT' OR rejoining THEN\n    IF room_status<>'active' OR (room_expiry IS NOT NULL AND room_expiry<=pg_catalog.clock_timestamp()) THEN\n      -- IS NOT TRUE deliberately rejects SQL NULL for ownerless platform rooms.\n      IF (TG_OP='INSERT' AND room_owner IS NOT NULL AND NEW.\"identityId\"=room_owner\n        AND room_status='draft' AND (room_expiry IS NULL OR room_expiry>pg_catalog.clock_timestamp())) IS NOT TRUE THEN\n        RAISE EXCEPTION USING ERRCODE='23514',MESSAGE='Chat room is not accepting memberships.';\n      END IF;\n    END IF;\n    EXECUTE pg_catalog.format('SELECT count(*) FROM %I.chat_room_member WHERE \"roomId\"=$1 AND \"membershipStatus\"=''active''',TG_TABLE_SCHEMA)\n      INTO active_members USING NEW.\"roomId\";\n    IF active_members>=capacity THEN RAISE EXCEPTION USING ERRCODE='23514',MESSAGE='Chat room capacity has been reached.'; END IF;\n    NEW.\"joinedAt\":=pg_catalog.clock_timestamp(); NEW.\"historyStartSequence\":=room_next; NEW.\"lastReadSequence\":=room_next-1; NEW.\"lastReadAt\":=NULL;\n    IF rejoining THEN NEW.\"membershipRole\":='member'; END IF;\n  ELSIF NEW.\"lastReadSequence\"<>OLD.\"lastReadSequence\" THEN\n    IF NEW.\"membershipStatus\"<>'active' THEN RAISE EXCEPTION USING ERRCODE='23514',MESSAGE='Inactive chat membership cannot advance read state.'; END IF;\n    NEW.\"lastReadAt\":=pg_catalog.clock_timestamp();\n  ELSE NEW.\"lastReadAt\":=OLD.\"lastReadAt\";\n  END IF;\n  IF NEW.\"lastReadSequence\">=room_next THEN RAISE EXCEPTION USING ERRCODE='23514',MESSAGE='Chat read position exceeds the room sequence.'; END IF;\n  IF NEW.\"lastReadSequence\">=NEW.\"historyStartSequence\" THEN\n    EXECUTE pg_catalog.format('SELECT EXISTS(SELECT 1 FROM %I.chat_room_message WHERE \"roomId\"=$1 AND \"messageSequence\"=$2)',TG_TABLE_SCHEMA)\n      INTO existing_read USING NEW.\"roomId\",NEW.\"lastReadSequence\";\n    IF NOT existing_read THEN RAISE EXCEPTION USING ERRCODE='23514',MESSAGE='Chat read position requires a visible existing message.'; END IF;\n  END IF;\n  NEW.\"leftAt\":=CASE WHEN NEW.\"membershipStatus\"='active' THEN NULL WHEN TG_OP='UPDATE' AND OLD.\"membershipStatus\"<>'active' THEN OLD.\"leftAt\" ELSE pg_catalog.clock_timestamp() END;\n  NEW.\"updatedAt\":=pg_catalog.clock_timestamp();\n  RETURN NEW;\nEND;\n",
+      "result": "trigger",
+      "settings": [
+        "search_path=pg_catalog"
+      ],
+      "volatility": "v",
+      "securityDefiner": false
+    },
+    "function:chat_room_guard_message_reply()": {
+      "body": "\nDECLARE parent_room uuid; parent_sequence bigint;\nBEGIN\n  IF NEW.\"replyToMessageId\" IS NULL THEN RETURN NEW; END IF;\n  IF NEW.\"replyToMessageId\"=NEW.id THEN\n    RAISE EXCEPTION USING ERRCODE='23514',MESSAGE='Invalid chat reply relationship.';\n  END IF;\n  EXECUTE pg_catalog.format('SELECT \"roomId\",\"messageSequence\" FROM %I.chat_room_message WHERE id=$1',TG_TABLE_SCHEMA)\n    INTO parent_room,parent_sequence USING NEW.\"replyToMessageId\";\n  IF parent_room IS DISTINCT FROM NEW.\"roomId\" OR parent_sequence IS NULL OR parent_sequence>=NEW.\"messageSequence\" THEN\n    RAISE EXCEPTION USING ERRCODE='23514',MESSAGE='Invalid chat reply relationship.';\n  END IF;\n  RETURN NEW;\nEND;\n",
       "result": "trigger",
       "settings": [
         "search_path=pg_catalog"
@@ -3261,6 +3279,15 @@
       "function": "chat_room_guard_message",
       "arguments": "",
       "condition": "CREATE TRIGGER chat_room_message_guard BEFORE INSERT OR DELETE OR UPDATE ON __schema__.chat_room_message FOR EACH ROW EXECUTE FUNCTION chat_room_guard_message()",
+      "attributes": "",
+      "localFunction": true
+    },
+    "trigger:chat_room_message.chat_room_message_reply_guard": {
+      "type": 7,
+      "enabled": "O",
+      "function": "chat_room_guard_message_reply",
+      "arguments": "",
+      "condition": "CREATE TRIGGER chat_room_message_reply_guard BEFORE INSERT ON __schema__.chat_room_message FOR EACH ROW EXECUTE FUNCTION chat_room_guard_message_reply()",
       "attributes": "",
       "localFunction": true
     },

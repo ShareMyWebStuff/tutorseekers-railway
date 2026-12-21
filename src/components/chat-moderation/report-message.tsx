@@ -2,7 +2,7 @@
 
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Dialog, DropdownMenu } from "radix-ui";
-import { Ellipsis, Flag } from "lucide-react";
+import { Ellipsis, Flag,Reply } from "lucide-react";
 import type { RoomChatMessage } from "../../lib/chat-rooms/message-types";
 import { roomReportCategories, roomReportCategoryLabels, type RoomReportCategory } from "../../../shared/chat-room-moderation";
 import { createModerationApi } from "../../lib/chat-rooms/client/moderation-api";
@@ -10,16 +10,17 @@ import { MessagingClientError, isAbort } from "../../lib/messaging/client/errors
 import { subscribeLocalAuthInvalidation } from "../realtime/auth-invalidation";
 import { Button } from "../ui/button";
 
-export function MessageReportAction({ roomId, roomName, context, message, ready, reporting, userId, sessionId }: { roomId: string; roomName: string; context: string; message: RoomChatMessage; ready: boolean; userId?: string; sessionId?: string; reporting(messageId: string, active: boolean): void }) {
-  if (!userId || !sessionId || message.isOwnMessage || message.removed) return null;
-  return <ReportOwner key={JSON.stringify([roomId, message.id, userId, sessionId])} roomId={roomId} roomName={roomName} context={context} message={message} ready={ready} reporting={reporting} userId={userId} sessionId={sessionId} />;
+export function MessageReportAction({ roomId, roomName, context, message, ready, reporting, userId, sessionId,reply }: { roomId: string; roomName: string; context: string; message: RoomChatMessage; ready: boolean; userId?: string; sessionId?: string; reporting(messageId: string, active: boolean): void;reply?:()=>void }) {
+  if (!userId || !sessionId || message.isOwnMessage&&!reply || message.removed) return null;
+  return <ReportOwner key={JSON.stringify([roomId, message.id, userId, sessionId])} roomId={roomId} roomName={roomName} context={context} message={message} ready={ready} reporting={reporting} userId={userId} sessionId={sessionId} reply={reply} />;
 }
-function ReportOwner({ roomId, roomName, context, message, ready, reporting, userId, sessionId }: { roomId: string; roomName: string; context: string; message: RoomChatMessage; ready: boolean; reporting(messageId: string, active: boolean): void; userId: string; sessionId: string }) {
+function ReportOwner({ roomId, roomName, context, message, ready, reporting, userId, sessionId,reply }: { roomId: string; roomName: string; context: string; message: RoomChatMessage; ready: boolean; reporting(messageId: string, active: boolean): void; userId: string; sessionId: string;reply?:()=>void }) {
   const api = useMemo(() => createModerationApi({ userId, sessionId }), [userId, sessionId]);
   const [menu, setMenu] = useState(false), [open, setOpen] = useState(false), [category, setCategory] = useState<RoomReportCategory>("harassment"), [information, setInformation] = useState("");
   const [pending, setPending] = useState(false), [error, setError] = useState(""), [completed, setCompleted] = useState<"new" | "duplicate" | null>(null), [blocked, setBlocked] = useState(false);
   const request = useRef<AbortController | null>(null), active = useRef(false), enabled = useRef(ready), attempt = useRef<{ payload: string; id: string } | null>(null), trigger = useRef<HTMLButtonElement>(null), menuOpen = useRef(false);
   const denied = useRef(false);
+  const selectedReply=useRef(false);
   useLayoutEffect(() => { enabled.current = ready && !blocked && !message.removed; if (!enabled.current) request.current?.abort(); }, [ready, blocked, message.removed]);
   useLayoutEffect(() => { reporting(message.id, menu || open); return () => reporting(message.id, false); }, [menu, open, reporting, message.id]);
   useEffect(() => {
@@ -54,8 +55,11 @@ function ReportOwner({ roomId, roomName, context, message, ready, reporting, use
   const pauseTrigger = () => { reporting(message.id, true); queueMicrotask(() => { if (active.current && !menuOpen.current && !open) reporting(message.id, false); }); };
   return <>
     <DropdownMenu.Root open={menu && presentation} onOpenChange={value => { menuOpen.current = value; setMenu(value); if (value) reporting(message.id, true); }}>
-      <DropdownMenu.Trigger asChild><Button ref={trigger} type="button" variant="ghost" size="icon" aria-label="Message actions" data-message-report-action className="size-9 shrink-0" disabled={!presentation} onPointerDownCapture={pauseTrigger} onKeyDownCapture={event => { if (["Enter", " ", "ArrowDown"].includes(event.key)) pauseTrigger(); }}><Ellipsis aria-hidden="true" className="size-4" /></Button></DropdownMenu.Trigger>
-      <DropdownMenu.Portal><DropdownMenu.Content className="z-50 min-w-44 rounded-lg border border-border bg-background p-1 shadow-lg" align="end"><DropdownMenu.Item className="flex min-h-11 cursor-pointer items-center gap-2 rounded px-3 py-2 text-sm outline-none focus:bg-secondary data-[disabled]:opacity-50" disabled={completed !== null} onSelect={() => { if (enabled.current) { setOpen(true); setError(""); reporting(message.id, true); } }}><Flag aria-hidden="true" className="size-4" />{completed ? "Report received" : "Report message"}</DropdownMenu.Item></DropdownMenu.Content></DropdownMenu.Portal>
+      <DropdownMenu.Trigger asChild><Button ref={trigger} type="button" variant="ghost" size="icon" aria-label="Message actions" data-message-report-action={message.isOwnMessage?undefined:true} className="size-11 shrink-0" disabled={!presentation} onPointerDown={e=>e.stopPropagation()} onKeyDown={e=>e.stopPropagation()} onPointerDownCapture={pauseTrigger} onKeyDownCapture={event => { if (["Enter", " ", "ArrowDown"].includes(event.key)) pauseTrigger(); }}><Ellipsis aria-hidden="true" className="size-4" /></Button></DropdownMenu.Trigger>
+      <DropdownMenu.Portal><DropdownMenu.Content className="z-50 min-w-44 rounded-lg border border-border bg-background p-1 shadow-lg" align="end" onPointerDown={e=>e.stopPropagation()} onKeyDown={e=>e.stopPropagation()} onCloseAutoFocus={e=>{if(selectedReply.current){selectedReply.current=false;e.preventDefault();if(enabled.current)reply?.();}}}>
+        {reply&&<DropdownMenu.Item className="flex min-h-11 cursor-pointer items-center gap-2 rounded px-3 py-2 text-sm outline-none focus:bg-secondary" onSelect={()=>{selectedReply.current=true;}}><Reply aria-hidden="true" className="size-4" />Reply</DropdownMenu.Item>}
+        {!message.isOwnMessage&&<DropdownMenu.Item className="flex min-h-11 cursor-pointer items-center gap-2 rounded px-3 py-2 text-sm outline-none focus:bg-secondary data-[disabled]:opacity-50" disabled={completed !== null} onSelect={() => { if (enabled.current) { setOpen(true); setError(""); reporting(message.id, true); } }}><Flag aria-hidden="true" className="size-4" />{completed ? "Report received" : "Report message"}</DropdownMenu.Item>}
+      </DropdownMenu.Content></DropdownMenu.Portal>
     </DropdownMenu.Root>
     <Dialog.Root open={open && presentation} onOpenChange={changeOpen}>
       <Dialog.Portal><Dialog.Overlay className="fixed inset-0 z-50 bg-ink-navy/45" /><Dialog.Content className="fixed bottom-0 left-0 z-50 max-h-[95dvh] w-full space-y-4 overflow-y-auto rounded-t-2xl border border-border bg-background p-5 outline-none sm:bottom-auto sm:left-1/2 sm:top-1/2 sm:w-[calc(100%-2rem)] sm:max-w-xl sm:-translate-x-1/2 sm:-translate-y-1/2 sm:rounded-xl sm:p-7" onEscapeKeyDown={event => { if (pending) event.preventDefault(); }} onCloseAutoFocus={event => { if (!enabled.current || trigger.current?.closest("[hidden],[inert]")) event.preventDefault(); else { event.preventDefault(); trigger.current?.focus({ preventScroll: true }); } }}>

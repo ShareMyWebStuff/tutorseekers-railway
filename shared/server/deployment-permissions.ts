@@ -11,7 +11,7 @@ const rate = (keys: string): Writes => ({ insert: fields(`${keys} windowExpiresA
 export const webWrites: Readonly<Record<string, Writes>> = {
   chat_room: { insert: fields("ownershipType ownerIdentityId createdByIdentityId name description rules subject educationLevel visibility audience status postingMode maxMembers expiresAt"), update: fields("name description rules subject educationLevel visibility audience status postingMode maxMembers expiresAt nextMessageSequence") },
   chat_room_member: { insert: fields("roomId identityId membershipRole"), update: fields("membershipRole membershipStatus restrictionRevision lastReadSequence") },
-  chat_room_message: { insert: fields("roomId senderIdentityId senderMembershipGeneration body clientMessageId") },
+  chat_room_message: { insert: fields("roomId senderIdentityId senderMembershipGeneration body clientMessageId replyToMessageId") },
   chat_room_content_acceptance: { insert: fields("messageId identityId roomId fingerprint acceptedAt expiresAt"), update: ["messageId"], delete: true },
   chat_room_audit_event: { insert: fields("roomId actorIdentityId eventType targetIdentityId metadata") },
   chat_room_restriction: { insert: fields("roomId identityId authority restrictionStatus imposedByIdentityId source"), update: fields("restrictionStatus active imposedByIdentityId source clearedByIdentityId") },
@@ -65,7 +65,7 @@ export const realtimeProtected: readonly Protection[] = [
   ...columns("chat_room_message_moderation", "decisionAuthority removalAuthority protectedRemoval removalActionId lastActionId updatedAt", "moderation decision provenance"),
   ...columns("chat_room_posting_mute", "reasonCode imposedByIdentityId revokedByIdentityId authority imposedAt createdAt updatedAt version", "posting moderation provenance"),
   ...columns("chat_room_member", "lastReadSequence lastReadAt", "private room read activity"),
-  ...columns("chat_room_message", "body clientMessageId senderMembershipGeneration", "stored message content and client metadata"),
+  ...columns("chat_room_message", "body clientMessageId senderMembershipGeneration replyToMessageId", "stored message content and client metadata"),
   ...columns("message", "body", "stored private message content"),
   ...columns("session", "token ipAddress userAgent impersonatedBy", "authentication and session metadata"),
   ...columns("user", "email emailVerified image banReason", "private account information"),

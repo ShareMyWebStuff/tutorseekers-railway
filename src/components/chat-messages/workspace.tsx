@@ -2,13 +2,13 @@
 
 import { Component, useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode, type RefObject } from "react";
 import { flushSync } from "react-dom";
-import { ArrowLeft, ArrowDown, RefreshCw, Send, Users, Search } from "lucide-react";
+import { ArrowLeft, ArrowDown, RefreshCw, Send, Users, Search,X } from "lucide-react";
 import { createRoomSearchController } from "./search-controller";
 import { createRoomSearchTransport } from "./search-transport";
 import { RoomSearchPanel } from "./search-panel";
 import type { RoomSearchResult } from "../../lib/chat-rooms/search-types";
 import { authClient } from "@/lib/auth-client";
-import type { RoomChatShell } from "@/lib/chat-rooms/message-types";
+import type { RoomChatShell,RoomChatMessage } from "@/lib/chat-rooms/message-types";
 import type { DirectoryQuery } from "@/lib/chat-rooms/directory-types";
 import { directoryQueryParams } from "@/lib/chat-rooms/directory-validation";
 import { subscribeLocalAuthInvalidation } from "@/components/realtime/auth-invalidation";
@@ -69,6 +69,7 @@ export function RoomChatWorkspace({ roomId, shell, scope, query }: { roomId: str
   const searchState=useSyncExternalStore(searchController.subscribe,searchController.getSnapshot,searchController.getServerSnapshot);
   const searchTrigger=useRef<HTMLButtonElement>(null);
   const latestAfterSearch=useRef(false);
+  const composerFocusIntent=useRef(0);
   const unreadOpened = useRef(false), unreadPositionMessage = useRef<string | null>(null), unreadPositionPending = useRef(false);
   const state = useSyncExternalStore(controller.subscribe, controller.getSnapshot, controller.getServerSnapshot);
   const session = authClient.useSession();
@@ -76,6 +77,7 @@ export function RoomChatWorkspace({ roomId, shell, scope, query }: { roomId: str
   const [jump, setJump] = useState(false);
   const [occupancySource, setOccupancySource] = useState<RoomOccupancySource | null>(null);
   const [peopleOpen, setPeopleOpen] = useState(false);
+  const [quoteNotice,setQuoteNotice]=useState("");
   const [reportingOpen, setReportingOpen] = useState(false), reports = useRef(new Set<string>());
   const reporting = useCallback((messageId: string, open: boolean) => { if (open) reports.current.add(messageId); else reports.current.delete(messageId); setReportingOpen(reports.current.size > 0); }, []);
   const peopleTrigger = useRef<HTMLButtonElement>(null);
@@ -177,7 +179,7 @@ export function RoomChatWorkspace({ roomId, shell, scope, query }: { roomId: str
   const liveStatus = useRealtimeRoomMessages({
     roomId, controller, enabled: state.access !== "denied", ready: state.access === "ready",
     subscriptionChanged: source=>{if(!source)searchController.setReady(false);setOccupancySource(source);},
-    messageModerated: id=>{flushSync(()=>searchController.moderated(id));},
+    messageModerated: (id,_revision,removed)=>{flushSync(()=>searchController.moderated(id));if(removed===false)void searchController.refreshWindow();},
     canRefresh: () => !suspended.current && document.visibilityState !== "hidden" && controller.getSnapshot().access === "ready",
     beforeUpdate: () => capture("newer", true),
     accessChanged: () => {
@@ -297,17 +299,30 @@ export function RoomChatWorkspace({ roomId, shell, scope, query }: { roomId: str
     const node=[...(history.current?.querySelectorAll<HTMLElement>("article[data-message-id]")??[])].find(n=>n.dataset.messageId===id);
     if(node){node.tabIndex=-1;node.focus({preventScroll:true});node.scrollIntoView({block:"center",behavior:window.matchMedia?.("(prefers-reduced-motion: reduce)").matches?"instant":"smooth"});}
   },[searchController]);
-  useEffect(()=>{if(searchState.historical&&searchState.window)focusSearchTarget();},[searchState.historical,searchState.window,focusSearchTarget]);
-  const viewSearchResult=async(result:RoomSearchResult)=>{
+  useEffect(()=>{if(searchState.historical)focusSearchTarget();},[searchState.historical,searchState.navigationRevision,focusSearchTarget]);
+  const navigateMessage=async(messageId:string,quoted=false)=>{
     if(!canAct())return;
-    const accepted=await searchController.view(result.id);
-    if(accepted&&searchController.getSnapshot().window?.targetId===result.id&&!searchController.getSnapshot().contextBusy) {searchController.close(true);focusSearchTarget();}
+    if(quoted)setQuoteNotice("");
+    const navigation=searchController.view(messageId,undefined,quoted),owner=searchController.navigationEpoch();
+    const accepted=await navigation;
+    if(owner!==searchController.navigationEpoch())return;
+    const latest=searchController.getSnapshot();
+    if(accepted&&latest.window?.targetId===messageId&&!latest.contextBusy) {searchController.close(true);focusSearchTarget();}
+    else if(quoted&&canAct()&&!latest.contextBusy&&["stale","error"].includes(latest.status)){
+      setQuoteNotice("Original message unavailable. Check current room access or try again.");
+      if(latest.unavailableId===messageId){controller.originalUnavailable(messageId);void controller.reconcileLive(true);void searchController.refreshWindow();}
+      else{conceal();void verifySession();}
+    }
   };
-  const returnToLatest=async()=>{if(!canAct())return;const owner=searchController.cancelNavigation();capture("initial");await controller.latest();if(canAct()){latestAfterSearch.current=true;if(!searchController.latest(owner))latestAfterSearch.current=false;}else latestAfterSearch.current=false;};
+  const viewSearchResult=(result:RoomSearchResult)=>navigateMessage(result.id);
+  const chooseReply=(message:RoomChatMessage)=>{if(!canAct()||!searchReady)return;composerFocusIntent.current++;latestAfterSearch.current=false;capture("verify",true);if(controller.selectReply(message))textarea.current?.focus({preventScroll:true});};
+  const cancelReply=()=>{composerFocusIntent.current++;latestAfterSearch.current=false;capture("verify",true);controller.cancelReply();textarea.current?.focus({preventScroll:true});};
+  const returnToLatest=async()=>{if(!canAct())return;const owner=searchController.cancelNavigation(),focusOwner=composerFocusIntent.current;capture("initial");await controller.latest();if(canAct()){latestAfterSearch.current=focusOwner===composerFocusIntent.current;if(!searchController.latest(owner))latestAfterSearch.current=false;}else latestAfterSearch.current=false;};
   useLayoutEffect(()=>{if(ready&&!searchState.historical&&latestAfterSearch.current){latestAfterSearch.current=false;const element=history.current;if(element){element.scrollTop=element.scrollHeight;element.focus({preventScroll:true});}}},[ready,searchState.historical,state.revision]);
   const changeDraft = (value: string) => {
     if (!canAct()) return;
     const changed = value !== controller.getSnapshot().draft;
+    if(changed){composerFocusIntent.current++;latestAfterSearch.current=false;}
     controller.setDraft(value);
     if (changed && controller.getSnapshot().draft === value) typing.input(!!value.trim());
   };
@@ -330,7 +345,7 @@ export function RoomChatWorkspace({ roomId, shell, scope, query }: { roomId: str
   const send = () => { typing.stop(); if (controller.getSnapshot().room?.canSend && controller.getSnapshot().sendCooldownUntil === null) run("sent", controller.send); };
   const count = [...state.draft].length;
   const sendCoolingDown = state.sendCooldownUntil !== null;
-  const rejectedLimitReached = state.rejected.length >= maximumRejectedMessages && !state.failed.some(attempt => attempt.body === state.draft);
+  const rejectedLimitReached = state.rejected.length >= maximumRejectedMessages && !state.failed.some(attempt => attempt.body === state.draft&&attempt.replyToMessageId===state.replyTarget?.id);
   const copyRejected = async (id: string) => {
     if (!canAct()) return;
     const attempt = controller.getSnapshot().rejected.find(item => item.id === id);
@@ -342,11 +357,13 @@ export function RoomChatWorkspace({ roomId, shell, scope, query }: { roomId: str
   };
   if (state.access === "denied") return <RoomChatUnavailable href={backHref} />;
   const room = state.room;
+  const renderMessageActions=(message:RoomChatMessage)=><MessageReportAction roomId={roomId} roomName={room?.name??""} context={shell.context} message={message} ready={ready} reporting={reporting} userId={userId} sessionId={sessionId} reply={searchReady&&room?.canSend&&room.repliesEnabled?()=>chooseReply(message):undefined} />;
+  const originalNavigation=searchReady&&!searchState.limited?(id:string)=>void navigateMessage(id,true):undefined;
   return <DirectorySessionActionsContext.Provider value={{ ready, canAct, clearProtectedRoom: () => flushSync(deny), announce: controller.announce, notice: state.notice, membershipChanged: false }}>
     {!ready && <div role="status" className="mx-auto max-w-xl space-y-4 px-5 py-12"><h1 className="text-2xl font-semibold">Room chat</h1><p>{state.access === "temporary" ? state.error || "We couldn't check room access just now. Your unsent text has been kept in this tab." : "Checking your room access…"}</p><Button type="button" className="min-h-11" onClick={() => void verifySession()}>Check access again</Button><a className="block py-2 text-sm underline" href={backHref}>Back to Chat Rooms</a></div>}
     <div ref={protectedContent} hidden={!ready} inert={!ready} aria-hidden={!ready ? true : undefined}>
       {room && <section className="mx-auto flex h-[calc(100dvh-5.25rem)] min-h-0 max-w-7xl flex-col gap-3 px-3 py-3 sm:px-6 sm:py-5 lg:h-[calc(100dvh-7rem)]" aria-label="Room chat workspace">
-        <header className="max-h-[38dvh] shrink-0 space-y-3 overflow-y-auto overscroll-contain rounded-2xl border border-border bg-card p-3 sm:p-5">
+        <header className={`${room.repliesEnabled?"max-h-[30dvh]":"max-h-[38dvh]"} shrink-0 space-y-3 overflow-y-auto overscroll-contain rounded-2xl border border-border bg-card p-3 sm:p-5`}>
           <Button ref={searchTrigger} type="button" variant="outline" className="min-h-11" disabled={!searchReady} onClick={()=>{setPeopleOpen(false);searchController.open();}}><Search className="size-4" aria-hidden="true" />Search messages</Button>
           <div className="flex min-w-0 flex-col items-start justify-between gap-3 sm:flex-row"><div className="min-w-0 flex-1"><a href={backHref} className="mb-2 inline-flex min-h-9 items-center gap-2 rounded text-xs font-medium underline-offset-4 hover:underline"><ArrowLeft className="size-4" aria-hidden="true" />Back to Chat Rooms</a><h1 className="break-words text-xl leading-tight font-semibold [overflow-wrap:anywhere] sm:text-2xl">{room.name}</h1><p className="mt-1 break-words text-xs text-muted-foreground [overflow-wrap:anywhere]">{[room.subject, room.educationLevel].filter(Boolean).join(" · ") || "Group discussion"}</p></div><Button type="button" variant="outline" className="min-h-11 shrink-0 self-start" disabled={state.sending || state.historyLoading} onClick={() => run("newer", controller.refresh)}><RefreshCw className="size-4" aria-hidden="true" /><span>Refresh messages</span></Button></div>
           <div className="flex flex-wrap items-center justify-between gap-2"><p className="flex items-center gap-1.5 text-xs text-muted-foreground"><Users className="size-4" aria-hidden="true" />{room.activeMembers} of {room.maxMembers} members<span className="ml-2 rounded-full border px-2 py-0.5 capitalize">{room.status}</span></p><details className="group w-full rounded-lg border border-border bg-secondary/35 p-2.5"><summary className="min-h-7 cursor-pointer text-sm font-semibold focus-visible:outline-2 focus-visible:outline-offset-2">Room information</summary><div className="space-y-3 pt-3 text-sm leading-relaxed"><p className="break-words whitespace-pre-wrap [overflow-wrap:anywhere]">{room.description || "No description provided."}</p><dl className="grid gap-3 sm:grid-cols-2"><div><dt className="text-xs text-muted-foreground">Subject</dt><dd>{room.subject || "General discussion"}</dd></div><div><dt className="text-xs text-muted-foreground">Education level</dt><dd>{room.educationLevel || "All levels"}</dd></div><div><dt className="text-xs text-muted-foreground">Membership capacity</dt><dd>{room.activeMembers} of {room.maxMembers} members</dd></div><div><dt className="text-xs text-muted-foreground">Visibility</dt><dd className="capitalize">{room.visibility.replaceAll("_", " ")}</dd></div><div><dt className="text-xs text-muted-foreground">Posting permissions</dt><dd>{room.postingMode === "all_members" ? "All members" : room.postingMode === "owner_only" ? "Room owner only" : "Tutor and moderators"}</dd></div></dl><div><h2 className="font-semibold">Room rules</h2><p className="mt-1 break-words whitespace-pre-wrap [overflow-wrap:anywhere]">{room.rules || "No additional room rules have been provided."}</p></div><div className="flex flex-wrap gap-3">{room.canManage && <Button asChild variant="outline" className="min-h-11"><a href={`/tutor/chat-rooms/${room.id}`}>Manage room</a></Button>}{room.canLeave && shell.departure && <LeaveRoomButton roomId={roomId} roomName={room.name} token={shell.departure.leaveToken} moderator={shell.departure.moderator} requiresInvitation={room.visibility !== "public"} returnHref={departureHref} />}</div></div></details></div>
@@ -362,29 +379,34 @@ export function RoomChatWorkspace({ roomId, shell, scope, query }: { roomId: str
         </header>
         <div className="flex min-h-0 flex-1 gap-3">
         <div className="flex min-h-0 min-w-0 flex-1 flex-col gap-3">
-        <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden rounded-2xl border border-border bg-card shadow-sm">
+        <div className={`relative flex ${room.repliesEnabled?"min-h-24":"min-h-0"} flex-1 flex-col overflow-hidden rounded-2xl border border-border bg-card shadow-sm`}>
           <div ref={history} role="region" aria-label="Room message history" tabIndex={0} className={`min-h-0 flex-1 space-y-3 overflow-y-auto overscroll-contain p-3 focus-visible:outline-2 focus-visible:outline-inset sm:p-5 ${searchState.selectedId?'[&_article:focus]:outline-2 [&_article:focus]:outline-beacon-gold':''}`} onPointerDown={()=>searchController.resumeReading()} onKeyDown={()=>searchController.resumeReading()} onScroll={() => { const element = history.current; if (element) setJump(element.scrollHeight - element.scrollTop - element.clientHeight > 90); }}>
             {searchState.historical&&<div className="space-y-2"><p role="status" className="text-sm">{searchState.contextBusy?"Checking historical message access…":searchState.window?"Historical messages. Return to latest to resume live reading.":"The selected message is unavailable. Return to latest or search again."}</p><Button type="button" variant="outline" className="min-h-11" disabled={state.historyLoading} onClick={()=>void returnToLatest()}>Return to latest messages</Button></div>}
-            {searchState.readPaused&&!searchState.historical&&!searchState.open&&<div className="space-y-2"><p className="text-xs text-muted-foreground">Search hasn’t marked messages as read. Resume live reading when you’re ready.</p><Button type="button" variant="outline" className="min-h-11" onClick={()=>void returnToLatest()}>Resume live reading</Button></div>}
+            {searchState.readPaused&&!searchState.historical&&!searchState.open&&<div className="space-y-2"><p className="text-xs text-muted-foreground">Search hasn’t marked messages as read. Resume live reading when you’re ready.</p><Button type="button" variant="outline" className="min-h-11" onPointerDown={event=>event.stopPropagation()} onKeyDown={event=>event.stopPropagation()} onClick={()=>void returnToLatest()}>Resume live reading</Button></div>}
             {searchState.contextBusy&&!searchState.historical&&<p role="status" className="text-sm">Checking historical message access…</p>}
-            {searchState.limited&&searchState.historical&&<p role="status" className="text-sm">Please wait before loading more context. Actions become available after the cooldown; nothing retries automatically.</p>}
+            {searchState.limited&&!searchState.open&&<p role="status" className="text-sm">Please wait before loading message context. Actions become available after the cooldown; nothing retries automatically.</p>}
+            {quoteNotice&&!searchState.open&&<p role="status" className="text-sm">{quoteNotice}</p>}
             {searchState.window?.olderCursor&&<Button type="button" variant="outline" className="min-h-11" disabled={searchState.contextBusy||searchState.limited} onClick={()=>void searchController.view(searchState.window!.targetId,searchState.window!.olderCursor!)}>Earlier context messages</Button>}
             {!searchState.historical&&state.olderCursor && <div className="text-center"><Button type="button" variant="outline" className="min-h-11" disabled={state.sending || state.historyLoading} onClick={() => run("older", controller.older)}>Load older messages</Button></div>}
             {!searchState.historical&&!state.messages.length && !state.ownMessages.length && <p className="py-10 text-center text-sm text-muted-foreground">No messages are available in your current history.</p>}
-            <UnreadDividerViewport history={history} boundary={searchState.historical?null:visibleUnreadBoundary} ready={ready} revision={state.revision}><RoomMessageHistory messages={searchState.window?.items??(searchState.historical?[]:state.messages)} clock={clock} firstUnreadId={searchState.historical?null:visibleUnreadBoundary} actions={message => <MessageReportAction roomId={roomId} roomName={room.name} context={shell.context} message={message} ready={ready} reporting={reporting} userId={userId} sessionId={sessionId} />} /><RoomMessageHistory messages={searchState.historical?[]:state.ownMessages} clock={clock} provisional /></UnreadDividerViewport>
+            <UnreadDividerViewport history={history} boundary={searchState.historical?null:visibleUnreadBoundary} ready={ready} revision={state.revision}><RoomMessageHistory messages={searchState.window?.items??(searchState.historical?[]:[...state.messages,...state.ownMessages])} clock={clock} provisionalIds={searchState.historical?undefined:new Set(state.ownMessages.map(m=>m.id))} firstUnreadId={searchState.historical?null:visibleUnreadBoundary} actions={renderMessageActions} ownActions={renderMessageActions} viewOriginal={originalNavigation} /></UnreadDividerViewport>
             {searchState.window?.newerCursor&&<Button type="button" variant="outline" className="min-h-11" disabled={searchState.contextBusy||searchState.limited} onClick={()=>void searchController.view(searchState.window!.targetId,searchState.window!.newerCursor!)}>Later context messages</Button>}
             {!searchState.historical&&state.hasMoreNewer && <div className="text-center"><Button type="button" variant="outline" className="min-h-11" disabled={state.sending || state.historyLoading} onClick={() => run("newer", controller.refresh)}>Load newer messages</Button></div>}
           </div>
           {(jump || state.hasMoreNewer || state.livePending) && <Button type="button" variant="secondary" className="absolute right-4 bottom-3 min-h-11 shadow-md" disabled={state.sending || state.historyLoading} onClick={() => { if(searchState.historical || searchState.readPaused)void returnToLatest();else run("initial", controller.latest); }}><ArrowDown className="size-4" aria-hidden="true" />Jump to latest</Button>}
         </div>
-        <div className="shrink-0 space-y-2 rounded-2xl border border-border bg-card p-3 sm:p-4">
+        <div className={`${room.repliesEnabled?"max-h-[40dvh] overflow-y-auto overscroll-contain":""} shrink-0 space-y-2 rounded-2xl border border-border bg-card p-3 sm:p-4`}>
           <div role="status" aria-live="polite" className="text-xs text-muted-foreground">{state.error || state.notice}</div>
           {sendCoolingDown && <p role="status" className="text-xs text-muted-foreground">Sending is paused briefly. Your text is kept here; choose Send message when sending becomes available.</p>}
           <RejectedMessageRecovery attempts={state.rejected} limit={maximumRejectedMessages} restore={id => { if (canAct() && controller.restoreRejected(id)) textarea.current?.focus({ preventScroll: true }); }} copy={id => { void copyRejected(id); }} dismiss={id => { if (canAct()) controller.dismissRejected(id); }} />
           {state.failed.length > 0 && <div role="group" aria-label="Unconfirmed messages" aria-describedby="room-unconfirmed-help" className="max-h-40 space-y-2 overflow-y-auto"><p id="room-unconfirmed-help" className="text-xs text-muted-foreground">These messages may already have been saved. Dismiss reminder removes the reminder only and does not delete a saved message.</p>{state.failed.map(attempt => <div key={attempt.id} className="flex min-w-0 flex-wrap items-center gap-2 rounded-lg border border-border p-2"><p className="min-w-0 flex-1 truncate text-xs">{attempt.body}</p><Button type="button" variant="outline" className="min-h-11 shrink-0" disabled={state.sending || state.historyLoading || sendCoolingDown || !room.canSend} onClick={() => { typing.stop(); run("sent", () => controller.retry(attempt.id)); }}>Retry message</Button><Button type="button" variant="ghost" className="min-h-11 shrink-0" onClick={() => controller.dismissFailed(attempt.id)}>Dismiss reminder</Button></div>)}</div>}
           <RoomTypingIndicator wording={typing.wording} announcement={typing.announcement} />
           {room.postingMute && <p data-room-posting-status role="status" aria-live="polite" className="rounded-xl bg-secondary p-3 text-sm leading-relaxed">{room.postingMute.muted ? participantPostingMuteNotice(room.postingMute) : room.canSend ? "Posting is available. Nothing is sent automatically." : "Posting is unavailable under the current room permissions."}</p>}
-          {room.canSend ? <form onSubmit={event => { event.preventDefault(); send(); }}><label htmlFor="room-message" className="mb-1.5 block text-sm font-semibold">Message</label><div className="flex items-end gap-2"><textarea id="room-message" ref={textarea} rows={2} maxLength={20000} value={state.draft} onChange={event => changeDraft(event.target.value)} onCompositionStart={() => { composing.current = true; }} onCompositionEnd={event => { const value = event.currentTarget.value; const changed = composing.current && value !== controller.getSnapshot().draft; composing.current = false; if (changed) changeDraft(value); }} onKeyDown={event => { if (event.key === "Enter" && !event.shiftKey && !composing.current && !event.nativeEvent.isComposing && event.keyCode !== 229) { event.preventDefault(); send(); } }} placeholder="Write a message…" className="min-h-12 min-w-0 flex-1 resize-none rounded-xl border border-input bg-background px-3 py-2.5 text-base leading-relaxed focus-visible:outline-2 focus-visible:outline-offset-2" aria-describedby="room-message-help" /><Button type="submit" aria-label={state.sending ? "Sending…" : "Send message"} aria-busy={state.sending} className="min-h-12 min-w-12 shrink-0 px-3 sm:px-5" disabled={state.sending || state.historyLoading || sendCoolingDown || rejectedLimitReached || !state.draft.trim() || count > 10000}><Send className="size-4" aria-hidden="true" /><span className="hidden min-[375px]:inline">{state.sending ? "Sending…" : "Send message"}</span></Button></div><p id="room-message-help" className="mt-2 flex flex-wrap justify-between gap-1 text-[11px] text-muted-foreground"><span>Enter to send · Shift + Enter for a new line</span><span>{count.toLocaleString("en-GB")}/10,000</span></p></form> : <div className="space-y-2">{!room.postingMute?.muted && <p role="status" className="rounded-xl bg-secondary p-3 text-sm leading-relaxed">{room.readOnlyMessage || "This room is read only."}</p>}{state.draft && <div><label htmlFor="room-readonly-draft" className="block text-sm font-semibold">Unsent draft</label><textarea id="room-readonly-draft" ref={textarea} readOnly value={state.draft} rows={2} aria-describedby="room-readonly-draft-help" className="mt-1 w-full resize-y rounded-xl border border-input bg-background px-3 py-2 text-base" /><p id="room-readonly-draft-help" className="mt-1 text-xs text-muted-foreground">Your current draft is kept here for selection and copying. Posting is unavailable.</p></div>}</div>}
+          {(state.replyTarget||state.replyInvalidated)&&<div role="region" aria-label="Reply preview" aria-live="polite" className="flex min-w-0 items-start justify-between gap-2 rounded-xl border-l-4 border-beacon-gold bg-secondary/65 p-3">
+            <div className="min-w-0 text-sm">{state.replyTarget?<><p className="break-words font-semibold [overflow-wrap:anywhere]">Replying to {state.replyTarget.displayName}</p><blockquote className="break-words text-xs [overflow-wrap:anywhere]">{state.replyTarget.preview}</blockquote></>:<p>Original message unavailable. Choose another message or cancel the reply before sending.</p>}</div>
+            <Button type="button" variant="ghost" className="size-11 shrink-0 p-0" aria-label="Cancel reply" onClick={cancelReply}><X aria-hidden="true" className="size-4" /></Button>
+          </div>}
+          {room.canSend ? <form onSubmit={event => { event.preventDefault(); send(); }}><label htmlFor="room-message" className="mb-1.5 block text-sm font-semibold">Message</label><div className="flex items-end gap-2"><textarea id="room-message" ref={textarea} rows={2} maxLength={20000} value={state.draft} onChange={event => changeDraft(event.target.value)} onCompositionStart={() => { composing.current = true; }} onCompositionEnd={event => { const value = event.currentTarget.value; const changed = composing.current && value !== controller.getSnapshot().draft; composing.current = false; if (changed) changeDraft(value); }} onKeyDown={event => { if(event.key === "Escape" && !composing.current && !event.nativeEvent.isComposing && event.keyCode !== 229 && (state.replyTarget || state.replyInvalidated)){event.preventDefault();cancelReply();return;} if (event.key === "Enter" && !event.shiftKey && !composing.current && !event.nativeEvent.isComposing && event.keyCode !== 229) { event.preventDefault(); send(); } }} placeholder="Write a message…" className="min-h-12 min-w-0 flex-1 resize-none rounded-xl border border-input bg-background px-3 py-2.5 text-base leading-relaxed focus-visible:outline-2 focus-visible:outline-offset-2" aria-describedby="room-message-help" /><Button type="submit" aria-label={state.sending ? "Sending…" : "Send message"} aria-busy={state.sending} className="min-h-12 min-w-12 shrink-0 px-3 sm:px-5" disabled={state.sending || state.historyLoading || sendCoolingDown || rejectedLimitReached || state.replyInvalidated || !state.draft.trim() || count > 10000}><Send className="size-4" aria-hidden="true" /><span className="hidden min-[375px]:inline">{state.sending ? "Sending…" : "Send message"}</span></Button></div><p id="room-message-help" className="mt-2 flex flex-wrap justify-between gap-1 text-[11px] text-muted-foreground"><span>Enter to send · Shift + Enter for a new line</span><span>{count.toLocaleString("en-GB")}/10,000</span></p></form> : <div className="space-y-2">{!room.postingMute?.muted && <p role="status" className="rounded-xl bg-secondary p-3 text-sm leading-relaxed">{room.readOnlyMessage || "This room is read only."}</p>}{state.draft && <div><label htmlFor="room-readonly-draft" className="block text-sm font-semibold">Unsent draft</label><textarea id="room-readonly-draft" ref={textarea} readOnly value={state.draft} rows={2} aria-describedby="room-readonly-draft-help" className="mt-1 w-full resize-y rounded-xl border border-input bg-background px-3 py-2 text-base" /><p id="room-readonly-draft-help" className="mt-1 text-xs text-muted-foreground">Your current draft is kept here for selection and copying. Posting is unavailable.</p></div>}</div>}
           <p role="status" aria-live="polite" className="text-[10px] text-muted-foreground">{liveStatus}</p>
         </div>
         </div>

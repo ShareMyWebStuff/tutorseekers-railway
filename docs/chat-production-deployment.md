@@ -246,3 +246,39 @@ proxy/body and PostgreSQL bind-parameter logging disabled for search privacy.
 Rollback the web build while retaining the additive database objects and message
 history. See [search handover](ts-chat-020-handover.md) for exact grants, limits,
 qualified plans and index-build considerations.
+
+## Reply rollout and rollback (TS-CHAT-021)
+
+Apply additive migration `037_chat_room_message_replies.sql` with the existing
+migration owner, retaining migrations 001-036 and all messages. The nullable
+relationship requires a short DDL lock; drain writes and plan normal maintenance.
+No index build, new service, WebSocket connection or worker is introduced.
+
+Retain all reviewed canonical web grants and add the column privileges below
+using actual reviewed schema and role identifiers (placeholders shown):
+
+```sql
+GRANT SELECT("replyToMessageId"), INSERT("replyToMessageId")
+  ON application_schema.chat_room_message TO web_writer;
+```
+
+Do not grant UPDATE/DELETE or trigger-function EXECUTE for application sends.
+Invoker trigger creation checks EXECUTE at migration time. Realtime, push and
+email readers need no new grant and must not receive the relationship column.
+The generated manifest and preflight check the new column, FK, reply guard,
+web INSERT privilege and realtime disclosure prohibition. Run existing before-
+migration, after-migration and actual-runtime-role preflight procedures.
+
+Deploy reply-aware web readers/writers with `CHAT_MESSAGE_REPLIES_ENABLED=false`
+first. Drain incompatible web processes and old browser clients before enabling
+`true` on every writer. Mixed old writers do not include the relationship in their
+idempotency comparison, and old browser clients cannot conceal quoted content
+correctly. Do not enable creation until that mixed-client window has ended.
+Stored replies remain readable with creation off. Invalid flag strings fail closed.
+
+Rollback creation by setting the flag false on all writers; retain migration 037,
+relationship data, narrow grants and reply-aware readers/idempotent replay code.
+Do not return to pre-021 binaries while stored replies or unknown reply attempts
+exist. Prefer a compatible forward fix or controlled shutdown. Dropping the
+column loses relationships; it is not an automated rollback. This change does
+not deploy or verify production. See [qualification](ts-chat-021-handover.md).

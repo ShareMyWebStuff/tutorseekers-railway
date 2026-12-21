@@ -180,3 +180,12 @@ only, and open bounded historical context without losing their draft or marking
 intervening messages read. See the [TS-CHAT-020 handover](docs/ts-chat-020-handover.md)
 for full-text semantics, migration 036, narrow grants, performance qualification,
 deployment and rollback.
+
+## Group message replies
+
+Joined members can select Reply from a message menu, keep or cancel their draft,
+and navigate an authorised quoted original using the existing bounded historical
+context. Creation is disabled by default (`CHAT_MESSAGE_REPLIES_ENABLED=false`);
+stored replies remain readable. Apply migration 037 and reviewed web grants before
+enabling. See [the reply handover](docs/ts-chat-021-handover.md) for security,
+validation, performance, rollout and rollback.

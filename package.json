@@ -107,7 +107,11 @@
     "chat:test:member-management": "node --import tsx --test --test-reporter=tap tests/browser/chat-member-management-browser.test.ts",
     "chat:benchmark:moderation": "node --import tsx benchmarks/chat-room-moderation.ts",
     "chat:benchmark:member-management": "node --import tsx benchmarks/chat-room-member-management.ts",
-    "chat:benchmark:member-management:sustained": "node --import tsx benchmarks/chat-room-member-management-sustained.ts"
+    "chat:benchmark:member-management:sustained": "node --import tsx benchmarks/chat-room-member-management-sustained.ts",
+    "chat:test:replies": "node --import tsx --test tests/chat-replies.test.ts",
+    "chat:test:replies:db": "node --import tsx --test --test-concurrency=1 tests/integration/chat-replies*.test.ts",
+    "chat:test:replies:browser": "node --import tsx --test --test-reporter=tap tests/browser/chat-replies-browser.test.ts",
+    "perf:chat-replies": "node --import tsx benchmarks/chat-room-replies.ts"
   },
   "dependencies": {
     "better-auth": "^1.7.30",

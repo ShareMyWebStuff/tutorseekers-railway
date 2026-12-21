@@ -19,5 +19,5 @@ export function safeRoomMessageColumns(messageAlias = "message", moderationAlias
   return `${m}.id,${m}."roomId",${m}."senderIdentityId",${m}."senderMembershipGeneration"::text,${m}."messageSequence"::text,
     CASE WHEN ${s}.removed IS TRUE THEN '${removedRoomMessageText}' ELSE ${m}.body END AS body,${m}."clientMessageId",
     to_char(${m}."createdAt" AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS "createdAt",
-    COALESCE(${s}.removed,false) AS removed,COALESCE(${s}.revision,0)::text AS "moderationRevision"`;
+    COALESCE(${s}.removed,false) AS removed,COALESCE(${s}.revision,0)::text AS "moderationRevision",${m}."replyToMessageId"`;
 }

@@ -1,7 +1,7 @@
 import type { RoomSearchPage, RoomSearchResult, RoomSearchWindow } from "../../lib/chat-rooms/search-types";
 import type { SearchTransport } from "./search-controller";
 import { RoomChatRequestError } from "./controller";
-import { isRoomChatMessage } from "./transport";
+import { isRoomChatMessage,createRoomChatTransport } from "./transport";
 import { roomRetryAfterMs } from "./retry-after";
 const object=(v:unknown):v is Record<string,unknown>=>!!v&&typeof v==="object"&&!Array.isArray(v);
 const cursor=(v:unknown)=>v===null||typeof v==="string"&&/^v1\.[A-Za-z0-9_-]{40,3000}$/.test(v);
@@ -20,6 +20,7 @@ export function createRoomSearchTransport(roomId:string,context:string):SearchTr
     if(!object(value)||value.ok!==true||!object(value.result))throw new RoomChatRequestError(503);return value.result;
   };
   return {
+    revalidate:(ids,targetId,signal)=>createRoomChatTransport(roomId,context).authority(ids,signal,targetId),
     async search(criteria,signal){const v=await request("search",criteria,signal);if(!Array.isArray(v.items)||v.items.length>criteria.limit||!v.items.every(result)||!unique(v.items)||!cursor(v.cursor))throw new RoomChatRequestError(503);return v as RoomSearchPage;},
     async context(messageId,position,signal){const v=await request("search-context",{messageId,...(position?{cursor:position}:{})},signal);if(v.targetId!==messageId||!Array.isArray(v.items)||v.items.length>51||!v.items.every(isRoomChatMessage)||v.items.some(m=>m.removed)||!unique(v.items)||!cursor(v.olderCursor)||!cursor(v.newerCursor))throw new RoomChatRequestError(503);return v as RoomSearchWindow;},
   };

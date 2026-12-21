@@ -587,3 +587,24 @@ The existing room subscription and authenticated Socket.IO connection carry coun
 Positive visibility now receives an optional scoped acknowledgement and has a separate four-action burst with bounded client retry; it cannot silently consume the participant-page budget and strand a visible room. Hiding remains immediate even when rate limited. A loading participant panel retains explicit expanded state so the same trigger can close it before a roster arrives. These corrections preserve the conversation and add no message-history reads. See the [TS-CHAT-010A corrective handover](ts-chat-010a-handover.md) for root causes, lifecycle boundaries, rollout order and current validation; the original handover retains its historical evidence.
 
 Deploy **one realtime replica**: the occupancy service holds shared local snapshots and does not provide global counts across independent replicas. Apply `026_chat_room_presence_privacy.sql` first; it adds only the default-false room preference and updates existing privacy guards/notifications. Extend restricted realtime SELECT grants for `user.name` and `account_presence_preference.shareRoomPresence`, retaining existing policy grants. A restricted web writer using column privileges also needs the new preference column. See the [event, grant, resource-limit and manual verification details](ts-chat-010-handover.md). No presence transition, heartbeat or last-seen history is written.
+
+## Message replies and quoted originals (TS-CHAT-021)
+
+Reply in a message menu selects its authored body, including your own message or
+a reply. The composer shows a compact plain-text preview. Switching, Cancel reply
+and Escape preserve the draft; Enter sends, Shift+Enter adds a line and IME Enter
+does not send. An invalidated selection requires explicit cancellation or another
+original, never an automatic ordinary-message fallback. Delivered replies remain
+ordinary chronological messages with one visual quote, without nested threads.
+
+Only a nullable immutable original-message ID is stored. Every public projection
+revalidates the original against current room, membership history, moderation and
+bilateral-block authority. Unavailable originals expose only the unavailable
+state, with no ID, author, excerpt, sequence or reason. Removing a reply does not
+remove its original; removing an original does not remove authorised replies.
+
+A quote uses the existing context controller, account budget, cooldown and request
+epochs. It never marks skipped messages read or fetches all intervening history.
+Creation requires the strict boolean server flag `CHAT_MESSAGE_REPLIES_ENABLED`
+(default false); stored replies are projected independently of this flag. See
+[the detailed contract and qualification](ts-chat-021-handover.md).

@@ -1,11 +1,10 @@
 import type { TrustedMessagingActor } from "../messaging/actor";
 import type { createRoomSearchRepository } from "./search-repository";
-import { mapError } from "./message-api";
+import { mapError,projectMessage } from "./message-api";
 import { assertManagementRequestOrigin, managementResponseHeaders, managementSearchParameters, readManagementJson } from "./management-http";
 import { validateRoomFields, validateRoomUuid } from "./validation";
 import { RoomSearchInputError, RoomSearchTargetError } from "./search-types";
 import { validateRoomSearch } from "./search-validation";
-import type { RoomChatMessage } from "./message-types";
 
 type Service = { actor:TrustedMessagingActor; repository:ReturnType<typeof createRoomSearchRepository> };
 export function createRoomSearchApi(deps: { getService(headers:Headers):Promise<Service>; trustedOrigins():readonly string[]; observe?(operation:"room-search"|"room-search-context",status:number,durationMs:number):void }) {
@@ -25,8 +24,7 @@ export function createRoomSearchApi(deps: { getService(headers:Headers):Promise<
         if(value.cursor!==undefined && (typeof value.cursor!=="string" || value.cursor.length>4096)) throw new RoomSearchInputError();
         const result=await service.repository.context(service.actor,{roomId:id,context,messageId:validateRoomUuid(value.messageId),...(value.cursor===undefined?{}:{cursor:value.cursor as string}),signal:request.signal});
         if(result.items.length>51)throw new Error("Invalid context projection");
-        const message=(m:RoomChatMessage)=>({id:m.id,body:m.body,displayName:m.displayName,createdAt:m.createdAt,isOwnMessage:m.isOwnMessage,removed:m.removed,moderationRevision:m.moderationRevision});
-        return json({ok:true,result:{targetId:result.targetId,items:result.items.map(message),olderCursor:result.olderCursor,newerCursor:result.newerCursor}});
+        return json({ok:true,result:{targetId:result.targetId,items:result.items.map(projectMessage),olderCursor:result.olderCursor,newerCursor:result.newerCursor}});
       }
       const criteria=validateRoomSearch(body),result=await service.repository.search(service.actor,{roomId:id,context,criteria,signal:request.signal});
       if(result.items.length>criteria.limit)throw new Error("Invalid search projection");
