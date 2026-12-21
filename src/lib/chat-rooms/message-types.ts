@@ -9,6 +9,7 @@ export type RoomChatRoom = Readonly<{
   rules: string | null; visibility: RoomVisibility; audience: RoomAudience; status: "active" | "locked" | "archived";
   postingMode: RoomPostingMode; expiresAt: string | null; activeMembers: number; maxMembers: number;
   canSend: boolean; readOnlyMessage: string | null; canLeave: boolean; canManage: boolean; canModerateMessages?: boolean; canManageMembers?: boolean;
+  pinsEnabled?:boolean;
   postingMute?: PostingMuteStatus; repliesEnabled?:boolean; mentionsEnabled?:boolean; mentionRecipientLimit?:number;
 }>;
 export type RoomMessagePage = Readonly<{

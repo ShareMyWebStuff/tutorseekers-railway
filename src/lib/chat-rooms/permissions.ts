@@ -291,6 +291,15 @@ export function canManageRoom(context: RoomPolicyContext): RoomPermissionDecisio
   return context.room?.status === "suspended" ? deny("MANAGEMENT_REQUIRED") : allowed;
 }
 
+// This only gates management. The moderation repository must verify a
+// current case and a prior audited inspection of the exact message.
+export function canManageEvidencePin(context:RoomPolicyContext){
+  const room=context.room;
+  return administrator(context.actor) && canManageRoom(context).allowed &&
+    room?.status==="active" && room.audience!=="supervised" && unexpired(context) &&
+    ownerAvailable(context).allowed && context.blockConflict===false;
+}
+
 export function canReadRoomMessages(context: RoomPolicyContext): RoomPermissionDecision {
   const base = canParticipateInRoom(context);
   if (!base.allowed) {

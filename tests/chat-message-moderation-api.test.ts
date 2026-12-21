@@ -31,6 +31,7 @@ async function fixture(safeguarding = false) {
     async inspect(_actor: unknown, input: unknown) { record("inspect", input); return { caseId, revision: "1", message: { ...hidden, id: messageId, body: "Authorised original evidence", createdAt: date, authorLabel: "Permitted author", removed: false }, actions: detail.actions, nextCursor: null }; },
     async reporterDetails(_actor: unknown, input: unknown) { record("reporterDetails", input); return { caseId, revision: "1", reports: [{ id: randomUUID(), category: "harassment", information: "Permitted protected explanation", reporterIdentityId: "permitted-identity", reporterLabel: "Permitted reporter", createdAt: date }], nextCursor: null }; },
     async candidates(_actor: unknown, input: unknown) { record("candidates", input); return [{ identityId: randomUUID(), name: "Permitted investigator", authority: "room_owner", ...hidden }]; },
+    async setEvidencePin(){return {maximum:null};},
     async act(_actor: unknown, input: unknown) { record("act", input); return { detail: withdraw ? null : detail, withdrawn: withdraw }; },
   } as RoomModerationApiService["repository"];
   const api = createRoomModerationApi({ trustedOrigins: () => [origin], async getService() { calls.push({ name: "authenticate" }); return { actor, repository }; } });

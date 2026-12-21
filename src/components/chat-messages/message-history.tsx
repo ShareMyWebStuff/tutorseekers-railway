@@ -1,6 +1,7 @@
 "use client";
 
 import type { RoomChatMessage } from "@/lib/chat-rooms/message-types";
+import {Pin} from "lucide-react";
 import type { ReactNode } from "react";
 
 function MessageBody({message}:{message:RoomChatMessage}){
@@ -32,7 +33,7 @@ export function roomMessageDate(value: string, clock: ChatClock): string {
   return new Intl.DateTimeFormat("en-GB", { day: "numeric", month: "long", year: "numeric", timeZone: zone }).format(new Date(value));
 }
 
-export function RoomMessageHistory({ messages, clock, provisional = false,provisionalIds, firstUnreadId, actions,ownActions,viewOriginal }: { messages: readonly RoomChatMessage[]; clock: ChatClock; provisional?: boolean;provisionalIds?:ReadonlySet<string>; firstUnreadId?: string | null; actions?(message: RoomChatMessage): ReactNode;ownActions?(message:RoomChatMessage):ReactNode;viewOriginal?(id:string):void }) {
+export function RoomMessageHistory({ messages, clock, provisional = false,provisionalIds, firstUnreadId, actions,ownActions,viewOriginal,pinnedIds }: { pinnedIds?:ReadonlySet<string>; messages: readonly RoomChatMessage[]; clock: ChatClock; provisional?: boolean;provisionalIds?:ReadonlySet<string>; firstUnreadId?: string | null; actions?(message: RoomChatMessage): ReactNode;ownActions?(message:RoomChatMessage):ReactNode;viewOriginal?(id:string):void }) {
   const zone = clock?.timeZone ?? "UTC";
   return <>{messages.map((message, index) => {
     const pending=provisional||provisionalIds?.has(message.id)===true;
@@ -47,6 +48,7 @@ export function RoomMessageHistory({ messages, clock, provisional = false,provis
         {!message.isOwnMessage && !message.removed && <span aria-hidden="true" className="mb-1 flex size-8 shrink-0 items-center justify-center rounded-full bg-soft-honey/70 text-xs font-semibold text-ink-navy">{initials}</span>}
         <div className={`min-w-0 max-w-[85%] space-y-2 rounded-2xl px-3 py-2.5 shadow-sm sm:max-w-[75%] sm:px-4 ${message.isOwnMessage ? "rounded-br-sm bg-beacon-gold text-ink-navy" : "rounded-bl-sm border border-border bg-secondary/65 text-foreground"}`}>
           {!message.removed && <p className="break-words text-xs font-semibold [overflow-wrap:anywhere]">{message.displayName}{message.isOwnMessage ? " · You" : ""}</p>}
+          {!message.removed&&pinnedIds?.has(message.id)&&<span className="inline-flex items-center gap-1 text-xs font-medium"><Pin className="size-3" aria-hidden="true"/>Pinned message</span>}
           {!message.removed&&message.replyTo&&<div data-message-quote className="min-w-0 rounded-lg border-l-4 border-ink-navy/40 bg-background/65 text-foreground">
             {message.replyTo.status==="available"?<button type="button" className="min-h-11 w-full min-w-0 rounded-lg p-2 text-left focus-visible:outline-2 focus-visible:outline-offset-2" aria-label={`View original message from ${message.replyTo.displayName}`} disabled={!viewOriginal} onPointerDown={e=>e.stopPropagation()} onKeyDown={e=>e.stopPropagation()} onClick={()=>{if(message.replyTo?.status==="available")viewOriginal?.(message.replyTo.id);}}><span className="block break-words text-xs font-semibold [overflow-wrap:anywhere]">Reply to {message.replyTo.displayName}</span><span className="block break-words text-xs [overflow-wrap:anywhere]">{message.replyTo.preview}</span></button>:<p className="p-2 text-xs">Original message unavailable</p>}
           </div>}

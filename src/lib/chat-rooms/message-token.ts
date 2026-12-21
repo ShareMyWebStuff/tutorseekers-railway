@@ -10,14 +10,14 @@ const conflict = (): never => { throw new ChatRoomError("CONFLICT"); };
 export function createRoomMessageTokenCodec(secret: string) {
   if (typeof secret !== "string" || secret.length < 32) throw new Error("Configure the existing authentication secret before using room messages.");
   const key = createHash("sha256").update(domain).update("\0").update(secret).digest();
-  const aad = (actor: TrustedMessagingActor, roomId: string, kind: "context" | "before" | "after" | "read") => Buffer.from(JSON.stringify([domain, getMessagingActorIdentity(actor), roomId, kind]));
+  const aad = (actor: TrustedMessagingActor, roomId: string, kind: "context" | "before" | "after" | "read" | "pins") => Buffer.from(JSON.stringify([domain, getMessagingActorIdentity(actor), roomId, kind]));
   return Object.freeze({
-    encode(actor: TrustedMessagingActor, roomId: string, kind: "context" | "before" | "after" | "read", value: Token): string {
+    encode(actor: TrustedMessagingActor, roomId: string, kind: "context" | "before" | "after" | "read" | "pins", value: Token): string {
       const nonce = randomBytes(12), cipher = createCipheriv("aes-256-gcm", key, nonce); cipher.setAAD(aad(actor, roomId, kind));
       const encrypted = Buffer.concat([cipher.update(JSON.stringify(value), "utf8"), cipher.final()]);
       return `v1.${Buffer.concat([nonce, cipher.getAuthTag(), encrypted]).toString("base64url")}`;
     },
-    decode(actor: TrustedMessagingActor, roomId: string, kind: "context" | "before" | "after" | "read", token: unknown): Token {
+    decode(actor: TrustedMessagingActor, roomId: string, kind: "context" | "before" | "after" | "read" | "pins", token: unknown): Token {
       try {
         if (typeof token !== "string" || !/^v1\.[A-Za-z0-9_-]{40,1500}$/.test(token)) return conflict();
         const bytes = Buffer.from(token.slice(3), "base64url"); if (bytes.toString("base64url") !== token.slice(3)) return conflict();

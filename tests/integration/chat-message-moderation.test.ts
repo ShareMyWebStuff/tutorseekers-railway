@@ -449,6 +449,8 @@ test("audited message reporting, isolated safeguarding cases and historical mode
         GRANT SELECT,UPDATE(id) ON chat_room TO "${role}";
         GRANT SELECT ON chat_room_member,chat_room_message TO "${role}";
         GRANT SELECT,INSERT,UPDATE ON chat_room_moderation_case,chat_room_message_report,chat_room_message_moderation,chat_room_moderation_rate_limit,chat_room_message_rate_limit TO "${role}";
+        GRANT SELECT("roomId","messageId",active,revision),UPDATE(active,revision) ON chat_room_message_pin TO "${role}";
+        GRANT INSERT("roomId","actorIdentityId","eventType","pinMessageId") ON chat_room_audit_event TO "${role}";
         GRANT SELECT,INSERT ON chat_room_moderation_action TO "${role}";
         GRANT USAGE ON SEQUENCE chat_room_moderation_change_sequence TO "${role}";
         GRANT EXECUTE ON FUNCTION messaging_trim(text) TO "${role}"`);

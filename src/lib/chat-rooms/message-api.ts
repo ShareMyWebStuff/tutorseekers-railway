@@ -1,3 +1,4 @@
+import {PinCapacityError} from "./pins";
 import { MentionBudgetError } from "./mentions";
 import { validMentions } from "../../../shared/chat-room-mentions";
 import type { TrustedMessagingActor } from "../messaging/actor";
@@ -13,7 +14,7 @@ import { isRoomReplyQuote } from "../../../shared/chat-room-replies";
 
 export type RoomMessageApiService = Readonly<{
   actor: TrustedMessagingActor;
-  repository: Pick<ReturnType<typeof createRoomMessageRepository>, "read" | "send" | "validateVisible" | "reconcile" | "rateLimit"> & Partial<Pick<ReturnType<typeof createRoomMessageRepository>,"suggest">>;
+  repository: Pick<ReturnType<typeof createRoomMessageRepository>, "read" | "send" | "validateVisible" | "reconcile" | "rateLimit"> & Partial<Pick<ReturnType<typeof createRoomMessageRepository>,"suggest"|"pins"|"setPin">>;
 }>;
 type Dependencies = Readonly<{ getService(headers: Headers): Promise<RoomMessageApiService>; trustedOrigins(): readonly string[] }>;
 const messages = {
@@ -68,6 +69,7 @@ function projectRoom(room: RoomChatRoom): RoomChatRoom {
     rules: room.rules, visibility: room.visibility, audience: room.audience, status: room.status, postingMode: room.postingMode,
     expiresAt: room.expiresAt, activeMembers: room.activeMembers, maxMembers: room.maxMembers, canSend: room.canSend,
     readOnlyMessage: room.readOnlyMessage, canLeave: room.canLeave, canManage: room.canManage,
+    ...(room.pinsEnabled?{pinsEnabled:true}:{}),
     ...(room.canModerateMessages === undefined ? {} : { canModerateMessages: room.canModerateMessages }),
     ...(room.canManageMembers === undefined ? {} : { canManageMembers: room.canManageMembers }),
     ...(room.postingMute === undefined ? {} : { postingMute: { muted: room.postingMute.muted, expiresAt: room.postingMute.expiresAt, serverNow: room.postingMute.serverNow } }),...(room.mentionsEnabled===true?{mentionsEnabled:true,mentionRecipientLimit:room.mentionRecipientLimit}:{}),...(room.repliesEnabled===undefined?{}:{repliesEnabled:room.repliesEnabled}) };
@@ -120,6 +122,7 @@ export function createRoomMessageApi(dependencies: Dependencies) {
       }
       return await operation(service, opaque(request.headers.get("X-Chat-Context"), true));
     } catch (error) {
+      if(error instanceof PinCapacityError)return json({ok:false,error:{code:"PIN_LIMIT",maximum:error.maximum}},409);
       const mapped = mapError(error, sending), response = json({ ok: false, error: { code: mapped.code, message: mapped.message } }, mapped.status);
       if (mapped.retryAfter !== undefined) response.headers.set("Retry-After", String(mapped.retryAfter));
       return response;
@@ -151,6 +154,21 @@ export function createRoomMessageApi(dependencies: Dependencies) {
         ...(query.has("before") ? { before: opaque(query.get("before")) } : {}),
         ...(query.has("after") ? { after: opaque(query.get("after")) } : {}), ...(limit === null ? {} : { limit: Number(limit) }) });
       return json({ ok: true, page: projectPage(page) });
+    }),
+    pins:(request:Request,id:string)=>execute(request,"GET",false,async(service,context)=>{
+      managementSearchParameters(request,[]);
+      if(!service.repository.pins)throw new MessageHttpError(503,"UNAVAILABLE");
+      const {items,revision}=await service.repository.pins(service.actor,{roomId:roomId(id),context});
+      return json({ok:true,pins:{items:items.map(({id,displayName,preview,createdAt})=>({id,displayName,preview,createdAt})),revision}});
+    }),
+    setPin:(request:Request,id:string)=>execute(request,"POST",true,async(service,context)=>{
+      managementSearchParameters(request,[]);
+      const input=validateRoomFields(await readManagementJson(request),["messageId","pinned","revision"]);
+      if(typeof input.pinned!=="boolean" || typeof input.revision!=="string")throw new MessageHttpError(400,"INVALID_INPUT");
+      if(!service.repository.setPin)throw new MessageHttpError(503,"UNAVAILABLE");
+      const changed=await service.repository.setPin(service.actor,{roomId:roomId(id),context,
+        messageId:validateRoomUuid(input.messageId),pinned:input.pinned,revision:input.revision});
+      return json({ok:true,changed});
     }),
     suggest:(request:Request,id:string)=>execute(request,"POST",false,async(service,context)=>{
       managementSearchParameters(request,[]);

@@ -41,6 +41,27 @@ export function createRoomNotificationStore(pool: Pick<Pool, "connect">) {
           WHERE i."userId"=$1 AND m."membershipStatus"='active' AND m."roomId"=ANY($2::uuid[])`,[userId,roomIds])).rows;
       }finally{client.release();}
     },
+    // Route a content-free hint only to sessions allowed to see this original.
+    // No grants on the pin table or message body are needed by realtime.
+    async pinViewers(roomId:string,messageId:string,sessions:readonly string[]){
+      if(sessions.length>256)throw new Error("Room session batch exceeded.");
+      const client=await pool.connect();
+      try{
+        return (await client.query<RoomOccupancyCandidate & {sessionExpiresAt:number}>(`SELECT s.id AS "sessionId",me.id AS "userId",me.role,
+          extract(epoch FROM s."expiresAt")::float8*1000 AS "sessionExpiresAt",
+          ${utc('mine."joinedAt"')}||'|'||mine."historyStartSequence"::text||'|'||mine."restrictionRevision"::text AS fence
+          FROM "session" s JOIN "user" me ON me.id=s."userId"
+          JOIN messaging_identity viewer ON viewer."userId"=me.id JOIN messaging_profile mp ON mp."userId"=me.id
+          JOIN chat_room_member mine ON mine."identityId"=viewer.id AND mine."roomId"=$1
+          JOIN chat_room r ON r.id=mine."roomId" JOIN chat_room_message message ON message."roomId"=r.id AND message.id=$2
+          LEFT JOIN messaging_identity oi ON oi.id=r."ownerIdentityId" LEFT JOIN "user" owner ON owner.id=oi."userId"
+          LEFT JOIN messaging_profile op ON op."userId"=owner.id
+          WHERE s.id=ANY($3::text[]) AND s."expiresAt">clock_timestamp() AND message."messageSequence">=mine."historyStartSequence"
+            AND ${roomMessageNotRemovedSql("message")} AND ${unblockedRoomIdentitySql('message."senderIdentityId"', 'mine."identityId"')}
+            AND ${roomReadAccessSql({room:"r",member:"mine",user:"me",profile:"mp",owner:"owner",ownerProfile:"op",identity:'mine."identityId"'})}`,
+          [roomId,messageId,sessions])).rows;
+      }finally{client.release();}
+    },
     async unreadRecipients(batch: RoomUnreadBatch, connectedUsers: readonly string[]): Promise<readonly RoomUnreadTargets[]> {
       if (!connectedUsers.length) return [];
       if (connectedUsers.length > 1_000 || batch.messages.length + batch.rooms.length + batch.users.length > 512) throw new Error("Unread invalidation batch exceeded.");
@@ -196,4 +217,4 @@ export function createRoomNotificationStore(pool: Pick<Pool, "connect">) {
   });
 }
 type Store=ReturnType<typeof createRoomNotificationStore>;
-export type RoomNotificationStore = Omit<Store,"mentionRooms"> & Partial<Pick<Store,"mentionRooms">>;
+export type RoomNotificationStore = Omit<Store,"mentionRooms"|"pinViewers"> & Partial<Pick<Store,"mentionRooms"|"pinViewers">>;

@@ -83,7 +83,7 @@ export function useRoomUnreadProgress(options: Options) {
         && document.visibilityState === "visible" && document.hasFocus()
         // Restoring focus after reporting is not deliberate conversation
         // reading. History/composer focus still supplies normal evidence.
-        && !!document.activeElement && !document.activeElement.closest("[data-message-report-action]") && workspace.contains(document.activeElement);
+        && !!document.activeElement && !document.activeElement.closest("[data-message-report-action],[data-room-pin-action]") && workspace.contains(document.activeElement);
     };
     const active = () => focused() && conversationReadViewport(history) !== null;
     options.controller.setReadEligibility(active);

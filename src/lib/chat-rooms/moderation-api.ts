@@ -8,7 +8,7 @@ import { validateModerationAction, validateModerationInspection, validateModerat
 import { ChatRoomError } from "./types";
 import { StaleModerationCursorError } from "./moderation-pagination";
 import { isSafeguardingAlertSummary } from "../../../shared/chat-safeguarding-alerts";
-import { validateRoomUuid } from "./validation";
+import { validateRoomFields,validateRoomUuid } from "./validation";
 
 export type RoomModerationApiService = Readonly<{ actor: TrustedMessagingActor; repository: ReturnType<typeof createRoomModerationRepository> }>;
 const messages = {
@@ -90,8 +90,15 @@ export function createRoomModerationApi(dependencies: Readonly<{ getService(head
     inspect: (request: Request, caseId: string) => execute(request, "POST", async service => {
       managementSearchParameters(request, []);
       const value = await service.repository.inspect(service.actor, { caseId: target(caseId), ...validateModerationInspection(await readManagementJson(request)) });
-      return json({ ok: true, evidence: { caseId: value.caseId, revision: value.revision, message: { id: value.message.id, body: value.message.body, createdAt: value.message.createdAt, authorLabel: value.message.authorLabel, removed: value.message.removed },
+      return json({ ok: true, evidence: { ...(value.pin?{pin:{pinned:value.pin.pinned,revision:value.pin.revision}}:{}),caseId: value.caseId, revision: value.revision, message: { id: value.message.id, body: value.message.body, createdAt: value.message.createdAt, authorLabel: value.message.authorLabel, removed: value.message.removed },
         actions: value.actions.map(action => ({ id: action.id, kind: action.kind, actorName: action.kind === "report_submitted" ? null : action.actorName, authority: action.kind === "report_submitted" ? "room_member" : action.authority, reason: action.reason, createdAt: action.createdAt })), nextCursor: value.nextCursor } });
+    }),
+    setEvidencePin:(request:Request,caseId:string)=>execute(request,"POST",async service=>{
+      managementSearchParameters(request,[]);
+      const input=validateRoomFields(await readManagementJson(request),["revision","pinned"]);
+      if(typeof input.revision!=="string" || typeof input.pinned!=="boolean")throw new ModerationHttpError(400,"INVALID_INPUT");
+      const {maximum}=await service.repository.setEvidencePin(service.actor,{caseId:target(caseId),revision:input.revision,pinned:input.pinned});
+      return json({ok:true,maximum});
     }),
     reporterDetails: (request: Request, caseId: string) => execute(request, "POST", async service => {
       managementSearchParameters(request, []);

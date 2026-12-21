@@ -83,6 +83,7 @@ jobs:
       - run: npm run realtime:test:db
       - run: node --import tsx --test --test-concurrency=1 tests/integration/chat-content-controls.test.ts tests/integration/chat-content-corrections.test.ts
       - run: npm run chat:test:mentions:db
+      - run: npm run chat:test:pins:db
       - run: npm run chat:test:replies:db
       - run: npm run chat:test:search:db
       - run: npm run build
