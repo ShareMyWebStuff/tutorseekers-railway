@@ -189,3 +189,11 @@ context. Creation is disabled by default (`CHAT_MESSAGE_REPLIES_ENABLED=false`);
 stored replies remain readable. Apply migration 037 and reviewed web grants before
 enabling. See [the reply handover](docs/ts-chat-021-handover.md) for security,
 validation, performance, rollout and rollback.
+
+## Group chat mentions
+
+Use `@` at a word boundary to choose a recent author in the current room.
+Only explicit selections notify. Room notifications now include **Mentions only**.
+Creation defaults to off. Apply migration 038 and update restricted grants before
+deploying these binaries. See the [rollout guide](docs/chat-production-deployment.md#room-mentions)
+and [TS-CHAT-022 handover](docs/ts-chat-022-handover.md).

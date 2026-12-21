@@ -314,3 +314,12 @@ projection and never restores an abandoned composer selection. Historical contex
 own acknowledgements and late HTTP responses follow the same confidentiality
 rules. No descendant body, author, reporting reason or extra public event is
 published. See [TS-CHAT-021](ts-chat-021-handover.md).
+
+## Mentions and removal
+
+A structured mention stores a generic text marker. Moderation evidence, search
+snippets, reply previews and copied plain text do not need a private mention
+label. A removed message loses its mention projection and its contribution to
+any private alert. Restoration does not replay notifications. Membership,
+account and block changes trigger fresh permission checks. Moderation roles
+confer no additional suggestion or mention privileges.

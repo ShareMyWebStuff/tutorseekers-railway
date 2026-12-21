@@ -3,7 +3,7 @@ import { messagingExpectedSessionHeader, messagingExpectedUserHeader } from "../
 import { MessagingClientError } from "../../messaging/client/errors";
 
 export type GroupNotificationUpdate = Pick<GroupNotificationPreferences, "enabled" | "sound" | "content" | "revision">;
-export type RoomNotificationUpdate = { revision: string; mode: "inherit" | "enabled" | "muted"; muteFor?: 3600 | 28800 | 86400 | 604800 };
+export type RoomNotificationUpdate = { revision: string; mode: "inherit" | "enabled" | "mentions" | "muted"; muteFor?: 3600 | 28800 | 86400 | 604800 };
 export function createGroupNotificationApi(identity: { userId: string; sessionId: string }, fetcher: typeof fetch = fetch) {
   async function request(path: string, signal: AbortSignal, input?: object, context?: string): Promise<Record<string, unknown>> {
     if (signal.aborted) throw new DOMException("Request cancelled", "AbortError");

@@ -8,10 +8,10 @@ type Metric = ContentReason | "allowed" | "configuration_failure" | "enforcement
 const counts: Record<Metric, number> = { allowed: 0, SPAM_BURST: 0, SPAM_DUPLICATE: 0, CONTENT_LINKS: 0, CONTENT_CONTACT: 0, CONTENT_PHRASE: 0, configuration_failure: 0, enforcement_failure: 0 };
 const observe = (label: Metric) => { counts[label] = Math.min(Number.MAX_SAFE_INTEGER, counts[label] + 1); };
 export const chatContentMetrics = () => ({ ...counts });
-export async function lockContentSender(tx: ChatRoomTransaction) {
+export async function lockContentSender(tx: ChatRoomTransaction, mentions=false) {
   // One namespace/account lock after the canonical account/session/room locks.
   // This path never locks another room or another sender after acquiring it.
-  if (process.env.CHAT_SPAM_CONTROLS_ENABLED === "true") {
+  if (mentions || process.env.CHAT_SPAM_CONTROLS_ENABLED === "true") {
     const result = await tx.client.query<{ now: string }>(`WITH acquired AS MATERIALIZED
       (SELECT pg_advisory_xact_lock(hashtextextended('chat-content:'||$1::text,0)))
       SELECT (extract(epoch FROM clock_timestamp())*1000)::text AS now FROM acquired`, [tx.actor.identityId]);
@@ -19,14 +19,19 @@ export async function lockContentSender(tx: ChatRoomTransaction) {
   }
 }
 type Acceptance = Readonly<{ policy: ContentPolicy; fingerprint: string | null; now: string }>;
-export async function enforceChatContent(tx: ChatRoomTransaction, roomId: string, body: string): Promise<Acceptance | null> {
+export async function enforceChatContent(tx: ChatRoomTransaction, roomId: string, body: string, withoutMentions?:string): Promise<Acceptance | null> {
   let policy: ContentPolicy;
   try { policy = readContentPolicy(); } catch (error) { observe(error instanceof ContentConfigurationError ? "configuration_failure" : "enforcement_failure"); throw new ChatRoomError("UNAVAILABLE"); }
   if (!policy.content && !policy.spam) return null;
   const normalized = normalizeChatContent(body), content = evaluateChatContent(policy, normalized, tx.actor.role);
   if (content.action !== "ALLOW") { observe(content.reason); throw new ContentPolicyError(content); }
+  if(withoutMentions!==undefined){
+    const stripped=evaluateChatContent(policy,normalizeChatContent(withoutMentions),tx.actor.role);
+    if(stripped.action!=="ALLOW"){observe(stripped.reason);throw new ContentPolicyError(stripped);}
+  }
   if (!policy.spam) { observe("allowed"); return null; }
-  const fingerprint = [...normalized].length >= 12 ? createHmac("sha256", Buffer.from(policy.fingerprintKey, "hex")).update(JSON.stringify(["chat-content-v1", tx.actor.identityId, roomId, normalized])).digest("hex") : null;
+  const comparable=withoutMentions?.trim()?normalizeChatContent(withoutMentions):normalized;
+  const fingerprint = [...comparable].length >= 12 ? createHmac("sha256", Buffer.from(policy.fingerprintKey, "hex")).update(JSON.stringify(["chat-content-v1", tx.actor.identityId, roomId, comparable])).digest("hex") : null;
   try {
     const now = (await tx.client.query<{ now: string }>("SELECT clock_timestamp()::text AS now")).rows[0].now;
     // Each indexed query reads at most its configured allowance, never history.

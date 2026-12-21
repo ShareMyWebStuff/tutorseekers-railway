@@ -115,8 +115,8 @@ test("chat tables/functions do not grant PUBLIC, realtime or notification reader
   const functions = (await f.pool.query<{ name: string; definer: boolean; settings: string[]; publicExecute: boolean }>(`SELECT p.proname AS name,p.prosecdef AS definer,p.proconfig AS settings,
     EXISTS(SELECT 1 FROM aclexplode(COALESCE(p.proacl,acldefault('f',p.proowner))) a WHERE a.grantee=0 AND a.privilege_type='EXECUTE') AS "publicExecute"
     FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname=$1 AND p.proname LIKE 'chat_room_%'`, [f.schema])).rows;
-  assert.equal(functions.length, 27);
-  for (const name of ["chat_room_guard_message_reply", "chat_room_moderation_guard_case", "chat_room_moderation_guard_report", "chat_room_moderation_guard_action", "chat_room_moderation_guard_state", "chat_room_moderation_publish_change", "chat_room_guard_member_moderation_operation", "chat_room_guard_posting_mute", "chat_room_guard_posting_message", "chat_room_live_posting_changed"]) assert(functions.some(item => item.name === name));
+  assert.equal(functions.length, 28);
+  for (const name of ["chat_room_guard_mentions", "chat_room_guard_message_reply", "chat_room_moderation_guard_case", "chat_room_moderation_guard_report", "chat_room_moderation_guard_action", "chat_room_moderation_guard_state", "chat_room_moderation_publish_change", "chat_room_guard_member_moderation_operation", "chat_room_guard_posting_mute", "chat_room_guard_posting_message", "chat_room_live_posting_changed"]) assert(functions.some(item => item.name === name));
   for (const item of functions) { assert.equal(item.definer, false); assert.equal(item.publicExecute, false); assert(item.settings.includes("search_path=pg_catalog")); }
   for (const lane of ["realtime", "push", "email"] as const) {
     const role = `chat_test_${lane}_${randomUUID().replaceAll("-", "")}`; assert.match(role, /^chat_test_[a-z]+_[a-f0-9]{32}$/);

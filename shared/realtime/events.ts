@@ -39,6 +39,7 @@ export interface ServerToClientEvents {
   "chat:room:typing-changed": (payload: RoomTypingChanged) => void;
   "chat:room:occupancy": (payload: RoomOccupancySummary) => void;
   "chat:room:occupancy-unavailable": (payload: RoomOccupancyUnavailableEvent) => void;
+  "chat:room:mentions-reset": (payload: RoomChangedEvent) => void;
   "chat:room:changed": (payload: RoomChangedEvent) => void;
   "chat:room:access-changed": (payload: RoomChangedEvent) => void;
   "chat:room:unavailable": (payload: RoomUnavailableEvent) => void;

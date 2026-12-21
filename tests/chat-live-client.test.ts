@@ -113,12 +113,13 @@ async function fixture(t: TestContext) {
   return { realtime, controller, reads, render, settle, root, dom, page(value: RoomMessagePage) { currentPage = value; }, async room(value: string) { selected = value; await render(); } };
 }
 
-test("StrictMode subscribes with four bounded listeners including moderation, catches up after ACK and cleans obsolete rooms", async t => {
+test("StrictMode subscribes with five bounded listeners including moderation and mention resets, catches up after ACK and cleans obsolete rooms", async t => {
   const view = await fixture(t); const ack = deferred<RoomSubscriptionAcknowledgement>(); view.realtime.acknowledge = () => ack.promise;
-  await view.render(); assert.equal(view.realtime.eventCount, 4);
+  await view.render(); assert.equal(view.realtime.eventCount, 5);
+  assert.equal(view.realtime.events.get("chat:room:mentions-reset")?.size,1);
   const current = view.realtime.requests.at(-1)!; ack.resolve({ ok: true, ...current }); await view.settle();
   assert.deepEqual(view.reads, [{ after: "after-100" }]); assert(view.dom.window.document.body.textContent?.includes("Live updates connected"));
-  await view.room(otherId); assert.equal(view.realtime.eventCount, 4); assert(view.realtime.removed.some(value => value.subscriptionId === current.subscriptionId));
+  await view.room(otherId); assert.equal(view.realtime.eventCount, 5); assert(view.realtime.removed.some(value => value.subscriptionId === current.subscriptionId));
   view.reads.length = 0;
   await act(async () => { view.realtime.emit("chat:room:changed", { version: 1, ...current }); await flushWork(); }); await view.settle();
   assert.equal(view.reads.length, 0);
@@ -133,7 +134,7 @@ test("duplicate/out-of-order room hints coalesce; reconnect catches up without a
   assert.equal(view.controller.getSnapshot().messages.at(-1)?.id, "message-103");
   await act(async () => view.realtime.connection(false)); view.page(page(104));
   await act(async () => view.realtime.connection(true)); await view.settle(2_200);
-  assert.equal(view.controller.getSnapshot().messages.at(-1)?.id, "message-104"); assert.equal(view.realtime.eventCount, 4);
+  assert.equal(view.controller.getSnapshot().messages.at(-1)?.id, "message-104"); assert.equal(view.realtime.eventCount, 5);
 });
 
 for (const failure of ["null", "rejection"] as const) {
@@ -253,7 +254,7 @@ test("R45 StrictMode retires only established sources and ignores callbacks from
   assert.deepEqual(snapshot().messages.at(-1)?.replyTo,{status:"unavailable"});
   await tick(150); await tick(2100);
   assert.equal(view.reads.length,2);
-  assert.equal(view.realtime.eventCount,4);
+  assert.equal(view.realtime.eventCount,5);
   assert.equal(snapshot().messages.at(-1)?.replyTo?.status,"available");
   await act(async()=>view.root.unmount());
   await tick(60000);

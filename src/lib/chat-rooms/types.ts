@@ -131,7 +131,7 @@ export type MembershipChange = Readonly<{
 export type ChatRoomPage<Item> = Readonly<{ items: readonly Item[]; nextCursor: string | null }>;
 
 export type ChatRoomErrorCode = "AUTHENTICATION_REQUIRED" | "NOT_AUTHORIZED" | "INVALID_INPUT" | "UNAVAILABLE" |
-  "CONFLICT" | "CAPACITY_EXCEEDED" | "IDEMPOTENCY_CONFLICT" | "REPLY_TARGET_UNAVAILABLE" | "REPLIES_DISABLED";
+  "CONFLICT" | "CAPACITY_EXCEEDED" | "IDEMPOTENCY_CONFLICT" | "REPLY_TARGET_UNAVAILABLE" | "REPLIES_DISABLED" | "MENTION_UNAVAILABLE" | "MENTION_LIMIT";
 export class ChatRoomError extends Error {
   constructor(readonly code: ChatRoomErrorCode, readonly reason?: RoomDenialReason) {
     super("The chat room operation could not be completed.");

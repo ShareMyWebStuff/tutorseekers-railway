@@ -1,5 +1,6 @@
 import type { Pool, PoolClient } from "pg";
 import { roomRepliesEnabled } from "./reply-policy";
+import {validateNewMentions,type DecodedMentions} from "./mentions";
 import { enforceChatContent, lockContentSender, recordChatAcceptance } from "./content-enforcement";
 import { publishRealtimeEvent } from "../../../shared/server/realtime-event-publisher";
 import { roomMessageNotRemovedSql, safeRoomMessageColumns } from "../../../shared/server/room-message-visibility-sql";
@@ -591,20 +592,21 @@ export async function admitApprovedMemberInTransaction(
 export async function persistRoomMessageInTransaction(tx: ChatRoomTransaction, input: Readonly<{ roomId: string; generation: string; body: string; key: string | null;
   /** Only a verified continuous-admission context may supply this replay floor.
    * Public canonical operations keep their existing exact-generation rule. */
-  replayGenerationFloor?: string; replyToMessageId?:string }>) {
+  replayGenerationFloor?: string; mentions?:DecodedMentions; replyToMessageId?:string }>) {
   const replyTo=input.replyToMessageId===undefined?null:validateRoomUuid(input.replyToMessageId);
   // A safely readable, previously committed acknowledgement does not create
   // new content or notification. Preserve its original admission/body fences.
   allow(canSendRoomMessage({ ...tx.context, postingMute: undefined, expectedGeneration: undefined }));
   currentGeneration(currentMember(tx.context), input.generation);
-  const sendNow = await lockContentSender(tx);
+  const spans=JSON.stringify(input.mentions?.spans??[]);
+  const sendNow = await lockContentSender(tx,!!input.mentions);
   // A queued sender lock can cross the room's expiry. Recheck database time
   // before even an authorised replay; disabled controls keep the original path.
   if (sendNow !== undefined) allow(canSendRoomMessage({ ...tx.context, now: sendNow, postingMute: undefined, expectedGeneration: undefined }));
   if (input.key) {
-    const existing = (await tx.client.query<ChatRoomMessage & { matchesBody: boolean }>(`SELECT ${safeRoomMessageColumns()},(message.body=$3 AND message."replyToMessageId" IS NOT DISTINCT FROM $4::uuid) AS "matchesBody"
+    const existing = (await tx.client.query<ChatRoomMessage & { matchesBody: boolean }>(`SELECT ${safeRoomMessageColumns()},(message.body=$3 AND message."mentionSpans"=$5::jsonb AND message."replyToMessageId" IS NOT DISTINCT FROM $4::uuid) AS "matchesBody"
       FROM chat_room_message message LEFT JOIN chat_room_message_moderation moderation ON moderation."messageId"=message.id
-      WHERE message."senderIdentityId"=$1 AND message."clientMessageId"=$2`, [tx.actor.identityId, input.key, input.body,replyTo])).rows[0];
+      WHERE message."senderIdentityId"=$1 AND message."clientMessageId"=$2`, [tx.actor.identityId, input.key, input.body,replyTo,spans])).rows[0];
     if (existing) {
       const { matchesBody, ...message } = existing;
       const sameAdmissionReplay = input.replayGenerationFloor !== undefined
@@ -626,9 +628,10 @@ export async function persistRoomMessageInTransaction(tx: ChatRoomTransaction, i
       [replyTo,input.roomId,currentMember(tx.context).historyStartSequence,tx.actor.identityId]);
     if(!target.rows.length)throw new ChatRoomError("REPLY_TARGET_UNAVAILABLE");
   }
-  const acceptance = await enforceChatContent(tx, input.roomId, input.body);
+  if(input.mentions)await validateNewMentions(tx,input.mentions,sendNow??tx.context.now);
+  const acceptance = await enforceChatContent(tx, input.roomId, input.body,input.mentions?.plain);
   try {
-    const result = await tx.client.query<ChatRoomMessage>(`INSERT INTO chat_room_message ("roomId","senderIdentityId","senderMembershipGeneration",body,"clientMessageId","replyToMessageId") VALUES ($1,$2,$3,$4,$5,$6) RETURNING ${messageColumns},"replyToMessageId"`, [input.roomId, tx.actor.identityId, input.generation, input.body, input.key,replyTo]);
+    const result = await tx.client.query<ChatRoomMessage>(`INSERT INTO chat_room_message ("roomId","senderIdentityId","senderMembershipGeneration",body,"clientMessageId","replyToMessageId","mentionSpans") VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb) RETURNING ${messageColumns},"replyToMessageId"`, [input.roomId, tx.actor.identityId, input.generation, input.body, input.key,replyTo,spans]);
     await recordChatAcceptance(tx, input.roomId, result.rows[0].id, acceptance);
     return { message: { ...result.rows[0], removed: false, moderationRevision: "0" }, idempotent: false };
   } catch (error) {

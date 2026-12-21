@@ -9,6 +9,7 @@ import type { RoomOccupancySource } from "./room-occupancy-controller";
 import { isRoomMessageModerated } from "../../../shared/realtime/room-moderation-events";
 
 type Options = {
+  mentionsChanged?():void;
   roomId: string; controller: RoomChatController; enabled: boolean; ready: boolean;
   canRefresh(): boolean;
   beforeUpdate(): boolean;
@@ -76,6 +77,13 @@ export function useRealtimeRoomMessages(options: Options) {
     // Register before subscribing: an event preceding the acknowledgement must
     // not fall into the initial-load/subscription gap.
     const cleanups = [
+      subscribeEvent("chat:room:mentions-reset",value=>{
+        if(stopped||!isRoomChangedEvent(value)||!matches(value))return;
+        const snapshot=controller.getSnapshot();
+        if(!snapshot.room?.mentionsEnabled&&!snapshot.messages.some(m=>m.mentions)&&!snapshot.ownMessages.some(m=>m.mentions))return;
+        latest.current.mentionsChanged?.();
+        connected();
+      }),
       subscribeEvent("chat:room:changed", value => { if (!stopped && isRoomChangedEvent(value) && matches(value)) connected(); }),
       subscribeEvent("chat:room-message-moderated", value => {
         if (stopped || !isRoomMessageModerated(value) || !matches(value)) return;

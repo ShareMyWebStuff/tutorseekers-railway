@@ -1,3 +1,5 @@
+import { MentionBudgetError } from "./mentions";
+import { validMentions } from "../../../shared/chat-room-mentions";
 import type { TrustedMessagingActor } from "../messaging/actor";
 import { ContentPolicyError } from "./content-policy";
 import { MessagingError } from "../messaging/types";
@@ -11,10 +13,11 @@ import { isRoomReplyQuote } from "../../../shared/chat-room-replies";
 
 export type RoomMessageApiService = Readonly<{
   actor: TrustedMessagingActor;
-  repository: Pick<ReturnType<typeof createRoomMessageRepository>, "read" | "send" | "validateVisible" | "reconcile" | "rateLimit">;
+  repository: Pick<ReturnType<typeof createRoomMessageRepository>, "read" | "send" | "validateVisible" | "reconcile" | "rateLimit"> & Partial<Pick<ReturnType<typeof createRoomMessageRepository>,"suggest">>;
 }>;
 type Dependencies = Readonly<{ getService(headers: Headers): Promise<RoomMessageApiService>; trustedOrigins(): readonly string[] }>;
 const messages = {
+  MENTION_UNAVAILABLE:"One or more selected mentions are unavailable. Remove or reselect them before sending.",
   REPLY_TARGET_UNAVAILABLE:"This message is no longer available to reply to.",
   REPLIES_DISABLED:"Replies are currently unavailable. Cancel the reply to send an ordinary message.",
   SPAM_BURST: "You're sending messages too quickly. Please wait before sending another message.",
@@ -39,12 +42,13 @@ class MessageHttpError extends Error {
 }
 const json = (body: unknown, status = 200) => Response.json(body, { status, headers: managementResponseHeaders });
 export function mapError(error: unknown, sending: boolean): MessageHttpError {
+  if(error instanceof MentionBudgetError)return new MessageHttpError(429,"RATE_LIMITED",error.retryAfter);
   if (error instanceof MessageHttpError) return error;
   if (sending && error instanceof ContentPolicyError) return new MessageHttpError(error.decision.action === "COOLDOWN" ? 429 : 400, error.decision.reason, error.decision.retryAfter || undefined);
   if (error instanceof ManagementRequestError) return new MessageHttpError(error.status, error.code);
   if ((error instanceof MessagingError || error instanceof ChatRoomError) && error.code === "AUTHENTICATION_REQUIRED") return new MessageHttpError(401, "AUTHENTICATION_REQUIRED");
   if (!(error instanceof ChatRoomError)) return new MessageHttpError(503, "UNAVAILABLE");
-  if(error.code==="REPLY_TARGET_UNAVAILABLE"||error.code==="REPLIES_DISABLED")return new MessageHttpError(400,error.code);
+  if(error.code==="MENTION_UNAVAILABLE"||error.code==="REPLY_TARGET_UNAVAILABLE"||error.code==="REPLIES_DISABLED")return new MessageHttpError(400,error.code);
   if (error.code === "INVALID_INPUT") return new MessageHttpError(400, "INVALID_INPUT");
   if (error.code === "CONFLICT") return new MessageHttpError(409, "CONFLICT");
   if (error.code === "IDEMPOTENCY_CONFLICT") return new MessageHttpError(409, "IDEMPOTENCY_CONFLICT");
@@ -66,11 +70,12 @@ function projectRoom(room: RoomChatRoom): RoomChatRoom {
     readOnlyMessage: room.readOnlyMessage, canLeave: room.canLeave, canManage: room.canManage,
     ...(room.canModerateMessages === undefined ? {} : { canModerateMessages: room.canModerateMessages }),
     ...(room.canManageMembers === undefined ? {} : { canManageMembers: room.canManageMembers }),
-    ...(room.postingMute === undefined ? {} : { postingMute: { muted: room.postingMute.muted, expiresAt: room.postingMute.expiresAt, serverNow: room.postingMute.serverNow } }),...(room.repliesEnabled===undefined?{}:{repliesEnabled:room.repliesEnabled}) };
+    ...(room.postingMute === undefined ? {} : { postingMute: { muted: room.postingMute.muted, expiresAt: room.postingMute.expiresAt, serverNow: room.postingMute.serverNow } }),...(room.mentionsEnabled===true?{mentionsEnabled:true}:{}),...(room.repliesEnabled===undefined?{}:{repliesEnabled:room.repliesEnabled}) };
 }
 export function projectMessage(message: RoomChatMessage): RoomChatMessage {
+  if(message.mentions!==undefined && (message.removed||!validMentions(message.body,message.mentions,true)))throw new MessageHttpError(503,"UNAVAILABLE");
   if(message.replyTo!==undefined&&(!isRoomReplyQuote(message.replyTo)||message.removed))throw new MessageHttpError(503,"UNAVAILABLE");
-  return { id: message.id, body: message.body, createdAt: message.createdAt, displayName: message.displayName, isOwnMessage: message.isOwnMessage,
+  return { id: message.id, body: message.body, ...(message.mentions?{mentions:message.mentions.map(({start,end,label,isCurrentUser})=>({start,end,label,isCurrentUser}))}:{}), createdAt: message.createdAt, displayName: message.displayName, isOwnMessage: message.isOwnMessage,
     ...(message.removed === undefined ? {} : { removed: message.removed }),
     ...(message.moderationRevision === undefined ? {} : { moderationRevision: message.moderationRevision }),...(message.replyTo===undefined?{}:{replyTo:message.replyTo.status==="unavailable"?{status:"unavailable" as const}:{status:"available" as const,id:message.replyTo.id,displayName:message.replyTo.displayName,preview:message.replyTo.preview,moderationRevision:message.replyTo.moderationRevision}}) };
 }
@@ -100,7 +105,7 @@ function projectSend(result: RoomMessageSendResult): RoomMessageSendResult {
  * authenticated encryption binds the account/session/room/original membership.
  * No sender, generation, read cursor or role is accepted from the browser. */
 export function createRoomMessageApi(dependencies: Dependencies) {
-  async function execute(request: Request, method: "GET" | "POST", sending: boolean, operation: (service: RoomMessageApiService, context: string) => Promise<Response>) {
+  async function execute(request: Request, method: "GET" | "POST", sending: boolean, operation: (service: RoomMessageApiService, context: string) => Promise<Response>,suggestion=false) {
     try {
       if (request.method !== method) {
         const response = json({ ok: false, error: { code: "FORBIDDEN", message: messages.FORBIDDEN } }, 405);
@@ -108,7 +113,7 @@ export function createRoomMessageApi(dependencies: Dependencies) {
       }
       assertManagementRequestOrigin(request, method, dependencies.trustedOrigins());
       const service = await dependencies.getService(request.headers);
-      const rate = await service.repository.rateLimit(service.actor, { action: sending ? "message-send" : "message-read" });
+      const rate = await service.repository.rateLimit(service.actor, { action: suggestion?"mention-search":sending ? "message-send" : "message-read" });
       if (!rate.allowed) {
         if (!Number.isFinite(rate.retryAfter) || rate.retryAfter < 0) throw new MessageHttpError(503, "UNAVAILABLE");
         throw new MessageHttpError(429, "RATE_LIMITED", Math.max(1, Math.ceil(rate.retryAfter)));
@@ -147,11 +152,19 @@ export function createRoomMessageApi(dependencies: Dependencies) {
         ...(query.has("after") ? { after: opaque(query.get("after")) } : {}), ...(limit === null ? {} : { limit: Number(limit) }) });
       return json({ ok: true, page: projectPage(page) });
     }),
+    suggest:(request:Request,id:string)=>execute(request,"POST",false,async(service,context)=>{
+      managementSearchParameters(request,[]);
+      const input=validateRoomFields(await readManagementJson(request),["query","limit"]);
+      if(!service.repository.suggest)throw new MessageHttpError(503,"UNAVAILABLE");
+      const items=await service.repository.suggest(service.actor,{roomId:roomId(id),context,query:input.query as string,limit:input.limit===undefined?10:input.limit as number});
+      return json({ok:true,items:items.map(({label,reference})=>({label,reference}))});
+    },true),
     send: (request: Request, id: string) => execute(request, "POST", true, async (service, context) => {
       managementSearchParameters(request, []);
-      const body = validateRoomFields(await readManagementJson(request), ["body", "clientMessageId","replyToMessageId"]);
+      const body = validateRoomFields(await readManagementJson(request), ["body", "clientMessageId","replyToMessageId","mentions"]);
+      if(body.mentions!==undefined && !validMentions(validateRoomMessageBody(body.body),body.mentions,false))throw new MessageHttpError(400,"INVALID_INPUT");
       const result = await service.repository.send(service.actor, { roomId: roomId(id), context,
-        body: validateRoomMessageBody(body.body), clientMessageId: validateRoomUuid(body.clientMessageId),...(body.replyToMessageId===undefined?{}:{replyToMessageId:validateRoomUuid(body.replyToMessageId)}) });
+        body: validateRoomMessageBody(body.body), ...(body.mentions===undefined?{}:{mentions:body.mentions}), clientMessageId: validateRoomUuid(body.clientMessageId),...(body.replyToMessageId===undefined?{}:{replyToMessageId:validateRoomUuid(body.replyToMessageId)}) });
       return json({ ok: true, result: projectSend(result) });
     }),
     authority: (request: Request, id: string) => execute(request, "POST", false, async (service, context) => {

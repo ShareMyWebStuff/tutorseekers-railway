@@ -66,7 +66,8 @@ export function createRoomSearchController(transport:SearchTransport,denied:()=>
     deny(){cancel();clearTimer();ready=false;update({...initial});},
     moderated(messageId:string){cancel(false);const affected=state.window?.items.some(i=>i.id===messageId),quotes=state.window?.items.some(i=>i.replyTo?.status==="available"&&i.replyTo.id===messageId);
       const window=affected&&!quotes?null:quotes&&state.window?{...state.window,items:state.window.items.filter(i=>i.id!==messageId).map(i=>i.replyTo?.status==="available"&&i.replyTo.id===messageId?{...i,replyTo:{status:"unavailable" as const}}:i)}:state.window;
-      update({items:state.items.filter(i=>i.id!==messageId),cursor:null,window,selectedId:affected?null:state.selectedId,contextBusy:false,status:"stale",notice:"Message visibility changed. Submit again for current results."});},
+      const safeWindow=window?.items.some(m=>m.mentions)?{...window,items:window.items.map(m=>m.mentions?{...m,mentions:undefined}:m)}:window;
+      update({items:state.items.filter(i=>i.id!==messageId),cursor:null,window:safeWindow,selectedId:affected?null:state.selectedId,contextBusy:false,status:"stale",notice:"Message visibility changed. Submit again for current results."});},
     async refreshWindow(){
       if(!ready||stopped||!state.window||!transport.revalidate)return;
       if(active){refreshPending=true;return;}refreshPending=false;const window=state.window;

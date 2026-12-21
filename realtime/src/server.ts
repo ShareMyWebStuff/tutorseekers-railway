@@ -163,9 +163,24 @@ export function createRealtimeServer<Events extends EventContract<Events> = Serv
     recover() { rooms.contentRecovery(); groupUnread.recover(); groupNotifications.recover(); },
     onError: () => logger.warn("chat_moderation_invalidation_failed"),
   });
+  const handlers=createDatabaseEventHandlers(connectionManager, store.messaging);
+  const retireMentions=async(userId:string)=>{
+    if(!store.rooms?.mentionRooms)return;
+    const ids=rooms.subscribedRooms();
+    for(let i=0;i<ids.length;i+=256){
+      const batch=ids.slice(i,i+256);
+      try{
+        for(const row of await store.rooms.mentionRooms(userId,batch))rooms.invalidateMentions(row.roomId);
+      }catch{
+        for(const id of batch)rooms.invalidateMentions(id);
+        logger.warn("chat_mention_invalidation_failed");
+      }
+    }
+  };
   const dispatcher = createEventDispatcher({
     handlers: {
-      ...createDatabaseEventHandlers(connectionManager, store.messaging),
+      ...handlers,
+      "user.access_changed": async event=>{await Promise.all([handlers["user.access_changed"](event),retireMentions(event.userId)]);},
       "chat.room.message_moderated": async () => { /* Captured before coalescing below. */ },
       "chat.moderation.case_changed": async () => { /* Protected audience batch below. */ },
       "chat.moderation.investigator_withdrawn": async () => { /* Exact own investigator cache batch below. */ },
@@ -174,7 +189,7 @@ export function createRealtimeServer<Events extends EventContract<Events> = Serv
       "chat.room.access_changed": async () => { /* Fenced before bounded dispatch below. */ },
       "chat.room.membership_changed": async () => { /* Exact member fenced before dispatch. */ },
       "chat.room.posting_changed": async () => { /* Posting alone fenced before dispatch; reading and occupancy remain. */ },
-      "chat.room.account_changed": async () => { /* Fenced before bounded dispatch below. */ },
+      "chat.room.account_changed": async event=>retireMentions(event.userId),
       "chat.room.read_changed": async event => { groupUnread.ownRead(event.userId); },
       ...options.notificationHandlers?.(connectionManager),
     },
@@ -211,7 +226,7 @@ export function createRealtimeServer<Events extends EventContract<Events> = Serv
         if (event.type === "session.revoked") { typing.invalidateSession(event.sessionId); presence.invalidateSession(event.sessionId); rooms.invalidateSession(event.sessionId); }
         else if (event.type === "user.access_changed") { typing.invalidateUser(event.userId); presence.invalidateUser(event.userId); rooms.invalidateUser(event.userId); }
         else if (event.type === "chat.room.access_changed") rooms.invalidateRoom(event.roomId);
-        else if (event.type === "chat.room.membership_changed") rooms.invalidateMembership(event.roomId, event.userId);
+        else if (event.type === "chat.room.membership_changed") { rooms.invalidateMentions(event.roomId); rooms.invalidateMembership(event.roomId, event.userId); }
         else if (event.type === "chat.room.posting_changed") rooms.invalidatePosting(event.roomId, event.userId);
         else if (event.type === "chat.room.account_changed") rooms.invalidateUser(event.userId);
         else if (event.type === "conversation.capabilities_changed") { typing.invalidateConversation(event.conversationId); presence.invalidateConversation(event.conversationId); }
