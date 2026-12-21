@@ -64,6 +64,12 @@ export function createRoomSearchController(transport:SearchTransport,denied:()=>
     clear(){cancel();update({...initial,open:state.open,cooldownUntil:state.cooldownUntil,limited:state.limited,readPaused:state.readPaused,historical:state.historical,window:state.window,selectedId:state.selectedId,navigationRevision:state.navigationRevision});},
     invalidate(){cancel(false);update({items:[],cursor:null,window:null,selectedId:null,contextBusy:false,status:state.submitted?"stale":"initial",notice:state.submitted?"Check current access, then submit your search again.":""});},
     deny(){cancel();clearTimer();ready=false;update({...initial});},
+    retireMentions(){
+      // Historical context has its own requests and can outlive the live window.
+      if (active?.kind === "context" || active?.kind === "refresh" || state.window?.items.some(m=>m.mentions?.length)) {
+        controller.invalidate();
+      }
+    },
     moderated(messageId:string){cancel(false);const affected=state.window?.items.some(i=>i.id===messageId),quotes=state.window?.items.some(i=>i.replyTo?.status==="available"&&i.replyTo.id===messageId);
       const window=affected&&!quotes?null:quotes&&state.window?{...state.window,items:state.window.items.filter(i=>i.id!==messageId).map(i=>i.replyTo?.status==="available"&&i.replyTo.id===messageId?{...i,replyTo:{status:"unavailable" as const}}:i)}:state.window;
       const safeWindow=window?.items.some(m=>m.mentions)?{...window,items:window.items.map(m=>m.mentions?{...m,mentions:undefined}:m)}:window;

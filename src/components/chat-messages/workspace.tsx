@@ -186,7 +186,10 @@ export function RoomChatWorkspace({ roomId, shell, scope, query }: { roomId: str
       }
       setOccupancySource(source);
     },
-    mentionsChanged:()=>{flushSync(()=>{controller.retireMentions();searchController.setReady(false);});searchController.setReady(true);},
+    mentionsChanged:()=>flushSync(()=>{
+      searchController.retireMentions();
+      return controller.retireMentions();
+    }),
     messageModerated: (id,_revision,removed)=>{flushSync(()=>searchController.moderated(id));if(removed===false)void searchController.refreshWindow();},
     canRefresh: () => !suspended.current && document.visibilityState !== "hidden" && controller.getSnapshot().access === "ready",
     beforeUpdate: () => capture("newer", true),

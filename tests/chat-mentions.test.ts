@@ -1,4 +1,5 @@
 import {test} from "node:test";
+import {createRoomSearchController} from "../src/components/chat-messages/search-controller";
 import assert from "node:assert/strict";
 import {randomUUID} from "node:crypto";
 import {editSelections,insertMention,mentionQuery} from "../src/components/chat-messages/mention-edit";
@@ -54,6 +55,52 @@ test("versioned private event, mixed aggregation, one sound and exact withdrawal
 const room:RoomChatRoom={id:randomUUID(),name:"Room",description:null,subject:null,educationLevel:null,rules:null,visibility:"public",audience:"adults",status:"active",postingMode:"all_members",expiresAt:null,activeMembers:3,maxMembers:30,canSend:true,canLeave:true,canManage:false,readOnlyMessage:null,repliesEnabled:true,mentionsEnabled:true};
 const original={id:randomUUID(),body:mentionMarker,isOwnMessage:false,createdAt:new Date().toISOString(),displayName:"Other",mentions:[{start:0,end:12,label:"Alex",isCurrentUser:false}]};
 const page:RoomMessagePage={items:[original],room,visibilityKey:"same",direction:"initial",olderCursor:null,newerCursor:"after",rangeBeforeCursor:"before",rangeAfterCursor:"after",hasMoreNewer:false};
+for (const signal of ["membership", "moderation"]) {
+  test("creation off fences the first held mention after "+signal, async t=>{
+    let release!:()=>void;
+    const held=new Promise<void>(done=>{release=done;});
+    const disabled={...room,mentionsEnabled:false};
+    const controller=createRoomChatController({context:"opaque",departure:null},{
+      read:async()=>{await held;return {...page,room:disabled};},
+      authority:async ids=>({allowedIds:ids,room:disabled,visibilityKey:"same",updatedMessages:[original]}),
+      send:async()=>{throw Error("unexpected send");}
+    });
+    t.after(()=>controller.stop());
+    const pending=controller.verify();
+    if(signal==="membership")assert(controller.retireMentions());
+    else controller.moderated({messageId:randomUUID(),revision:"1",removed:true});
+    release();
+    await pending;
+    assert.equal(controller.getSnapshot().messages[0].body,mentionMarker);
+    assert.equal(controller.getSnapshot().messages[0].mentions,undefined);
+    await controller.verify();
+    assert.equal(controller.getSnapshot().messages[0].mentions?.[0].label,"Alex");
+    assert(controller.retireMentions());
+    assert.equal(controller.getSnapshot().messages[0].mentions,undefined);
+    assert.equal(controller.retireMentions(),false);
+  });
+}
+
+test("a reset fences both pending and displayed historical mentions independently of the live window",async t=>{
+  let release!:()=>void;
+  const held=new Promise<void>(done=>{release=done;});
+  const search=createRoomSearchController({
+    search:async()=>({items:[],cursor:null}),
+    context:async()=>{await held;return {targetId:original.id,items:[original],olderCursor:null,newerCursor:null};}
+  });
+  t.after(()=>search.dispose());
+  search.setReady(true);
+  const pending=search.view(original.id);
+  search.retireMentions();
+  release();
+  assert.equal(await pending,false);
+  assert.equal(search.getSnapshot().window,null);
+  assert(await search.view(original.id));
+  assert.equal(search.getSnapshot().window?.items[0].mentions?.[0].label,"Alex");
+  search.retireMentions();
+  assert.equal(search.getSnapshot().window,null);
+});
+
 for(const scenario of ["different recipient","same recipient","invalidation","uncertain retry","unavailable"]){
   test("mention submission ownership - "+scenario,async t=>{
     let finish!:()=>void;

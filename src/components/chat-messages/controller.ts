@@ -559,13 +559,23 @@ export function createRoomChatController(initial: RoomChatSeed, transport: ChatT
     refresh: () => { readingOlder = false; readingUnread = false; return verifyHistory("newer"); },
     reconcileLive: (preserveWindow = false, beforeApply?: () => boolean) => verifyHistory("newer", true, preserveWindow, beforeApply),
     retireMentions(){
-      if(stopped||state.access==="denied")return;
+      if(stopped||state.access==="denied")return false;
+      // Disabling creation leaves stored mentions readable. A held history or
+      // send response can introduce the first visible label after this reset.
+      if (!requests.size && !state.messages.some(m=>m.mentions?.length) && !state.ownMessages.some(m=>m.mentions?.length)) {
+        if (state.room?.mentionsEnabled || state.mentions.length) {
+          publish({mentions:[], mentionsInvalidated:state.mentionsInvalidated || !!state.mentions.length,
+            mentionEpoch:state.mentionEpoch+1});
+        }
+        return false;
+      }
       subscriptionEpoch++;
       const hide=(m:RoomChatMessage)=>m.mentions?{...m,mentions:undefined}:m;
       blocks=blocks.map(block=>({...block,items:block.items.map(hide)}));
       publish({messages:state.messages.map(hide),ownMessages:state.ownMessages.map(hide),
         mentions:[],mentionsInvalidated:state.mentionsInvalidated||!!state.mentions.length,
         mentionEpoch:state.mentionEpoch+1,quotesReady:false});
+      return true;
     },
     subscriptionChanged(connected: boolean) {
       if (stopped || state.access === "denied" || subscribed === connected) return;
@@ -595,15 +605,15 @@ export function createRoomChatController(initial: RoomChatSeed, transport: ChatT
       // canonical projection at this revision authorises its exact contents.
       // The removed original might have supplied the only visible proof of
       // authorship for another message's mention. Re-project on the next read.
-      const hasMentions=[...state.messages,...state.ownMessages].some(m=>m.mentions?.length);
-      if(hasMentions)subscriptionEpoch++;
+      const mayHaveMentions=requests.size>0 || [...state.messages,...state.ownMessages].some(m=>m.mentions?.length);
+      if(mayHaveMentions)subscriptionEpoch++;
       const hide = (message: RoomChatMessage) => message.id === value.messageId ? redact(message, revision)
         : message.mentions ? {...message,mentions:undefined} : message;
       const hideReferences=(m:RoomChatMessage)=>m.replyTo?.status==="available"&&m.replyTo.id===value.messageId?concealQuote(hide(m)):hide(m);
       blocks = blocks.map(block => ({ ...block, items: block.items.map(hideReferences) }));
       const selection=state.replyTarget?.id===value.messageId;if(selection)replyVersion++;
       const retireSelection=value.removed && state.mentions.some(item=>!currentMessage||item.label===currentMessage.displayName);
-      publish({ mentionEpoch:state.mentionEpoch+1,...(hasMentions?{quotesReady:false}:{}),
+      publish({ mentionEpoch:state.mentionEpoch+1,...(mayHaveMentions?{quotesReady:false}:{}),
         ...(retireSelection?{mentions:[],mentionsInvalidated:true}:{}), messages: state.messages.map(hideReferences), ownMessages: state.ownMessages.map(hideReferences), movement: "none", revision: state.revision + 1,...(selection?{replyTarget:null,replyInvalidated:true}:{}) });
     },
     older: () => { readingOlder = true; recoveringRead = false; return verifyHistory("older"); },

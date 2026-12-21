@@ -252,7 +252,7 @@ The tests wait for that user-visible state.
 | Final focused checks | Result |
 | --- | --- |
 | `npm run chat:test:mentions:browser` | 12 passed, zero skipped, exit 0 |
-| `npm run chat:test:replies:browser` | 25 passed on the final build |
+| `npm run chat:test:replies:browser` | 25 passed before the final visibility review |
 | `npm run lint` and focused browser ESLint | Passed |
 | `npm run chat:typecheck`, `npm run deploy:typecheck`, `npm run messaging:typecheck`, `npm run perf:typecheck` | Passed |
 | `npm run realtime:typecheck`, `npm run realtime:client:typecheck` | Passed |
@@ -278,3 +278,25 @@ Local screenshots are under `dist/ts-chat-022/browser04/browser/` (320 and
 390 pixel pickers, highlighted receipt and private card). These generated
 fixtures are excluded from version control. Physical devices and production
 services were not exercised.
+
+## Final visibility review
+
+Creation can be switched off while previously stored mentions remain readable.
+A membership reset must cover historical search context independently of the
+live message list. It must also cover a pending history response or send
+acknowledgement that could introduce the first protected name. The client
+now checks each source separately, including held responses during moderation.
+A picker-only reset discards selections and suggestions without requesting
+another page. It does not change session or search readiness.
+
+Three regression cases exercise these paths. The combined mentions, live
+client, moderation, replies and search unit rerun passed 180 tests. Chat
+typechecking, focused ESLint and the production build passed. The rebuilt
+Chromium mention suite passed 12 checks with zero skips and exit code 0.
+
+The first CI run on bde25e3 exceeded the one-second maximum in the existing
+30-second unread reconciliation test. The log reported no actual delay. This
+workload calls the membership manager directly without the server's mention
+reset handler. A local rerun recorded 300 changes, zero starved tabs and a
+maximum of 860.10 ms. The same CI step passed on retry without any code or
+threshold changes. The exact cause of the first timing outlier is unknown.
