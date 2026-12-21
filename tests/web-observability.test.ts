@@ -57,7 +57,7 @@ test("fixed labels and histogram storage exclude sensitive or unbounded metadata
   for (const operation of webRequestOperations) for (const status of [200, 302, 401, 503, 999]) observer.observeRequest(operation, status, 10);
   for (let index = 0; index < 500; index++) observer.observeRequest(`private-user-${index}@example.test` as WebRequestOperation, 500, 10);
   observer.query("select", 1e30, true); observer.query("rollback", 300, false); observer.acquired(5, false); observer.flush();
-  const snapshot = observer.snapshot(); assert.equal(snapshot.requests.length, 70); assert.equal(snapshot.queries.length, 2); assert.equal(snapshot.rollbacks, 1);
+  const snapshot = observer.snapshot(); assert.equal(snapshot.requests.length, 80); assert.equal(snapshot.queries.length, 2); assert.equal(snapshot.rollbacks, 1);
   assert(snapshot.requests.every(row => row.buckets.length === 12)); assert.equal(snapshot.queries[0].maximumMs, 3_600_000);
   assert(!JSON.stringify(lines).includes("private-user")); assert(!JSON.stringify(lines).includes("example.test"));
   observer.stop();
@@ -142,7 +142,9 @@ test("all fourteen messaging methods report only their fixed operation and respo
   const request = () => new Request("http://localhost/messages/private-conversation?private=token", { method: "OPTIONS" });
   const invoke: (() => Promise<Response>)[] = [() => api.sync(request()), () => api.draftAccess(request()), () => api.recipients(request()), () => api.conversations(request()), () => api.createConversation(request()), () => api.conversation(request(), "private-id"), () => api.summary(request(), "private-id"), () => api.messages(request(), "private-id"), () => api.sendMessage(request(), "private-id"), () => api.read(request(), "private-id"), () => api.delivery(request(), "private-id"), () => api.receipts(request()), () => api.archive(request(), "private-id"), () => api.unread(request())];
   for (const call of invoke) { const response = await call(); assert.equal(response.status, 405); assert(response.headers.get("Allow")); }
-  assert.equal(authentication, 0); assert.deepEqual(observed.map(row => row[0]), [...webRequestOperations]);
+  const messagingOperations = ["sync", "draft-access", "recipients", "conversations", "create-conversation", "conversation", "summary", "messages", "send-message", "read", "delivery", "receipts", "archive", "unread"];
+  assert.deepEqual([...webRequestOperations], [...messagingOperations, "room-search", "room-search-context"]);
+  assert.equal(authentication, 0); assert.deepEqual(observed.map(row => row[0]), messagingOperations);
   assert(observed.every(row => row.length === 3 && row[1] === 405 && typeof row[2] === "number")); assert(!JSON.stringify(observed).includes("private"));
 });
 

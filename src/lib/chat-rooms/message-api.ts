@@ -35,7 +35,7 @@ class MessageHttpError extends Error {
   constructor(readonly status: number, readonly code: ErrorCode, readonly retryAfter?: number) { super(messages[code]); }
 }
 const json = (body: unknown, status = 200) => Response.json(body, { status, headers: managementResponseHeaders });
-function mapError(error: unknown, sending: boolean): MessageHttpError {
+export function mapError(error: unknown, sending: boolean): MessageHttpError {
   if (error instanceof MessageHttpError) return error;
   if (sending && error instanceof ContentPolicyError) return new MessageHttpError(error.decision.action === "COOLDOWN" ? 429 : 400, error.decision.reason, error.decision.retryAfter || undefined);
   if (error instanceof ManagementRequestError) return new MessageHttpError(error.status, error.code);

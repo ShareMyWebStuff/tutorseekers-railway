@@ -2,7 +2,7 @@ import { monitorEventLoopDelay, performance } from "node:perf_hooks";
 import type { Pool, PoolClient } from "pg";
 import { chatContentMetrics } from "../../src/lib/chat-rooms/content-enforcement";
 
-export const webRequestOperations = ["sync", "draft-access", "recipients", "conversations", "create-conversation", "conversation", "summary", "messages", "send-message", "read", "delivery", "receipts", "archive", "unread"] as const;
+export const webRequestOperations = ["sync", "draft-access", "recipients", "conversations", "create-conversation", "conversation", "summary", "messages", "send-message", "read", "delivery", "receipts", "archive", "unread", "room-search", "room-search-context"] as const;
 export type WebRequestOperation = typeof webRequestOperations[number];
 export type WebRequestObserver = (operation: WebRequestOperation, status: number, durationMs: number) => void;
 export type WebSqlKind = "select" | "insert" | "update" | "delete" | "begin" | "commit" | "rollback" | "set" | "other";

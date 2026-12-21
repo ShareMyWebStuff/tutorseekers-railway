@@ -24,6 +24,7 @@ export const webWrites: Readonly<Record<string, Writes>> = {
   chat_room_invitation: { insert: fields("id roomId inviterIdentityId recipientIdentityId expiresAt originalGeneration originalVersion originalRestrictionRevision"), update: fields("status decidedByIdentityId admittedGeneration admittedVersion") },
   chat_room_membership_request: { insert: fields("id roomId applicantIdentityId originalGeneration originalVersion originalRestrictionRevision"), update: fields("status decidedByIdentityId admittedGeneration admittedVersion") },
   chat_room_message_rate_limit: rate("userId action"),
+  chat_room_search_rate_limit: rate("userId"),
   chat_room_moderation_rate_limit: rate("userId lane period"),
   chat_room_moderation_case: { insert: fields("messageId roomId category protected priority status"), update: fields("messageId reportCount protected priority status assignedIdentityId duplicateOfCaseId decisionAuthority") },
   chat_room_message_report: { insert: fields("caseId messageId reporterIdentityId category information clientReportId requestFingerprint"), update: ["active"] },

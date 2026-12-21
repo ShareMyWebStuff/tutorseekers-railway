@@ -34,7 +34,7 @@ function pageLimit(value: unknown = roomMessageLimits.initialPage): number {
   return value;
 }
 
-async function projectMessages(tx: ChatRoomTransaction, messages: readonly ChatRoomMessage[]): Promise<readonly RoomChatMessage[]> {
+export async function projectMessages(tx: ChatRoomTransaction, messages: readonly ChatRoomMessage[]): Promise<readonly RoomChatMessage[]> {
   if (!messages.length) return [];
   const authors = (await tx.client.query<{ id: string; displayName: string }>(`SELECT i.id,
     COALESCE(NULLIF(left(btrim(u.name),100),''),'Former member') AS "displayName"
@@ -90,6 +90,15 @@ export async function roomMessageVisibilityKey(actor: TrustedMessagingActor, roo
   return createHmac("sha256", secret).update(JSON.stringify(values)).digest("base64url");
 }
 
+/** Shared by ordinary history and search; neither a token nor an elevated role
+ * replaces the transaction's current canonical member-facing reading policy. */
+export function requireRoomMessageContext(actor: TrustedMessagingActor, roomId: string, tx: ChatRoomTransaction, secret: string, token: unknown) {
+  readable(tx);
+  const decoded = createRoomMessageTokenCodec(secret).decode(actor, roomId, "context", token);
+  if (!sameFence(decoded, fence(tx))) conflict();
+  return decoded;
+}
+
 export function createRoomMessageRepository(pool: Pick<Pool, "connect">, options: Readonly<{ secret?: string; readLimit?: number; sendLimit?: number }> = {}) {
   validateRoomFields(options, ["secret", "readLimit", "sendLimit"]);
   const readLimit = options.readLimit ?? roomMessageLimits.readDefault, sendLimit = options.sendLimit ?? roomMessageLimits.sendDefault;
@@ -98,10 +107,7 @@ export function createRoomMessageRepository(pool: Pick<Pool, "connect">, options
   const secret = () => options.secret ?? process.env.BETTER_AUTH_SECRET ?? "";
   const codec = () => createRoomMessageTokenCodec(secret());
   const context = (actor: TrustedMessagingActor, roomId: string, tx: ChatRoomTransaction, original: unknown) => {
-    readable(tx);
-    const decoded = codec().decode(actor, roomId, "context", original);
-    if (!sameFence(decoded, fence(tx))) conflict();
-    return decoded;
+    return requireRoomMessageContext(actor, roomId, tx, secret(), original);
   };
   const visibilityKey = async (actor: TrustedMessagingActor, roomId: string, tx: ChatRoomTransaction): Promise<string> => {
     // Existing readAccessGeneration belongs to private conversation participants

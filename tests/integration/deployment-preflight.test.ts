@@ -82,6 +82,7 @@ test("deployment preflight qualifies isolated catalog, roles, read-only executio
         ["chat_room_workflow_rate_limit", "INSERT"], ["chat_room_workflow_rate_limit", "UPDATE"],
         ["chat_room_notification_preference", "DELETE"],
         ["chat_room_content_acceptance", "INSERT"], ["chat_room_content_acceptance", "DELETE"],
+        ["chat_room_search_rate_limit", "INSERT"], ["chat_room_search_rate_limit", "UPDATE"],
       ]) await roles.test(`R28 ${table} missing ${operation}`, async () => {
         await f.pool.query(`REVOKE ${operation} ON "${table}" FROM "${role}"`);
         try {
@@ -130,6 +131,7 @@ test("deployment preflight qualifies isolated catalog, roles, read-only executio
         ["chat_room_moderation_action", "protectedText"], ["chat_room_moderation_action", "reasonCode"],
         ["chat_room_message_report", "information"],
         ["chat_room_content_acceptance", "messageId"], ["chat_room_content_acceptance", "fingerprint"],
+        ["chat_room_search_rate_limit", "userId"],
         ["chat_room_posting_mute", "reasonCode"], ["chat_room_posting_mute", "revokedByIdentityId"],
         ["chat_room_member_moderation_operation", "protectedNotes"], ["chat_room_member_moderation_operation", "requestFingerprint"],
         ["chat_room_message", "body"], ["chat_room_message", "clientMessageId"],
@@ -231,6 +233,7 @@ test("deployment preflight qualifies isolated catalog, roles, read-only executio
         ["chat_room_admin_rate_limit", "UPDATE", "requestCount"], ["chat_room_invitation", "UPDATE", "status"],
         ["chat_room_member", "UPDATE", "lastReadSequence"], ["chat_room_posting_mute", "INSERT", "reasonCode"],
         ["chat_room_content_acceptance", "UPDATE", "messageId"],
+        ["chat_room_search_rate_limit", "UPDATE", "requestCount"],
       ]) {
         await f.pool.query(`REVOKE ${operation}("${column}") ON "${table}" FROM "${role}"`);
         try {

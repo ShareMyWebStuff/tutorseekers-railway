@@ -1,5 +1,19 @@
 # Chat room architecture and management
 
+## Current-room message search (TS-CHAT-020)
+
+**Search messages** in the chat header opens a desktop panel or responsive sheet.
+Submit keywords explicitly with Enter or Search; optional UTC date filters and
+My messages only narrow the current permitted room history. Results use whole
+word PostgreSQL full-text AND matching, safe excerpts and stable opaque paging.
+Selecting a result retrieves a bounded, currently authorised context window;
+Return to latest restores live history while retaining the unsent draft.
+Search and context do not automatically mark intervening messages read. Closing
+search leaves automatic read marking paused until deliberate history interaction
+or Resume live reading. Blocking, removals, lost access and reconnect uncertainty
+withdraw protected previews. See the [search handover](ts-chat-020-handover.md)
+for precise parser limits, UTC date semantics, grants, API and rollout procedure.
+
 Group message spam and content controls (TS-CHAT-019) are independently disabled
 by default. See [configuration, enforcement and rollout](ts-chat-019-handover.md).
 They cover both canonical persistence and the web send API, preserve original

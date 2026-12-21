@@ -1,5 +1,12 @@
 # Group message reporting and moderation
 
+TS-CHAT-020's [member-facing message search](ts-chat-020-handover.md) excludes
+removed originals before pagination, independently of the moderation write gate.
+Realtime removal withdraws retained previews and cancels potentially stale work;
+restoration becomes visible through a new explicit authorised search. Search
+never exposes case evidence, report explanations, safeguarding notes or broader
+investigator access. Context selection rechecks the same current visibility.
+
 TS-CHAT-019 adds optional [send-time content and spam controls](ts-chat-019-handover.md).
 Confirmed rejections create no message, sequence, report, investigation or delivery.
 Report intake, evidence review, safeguarding and moderator decisions retain their
