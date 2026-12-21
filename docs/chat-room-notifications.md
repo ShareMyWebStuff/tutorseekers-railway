@@ -90,3 +90,19 @@ notification eligibility, active-room suppression, mute and deduplication rules.
 There is no separate reply notification. Original-message text and identity are
 not added to notification payloads, tab channels, push or email. Quoted navigation
 does not advance read state. See [TS-CHAT-021](ts-chat-021-handover.md).
+
+## Mention notifications
+
+The notification reader uses the distinct recipients on each committed message.
+Account disablement, active-room suppression and room mutes take precedence.
+Inherit and all messages permit either kind. Mentions only permits a direct
+selection in the newly authored message. Timed mutes over mentions only retain
+that mode at expiry. Unread behaviour is independent.
+
+Ordinary private events retain version 1. A direct mention uses version 2 with
+the same fields and exactly one extra field `kind: "mention"`. Older parsers
+discard this optional alert. Room events carry no targets. One contribution per
+message drives deduplication, aggregation and withdrawal. The presentation uses
+mention wording while a known contribution survives. Ambiguous overflow falls
+back to ordinary wording. The foreground tab owns presentation and sound.
+See [deployment](chat-production-deployment.md#room-mentions).

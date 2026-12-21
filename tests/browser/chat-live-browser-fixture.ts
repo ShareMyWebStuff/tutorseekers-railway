@@ -112,7 +112,7 @@ export async function liveRoomBrowserFixture(t: TestContext) {
     'SELECT (id,name,"ownershipType","ownerIdentityId","createdByIdentityId",visibility,audience,status,"postingMode","maxMembers","nextMessageSequence",version,"expiresAt") ON chat_room',
     'SELECT ("roomId","identityId","membershipRole","membershipStatus","leftAt","joinedAt","membershipGeneration","restrictionRevision","historyStartSequence") ON chat_room_member',
     'SELECT ("roomId","identityId","expiresAt","revokedAt") ON chat_room_posting_mute',
-    'SELECT (id,"roomId","senderIdentityId","messageSequence","createdAt") ON chat_room_message',
+    'SELECT (id,"roomId","senderIdentityId","messageSequence","createdAt","mentionRecipients") ON chat_room_message',
     'SELECT ("userId",enabled,sound,content,revision,"updatedAt") ON account_group_notification_preference',
     'SELECT ("roomId","identityId","admissionAt",mode,"muteUntil",revision,"updatedAt") ON chat_room_notification_preference',
     'SELECT ("messageId","roomId",removed,revision,"changeSequence") ON chat_room_message_moderation',
@@ -126,7 +126,7 @@ export async function liveRoomBrowserFixture(t: TestContext) {
   try {
     assert.equal((await restricted.query('SELECT current_user AS principal')).rows[0].principal, role);
     for (const sql of ['SELECT information FROM chat_room_message_report LIMIT 1', 'SELECT "protectedText" FROM chat_room_moderation_action LIMIT 1', 'SELECT category FROM chat_room_moderation_case LIMIT 1']) await assert.rejects(restricted.query(sql), { code: "42501" });
-    for (const sql of ['SELECT body FROM chat_room_message LIMIT 1', 'SELECT rules FROM chat_room LIMIT 1', 'SELECT body FROM message LIMIT 1', 'SELECT email FROM "user" LIMIT 1', 'SELECT token FROM session LIMIT 1', 'SELECT "lastReadSequence" FROM chat_room_member LIMIT 1', 'UPDATE account_group_notification_preference SET enabled=false WHERE false', 'UPDATE chat_room SET version=version WHERE false']) await assert.rejects(restricted.query(sql), { code: "42501" });
+    for (const sql of ['SELECT "mentionSpans" FROM chat_room_message LIMIT 1','SELECT body FROM chat_room_message LIMIT 1', 'SELECT rules FROM chat_room LIMIT 1', 'SELECT body FROM message LIMIT 1', 'SELECT email FROM "user" LIMIT 1', 'SELECT token FROM session LIMIT 1', 'SELECT "lastReadSequence" FROM chat_room_member LIMIT 1', 'UPDATE account_group_notification_preference SET enabled=false WHERE false', 'UPDATE chat_room SET version=version WHERE false']) await assert.rejects(restricted.query(sql), { code: "42501" });
   } finally { await restricted.end(); }
   const wire = { cookieFree: true, minimalEvents: true, roomEvents: 0, occupancyEvents: 0, typingEvents: 0, roomMessageNotifications: 0, roomAccessNotifications: 0 };
   const observedRooms = new Set(Object.values(fixture.messageRooms).map(room => room.id));

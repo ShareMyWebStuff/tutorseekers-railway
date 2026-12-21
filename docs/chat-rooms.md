@@ -608,3 +608,18 @@ epochs. It never marks skipped messages read or fetches all intervening history.
 Creation requires the strict boolean server flag `CHAT_MESSAGE_REPLIES_ENABLED`
 (default false); stored replies are projected independently of this flag. See
 [the detailed contract and qualification](ts-chat-021-handover.md).
+
+## Room mentions
+
+Type `@` after whitespace, an opening bracket or at the start of the message.
+Use the arrow keys and Enter, or select a result by pointer. Escape closes the
+picker first. Shift+Enter adds a line. The numbered selections correspond to
+`@Participant` markers in text order. Use their remove buttons to remove a
+selection. Plain text, pasted names and quoted originals never create mentions.
+Unavailable selections require explicit correction.
+
+Only recent authors from your permitted history can appear. The server uses
+the latest 256 room messages as a bounded candidate window, checks admission,
+current read authority and blocking, and excludes ambiguous names. There is no
+online status or privileged member search. Search and quotes use generic markers.
+See [TS-CHAT-022](ts-chat-022-handover.md) for wire formats and limits.

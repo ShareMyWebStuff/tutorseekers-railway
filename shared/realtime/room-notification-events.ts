@@ -1,6 +1,6 @@
 /** Account-private, newly committed authorised activity. No author or body. */
 export type RoomNotificationEvent = Readonly<{
-  version: 1; roomId: string; messageId: string; sequence: string;
+  version: 1 | 2; kind?:"mention"; roomId: string; messageId: string; sequence: string;
   roomName: string | null; sound: boolean; expiresAt: number; issuedAt: number; authorityExpiresAt: number;
 }>;
 export type RoomNotificationsReset = Readonly<{ version: 1; roomId: string | null }>;
@@ -9,8 +9,9 @@ function record(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 export function isRoomNotificationEvent(value: unknown): value is RoomNotificationEvent {
-  return record(value) && Reflect.ownKeys(value).length === 9
-    && Reflect.ownKeys(value).every(key => typeof key === "string" && ["version","roomId","messageId","sequence","roomName","sound","expiresAt","issuedAt","authorityExpiresAt"].includes(key)) && value.version === 1
+  return record(value) && (value.version===1 && Reflect.ownKeys(value).length===9 && !Object.hasOwn(value,"kind")
+      || value.version===2 && value.kind==="mention" && Reflect.ownKeys(value).length===10)
+    && Reflect.ownKeys(value).every(key => typeof key === "string" && ["version","roomId","messageId","sequence","roomName","sound","expiresAt","issuedAt","authorityExpiresAt","kind"].includes(key))
     && typeof value.roomId === "string" && uuid.test(value.roomId)
     && typeof value.messageId === "string" && uuid.test(value.messageId)
     && typeof value.sequence === "string" && /^[1-9][0-9]{0,18}$/.test(value.sequence)

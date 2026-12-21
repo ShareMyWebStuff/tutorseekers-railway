@@ -31,6 +31,16 @@ export function createRoomNotificationStore(pool: Pick<Pool, "connect">) {
   return Object.freeze({
     /** One metadata-only statement per bounded change/connected-account batch.
      * No message bodies, durable read cursors or per-recipient writes. */
+    // Intersect an offline subject's memberships with the local subscriptions.
+    // This returns only internal room routing, never a name or participant list.
+    async mentionRooms(userId:string,roomIds:readonly string[]){
+      const client=await pool.connect();
+      try{
+        return (await client.query<{roomId:string}>(`SELECT m."roomId" FROM messaging_identity i
+          JOIN chat_room_member m ON m."identityId"=i.id
+          WHERE i."userId"=$1 AND m."membershipStatus"='active' AND m."roomId"=ANY($2::uuid[])`,[userId,roomIds])).rows;
+      }finally{client.release();}
+    },
     async unreadRecipients(batch: RoomUnreadBatch, connectedUsers: readonly string[]): Promise<readonly RoomUnreadTargets[]> {
       if (!connectedUsers.length) return [];
       if (connectedUsers.length > 1_000 || batch.messages.length + batch.rooms.length + batch.users.length > 512) throw new Error("Unread invalidation batch exceeded.");
@@ -185,4 +195,5 @@ export function createRoomNotificationStore(pool: Pick<Pool, "connect">) {
     },
   });
 }
-export type RoomNotificationStore = ReturnType<typeof createRoomNotificationStore>;
+type Store=ReturnType<typeof createRoomNotificationStore>;
+export type RoomNotificationStore = Omit<Store,"mentionRooms"> & Partial<Pick<Store,"mentionRooms">>;

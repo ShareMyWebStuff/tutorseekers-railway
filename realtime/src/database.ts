@@ -44,7 +44,7 @@ export const readinessQuery = `
           ('chat_room_member','restrictionRevision'),('chat_room_member','historyStartSequence'),
           ('chat_room_posting_mute','roomId'),('chat_room_posting_mute','identityId'),
           ('chat_room_posting_mute','expiresAt'),('chat_room_posting_mute','revokedAt'),
-          ('chat_room','name'),('chat_room_message','createdAt'),
+          ('chat_room','name'),('chat_room_message','createdAt'),('chat_room_message','mentionRecipients'),
           ('account_group_notification_preference','userId'),('account_group_notification_preference','enabled'),
           ('account_group_notification_preference','sound'),('account_group_notification_preference','content'),
           ('account_group_notification_preference','revision'),('account_group_notification_preference','updatedAt'),

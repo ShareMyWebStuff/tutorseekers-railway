@@ -19,7 +19,7 @@ type View = { roomId: string; subscriptionId: string; revision: number; acknowle
 type Source = { identity: Identity; view?: View; tokens: number; tokenAt: number; visibilityTokens: number; visibilityTokenAt: number };
 type Entry = { view: View; revision: number; force: boolean; acknowledgementCeiling: bigint };
 type Work = { key: string; roomId: string; userId: string; sessionId: string; entries: Map<Source, Entry> };
-type Payloads = { "chat:room:changed": RoomChangedEvent; "chat:room:access-changed": RoomChangedEvent; "chat:room:unavailable": RoomUnavailableEvent; "chat:room-message-moderated": RoomMessageModerated } & RoomOccupancyPayloads & RoomTypingPayloads;
+type Payloads = { "chat:room:mentions-reset":RoomChangedEvent; "chat:room:changed": RoomChangedEvent; "chat:room:access-changed": RoomChangedEvent; "chat:room:unavailable": RoomUnavailableEvent; "chat:room-message-moderated": RoomMessageModerated } & RoomOccupancyPayloads & RoomTypingPayloads;
 
 /** Only active local views are indexed. One shared queue, indexed expiry heap
  * and timer serve every socket; no persistent-member fan-out or body lookup. */
@@ -79,7 +79,7 @@ export function createRoomSubscriptionManager(options: {
   const payload = (view: View): RoomChangedEvent => ({ version: 1, roomId: view.roomId, subscriptionId: view.subscriptionId });
   const emit = <Event extends keyof Payloads>(source: Source, view: View, event: Event, value: Payloads[Event]) => {
     if (!current(source, view)) return false;
-    if (event === "chat:room:changed" && (!options.isHealthy() || !view.state || view.state.sessionExpiresAt <= now() || view.state.expiresAt !== null && view.state.expiresAt <= now())) return false;
+    if ((event === "chat:room:changed" || event==="chat:room:mentions-reset") && (!options.isHealthy() || !view.state || view.state.sessionExpiresAt <= now() || view.state.expiresAt !== null && view.state.expiresAt <= now())) return false;
     try { options.emit(source.identity.socketId, event, value); counts.outgoing++; return true; } catch { return false; /* HTTP remains authoritative. */ }
   };
   const acknowledge = (callback: Acknowledge, response: RoomSubscriptionAcknowledgement) => { try { callback(response); } catch { /* Untrusted acknowledgement handlers cannot break the queue. */ } };
@@ -431,6 +431,13 @@ export function createRoomSubscriptionManager(options: {
     },
     typingStart(socketId: string, input: unknown, callback?: unknown) { roomTyping.start(socketId, input, callback); },
     typingStop(socketId: string, input: unknown) { roomTyping.stopSource(socketId, input); },
+    subscribedRooms(){return [...byRoom.keys()];},
+    invalidateMentions(roomId:string){
+      for(const source of byRoom.get(roomId)??[]){
+        const view=source.view;
+        if(view?.state && view.roomId===roomId)emit(source,view,"chat:room:mentions-reset",payload(view));
+      }
+    },
     invalidateRoom(roomId: string) { admissionRevision++; roomTyping.invalidateRoom(roomId); occupancy?.invalidateRoom(roomId); invalidate(byRoom.get(roomId) ?? [], true, true); },
     invalidatePosting(roomId: string, userId: string) {
       // A posting restriction is not membership/access loss. Retain reading,

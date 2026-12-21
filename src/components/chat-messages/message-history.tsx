@@ -3,6 +3,20 @@
 import type { RoomChatMessage } from "@/lib/chat-rooms/message-types";
 import type { ReactNode } from "react";
 
+function MessageBody({message}:{message:RoomChatMessage}){
+  if(!message.mentions?.length)return message.body;
+  const parts:ReactNode[]=[];
+  let offset=0;
+  for(const item of message.mentions){
+    parts.push(message.body.slice(offset,item.start));
+    parts.push(<mark key={item.start} className={item.isCurrentUser
+      ?"rounded bg-beacon-gold px-1 font-bold text-ink-navy underline":"rounded bg-secondary px-1 font-semibold text-foreground"}>
+      <bdi>@{item.label}</bdi>{item.isCurrentUser&&<span className="sr-only"> mentioned you</span>}
+    </mark>);
+    offset=item.end;
+  }
+  return <>{parts}{message.body.slice(offset)}</>;
+}
 export type ChatClock = Readonly<{ now: number; timeZone: string }> | null;
 const dayKey = (value: string | number, zone: string) => new Intl.DateTimeFormat("en-GB", { day: "2-digit", month: "2-digit", year: "numeric", timeZone: zone }).format(new Date(value));
 const dayOrdinal = (value: string | number, zone: string) => {
@@ -36,7 +50,7 @@ export function RoomMessageHistory({ messages, clock, provisional = false,provis
           {!message.removed&&message.replyTo&&<div data-message-quote className="min-w-0 rounded-lg border-l-4 border-ink-navy/40 bg-background/65 text-foreground">
             {message.replyTo.status==="available"?<button type="button" className="min-h-11 w-full min-w-0 rounded-lg p-2 text-left focus-visible:outline-2 focus-visible:outline-offset-2" aria-label={`View original message from ${message.replyTo.displayName}`} disabled={!viewOriginal} onPointerDown={e=>e.stopPropagation()} onKeyDown={e=>e.stopPropagation()} onClick={()=>{if(message.replyTo?.status==="available")viewOriginal?.(message.replyTo.id);}}><span className="block break-words text-xs font-semibold [overflow-wrap:anywhere]">Reply to {message.replyTo.displayName}</span><span className="block break-words text-xs [overflow-wrap:anywhere]">{message.replyTo.preview}</span></button>:<p className="p-2 text-xs">Original message unavailable</p>}
           </div>}
-          <p className="break-words text-sm leading-relaxed whitespace-pre-wrap [overflow-wrap:anywhere]">{message.removed ? "This message has been removed by a moderator." : message.body}</p>
+          <p className="break-words text-sm leading-relaxed whitespace-pre-wrap [overflow-wrap:anywhere]">{message.removed ? "This message has been removed by a moderator." : <MessageBody message={message}/>}</p>
           <p className="text-right text-[11px] text-ink-navy/75"><time dateTime={message.createdAt} title={fullTime} aria-label={fullTime}>{shortTime}{clock ? "" : " UTC"}</time>{pending ? " · Sent; checking history" : ""}</p>
         </div>
         {!message.removed&&(message.isOwnMessage?ownActions?.(message):!pending&&actions?.(message))}

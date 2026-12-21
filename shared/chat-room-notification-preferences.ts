@@ -4,7 +4,7 @@ export type GroupNotificationPreferences = Readonly<{
   revision: string; serverNow: string;
 }>;
 export type RoomNotificationPreference = Readonly<{
-  roomId: string; mode: "inherit" | "enabled" | "muted";
+  roomId: string; mode: "inherit" | "enabled" | "mentions" | "muted";
   muteUntil: string | null; muted: boolean; revision: string;
   context: string; serverNow: string;
 }>;
@@ -28,10 +28,10 @@ export function isGroupNotificationPreferences(value: unknown): value is GroupNo
 export function isRoomNotificationPreference(value: unknown): value is RoomNotificationPreference {
   return exact(value, ["roomId", "mode", "muteUntil", "muted", "revision", "context", "serverNow"])
     && typeof value.roomId === "string" && uuid.test(value.roomId)
-    && ["inherit", "enabled", "muted"].includes(value.mode as string)
+    && ["inherit", "enabled", "mentions", "muted"].includes(value.mode as string)
     && (value.muteUntil === null || timestamp(value.muteUntil))
-    && (value.mode === "muted" || value.muteUntil === null)
-    && typeof value.muted === "boolean" && (value.mode === "muted" || value.muted === false)
+    && (value.mode === "muted" || value.mode==="mentions" || value.muteUntil === null)
+    && typeof value.muted === "boolean" && (value.mode === "muted" || value.mode==="mentions" && value.muteUntil!==null || value.muted === false)
     && isNotificationPreferenceRevision(value.revision)
     && typeof value.context === "string" && /^[A-Za-z0-9._-]{16,4096}$/.test(value.context)
     && timestamp(value.serverNow);

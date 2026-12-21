@@ -1,3 +1,4 @@
+import {validMentions,validRecipientLimit} from "../../../shared/chat-room-mentions";
 import type { RoomChatMessage, RoomChatRoom, RoomMessagePage, RoomMessageReconciliation, RoomMessageSendResult, RoomMessageVisibility } from "@/lib/chat-rooms/message-types";
 import { RoomChatRequestError, removedRoomMessageText, type ChatTransport } from "./controller";
 import { roomRetryAfterMs } from "./retry-after";
@@ -7,7 +8,7 @@ import { isRoomReplyQuote } from "../../../shared/chat-room-replies";
 const record = (value: unknown): value is Record<string, unknown> => !!value && typeof value === "object" && !Array.isArray(value);
 const token = (value: unknown) => value === null || (typeof value === "string" && value.length <= 4096);
 const errorCodes: Readonly<Record<number, readonly string[]>> = {
-  400: ["INVALID_INPUT", "CONTENT_LINKS", "CONTENT_CONTACT", "CONTENT_PHRASE","REPLY_TARGET_UNAVAILABLE","REPLIES_DISABLED"], 401: ["AUTHENTICATION_REQUIRED"], 403: ["FORBIDDEN", "POSTING_FORBIDDEN"],
+  400: ["INVALID_INPUT", "CONTENT_LINKS", "CONTENT_CONTACT", "CONTENT_PHRASE","REPLY_TARGET_UNAVAILABLE","REPLIES_DISABLED","MENTION_UNAVAILABLE"], 401: ["AUTHENTICATION_REQUIRED"], 403: ["FORBIDDEN", "POSTING_FORBIDDEN"],
   404: ["NOT_AVAILABLE"], 409: ["CONFLICT", "IDEMPOTENCY_CONFLICT"], 413: ["PAYLOAD_TOO_LARGE"],
   429: ["RATE_LIMITED", "SPAM_BURST", "SPAM_DUPLICATE"], 503: ["UNAVAILABLE"],
 };
@@ -17,6 +18,7 @@ export function isRoomChatMessage(value: unknown): value is RoomChatMessage {
     && typeof value.createdAt === "string" && Number.isFinite(Date.parse(value.createdAt))
     && (value.removed === undefined || typeof value.removed === "boolean")
     && (value.moderationRevision === undefined || typeof value.moderationRevision === "string" && /^(0|[1-9][0-9]{0,18})$/.test(value.moderationRevision) && BigInt(value.moderationRevision) <= BigInt("9223372036854775807"))
+    && (value.mentions===undefined||value.removed!==true&&validMentions(value.body,value.mentions,true))
     && (value.replyTo===undefined||value.removed!==true&&isRoomReplyQuote(value.replyTo))
     && (value.removed !== true || value.body === removedRoomMessageText && value.displayName === "Participant");
 }
@@ -27,6 +29,8 @@ function room(value: unknown): value is RoomChatRoom {
     && typeof value.canSend === "boolean" && typeof value.canLeave === "boolean" && typeof value.canManage === "boolean"
     && (value.canModerateMessages === undefined || typeof value.canModerateMessages === "boolean")
     && (value.canManageMembers === undefined || typeof value.canManageMembers === "boolean")
+    && (value.mentionRecipientLimit===undefined||validRecipientLimit(value.mentionRecipientLimit))
+    && (value.mentionsEnabled===undefined||typeof value.mentionsEnabled==="boolean")
     && (value.repliesEnabled===undefined||typeof value.repliesEnabled==="boolean")
     && (value.postingMute === undefined || isPostingMuteStatus(value.postingMute) && (!value.postingMute.muted || value.canSend === false))
     && typeof value.activeMembers === "number" && typeof value.maxMembers === "number"
@@ -88,7 +92,7 @@ export function createRoomChatTransport(roomId: string, context: string): ChatTr
       return result as RoomMessageVisibility;
     },
     async send(attempt, signal): Promise<RoomMessageSendResult> {
-      const value = await request("", signal, { body: attempt.body, clientMessageId: attempt.id,...(attempt.replyToMessageId===undefined?{}:{replyToMessageId:attempt.replyToMessageId}) });
+      const value = await request("", signal, { body: attempt.body, clientMessageId: attempt.id,...(attempt.mentions?{mentions:attempt.mentions}:{}),...(attempt.replyToMessageId===undefined?{}:{replyToMessageId:attempt.replyToMessageId}) });
       const result = value.result;
       if (!record(result) || !message(result.message) || typeof result.idempotent !== "boolean") throw new RoomChatRequestError(503);
       return result as RoomMessageSendResult;

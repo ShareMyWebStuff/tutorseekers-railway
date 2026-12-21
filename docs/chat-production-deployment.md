@@ -282,3 +282,38 @@ Do not return to pre-021 binaries while stored replies or unknown reply attempts
 exist. Prefer a compatible forward fix or controlled shutdown. Dropping the
 column loses relationships; it is not an automated rollback. This change does
 not deploy or verify production. See [qualification](ts-chat-021-handover.md).
+
+## Room mentions
+
+Use the earlier Railway drain, backup and before-migration preflight procedures.
+Run the migration service through `038_chat_room_mentions.sql` after 037. Keep
+creation disabled while updating grants. Replace the example names with the
+actual application schema and restricted service roles.
+
+```sql
+GRANT SELECT ("mentionSpans","mentionRecipients"), INSERT ("mentionSpans")
+  ON application_schema.chat_room_message TO web_writer;
+GRANT SELECT ("mentionRecipients")
+  ON application_schema.chat_room_message TO realtime_reader;
+```
+
+The trigger derives the recipient set. No role needs INSERT on that column.
+Do not grant realtime access to message bodies, occurrences or client UUIDs.
+Push and email roles need no changes. Verify the catalogue and both runtime
+roles with the existing after-migration preflight. Confirm denied reads as well
+as positive grants. Check the partial index build and lock duration on a
+representative copy before scheduling the migration.
+
+Deploy **all realtime readers first**, verify readiness and drain older readers
+before web users can save mentions-only preferences. An older reader would treat
+that choice as all messages and could ignore its timed mute. Deploy web with
+`CHAT_MESSAGE_MENTIONS_ENABLED=false`. Drain old writers and refresh browser
+sessions before enabling creation on all web instances. Older writers compare
+only body and reply for replay. Older browsers cannot interpret the new private
+alert or preferences. Test a private alert and a blocked participant using
+fictional accounts.
+
+Rollback creation by setting the flag to false everywhere. Retain migration 038,
+narrow grants, compatible clients, preference enforcement and replay-aware code.
+Use a compatible forward correction or drain affected traffic if those services
+cannot be maintained. Do not drop stored relationships or reset preferences.

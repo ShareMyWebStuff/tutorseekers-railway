@@ -13,13 +13,13 @@ export function createRoomGroupNotificationStore(pool: Pick<Pool, "connect">) {
       const client = await pool.connect();
       try {
         const rows = (await client.query<{
-          userId: string; sessionIds: string[]; committedAt: string; roomId: string; messageId: string;
+          mentioned:boolean; userId: string; sessionIds: string[]; committedAt: string; roomId: string; messageId: string;
           sequence: string; roomName: string | null; sound: boolean; expiresAt: string; issuedAt: string; authorityExpiresAt: string; ownerUserId: string | null;
         }>(`WITH connected AS MATERIALIZED (
           SELECT s."userId",array_agg(s.id) AS sessions,min(s."expiresAt") AS expiry FROM "session" s
           WHERE s."userId"=ANY($2::text[]) AND s."expiresAt">clock_timestamp()
             AND ($3::text[] IS NULL OR s.id=ANY($3::text[])) GROUP BY s."userId"
-        ) SELECT me.id AS "userId",c.sessions AS "sessionIds",
+        ) SELECT mine."identityId"=ANY(message."mentionRecipients") AS mentioned,me.id AS "userId",c.sessions AS "sessionIds",
           (extract(epoch FROM message."createdAt")*1000)::text AS "committedAt",r.id AS "roomId",message.id AS "messageId",
           message."messageSequence"::text AS sequence,oi."userId" AS "ownerUserId",
           CASE WHEN gp.content='room_name' THEN left(r.name,200) ELSE NULL END AS "roomName",COALESCE(gp.sound,false) AS sound,
@@ -49,12 +49,14 @@ export function createRoomGroupNotificationStore(pool: Pick<Pool, "connect">) {
           -- do not discard legitimate new work.
           AND (COALESCE(gp.revision,0)=0 OR message."createdAt">=gp."updatedAt")
           AND (COALESCE(rp.revision,0)=0 OR message."createdAt">=rp."updatedAt")
-          AND (rp.mode IS DISTINCT FROM 'muted' OR rp."muteUntil"<=message."createdAt")
+          AND (rp.mode IS DISTINCT FROM 'muted' OR rp."muteUntil" IS NOT NULL)
+          AND (rp."muteUntil" IS NULL OR rp."muteUntil"<=message."createdAt")
+          AND (rp.mode IS DISTINCT FROM 'mentions' OR mine."identityId"=ANY(message."mentionRecipients"))
           AND ${unblockedRoomIdentitySql('message."senderIdentityId"', 'mine."identityId"')}
           AND ${roomReadAccessSql({ room: "r", member: "mine", user: "me", profile: "mp", owner: "owner", ownerProfile: "op", identity: 'mine."identityId"' })}
         ORDER BY message."createdAt",message."messageSequence",me.id`, [messageIds, connectedUsers, connectedSessionIds ?? null])).rows;
         return rows.map(row => ({ userId: row.userId, sessionIds: row.sessionIds, ownerUserId: row.ownerUserId, committedAt: Number(row.committedAt), payload: {
-          version: 1, roomId: row.roomId, messageId: row.messageId, sequence: row.sequence,
+          ...(row.mentioned?{version:2 as const,kind:"mention" as const}:{version:1 as const}), roomId: row.roomId, messageId: row.messageId, sequence: row.sequence,
           roomName: row.roomName, sound: row.sound, expiresAt: Math.floor(Number(row.expiresAt)), issuedAt: Math.floor(Number(row.issuedAt)), authorityExpiresAt: Math.floor(Number(row.authorityExpiresAt)),
         } }));
       } finally { client.release(); }

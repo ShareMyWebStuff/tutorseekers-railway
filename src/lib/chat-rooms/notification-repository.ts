@@ -16,7 +16,7 @@ export type GroupNotificationPreferenceUpdate = Readonly<{
   revision: string; enabled: boolean; sound: boolean; content: "generic" | "room_name";
 }>;
 export type RoomNotificationPreferenceUpdate = Readonly<{
-  revision: string; mode: "inherit" | "enabled" | "muted";
+  revision: string; mode: "inherit" | "enabled" | "mentions" | "muted";
   muteFor?: typeof roomNotificationMuteSeconds[number];
 }>;
 const invalid = (): never => { throw new ChatRoomError("INVALID_INPUT"); };
@@ -36,7 +36,7 @@ export function validateGroupNotificationUpdate(value: unknown): GroupNotificati
 }
 export function validateRoomNotificationUpdate(value: unknown): RoomNotificationPreferenceUpdate {
   const body = validateRoomFields(value, ["revision", "mode", "muteFor"]), revision = validateRoomVersion(body.revision);
-  if (!["inherit", "enabled", "muted"].includes(body.mode as string)
+  if (!["inherit", "enabled", "mentions", "muted"].includes(body.mode as string)
     || body.muteFor !== undefined && (body.mode !== "muted" || !roomNotificationMuteSeconds.includes(body.muteFor as typeof roomNotificationMuteSeconds[number]))) invalid();
   return { revision, mode: body.mode as RoomNotificationPreferenceUpdate["mode"],
     ...(body.muteFor === undefined ? {} : { muteFor: body.muteFor as typeof roomNotificationMuteSeconds[number] }) };
@@ -66,7 +66,7 @@ export function createRoomNotificationPreferenceRepository(pool: Pick<Pool, "con
   });
   const roomRows = async (tx: ChatRoomTransaction, roomIds: readonly string[]) => (await tx.client.query<RoomRow>(`SELECT
     r.id AS "roomId",COALESCE(preference.mode,'inherit') AS mode,${utc('preference."muteUntil"')} AS "muteUntil",
-    (COALESCE(preference.mode,'inherit')='muted' AND (preference."muteUntil" IS NULL OR preference."muteUntil">clock_timestamp())) AS muted,
+    COALESCE((preference.mode='muted' AND preference."muteUntil" IS NULL) OR preference."muteUntil">clock_timestamp(),false) AS muted,
     COALESCE(preference.revision,0)::text AS revision,${serverNow},
     mine."membershipGeneration"::text AS generation,${utc('mine."joinedAt"')} AS admission,
     mine."historyStartSequence"::text AS history,mine."restrictionRevision"::text AS restriction
@@ -154,7 +154,7 @@ export function createRoomNotificationPreferenceRepository(pool: Pick<Pool, "con
         const unchanged = previous.mode === preferences.mode && previous.muteUntil === null && preferences.muteFor === undefined;
         if (previous.revision !== preferences.revision && !unchanged) conflict();
         if (!unchanged) await tx.client.query(`UPDATE chat_room_notification_preference SET mode=$3,"muteUntil"=CASE WHEN $4::int IS NULL THEN NULL ELSE clock_timestamp()+$4::int*interval '1 second' END
-          WHERE "roomId"=$1 AND "identityId"=$2`, [roomId, tx.actor.identityId, preferences.mode, preferences.muteFor ?? null]);
+          WHERE "roomId"=$1 AND "identityId"=$2`, [roomId, tx.actor.identityId, previous.mode==="mentions" && preferences.muteFor ? "mentions" : preferences.mode, preferences.muteFor ?? null]);
         const row = (await roomRows(tx, [roomId]))[0];
         if (!row) throw new ChatRoomError("UNAVAILABLE", "ROOM_UNAVAILABLE");
         return project(actor, row);
