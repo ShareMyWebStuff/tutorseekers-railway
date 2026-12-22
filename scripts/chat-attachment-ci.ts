@@ -24,9 +24,13 @@ function diagnostics(output: string) {
     "no space left", "rate limit", "429", "stale", "not found", "failed to solve", "ERR_ASSERTION",
     "strict mode violation", "browserType.launch", "profile directory", "ProcessSingleton", "SingletonSocket",
     "socket path", "path too long", "sandbox", "shared libraries", "SIGTRAP", "SIGABRT", "ECONNREFUSED", "ERR_TEST_FAILURE", "ENOENT", "EADDRINUSE", "EACCES"];
+  const phases = ["attachment objects", "tutor-web", "tutor-schema", "tutor-browser", "room-live-role",
+    "room-live-realtime", "native visibility", "moderation native", "shutdown-deadline", "AbortError",
+    "Attachment browser security checks complete", "Sanitised room realtime shutdown", "Tutor browser runtime"];
+  const observed = phases.filter(phase => output.includes(phase));
   const found = categories.filter(label => output.toLowerCase().includes(label.toLowerCase()));
   const failed = [...output.matchAll(/^not ok (\d+) - ([a-zA-Z ,.-]{1,120})\r?$/gm)].map(m => m[2]);
-  return [...new Set([...failed, ...found, ...locations ?? []])].slice(0, 8).join(", ");
+  return [...new Set([...failed, ...observed, ...found, ...locations ?? []])].slice(0, 15).join(", ");
 }
 
 type Options = { timeout?: number; cleanup?: boolean; quiet?: boolean };

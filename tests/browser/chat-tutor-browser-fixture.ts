@@ -55,7 +55,12 @@ async function stop(child?: ChildProcess) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 10_000);
   try { const stopped = once(child, "exit", { signal: controller.signal }); child.kill(); await stopped; }
-  finally { clearTimeout(timer); }
+  catch (error) {
+    // A failed graceful shutdown must still fail the fixture, but cannot
+    // leave its owned Next server holding the test process open.
+    if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+    throw error;
+  } finally { clearTimeout(timer); }
 }
 
 export async function tutorBrowserFixture(t: TestContext) {

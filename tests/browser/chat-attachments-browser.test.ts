@@ -1,4 +1,5 @@
-import {test} from "node:test";
+import { test, type TestContext } from "node:test";
+import { cleanupBrowserFixture, type BrowserCleanupStep } from "./browser-test-cleanup";
 import assert from "node:assert/strict";
 import sharp from "sharp";
 import {readFile} from "node:fs/promises";
@@ -13,15 +14,29 @@ test("private group files, drafts, keyboard, mobile preview, authorised download
   const signal=AbortSignal.timeout(200000);
   await scanner.ready(signal);await store.ready(signal);
   replyEnvironment(t,{CHAT_ATTACHMENTS_ENABLED:"true",CHAT_ATTACHMENT_DELIVERY_ENABLED:"true"});
-  // Register object cleanup before the fixture's FIFO database teardown.
-  const cleanup:{objects?:()=>Promise<void>}={};
-  t.after(async()=>cleanup.objects?.());
-  const f=await moderationBrowserFixture(t),roomId=f.moderationRooms.ordinary.id;
-  cleanup.objects=async()=>{
+  // Release dependent clients before draining the web server on POSIX.
+  // Keep the schema alive for object discovery, including on a failed assertion.
+  const steps: BrowserCleanupStep[] = [];
+  t.after(async () => {
+    try { await cleanupBrowserFixture(steps); }
+    catch (error) {
+      // The shared cleanup helper reduces errors to static phase names and kinds.
+      if (error instanceof AggregateError) for (const failure of error.errors)
+        console.error("Attachment cleanup", failure.message);
+      throw error;
+    }
+  });
+  const f = await moderationBrowserFixture({
+    after(callback: (context: TestContext) => unknown) {
+      steps.unshift({ name: "attachment fixture", run: () => callback(t) });
+    },
+  } as TestContext);
+  const roomId = f.moderationRooms.ordinary.id;
+  steps.splice(steps.length - 1, 0, { name: "attachment objects", run: async () => {
     const files=await f.pool.query("SELECT id FROM chat_room_attachment WHERE \"roomId\"=$1",[roomId]);
     for(const {id} of files.rows)for(const part of ["source","download","thumb","preview"] as const)
       await store.remove(id,part,AbortSignal.timeout(10000));
-  };
+  } });
   const parent=(await f.sendModerationMessage(roomId,"Explain this figure","student")).message.id;
   const author=await f.signInPersona("guardian"),peer=await f.signInPersona("student"),page=author.page;
   await f.openChat(peer.page,roomId);await f.openChat(page,roomId);
