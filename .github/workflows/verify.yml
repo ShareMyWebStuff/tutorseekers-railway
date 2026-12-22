@@ -108,3 +108,26 @@ jobs:
             dist/performance/ci-smoke/summary.md
           if-no-files-found: ignore
           retention-days: 7
+
+  attachment-security:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          cache: npm
+      - run: npm ci
+      - name: Install the locked Playwright Chromium and system libraries
+        run: node node_modules/playwright-core/cli.js install --with-deps --no-shell chromium
+      - name: Exercise private storage, ClamAV and authenticated browser flows
+        id: attachments
+        run: npm run chat:test:attachments:ci
+      - name: Ensure disposal after runner interruption
+        if: always() && steps.attachments.outputs.project != ''
+        env:
+          TEST_PROJECT: ${{ steps.attachments.outputs.project }}
+        run: node --import tsx scripts/chat-attachment-ci.ts --cleanup "$TEST_PROJECT"

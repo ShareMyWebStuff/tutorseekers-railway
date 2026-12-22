@@ -516,6 +516,11 @@ GRANT SELECT (revision)
 
 ## Group file release (TS-CHAT-027)
 
+Require the application, database-and-smoke and attachment-security jobs
+to pass for the reviewed revision. The [automated security suite](ts-chat-027-handover.md#automated-security-testing-ts-chat-028)
+uses disposable PostGIS, MinIO and ClamAV. Production enablement still needs
+separate Cloudflare R2 staging qualification and explicit release approval.
+
 Follow the [attachment runbook](ts-chat-027-handover.md) for limits, bucket
 isolation, scanner settings, rollback and acceptance tests. Leave both feature
 flags false throughout setup. Apply 046 after 045, then 047 with the migration

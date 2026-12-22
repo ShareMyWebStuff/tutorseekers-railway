@@ -1,6 +1,7 @@
 import { spawn, execFile, type ChildProcess } from "node:child_process";
 import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
-import { isAbsolute, join, relative, resolve } from "node:path";
+import { tmpdir } from "node:os";
+import { basename, isAbsolute, join, relative, resolve } from "node:path";
 import { chromium, type Browser, type ConnectOverCDPTransport } from "playwright-core";
 import { cleanupBrowserFixture, withBrowserCleanup } from "./browser-test-cleanup.js";
 
@@ -45,7 +46,10 @@ export async function launchNativeVisibilityBrowser(executablePath: string): Pro
   close(): Promise<void>;
   getDiagnostics(): Readonly<{ focusCommandsRewritten: number; headless: true; nativeVisibility: true }>;
 }> {
-  const ownedRoot = resolve(__dirname, "../../dist/ts-rt-009/native-visibility-profiles");
+  const project = process.env.CHAT_ATTACHMENT_TEST_PROJECT;
+  const ownedRoot = project && /^chat-security-[a-f0-9]{24}$/.test(project) && basename(tmpdir()) === project
+    ? resolve(tmpdir(), "native-visibility-profiles")
+    : resolve(__dirname, "../../dist/ts-rt-009/native-visibility-profiles");
   await mkdir(ownedRoot, { recursive: true });
   const profile = await mkdtemp(join(ownedRoot, "browser-"));
   const verifyProfile = () => {

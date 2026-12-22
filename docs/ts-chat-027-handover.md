@@ -162,6 +162,79 @@ and real browser exercises for independent withdrawal, stale preview bytes,
 keyboard retry, draft preservation and text submission during rollback in
 `chat:test:attachments:browser`.
 
+## Automated security testing (TS-CHAT-028)
+
+The Verification workflow runs three independent jobs on pull requests and
+pushes to main.
+
+| Job | Checks |
+| --- | --- |
+| `application` | Unit and protocol tests, lint, TypeScript and both builds. Includes scanner timeouts, malformed replies and stale signatures. |
+| `database-and-smoke` | Migrated PostgreSQL/PostGIS fixtures, permissions, evidence, withdrawal, quota, worker lease exhaustion, deployment preflight and performance smoke. |
+| `attachment-security` | Private MinIO, real ClamAV, isolated worker children and authenticated Chromium sessions against the production-mode test build and realtime listener. |
+
+### Reproduce the third job
+
+Use a dedicated checkout with Node 24, npm, Docker with Linux containers,
+Compose v2 supporting `up --wait` and a local socket or Windows named pipe.
+Leave Docker endpoint overrides unset. Allow several GB for the MinIO Go
+build, ClamAV and Chromium. Use a clean checkout without deployment env
+files. Stop other builds and dev servers in this checkout first. The suite
+runs a normal Next build with a temporary public realtime origin.
+
+```sh
+npm ci
+node node_modules/playwright-core/cli.js install --with-deps --no-shell chromium
+npm run chat:test:attachments:ci
+```
+
+On Windows, the runner also looks for Chrome and Edge. To use another
+compatible local installation set `CHAT_TUTOR_BROWSER_EXECUTABLE` to its
+executable. Add `-- --with-db` to the npm command to include the attachment
+database regressions before storage and browser tests. CI already runs
+those in the second job. The individual commands below remain available.
+
+The runner generates a Compose project ID, credentials, private test buckets
+and loopback ports. It uses `compose.attachments.yaml` with a CI overlay and
+a disposable `tutorseekers_chat_test` database. The browser fixture applies
+migrations in a fresh owned schema, creates a limited realtime role and
+drives the normal worker one job at a time. No separate worker, cloud
+account or repository secret is needed. Do not start a competing worker.
+
+**Definitions.** The [official ClamAV image](https://docs.clamav.net/manual/Installing/Docker.html)
+includes signed databases. The runner verifies the bundled daily CVD with
+sigtool and runs foreground FreshClam once if it is at least 60 hours old.
+An empty or invalid bundle fails setup. There is no shared signature volume
+or Actions signature cache. Before testing, the application checks PING
+and the loaded VERSION timestamp against the existing 72-hour ceiling.
+Tests require clean text acceptance and detection of the harmless EICAR
+fixture. Browser coverage includes rejection in quarantine, blocked
+publication and download, cleanup of abandoned objects, retention of
+withdrawn evidence and CHAT-R66 through CHAT-R68.
+
+**Failures and disposal.** Each stage reports timing. A nonzero exit,
+timeout, missing test summary, skipped test or unhealthy service fails the
+run. Diagnostics include service health and filtered failure details.
+No private logs, screenshots, cookies or uploads are archived. If image
+or signature retrieval fails, check Docker, Go module and FreshClam CDN
+availability, rate limits and the host clock. Retry after the outage or
+advertised cooldown. Keep signature validation enabled. For browser failures
+check the executable and Linux libraries. Confirm the web and realtime
+ports are free and that Docker has enough memory.
+
+Normal exit, failure and handled interruption run project-specific teardown.
+Actions also attempts cleanup in an always step. After an abrupt host stop,
+use the exact generated ID printed by that run with
+`node --import tsx scripts/chat-attachment-ci.ts --cleanup <project-id>`
+in the same checkout and Docker context. The command removes that project's
+containers, disposable volumes and temporary directory. Docker build layers,
+images and standard build output remain reusable. Never deploy this test build.
+
+Passing CI does not authorise production enablement. MinIO exercises the
+adapter and privacy controls locally. Qualify private Cloudflare R2 access,
+credentials, conditional writes, network policy, retention, alerts, scanner
+updates and rollback in staging before production review.
+
 ## Local setup
 
 Use Node 24, npm ci, the existing isolated PostgreSQL/PostGIS workflow and

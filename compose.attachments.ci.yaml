@@ -1,0 +1,20 @@
+# Overlay for the disposable security suite only. Ports are assigned by Docker.
+services:
+  postgres:
+    image: postgis/postgis:17-3.7
+    environment:
+      POSTGRES_USER: attachment_test
+      POSTGRES_DB: tutorseekers_chat_test
+      POSTGRES_PASSWORD: ${ATTACHMENT_TEST_PASSWORD:?disposable password required}
+    ports: ["127.0.0.1::5432"]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "attachment_test", "-d", "tutorseekers_chat_test"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+  minio:
+    image: tutorseekers-chat-minio-test:2025-10-15
+  scanner:
+    # One foreground update if required, before clamd loads this project's volume.
+    environment:
+      CLAMAV_NO_FRESHCLAMD: "true"

@@ -313,3 +313,32 @@ test("independent withdrawal publishes one private reset target and denies deliv
     listener.release(true);
   }
 });
+
+test("scanner faults back off, exhaust three leases and never grant delivery or publication", async t => {
+  const f = await setup(t);
+  const { id } = await f.files().initiate(f.meta());
+  await f.put(id);
+  const failures = ["unavailable", "timeout", "malformed response"];
+  for (const [index, failure] of failures.entries()) {
+    if (index) {
+      // Model an elapsed retry lease without sleeping or changing worker policy.
+      const update = await f.pool.query(
+        "UPDATE chat_room_attachment SET status='scanning',due=clock_timestamp() WHERE id=$1 AND status='queued'", [id]);
+      assert.equal(update.rowCount, 1);
+    }
+    let called = false;
+    assert.equal(await f.work({
+      async ready() { if (!index) { called = true; throw Error(failure); } },
+      async scan() { called = true; throw Error(failure); },
+    }), "processing_failure");
+    assert(called);
+    const { rows: [row] } = await f.pool.query(
+      "SELECT status,reason,approved,artifacts,attempts,due>clock_timestamp() AS delayed FROM chat_room_attachment WHERE id=$1", [id]);
+    assert.deepEqual(row, { status: index === 2 ? "rejected" : "queued", reason: "service",
+      approved: null, artifacts: null, attempts: index + 1, delayed: true });
+    assert.equal(await f.work(), "idle");
+    await assert.rejects(f.publish([id]));
+    await assert.rejects(f.files(f.p, f.peer).resolve(id, false));
+    assert(!f.objects.has(id + "download"));
+  }
+});

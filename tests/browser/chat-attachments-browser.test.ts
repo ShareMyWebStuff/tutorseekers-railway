@@ -1,27 +1,42 @@
-import {test} from "node:test";
+import { test, type TestContext } from "node:test";
+import { cleanupBrowserFixture, type BrowserCleanupStep } from "./browser-test-cleanup";
 import assert from "node:assert/strict";
 import sharp from "sharp";
 import {readFile} from "node:fs/promises";
 import {moderationBrowserFixture} from "./chat-moderation-browser-fixture";
 import {replyEnvironment} from "../chat-reply-test-helpers";
-import {isolatedServices} from "../attachment-services";
+import {eicarSample,isolatedServices} from "../attachment-services";
 import {isolate} from "../../src/lib/chat-rooms/attachments/isolate";
-import {workOnce} from "../../src/lib/chat-rooms/attachments/worker";
+import {cleanup as cleanExpired,workOnce} from "../../src/lib/chat-rooms/attachments/worker";
 
 test("private group files, drafts, keyboard, mobile preview, authorised download and withdrawal",{timeout:210000},async t=>{
   const {store,scanner}=isolatedServices();
   const signal=AbortSignal.timeout(200000);
   await scanner.ready(signal);await store.ready(signal);
   replyEnvironment(t,{CHAT_ATTACHMENTS_ENABLED:"true",CHAT_ATTACHMENT_DELIVERY_ENABLED:"true"});
-  // Register object cleanup before the fixture's FIFO database teardown.
-  const cleanup:{objects?:()=>Promise<void>}={};
-  t.after(async()=>cleanup.objects?.());
-  const f=await moderationBrowserFixture(t),roomId=f.moderationRooms.ordinary.id;
-  cleanup.objects=async()=>{
+  // Release dependent clients before draining the web server on POSIX.
+  // Keep the schema alive for object discovery, including on a failed assertion.
+  const steps: BrowserCleanupStep[] = [];
+  t.after(async () => {
+    try { await cleanupBrowserFixture(steps); }
+    catch (error) {
+      // The shared cleanup helper reduces errors to static phase names and kinds.
+      if (error instanceof AggregateError) for (const failure of error.errors)
+        console.error("Attachment cleanup", failure.message);
+      throw error;
+    }
+  });
+  const f = await moderationBrowserFixture({
+    after(callback: (context: TestContext) => unknown) {
+      steps.unshift({ name: "attachment fixture", run: () => callback(t) });
+    },
+  } as TestContext);
+  const roomId = f.moderationRooms.ordinary.id;
+  steps.splice(steps.length - 1, 0, { name: "attachment objects", run: async () => {
     const files=await f.pool.query("SELECT id FROM chat_room_attachment WHERE \"roomId\"=$1",[roomId]);
     for(const {id} of files.rows)for(const part of ["source","download","thumb","preview"] as const)
       await store.remove(id,part,AbortSignal.timeout(10000));
-  };
+  } });
   const parent=(await f.sendModerationMessage(roomId,"Explain this figure","student")).message.id;
   const author=await f.signInPersona("guardian"),peer=await f.signInPersona("student"),page=author.page;
   await f.openChat(peer.page,roomId);await f.openChat(page,roomId);
@@ -49,7 +64,16 @@ test("private group files, drafts, keyboard, mobile preview, authorised download
   assert(await send.isDisabled());
   assert.equal(attempts.length, 1);
   await page.locator('button:enabled').filter({ hasText: "Retry upload" }).waitFor();
+  const transfer = Promise.withResolvers<void>();
+  await page.route("**/attachments/*/content", async route => {
+    await transfer.promise;
+    await route.continue();
+  }, { times: 1 });
   await retry.press("Enter");
+  try {
+    await page.getByRole("progressbar", { name: "Upload progress" }).waitFor();
+    assert(await send.isDisabled());
+  } finally { transfer.resolve(); }
   await check.waitFor();
   assert.equal(attempts.length, 2);
   assert.equal(attempts[0], attempts[1]);
@@ -128,11 +152,6 @@ test("private group files, drafts, keyboard, mobile preview, authorised download
   await peer.page.bringToFront();
   const [download]=await Promise.all([peer.page.waitForEvent("download"),article.getByRole("button",{name:"Download"}).first().press("Enter")]);
   assert.deepEqual(await readFile(await download.path()),text.buffer);
-  await preview.press("Enter");
-  await dialog.getByRole("img").waitFor();
-  const {id}= (await f.pool.query('SELECT "messageId" AS id FROM chat_room_attachment WHERE name=$1',["Shape.png"])).rows[0];
-  await f.reportMessage(peer.page,roomId,id,"child_safeguarding");
-  await dialog.waitFor({state:"hidden"});await preview.waitFor({state:"hidden"});
 
   // R66: withdraw just one attached image with a mounted portal. No
   // successful HTTP read may race the immediate realtime concealment.
@@ -198,7 +217,7 @@ test("private group files, drafts, keyboard, mobile preview, authorised download
     prepared.resolve();
     await release.promise;
     try { await route.fulfill({ response }); } finally { finished.resolve(); }
-  });
+  }, { times: 1 });
   await delayed.click();
   await prepared.promise;
   try {
@@ -210,4 +229,63 @@ test("private group files, drafts, keyboard, mobile preview, authorised download
   assert.equal(await delayed.count(), 0);
   assert.equal(await viewer.getByText("Delayed.png", { exact: true }).count(), 0);
 
+  // Exercise the real rejection path through quarantine, clamd, the isolated
+  // processing child and both authenticated API boundaries.
+  await page.bringToFront();
+  const sample = eicarSample();
+  await composer.fill("Draft after rejection");
+  const initiated = page.waitForResponse(r => r.url().endsWith("/attachments/initiate"));
+  await input.setInputFiles({ ...text, name: "Scan.txt", buffer: sample });
+  const reservation = await (await initiated).json();
+  assert.deepEqual(Object.keys(reservation).sort(), ["id", "name", "ok", "status"]);
+  assert.equal(reservation.status, "reserved");
+  await check.waitFor();
+  assert.equal(await store.size(reservation.id, "source", signal), sample.length);
+  assert.equal(await workOnce(f.pool, isolate), "rejected");
+  await page.getByText("File rejected", { exact: true }).waitFor();
+  assert(await send.isDisabled());
+  assert.equal(await composer.inputValue(), "Draft after rejection");
+  for (const part of ["download", "thumb", "preview"] as const)
+    assert.equal(await store.size(reservation.id, part, signal), null);
+  const prefix = "/api/chat-rooms/" + roomId;
+  const blocked = await f.request(author.context, "POST", prefix + "/messages", {
+    clientMessageId: crypto.randomUUID(), body: "", attachmentIds: [reservation.id],
+  }, await f.chatContext(page, roomId));
+  assert.equal(blocked.status(), 400);
+  const refused = await f.request(peer.context, "GET", prefix + "/attachments/" + reservation.id + "/download",
+    undefined, await f.chatContext(viewer, roomId));
+  assert.equal(refused.status(), 404);
+  assert.deepEqual(await refused.json(), { ok: false });
+  const evidence = await f.pool.query(
+    'SELECT status, reason, approved, artifacts, "messageId" FROM chat_room_attachment WHERE id=$1', [reservation.id]);
+  assert.deepEqual(evidence.rows, [{ status: "rejected", reason: "invalid", approved: null, artifacts: null, messageId: null }]);
+  await page.getByRole("button", { name: "Remove Scan.txt" }).click();
+
+  // Exercise real object deletion beyond the grace period, alongside the
+  // independently withdrawn image whose evidence must survive the sweep.
+  const abandoned = await f.pool.query(`INSERT INTO chat_room_attachment
+    ("roomId","ownerId",admission,"sessionHash","requestId",name,kind,bytes,created,expires,due)
+    SELECT "roomId","ownerId",admission,"sessionHash",gen_random_uuid(),name,kind,$2,
+      now()-interval '1 hour', now()-interval '30 minutes', now()-interval '1 hour'
+    FROM chat_room_attachment WHERE id=$1 RETURNING id`, [reservation.id, text.buffer.length]);
+  const stale = abandoned.rows[0].id;
+  await store.put(stale, "source", text.buffer, text.buffer.length, signal);
+  assert.deepEqual(await cleanExpired(f.pool, store), { removed: 1 });
+  assert.equal(await store.size(stale, "source", signal), null);
+  const retained = await f.pool.query(
+    `SELECT id FROM chat_room_attachment WHERE "roomId"=$1 AND status='withdrawn' AND name='Second.png'`, [roomId]);
+  assert.equal(await store.size(retained.rows[0].id, "source", signal), image.length);
+  assert(await store.size(retained.rows[0].id, "download", signal));
+
+  // The safeguarding report emits its own protected-content reset. Exercise
+  // it last so a late reset cannot close the next test's independent preview.
+  await viewer.bringToFront();
+  await preview.waitFor();
+  await preview.press("Enter");
+  await dialog.getByRole("img").waitFor();
+  const {id}= (await f.pool.query('SELECT "messageId" AS id FROM chat_room_attachment WHERE name=$1',["Shape.png"])).rows[0];
+  await f.reportMessage(peer.page,roomId,id,"child_safeguarding");
+  await dialog.waitFor({state:"hidden"});await preview.waitFor({state:"hidden"});
+
+  t.diagnostic("Attachment browser security checks complete");
 });

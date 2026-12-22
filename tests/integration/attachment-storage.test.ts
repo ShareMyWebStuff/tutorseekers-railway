@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import {randomUUID} from "node:crypto";
 import {Readable} from "node:stream";
 import sharp from "sharp";
-import {isolatedServices} from "../attachment-services";
+import {eicarSample,isolatedServices} from "../attachment-services";
 import {digest,reconcileObjects,InvalidFile,readVerified,spool} from "../../src/lib/chat-rooms/attachments/storage";
 import {isolate} from "../../src/lib/chat-rooms/attachments/isolate";
 import {processFile} from "../../src/lib/chat-rooms/attachments/worker";
@@ -12,7 +12,7 @@ test("real local clamd rejects the standard EICAR test string and accepts clean 
   const {scanner}=isolatedServices(),signal=AbortSignal.timeout(90000);
   await scanner.ready(signal);
   await scanner.scan(Buffer.from("A clean geometry worksheet."),signal);
-  const sample=Buffer.from("X5O!P%@AP[4\\PZX54(P^)7CC)7}$"+"EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*");
+  const sample=eicarSample();
   assert.equal(sample.length,68);
   await assert.rejects(scanner.scan(sample,signal),InvalidFile);
 });
@@ -74,4 +74,19 @@ test("concurrent uploads to private quarantine with real processing and bounded 
     for(const result of jobs)if(result.status==="rejected")throw result.reason;
     t.diagnostic("Two 1 MiB files in "+Math.round(performance.now()-start)+" ms, parent sampled RSS delta "+(peak-rss)+" bytes");
   }finally{clearInterval(sampler);}
+});
+
+test("missing and corrupt quarantine objects cannot produce published bytes", async t => {
+  const { store, scanner } = isolatedServices();
+  const signal = AbortSignal.timeout(30000), id = randomUUID();
+  const original = Buffer.from("Geometry"), corrupt = Buffer.from("Geometrx");
+  const job = { id, kind: "txt" as const, checksum: digest(original), bytes: original.length, attempts: 1, lease: randomUUID() };
+  t.after(async () => {
+    for (const part of ["source", "download"] as const) await store.remove(id, part, AbortSignal.timeout(5000));
+  });
+  assert.equal(await store.size(id, "source", signal), null);
+  await assert.rejects(processFile(job, store, scanner, signal), { name: "NoSuchKey" });
+  await store.put(id, "source", corrupt, corrupt.length, signal);
+  await assert.rejects(processFile(job, store, scanner, signal), InvalidFile);
+  assert.equal(await store.size(id, "download", signal), null);
 });
