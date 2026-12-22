@@ -1,6 +1,13 @@
 import type {ContextAccess} from "./search-controller";
 import type {RoomChatMessage} from "../../lib/chat-rooms/message-types";
 
+export function withoutAttachments(message: RoomChatMessage): RoomChatMessage {
+  if (!message.attachments) return message;
+  const safe = { ...message };
+  delete safe.attachments;
+  return safe;
+}
+
 // Local stamps survive object spreads but cannot be supplied in JSON.
 // An authority generation belongs to one workspace and its admission.
 const stamp=Symbol("edit projection");

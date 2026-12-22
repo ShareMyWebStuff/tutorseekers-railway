@@ -170,3 +170,57 @@ test("rate-limited revalidation waits for Retry-After and terminal failure retir
   t.mock.timers.tick(1);await flush();assert.equal(calls,2);
   assert.equal(f.controller.getSnapshot().access,"denied");assert.equal(f.controller.getSnapshot().messages.length,0);
 });
+
+test("independent withdrawal clears retained attachments before delayed reconciliation, 429 and network failure", async t => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 10000 });
+  const original = { ...message(1), attachments: [{ id: "id", name: "Private.txt", kind: "txt" as const, bytes: 12 }] };
+  const f = fixture([original]);
+  t.after(() => f.controller.stop());
+  await f.controller.verify();
+  const held = deferred<RoomMessageReconciliation>();
+  let reads = 0;
+  f.transport.reconcile = async () => {
+    if (++reads === 1) return held.promise;
+    if (reads === 2) throw new RoomChatRequestError(429, "RATE_LIMITED", 4000);
+    throw new TypeError("offline");
+  };
+  const current = () => f.controller.getSnapshot().messages[0];
+  f.controller.contentChanged(false);
+  assert.equal(current().attachments?.[0].name, "Private.txt");
+  const read = f.controller.reconcileLive(true);
+  f.controller.contentChanged(true);
+  assert.equal(current().attachments, undefined);
+  held.resolve({ allowedIds: [original.id], page: page([], "newer"), reset: false, updatedMessages: [original] });
+  await read;
+  assert.equal(current().attachments, undefined);
+  t.mock.timers.tick(2100);
+  await flush();
+  assert.equal(reads, 2);
+  assert.equal(current().attachments, undefined);
+  t.mock.timers.tick(4000);
+  await flush();
+  assert.equal(reads, 3);
+  assert.equal(current().attachments, undefined);
+  assert.equal(f.controller.getSnapshot().access, "temporary");
+});
+
+test("an unconfirmed attachment send cannot be retried after an authoritative upload shutdown", async t => {
+  const f = fixture();
+  t.after(() => f.controller.stop());
+  let calls = 0;
+  f.transport.authority = async ids => ({ allowedIds: ids, visibilityKey: "blocks-1",
+    room: { ...room, attachmentLimits: { maxFiles: 3, maxBytes: 1000, total: 3000 } } });
+  f.transport.send = async () => { calls++; throw new TypeError("Lost confirmation"); };
+  await f.controller.verify();
+  f.controller.setDraft("Unconfirmed draft");
+  await f.controller.send(["file"]);
+  assert.equal(calls, 1);
+  const attempt = f.controller.getSnapshot().failed[0];
+  assert(attempt);
+  f.transport.authority = async ids => ({ allowedIds: ids, visibilityKey: "blocks-1", room });
+  await f.controller.verify();
+  await f.controller.retry(attempt.id);
+  await f.controller.send(["file"]);
+  assert.equal(calls, 1);
+  assert.equal(f.controller.getSnapshot().draft, "Unconfirmed draft");
+});

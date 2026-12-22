@@ -119,11 +119,48 @@ History and reconciliation project cards in one batched query per collection.
 Filename search uses a partial GIN index and the current visibility predicates.
 Bookmarks, pins and replies use neutral attachment indicators. A protection,
 removal or access change withdraws participant cards and closes their mounted
-viewers. Independent withdrawal uses the existing content invalidation hint.
+viewers.
 No wire event contains filenames, keys, progress or bytes. Client status checks
 batch the sender's pending IDs with bounded backoff and a manual check option.
 No new socket is opened. Pending File objects are in memory only. A full tab
 reload discards the selection and abandoned reservations expire.
+
+## Active sessions after TS-CHAT-027A
+
+**Independent withdrawal.** Migration 047 replaces the attachment guard in
+place. On commit it sends `chat.room.attachment_withdrawn` to the realtime
+listener with the room and message IDs. The existing audience check routes
+an opaque protected-content reset to authorised viewers. Ordinary edits keep
+their coalesced refresh. Withdrawal does not create a message or unread event.
+
+The reset immediately hides attachment cards and search snippets, closes
+previews, aborts pending reads and releases object URLs. The signal omits
+file IDs, so unaffected files in that view are hidden too until a fresh
+authorised read restores them. Older history and search responses cannot
+restore them. Rate limits use existing paced reconciliation. After service
+or session failures, use **Check access again** when offered.
+
+**Upload retry.** A 429 during reservation, transfer or status checks
+shows a retry time. The room's controls automatically unlock after the
+bounded Retry-After delay (1–300 seconds, five seconds for invalid hints).
+Retry keeps the selected File, order and request ID. A confirmed expired
+reservation allows one replacement per attempt. Only a reserved upload
+needs a byte transfer. Users can remove a file while waiting.
+
+**Upload rollback.** A temporary access check pauses status reads and keeps
+the draft and selections. A verified sendable room with no upload limits
+stops uploads and shows the unavailable files. Remove them explicitly to
+send text with Enter or Send. After re-enabling, check retained approvals or
+retry interrupted uploads. Room departure, identity loss and permanent
+denial retire the queue. With `CHAT_ATTACHMENTS_ENABLED=false`, explicitly
+set `CHAT_ATTACHMENT_DELIVERY_ENABLED=true` to retain authorised delivery.
+
+Regression coverage includes controlled clocks and delayed responses in
+`chat-attachments-recovery.test.ts` and `chat-message-moderation-client.test.ts`,
+transactional withdrawal and delivery checks in `chat:test:attachments:db`
+and real browser exercises for independent withdrawal, stale preview bytes,
+keyboard retry, draft preservation and text submission during rollback in
+`chat:test:attachments:browser`.
 
 ## Local setup
 
@@ -183,7 +220,7 @@ docker compose --env-file .env.attachments.test -p chat-files-test -f compose.at
 ## Railway and Cloudflare rollout
 
 1. Start with a staging project. Back up PostgreSQL and rehearse restore.
-   Run the database preflight, apply 046 once, then apply the
+   Run the database preflight. Apply 046 once followed by 047 and the
    [column grants and deployment checks](chat-production-deployment.md#group-file-release-ts-chat-027).
    Keep realtime off both tables. Verify web cannot set approvals and the
    worker cannot read user, case or message content.
@@ -280,7 +317,7 @@ Check current account rates before enabling the feature.
 
 **Rollback.** Pause uploads on web and worker, retain delivery for approved
 history and keep cleanup available. For emergency withdrawal disable delivery
-on every reader, drain old instances and refresh active clients. Retain 046,
+on every reader, drain old instances and refresh active clients. Retain 046 and 047,
 grants and compatible message readers. Avoid rolling back to a writer or
 reader that assumes every message has non-empty text. Preserve buckets and
 audit evidence. Resolve the underlying incident and repeat staging checks

@@ -230,11 +230,15 @@ export function RoomChatWorkspace({ roomId, shell, scope, query }: { roomId: str
       searchController.retireMentions();
       return controller.retireMentions();
     }),
-    contentChanged:reset=>{
-      if(reset)flushSync(()=>setEditGeneration(edits.invalidate()));
-      controller.contentChanged();
-      pinController.retire();
-      searchController.contentChanged();
+    contentChanged: reset => {
+      const invalidate = () => {
+        if (reset) setEditGeneration(edits.invalidate());
+        controller.contentChanged(reset);
+        pinController.retire();
+        searchController.contentChanged(reset);
+      };
+      if (reset) flushSync(invalidate);
+      else invalidate();
     },
     messageModerated: (id,_revision,removed)=>{flushSync(()=>{bookmarkController.retire();reactionController.retire();pinController.retire();searchController.moderated(id);});if(removed===false)void searchController.refreshWindow();},
     canRefresh: () => !suspended.current && document.visibilityState !== "hidden" && controller.getSnapshot().access === "ready",
@@ -453,7 +457,7 @@ export function RoomChatWorkspace({ roomId, shell, scope, query }: { roomId: str
     if (!canAct() || !token) return;
     if (await unreadController.markAll(token) && canAct()) controller.announce("Messages up to the agreed snapshot were marked as read. Newer messages stay unread.");
   };
-  const files=useAttachments(roomId,shell.context,ready&&state.room?.canSend?state.room.attachmentLimits:undefined,state.sending,state.sentAttachments,state.access==="denied");
+  const files=useAttachments(roomId, shell.context, state);
   const send = () => {
     typing.stop();
     if(!files.busy&&controller.getSnapshot().room?.canSend&&controller.getSnapshot().sendCooldownUntil===null)
@@ -587,7 +591,7 @@ export function RoomChatWorkspace({ roomId, shell, scope, query }: { roomId: str
           <div role="status" aria-live="polite" className="text-xs text-muted-foreground">{state.error || state.notice}</div>
           {sendCoolingDown && <p role="status" className="text-xs text-muted-foreground">Sending is paused briefly. Your text is kept here; choose Send message when sending becomes available.</p>}
           <RejectedMessageRecovery attempts={state.rejected} limit={maximumRejectedMessages} restore={id => { if (canAct() && controller.restoreRejected(id)) textarea.current?.focus({ preventScroll: true }); }} copy={id => { void copyRejected(id); }} dismiss={id => { if (canAct()) controller.dismissRejected(id); }} />
-          {state.failed.length > 0 && <div role="group" aria-label="Unconfirmed messages" aria-describedby="room-unconfirmed-help" className="max-h-40 space-y-2 overflow-y-auto"><p id="room-unconfirmed-help" className="text-xs text-muted-foreground">These messages may already have been saved. Dismiss reminder removes the reminder only and does not delete a saved message.</p>{state.failed.map(attempt => <div key={attempt.id} className="flex min-w-0 flex-wrap items-center gap-2 rounded-lg border border-border p-2"><p className="min-w-0 flex-1 truncate text-xs">{attempt.body}</p><Button type="button" variant="outline" className="min-h-11 shrink-0" disabled={state.sending || state.historyLoading || sendCoolingDown || !room.canSend} onClick={() => { typing.stop(); run("sent", () => controller.retry(attempt.id)); }}>Retry message</Button><Button type="button" variant="ghost" className="min-h-11 shrink-0" onClick={() => controller.dismissFailed(attempt.id)}>Dismiss reminder</Button></div>)}</div>}
+          {state.failed.length > 0 && <div role="group" aria-label="Unconfirmed messages" aria-describedby="room-unconfirmed-help" className="max-h-40 space-y-2 overflow-y-auto"><p id="room-unconfirmed-help" className="text-xs text-muted-foreground">These messages may already have been saved. Dismiss reminder removes the reminder only and does not delete a saved message.</p>{state.failed.map(attempt => <div key={attempt.id} className="flex min-w-0 flex-wrap items-center gap-2 rounded-lg border border-border p-2"><p className="min-w-0 flex-1 truncate text-xs">{attempt.body}</p><Button type="button" variant="outline" className="min-h-11 shrink-0" disabled={state.sending || state.historyLoading || sendCoolingDown || !room.canSend || (!!attempt.attachmentIds?.length && !room.attachmentLimits)} onClick={() => { typing.stop(); run("sent", () => controller.retry(attempt.id)); }}>Retry message</Button><Button type="button" variant="ghost" className="min-h-11 shrink-0" onClick={() => controller.dismissFailed(attempt.id)}>Dismiss reminder</Button></div>)}</div>}
           <RoomTypingIndicator wording={typing.wording} announcement={typing.announcement} />
           {room.postingMute && <p data-room-posting-status role="status" aria-live="polite" className="rounded-xl bg-secondary p-3 text-sm leading-relaxed">{room.postingMute.muted ? participantPostingMuteNotice(room.postingMute) : room.canSend ? "Posting is available. Nothing is sent automatically." : "Posting is unavailable under the current room permissions."}</p>}
           {(state.replyTarget||state.replyInvalidated)&&<div role="region" aria-label="Reply preview" aria-live="polite" className="flex min-w-0 items-start justify-between gap-2 rounded-xl border-l-4 border-beacon-gold bg-secondary/65 p-3">

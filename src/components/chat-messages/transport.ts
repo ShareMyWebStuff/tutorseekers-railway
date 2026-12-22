@@ -31,9 +31,14 @@ export function isRoomChatMessage(value: unknown): value is RoomChatMessage {
 }
 const message = isRoomChatMessage;
 const selection=(value:unknown,id:string|undefined)=>id===undefined?value===undefined:isRoomReplyQuote(value)&&(value.status==="unavailable"||value.id===id);
+function validAttachmentLimits(value: unknown) {
+  const within = (n: unknown, maximum: number) => typeof n === "number" && Number.isInteger(n) && n > 0 && n <= maximum;
+  return record(value) && within(value.maxBytes, 10485760) && within(value.total, 26214400) && within(value.maxFiles, 3);
+}
 function room(value: unknown): value is RoomChatRoom {
   return record(value) && typeof value.id === "string" && typeof value.name === "string"
     && typeof value.canSend === "boolean" && typeof value.canLeave === "boolean" && typeof value.canManage === "boolean"
+    && (value.attachmentLimits === undefined || validAttachmentLimits(value.attachmentLimits))
     && (value.canModerateMessages === undefined || typeof value.canModerateMessages === "boolean")
     && (value.canManageMembers === undefined || typeof value.canManageMembers === "boolean")
     && (value.mentionRecipientLimit===undefined||validRecipientLimit(value.mentionRecipientLimit))

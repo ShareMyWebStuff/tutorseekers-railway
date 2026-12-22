@@ -5,7 +5,7 @@ import {replyEnvironment,replyFixture,replySecret} from "../chat-reply-test-help
 import {Pool} from "pg";
 import {webReadColumns,webWrites} from "../../shared/server/deployment-permissions";
 import {createRoomMessageRepository} from "../../src/lib/chat-rooms/message-repository";
-import {chatFixture} from "../chat-test-helpers";
+import {chatFixture,waitForChatCondition} from "../chat-test-helpers";
 import {memoryStore,clean} from "../chat-attachment-helpers";
 import {attachmentRepository,FileLimit} from "../../src/lib/chat-rooms/attachments/repository";
 import {workOnce,processFile,cleanup} from "../../src/lib/chat-rooms/attachments/worker";
@@ -42,6 +42,7 @@ async function setup(t:TestContext){
 test("upgrade 045 and reject empty or unapproved message writes",async t=>{
   const old=await chatFixture(t,{throughMigration:"045_chat_room_message_edits.sql"});
   await old.applyMigration("046_chat_room_message_attachments.sql");
+  await old.applyMigration("047_chat_room_attachment_withdrawal.sql");
   assert.equal((await old.pool.query("SELECT count(*) FROM chat_room_attachment")).rows[0].count,"0");
   const f=await setup(t);
   const file=await f.files().initiate(f.meta());
@@ -104,6 +105,10 @@ test("search, pin, reply, saved card, report evidence, disabled writes and emerg
   assert.match(JSON.stringify(reply.message.replyTo),/Attachment/);
   process.env.CHAT_ATTACHMENTS_ENABLED="false";
   await assert.rejects(f.files().initiate(f.meta()));await download();
+  const disabled = await f.web.read(f.v, f.own);
+  assert.equal(disabled.room.canSend, true);
+  assert.equal(disabled.room.attachmentLimits, undefined);
+  assert.equal((await f.publish([], "Text during rollback")).message.body, "Text during rollback");
   process.env.CHAT_ATTACHMENT_DELIVERY_ENABLED="false";
   await assert.rejects(download());assert(!(await f.web.read(f.p,f.peer)).items.some(m=>m.attachments));
   process.env.CHAT_ATTACHMENT_DELIVERY_ENABLED="true";
@@ -155,8 +160,11 @@ test("abandoned and interrupted jobs never become attachable, cleanup retries de
     ("roomId","ownerId",admission,"sessionHash","requestId",name,kind,bytes,created,expires,due)
     SELECT "roomId","ownerId",admission,"sessionHash",gen_random_uuid(),name,kind,bytes,
       now()-interval '1 hour',now()-interval '30 minutes',now()-interval '1 hour'
-    FROM chat_room_attachment WHERE id=$1 RETURNING id`,[pending.id]);
-  const {id}=old.rows[0];
+    FROM chat_room_attachment WHERE id=$1 RETURNING id,"requestId"`,[pending.id]);
+  const {id, requestId}=old.rows[0];
+  const recovery = await f.files().initiate({ ...f.meta(), requestId });
+  assert.equal(recovery.id, id);
+  assert.equal(recovery.status, "expired");
   f.objects.set(id+"source",f.bytes);
   await cleanup(f.pool,f.store,true);
   assert(f.objects.has(id+"source"));
@@ -204,6 +212,7 @@ test("count, combined byte ceiling, cooldown and idempotent reservations across 
   const request=f.meta(),first=await f.files().initiate(request);
   assert.equal((await f.files().initiate(request)).id,first.id);
   await f.files().cancel(first.id);
+  assert.equal((await f.files().initiate(request)).status, "expired");
   await assert.rejects(f.files().initiate(f.meta()),(error:unknown)=>error instanceof FileLimit&&error.seconds>=1);
   assert.equal((await f.send(f.v,f.roomId,"Text unaffected")).message.body,"Text unaffected");
 });
@@ -267,5 +276,40 @@ test("restricted database roles separate inspection, publication and cleanup rig
   }finally{
     await app.end();await worker.end();
     await f.pool.query(`DROP OWNED BY ${webRole},${workerRole}; DROP ROLE ${webRole},${workerRole}`);
+  }
+});
+
+test("independent withdrawal publishes one private reset target and denies delivery without changing message history", async t => {
+  const f = await setup(t);
+  const first = await f.stage(), second = await f.stage();
+  const {message} = await f.publish([first, second], "Two documents");
+  const peer = f.files(f.p, f.peer);
+  const listener = await f.pool.connect(), events: string[] = [], barrier = randomUUID();
+  const withdraw = "UPDATE chat_room_attachment SET status='withdrawn' WHERE id=$1";
+  try {
+    listener.on("notification", event => events.push(event.payload!));
+    await listener.query("LISTEN tutorseekers_realtime");
+    await listener.query("BEGIN");
+    await listener.query(withdraw, [first]);
+    await listener.query("ROLLBACK");
+    await assert.rejects(deliver(new Request("http://localhost/file"), f.store, "download", async charge => {
+      if (!charge) await f.pool.query(withdraw, [first]);
+      return peer.resolve(first, false, charge);
+    }));
+    await assert.rejects(peer.resolve(first, false));
+    await assert.rejects(peer.resolve(first, true));
+    assert.equal((await peer.resolve(second, false)).id, second);
+    const page = await f.web.read(f.p, f.peer);
+    assert.equal(page.items.length, 1);
+    assert.deepEqual(page.items[0].attachments?.map(card => card.id), [second]);
+    await f.pool.query("SELECT pg_notify('tutorseekers_realtime',$1)", [barrier]);
+    await waitForChatCondition(() => events.includes(barrier), "Missing withdrawal barrier");
+    const actual = events.filter(payload => payload !== barrier).map(payload => JSON.parse(payload));
+    assert.deepEqual(actual.map(event => event.type), ["chat.room.attachment_withdrawn"]);
+    assert.deepEqual(Object.keys(actual[0]).sort(), ["eventId","messageId","occurredAt","roomId","type","version"]);
+    assert.equal(actual[0].messageId, message.id);
+    assert.equal(actual[0].roomId, f.roomId);
+  } finally {
+    listener.release(true);
   }
 });

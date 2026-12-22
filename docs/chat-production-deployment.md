@@ -518,8 +518,12 @@ GRANT SELECT (revision)
 
 Follow the [attachment runbook](ts-chat-027-handover.md) for limits, bucket
 isolation, scanner settings, rollback and acceptance tests. Leave both feature
-flags false throughout setup. Apply 046 after 045 with the migration role and
-verify the regenerated deployment manifest. Schedule the ALTER TABLE during
+flags false throughout setup. Apply 046 after 045, then 047 with the migration
+role. For an existing 046 installation, deploy compatible realtime listeners
+and web clients before applying 047. Drain old listeners and refresh active
+tabs before relying on independent withdrawal. The replacement trigger
+function preserves the records, evidence and existing grants. Run preflight
+against the updated manifest. Schedule the 046 ALTER TABLE during
 a suitable lock window. Retain existing foundation grants. Substitute actual
 restricted role and schema names below. Keep the web and worker roles
 separate, with no inherited owner or public write rights.

@@ -1,6 +1,7 @@
 import type { RoomChatBootstrap, RoomChatMessage, RoomChatRoom, RoomMessagePage, RoomMessageReconcileInput, RoomMessageReconciliation, RoomMessageSendResult, RoomMessageVisibility } from "@/lib/chat-rooms/message-types";
 import {mentionLimitError,sameMentions,type MentionOption,type MentionSpan} from "../../../shared/chat-room-mentions";
 import {reconcileSelections,editSelections,insertMention,type Selection,type EditRange} from "./mention-edit";
+import { withoutAttachments } from "./edit-projection";
 import { roomRetryFallbackMs } from "./retry-after";
 import { createPostingMuteReconciler } from "./posting-mute-reconciler";
 import { normalizeChatContent } from "../../../shared/chat-content-normalization";
@@ -474,6 +475,7 @@ export function createRoomChatController(initial: RoomChatSeed, transport: ChatT
   };
   const submit = async (attempt: ChatAttempt) => {
     if (stopped || sending || state.access !== "ready" || !state.room?.canSend) return;
+    if (attempt.attachmentIds?.length && !state.room.attachmentLimits) return;
     const applicablePause = duplicatePause ? normalizeChatContent(attempt.body) === duplicatePause.body ? duplicatePause.until : null : state.sendCooldownUntil;
     if (applicablePause !== null && clock.now() < applicablePause) {
       publish({ notice: "Please wait briefly, then choose Send message to try again." }); return;
@@ -599,9 +601,15 @@ export function createRoomChatController(initial: RoomChatSeed, transport: ChatT
       // Scrub the backing blocks as well as both rendered collections.
       publish({...concealReplies(), movement:"none", revision:state.revision + 1});
     },
-    contentChanged(){
+    contentChanged(reset = false) {
       // Reject in-flight snapshots, including delayed quoted parents.
       contentEpoch++;
+      if (!reset) return;
+      blocks = blocks.map(block => ({ ...block, items: block.items.map(withoutAttachments) }));
+      publish({
+        messages: state.messages.map(withoutAttachments),
+        ownMessages: state.ownMessages.map(withoutAttachments),
+      });
     },
     originalUnavailable(id:string){
       // A current target-specific denial is not a moderation revision. Fence

@@ -45,8 +45,10 @@ export function attachmentRepository(pool:Pick<Pool,"connect">,actor:TrustedMess
         assertFilename(tx,file.name);
         // Serialize quota across rooms, tabs and sessions of one account.
         await tx.client.query("SELECT pg_advisory_xact_lock(hashtextextended('chat-files:'||$1::text,0))",[tx.actor.identityId]);
-        const old=(await tx.client.query<Attachment>(`SELECT id,name,bytes,kind,status FROM chat_room_attachment
-          WHERE ${mine} AND "requestId"=$5 AND expires>clock_timestamp()`,[...owner(tx),request])).rows[0];
+        const old=(await tx.client.query<Attachment>(`SELECT id,name,bytes,kind,
+          CASE WHEN expires<=clock_timestamp() AND status IN ('reserved','uploading','queued','scanning','ready')
+            THEN 'expired' ELSE status END AS status
+          FROM chat_room_attachment WHERE ${mine} AND "requestId"=$5`,[...owner(tx),request])).rows[0];
         if(old){
           if(old.name!==file.name||old.bytes!==file.bytes||old.kind!==file.kind)throw new ChatRoomError("CONFLICT");
           return {id:old.id,status:old.status,name:old.name};

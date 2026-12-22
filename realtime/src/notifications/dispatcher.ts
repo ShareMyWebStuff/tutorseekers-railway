@@ -38,6 +38,7 @@ export function createEventDispatcher(options: { handlers: DatabaseEventHandlers
       case "chat.notifications.preference_changed": await options.handlers["chat.notifications.preference_changed"]?.(event); break;
       case "chat.bookmarks.changed": await options.handlers[event.type]?.(event); break;
       case "chat.room.read_changed": await options.handlers["chat.room.read_changed"]?.(event); break;
+      case "chat.room.attachment_withdrawn": await options.handlers[event.type]?.(event); break;
       case "chat.room.message_edited": await options.handlers[event.type]?.(event); break;
       case "chat.room.reaction_eligibility_changed": await options.handlers[event.type]?.(event); break;
       case "chat.room.reactions_changed": await options.handlers[event.type]?.(event,Array.from(routes.get(event)??[event.routeId])); break;
@@ -103,6 +104,7 @@ export function createEventDispatcher(options: { handlers: DatabaseEventHandlers
     if (!accepting) return false;
     // An ordinary route must never replace a waiting eligibility check.
     const key = event.type==="chat.bookmarks.changed" ? "bookmarks:"+event.userId :
+      event.type==="chat.room.attachment_withdrawn" ? "withdrawn:"+event.messageId :
       event.type==="chat.room.message_edited" ? "edited:"+event.messageId :
       event.type==="chat.room.reaction_eligibility_changed" ? "reaction-access:"+event.messageId :
       event.type==="chat.room.reactions_changed" ? "reaction:"+event.messageId :
