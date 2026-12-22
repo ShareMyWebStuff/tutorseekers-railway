@@ -35,6 +35,7 @@ export interface ServerToClientEvents {
   "chat:moderation-changed": (payload: RoomModerationChanged) => void;
   "chat:notification": (payload: RoomNotificationEvent) => void;
   "chat:notifications-reset": (payload: RoomNotificationsReset) => void;
+  "chat:bookmarks-changed": (payload: RoomUnreadChangedEvent) => void;
   "chat:unread-changed": (payload: RoomUnreadChangedEvent) => void;
   "chat:room:typing-changed": (payload: RoomTypingChanged) => void;
   "chat:room:occupancy": (payload: RoomOccupancySummary) => void;

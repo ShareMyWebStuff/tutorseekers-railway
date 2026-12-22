@@ -31,6 +31,7 @@ function room(value: unknown): value is RoomChatRoom {
     && (value.canModerateMessages === undefined || typeof value.canModerateMessages === "boolean")
     && (value.canManageMembers === undefined || typeof value.canManageMembers === "boolean")
     && (value.mentionRecipientLimit===undefined||validRecipientLimit(value.mentionRecipientLimit))
+    && (value.bookmarksEnabled===undefined||value.bookmarksEnabled===true)
     && (value.reactionLimit===undefined||validReactionLimit(value.reactionLimit))
     && (value.pinsEnabled===undefined||typeof value.pinsEnabled==="boolean")
     && (value.mentionsEnabled===undefined||typeof value.mentionsEnabled==="boolean")

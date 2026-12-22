@@ -20,9 +20,10 @@ export function createRoomSearchApi(deps: { getService(headers:Headers):Promise<
       if(!context || context.length>4096) return json({ok:false,error:{code:"CONFLICT",message:"Reopen this conversation before searching."}},409);
       const body=await readManagementJson(request), id=validateRoomUuid(roomId);
       if(window) {
-        const value=validateRoomFields(body,["messageId","cursor"]);
+        const value=validateRoomFields(body,["messageId","cursor","saved"]);
+        if(value.saved!==undefined&&value.saved!==true)throw new RoomSearchInputError();
         if(value.cursor!==undefined && (typeof value.cursor!=="string" || value.cursor.length>4096)) throw new RoomSearchInputError();
-        const result=await service.repository.context(service.actor,{roomId:id,context,messageId:validateRoomUuid(value.messageId),...(value.cursor===undefined?{}:{cursor:value.cursor as string}),signal:request.signal});
+        const result=await service.repository.context(service.actor,{roomId:id,context,messageId:validateRoomUuid(value.messageId),...(value.saved?{saved:true}:{}),...(value.cursor===undefined?{}:{cursor:value.cursor as string}),signal:request.signal});
         if(result.items.length>51)throw new Error("Invalid context projection");
         return json({ok:true,result:{targetId:result.targetId,items:result.items.map(projectMessage),olderCursor:result.olderCursor,newerCursor:result.newerCursor}});
       }

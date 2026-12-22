@@ -71,6 +71,11 @@ export function createConnectionManager<Events extends EventContract<Events> = S
     },
     isReady: lifecycle.isReady,
     getConnectedUserIds: monitor.getConnectedUserIds,
+    getUserSessionIds(userId:string) {
+      const sessions=new Set<string>();
+      visit(getUserRoom(userId),socket=>socket.data.userId===userId,socket=>{sessions.add(socket.data.sessionId);return 1;});
+      return [...sessions];
+    },
     getConnectedSessionIds: () => [...new Set([...io.sockets.sockets.values()].filter(socket => lifecycle.isReady(socket)).map(socket => socket.data.sessionId))],
     getConnectedSessionUserId(sessionId: string): string | undefined {
       const ids = io.sockets.adapter.rooms.get(getSessionRoom(sessionId));

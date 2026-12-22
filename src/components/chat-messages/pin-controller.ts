@@ -47,6 +47,7 @@ type Options<List, Command> = {
   scope?: string;
   manualReview?: boolean;
   reactions?: boolean;
+  bookmarks?: boolean;
   window?(): RequestWindow;
   compatible?(requested: RequestWindow, command?: Command): boolean;
   send(signal: AbortSignal, command?: Command, window?:RequestWindow): Promise<Response>;
@@ -62,7 +63,7 @@ export function pinRequests<List extends object, Command extends object>(options
   const empty = { ...options.empty, ...idle };
   const limits = cooldowns(options.scope);
   let state = empty, enabled = false, dirty = false, disposed = false;
-  let invalidated = false;
+  let invalidated = false, bookmarkRetry = false;
   let unauthorized: (() => void) | undefined;
   let pending: { owner: AbortController; window?: RequestWindow; command?: Command } | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -79,7 +80,7 @@ export function pinRequests<List extends object, Command extends object>(options
     owner?.abort();
   }
   function stop() {
-    enabled = dirty = invalidated = false;
+    enabled = dirty = invalidated = bookmarkRetry = false;
     clearTimeout(timer);
     clearTimeout(wake);
     timer = undefined;
@@ -100,11 +101,11 @@ export function pinRequests<List extends object, Command extends object>(options
     if (!timer) timer = setTimeout(() => {
       timer = undefined;
       void run();
-    }, Math.max(delay, options.reactions && invalidated && !state.busy ? 600 : 0, limits.current().read - Date.now()));
+    }, Math.max(delay, (options.reactions || options.bookmarks) && invalidated && !state.busy ? 600 : 0, limits.current().read - Date.now()));
   }
   function failure(write: boolean) {
     update({ ...options.empty, busy: false, failed: true,
-      feedback: write && options.reactions ? "Could not confirm the reaction. Check the current selection." : write ? "Could not confirm the change. Check the current pins and try again." : "" });
+      feedback: write && options.bookmarks ? "Could not confirm the bookmark. Check your saved messages." : write && options.reactions ? "Could not confirm the reaction. Check the current selection." : write ? "Could not confirm the change. Check the current pins and try again." : "" });
   }
   async function run(command?: Command) {
     if (!enabled || pending) return;
@@ -128,7 +129,7 @@ export function pinRequests<List extends object, Command extends object>(options
       if (!current()) return;
       abort();
       failure(!!command);
-      if (dirty || (command && options.reactions)) { dirty = false; refresh(); }
+      if (dirty || (command && (options.reactions || options.bookmarks))) { dirty = false; refresh(); }
     }, 10_000);
     if (command || options.manualReview) update({ busy: true, feedback: "" });
     try {
@@ -137,7 +138,7 @@ export function pinRequests<List extends object, Command extends object>(options
       const status = response.status;
       if (status === 401 || status === 403 || status === 404) {
         dirty = !!command && status !== 401 && !options.manualReview;
-        update({ ...options.empty, failed: true, busy: false, feedback: options.reactions ? "Reactions are unavailable." : "Pinned messages are unavailable." });
+        update({ ...options.empty, failed: true, busy: false, feedback: options.bookmarks ? "Saved messages are unavailable." : options.reactions ? "Reactions are unavailable." : "Pinned messages are unavailable." });
         if (status === 401) { stop(); unauthorized?.(); }
         return;
       }
@@ -146,7 +147,8 @@ export function pinRequests<List extends object, Command extends object>(options
         syncLimits();
         // A hint arriving before or during a throttled read may withdraw
         // any card. Queue one reconciliation, never a retry loop.
-        if (!command && (state.busy || refreshingHint || invalidated)) {
+        if (!command && (state.busy || refreshingHint || invalidated || options.bookmarks && !bookmarkRetry)) {
+          if (options.bookmarks) bookmarkRetry = true;
           update(options.empty);
           dirty = true;
           invalidated = false;
@@ -157,18 +159,22 @@ export function pinRequests<List extends object, Command extends object>(options
       const data = await response.json();
       if (!current()) return;
       if (!command) {
+        bookmarkRetry = false;
         const list = response.ok && options.parse(data, window, state);
         if (!list) throw new Error("Unavailable");
         // Ordinary reaction bursts may continue indefinitely. Authority
         // invalidation uses retire(), which aborts even a decoding response.
-        if (!dirty || options.reactions) update({ ...list, failed: false, busy: false });
+        if (!dirty || options.reactions || (options.bookmarks && !invalidated)) update({ ...list, failed: false, busy: false });
         return;
       }
       const maximum = data?.error?.maximum;
-      if (options.reactions && status===409 && data?.error?.code==="REACTION_LIMIT" && Number.isInteger(maximum) && maximum>=1 && maximum<=6) {
+      if (options.bookmarks && status===409 && data?.error?.code==="BOOKMARK_LIMIT" && Number.isInteger(maximum) && maximum>=1 && maximum<=1000) {
+        update({busy:false,feedback:`You have reached your limit of ${maximum.toLocaleString("en-GB")} saved ${maximum===1?"message":"messages"}. Remove a saved message before saving another.`});
+        dirty=true;
+      } else if (options.reactions && status===409 && data?.error?.code==="REACTION_LIMIT" && Number.isInteger(maximum) && maximum>=1 && maximum<=6) {
         update({busy:false,feedback:`You can choose up to ${maximum} ${maximum===1?"reaction":"reactions"} per message.`});
         dirty=true;
-      } else if (!options.reactions && status === 409 && data?.error?.code === "PIN_LIMIT" && Number.isInteger(maximum) && maximum >= 1 && maximum <= 20) {
+      } else if (!options.reactions && !options.bookmarks && status === 409 && data?.error?.code === "PIN_LIMIT" && Number.isInteger(maximum) && maximum >= 1 && maximum <= 20) {
         update({ busy: false, feedback: `This room already has ${maximum} pinned ${maximum === 1 ? "message" : "messages"}. Unpin a message before pinning another.` });
       } else if (response.ok && data?.ok === true && typeof data.changed === "boolean") {
         dirty = !options.manualReview;

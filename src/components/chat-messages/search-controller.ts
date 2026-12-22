@@ -4,7 +4,7 @@ import { RoomChatRequestError, type RoomChatClock } from "./controller";
 import type {RoomMessageVisibility} from "../../lib/chat-rooms/message-types";
 export type SearchTransport = {
   search(criteria:RoomSearchCriteria & {cursor?:string},signal:AbortSignal):Promise<RoomSearchPage>;
-  context(messageId:string,cursor:string|undefined,signal:AbortSignal):Promise<RoomSearchWindow>;
+  context(messageId:string,cursor:string|undefined,signal:AbortSignal,saved?:boolean):Promise<RoomSearchWindow>;
   revalidate?(ids:readonly string[],targetId:string,signal:AbortSignal):Promise<RoomMessageVisibility>;
 };
 export type SearchState = Readonly<{
@@ -96,9 +96,10 @@ export function createRoomSearchController(transport:SearchTransport,denied:()=>
         update({items,cursor:items.length>=100?null:page.cursor,status:items.length?"results":"empty",notice:items.length?`${items.length} search results${items.length>=100?". Refine your search to find more.":"."}`:"No matching messages."});
       });
     },
-    async view(messageId:string,cursor?:string,quoted=false){
+    prepareSaved(){cancel();update({readPaused:true,historical:true,window:null,selectedId:null});},
+    async view(messageId:string,cursor?:string,quoted=false,saved=false){
       if(!ready || stopped || cooling())return false;
-      return request("context",{contextBusy:true,readPaused:true,unavailableId:null,notice:"Checking message access…"},signal=>transport.context(messageId,cursor,signal),window=>update({window,historical:true,selectedId:messageId,navigationRevision:state.navigationRevision+1,notice:"Historical message selected. Return to latest messages to resume live reading."}),error=>{
+      return request("context",{contextBusy:true,readPaused:true,unavailableId:null,notice:"Checking message access…"},signal=>transport.context(messageId,cursor,signal,saved),window=>update({window,historical:true,selectedId:messageId,navigationRevision:state.navigationRevision+1,notice:"Historical message selected. Return to latest messages to resume live reading."}),error=>{
         if(quoted&&error instanceof RoomChatRequestError&&error.code==="MESSAGE_UNAVAILABLE"){
           update({unavailableId:messageId,status:"stale",notice:"Original message unavailable.",window:state.window?{...state.window,items:state.window.items.filter(m=>m.id!==messageId).map(m=>m.replyTo?.status==="available"&&m.replyTo.id===messageId?{...m,replyTo:{status:"unavailable" as const}}:m)}:null,...(state.selectedId===messageId?{selectedId:null}:{})});
         }else failure(error);

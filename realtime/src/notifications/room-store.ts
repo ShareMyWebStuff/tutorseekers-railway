@@ -72,7 +72,7 @@ export function createRoomNotificationStore(pool: Pick<Pool, "connect">) {
           [roomId,messageId,sessions,...(routes?[routes]:[])])).rows;
       }finally{client.release();}
     },
-    async unreadRecipients(batch: RoomUnreadBatch, connectedUsers: readonly string[]): Promise<readonly RoomUnreadTargets[]> {
+    async unreadRecipients(batch: RoomUnreadBatch, connectedUsers: readonly string[], includeOwn = false): Promise<readonly RoomUnreadTargets[]> {
       if (!connectedUsers.length) return [];
       if (connectedUsers.length > 1_000 || batch.messages.length + batch.rooms.length + batch.users.length > 512) throw new Error("Unread invalidation batch exceeded.");
       const client = await pool.connect();
@@ -94,7 +94,7 @@ export function createRoomNotificationStore(pool: Pick<Pool, "connect">) {
           LEFT JOIN messaging_identity oi ON oi.id=r."ownerIdentityId" LEFT JOIN "user" owner ON owner.id=oi."userId"
           LEFT JOIN messaging_profile op ON op."userId"=owner.id
           WHERE message.id=ANY($2::uuid[]) AND me.id=ANY($1::text[])
-            AND message."messageSequence">=mine."historyStartSequence" AND message."senderIdentityId"<>mine."identityId"
+            AND message."messageSequence">=mine."historyStartSequence" ${includeOwn?"":'AND message."senderIdentityId"<>mine."identityId"'}
             AND ${unblockedRoomIdentitySql('message."senderIdentityId"', 'mine."identityId"')}
             AND ${roomReadAccessSql({ room: "r", member: "mine", user: "me", profile: "mp", owner: "owner", ownerProfile: "op", identity: 'mine."identityId"' })}
         ) SELECT "userId",bool_or(reset) AS reset FROM targets GROUP BY "userId"`,

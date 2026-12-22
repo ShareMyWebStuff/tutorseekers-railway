@@ -14,6 +14,7 @@ export const webWrites: Readonly<Record<string, Writes>> = {
   chat_room_message: { insert: fields("roomId senderIdentityId senderMembershipGeneration body clientMessageId replyToMessageId mentionSpans") },
   chat_room_content_acceptance: { insert: fields("messageId identityId roomId fingerprint acceptedAt expiresAt"), update: ["messageId"], delete: true },
   chat_room_audit_event: { insert: fields("roomId actorIdentityId eventType targetIdentityId metadata pinMessageId") },
+  chat_room_message_bookmark: { insert: fields("roomId messageId ownerIdentityId admissionAt"), update: fields("active revision admissionAt savedAt") },
   chat_room_message_reaction: { insert: fields("roomId messageId reactorIdentityId admissionAt reactionCode revision"), update: fields("active revision routeId") },
   chat_room_message_pin: { insert: fields("roomId messageId pinnedByIdentityId revision"), update: fields("pinnedByIdentityId createdAt active revision") },
   chat_room_restriction: { insert: fields("roomId identityId authority restrictionStatus imposedByIdentityId source"), update: fields("restrictionStatus active imposedByIdentityId source clearedByIdentityId") },
@@ -75,7 +76,7 @@ export const realtimeProtected: readonly Protection[] = [
   ...columns("session", "token ipAddress userAgent impersonatedBy", "authentication and session metadata"),
   ...columns("user", "email emailVerified image banReason", "private account information"),
   ...["account", "verification"].map(table => ({ table, column: null, category: "authentication credentials" })),
-  ...["chat_room_message_pin", "chat_room_audit_event", "chat_room_restriction", "chat_room_member_moderation_operation"].map(table => ({ table, column: null, category: "membership evidence and audit history" })),
+  ...["chat_room_message_bookmark", "chat_room_message_pin", "chat_room_audit_event", "chat_room_restriction", "chat_room_member_moderation_operation"].map(table => ({ table, column: null, category: "membership evidence and audit history" })),
   ...["chat_room_admin_create_request", "chat_room_tutor_create_request", "chat_room_invitation", "chat_room_membership_request",
     ...Object.keys(webWrites).filter(table => table.endsWith("_rate_limit"))].map(table => ({ table, column: null, category: "private workflow and operation metadata" })),
 ];

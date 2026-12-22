@@ -1,5 +1,6 @@
 import "server-only";
 import { getAuthDatabasePool } from "../auth";
+import { createRoomSearchRepository } from "./search-repository";
 import { createRoomMessageApi } from "./message-api";
 import { createRoomMessageRepository } from "./message-repository";
 import { getChatRoomService } from "./service";
@@ -8,7 +9,7 @@ import { getChatRoomService } from "./service";
  * establishes current reading/posting authority in the existing transaction. */
 export async function getRoomMessageService(headers: Headers) {
   const { actor } = await getChatRoomService(headers);
-  return { actor, repository: createRoomMessageRepository(getAuthDatabasePool(), { secret: process.env.BETTER_AUTH_SECRET ?? "" }) };
+  return { actor, searchBudget:()=>createRoomSearchRepository(getAuthDatabasePool()).rateLimit(actor), repository: createRoomMessageRepository(getAuthDatabasePool(), { secret: process.env.BETTER_AUTH_SECRET ?? "" }) };
 }
 
 export function getRoomMessageApi() {

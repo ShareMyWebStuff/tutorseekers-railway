@@ -1,3 +1,4 @@
+import {bookmarkSettings,BookmarkCapacityError,savedCriteria} from "./bookmarks";
 import {isReactionCode,reactionBatchSize} from "../../../shared/chat-room-reactions";
 import {ReactionCapacityError} from "./reactions";
 import {PinCapacityError} from "./pins";
@@ -16,7 +17,8 @@ import { isRoomReplyQuote } from "../../../shared/chat-room-replies";
 
 export type RoomMessageApiService = Readonly<{
   actor: TrustedMessagingActor;
-  repository: Pick<ReturnType<typeof createRoomMessageRepository>, "read" | "send" | "validateVisible" | "reconcile" | "rateLimit"> & Partial<Pick<ReturnType<typeof createRoomMessageRepository>,"reactions"|"setReaction"|"suggest"|"pins"|"setPin">>;
+  searchBudget?():Promise<{allowed:boolean;retryAfter:number}>;
+  repository: Pick<ReturnType<typeof createRoomMessageRepository>, "read" | "send" | "validateVisible" | "reconcile" | "rateLimit"> & Partial<Pick<ReturnType<typeof createRoomMessageRepository>,"bookmarks"|"setBookmark"|"saved"|"removeSaved"|"reactions"|"setReaction"|"suggest"|"pins"|"setPin">>;
 }>;
 type Dependencies = Readonly<{ getService(headers: Headers): Promise<RoomMessageApiService>; trustedOrigins(): readonly string[] }>;
 const messages = {
@@ -71,6 +73,7 @@ function projectRoom(room: RoomChatRoom): RoomChatRoom {
     rules: room.rules, visibility: room.visibility, audience: room.audience, status: room.status, postingMode: room.postingMode,
     expiresAt: room.expiresAt, activeMembers: room.activeMembers, maxMembers: room.maxMembers, canSend: room.canSend,
     readOnlyMessage: room.readOnlyMessage, canLeave: room.canLeave, canManage: room.canManage,
+    ...(room.bookmarksEnabled?{bookmarksEnabled:true}:{}),
     ...(room.reactionLimit?{reactionLimit:room.reactionLimit}:{}),
     ...(room.pinsEnabled?{pinsEnabled:true}:{}),
     ...(room.canModerateMessages === undefined ? {} : { canModerateMessages: room.canModerateMessages }),
@@ -110,7 +113,7 @@ function projectSend(result: RoomMessageSendResult): RoomMessageSendResult {
  * authenticated encryption binds the account/session/room/original membership.
  * No sender, generation, read cursor or role is accepted from the browser. */
 export function createRoomMessageApi(dependencies: Dependencies) {
-  async function execute(request: Request, method: "GET" | "POST", sending: boolean, operation: (service: RoomMessageApiService, context: string) => Promise<Response>,lane?:"mention-search"|"reaction-write"|"reaction-read") {
+  async function execute(request: Request, method: "GET" | "POST", sending: boolean, operation: (service: RoomMessageApiService, context: string) => Promise<Response>,lane?:"mention-search"|"reaction-write"|"reaction-read"|"bookmark-read"|"bookmark-write") {
     try {
       if (request.method !== method) {
         const response = json({ ok: false, error: { code: "FORBIDDEN", message: messages.FORBIDDEN } }, 405);
@@ -118,6 +121,7 @@ export function createRoomMessageApi(dependencies: Dependencies) {
       }
       assertManagementRequestOrigin(request, method, dependencies.trustedOrigins());
       const service = await dependencies.getService(request.headers);
+      if(lane?.startsWith("bookmark-")&&!bookmarkSettings())throw new MessageHttpError(404,"NOT_AVAILABLE");
       const rate = await service.repository.rateLimit(service.actor, { action: lane ?? (sending ? "message-send" : "message-read") });
       if (!rate.allowed) {
         if (!Number.isFinite(rate.retryAfter) || rate.retryAfter < 0) throw new MessageHttpError(503, "UNAVAILABLE");
@@ -125,6 +129,7 @@ export function createRoomMessageApi(dependencies: Dependencies) {
       }
       return await operation(service, opaque(request.headers.get("X-Chat-Context"), true));
     } catch (error) {
+      if(error instanceof BookmarkCapacityError)return json({ok:false,error:{code:"BOOKMARK_LIMIT",maximum:error.maximum}},409);
       if(error instanceof ReactionCapacityError)return json({ok:false,error:{code:"REACTION_LIMIT",maximum:error.maximum}},409);
       if(error instanceof PinCapacityError)return json({ok:false,error:{code:"PIN_LIMIT",maximum:error.maximum}},409);
       const mapped = mapError(error, sending), response = json({ ok: false, error: { code: mapped.code, message: mapped.message } }, mapped.status);
@@ -159,6 +164,35 @@ export function createRoomMessageApi(dependencies: Dependencies) {
         ...(query.has("after") ? { after: opaque(query.get("after")) } : {}), ...(limit === null ? {} : { limit: Number(limit) }) });
       return json({ ok: true, page: projectPage(page) });
     }),
+    bookmarks:(request:Request,id:string)=>execute(request,"POST",false,async(service,context)=>{
+      managementSearchParameters(request,[]);
+      const {ids}=validateRoomFields(await readManagementJson(request),["ids"]);
+      if(!Array.isArray(ids)||!ids.length||ids.length>200||new Set(ids).size!==ids.length)throw new MessageHttpError(400,"INVALID_INPUT");
+      const batch=await service.repository.bookmarks!(service.actor,{roomId:roomId(id),context,ids:ids.map(value=>validateRoomUuid(value))});
+      return json({ok:true,items:batch.items});
+    },"bookmark-read"),
+    setBookmark:(request:Request,id:string)=>execute(request,"POST",true,async(service,context)=>{
+      managementSearchParameters(request,[]);
+      const {messageId,saved,revision}=validateRoomFields(await readManagementJson(request),["messageId","saved","revision"]);
+      if(typeof saved!=="boolean")throw new MessageHttpError(400,"INVALID_INPUT");
+      const changed=await service.repository.setBookmark!(service.actor,{roomId:roomId(id),context,
+        messageId:validateRoomUuid(messageId),saved,revision:opaque(revision)});
+      return json({ok:true,changed});
+    },"bookmark-write"),
+    saved:(request:Request)=>execute(request,"POST",false,async(service,scope)=>{
+      managementSearchParameters(request,[]);
+      const body=await readManagementJson(request);
+      if(savedCriteria(body).query){
+        const budget=await service.searchBudget!();
+        if(!budget.allowed)throw new MessageHttpError(429,"RATE_LIMITED",budget.retryAfter);
+      }
+      return json({ok:true,...await service.repository.saved!(service.actor,scope,body,request.signal)});
+    },"bookmark-read"),
+    removeSaved:(request:Request)=>execute(request,"POST",true,async(service,scope)=>{
+      managementSearchParameters(request,[]);
+      const changed=await service.repository.removeSaved!(service.actor,scope,await readManagementJson(request));
+      return json({ok:true,changed});
+    },"bookmark-write"),
     reactions:(request:Request,id:string)=>execute(request,"POST",false,async(service,context)=>{
       managementSearchParameters(request,[]);
       const {ids}=validateRoomFields(await readManagementJson(request),["ids"]);

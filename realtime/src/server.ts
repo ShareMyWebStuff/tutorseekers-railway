@@ -128,6 +128,31 @@ export function createRealtimeServer<Events extends EventContract<Events> = Serv
     },
     onError: () => logger.warn("chat_unread_invalidation_failed"),
   });
+  const bookmarks = process.env.CHAT_MESSAGE_BOOKMARKS_ENABLED==="true";
+  const emitBookmark = (sessionId:string,reset:boolean)=>{
+    if(shuttingDown)return;
+    const emit=connectionManager.emitToSession as ConnectionManager<ServerToClientEvents>["emitToSession"];
+    emit(sessionId,"chat:bookmarks-changed",{version:1,reset});
+  };
+  // Policy resets depend on original visibility alone. They cannot indicate
+  // whether a bookmark exists and work outside the room subscription.
+  const bookmarkPolicy = createRoomUnreadInvalidator({
+    connectedUsers:()=>connectionManager.getConnectedSessionIds(),
+    async recipients(batch,sessions){
+      const owners=new Map(sessions.map(id=>[id,connectionManager.getConnectedSessionUserId(id)]));
+      const users=[...new Set([...owners.values()].filter((id):id is string=>!!id))];
+      const viewers=new Set((await store.rooms?.unreadRecipients(batch,users,true)??[]).map(row=>row.userId));
+      const targets=[];
+      for(let i=0;i<sessions.length;i+=100){
+        const verified=await store.validateSessions(sessions.slice(i,i+100));
+        for(const [id,s] of verified)if(s.sessionExpiresAt>Date.now()&&viewers.has(s.userId)&&owners.get(id)===s.userId)
+          targets.push({userId:id,reset:true});
+      }
+      return targets;
+    },
+    emit:sessionId=>emitBookmark(sessionId,true),
+    onError:()=>logger.warn("chat_bookmark_policy_failed"),
+  });
   const groupNotifications = createRoomNotificationPublisher({
     connectedUsers: () => connectionManager.getConnectedUserIds(),
     sessionUser: sessionId => connectionManager.getConnectedSessionUserId(sessionId),
@@ -181,6 +206,16 @@ export function createRealtimeServer<Events extends EventContract<Events> = Serv
     handlers: {
       ...handlers,
       "user.access_changed": async event=>{await Promise.all([handlers["user.access_changed"](event),retireMentions(event.userId)]);},
+      "chat.bookmarks.changed": async ({userId})=>{
+        const sessions=connectionManager.getUserSessionIds(userId);
+        for(let i=0;i<sessions.length && !shuttingDown;i+=100){
+          const verified=await store.validateSessions(sessions.slice(i,i+100));
+          for(const [id,session] of verified){
+            if(session.userId===userId && session.role!=="admin" && session.sessionExpiresAt>Date.now()
+              && connectionManager.getConnectedSessionUserId(id)===userId)emitBookmark(id,false);
+          }
+        }
+      },
       "chat.room.message_moderated": async () => { /* Captured before coalescing below. */ },
       "chat.moderation.case_changed": async () => { /* Protected audience batch below. */ },
       "chat.moderation.investigator_withdrawn": async () => { /* Exact own investigator cache batch below. */ },
@@ -227,6 +262,12 @@ export function createRealtimeServer<Events extends EventContract<Events> = Serv
       const parsed = parseDatabaseRealtimeNotification(notification.channel, notification.payload);
       if (parsed.ok) {
         const event = parsed.event;
+        if(event.type==="chat.bookmarks.changed"){
+          if(bookmarks)dispatcher.receive(notification.channel,notification.payload);
+          return;
+        }
+        if(bookmarks && (event.type==="chat.room.message_moderated"||event.type==="chat.room.reaction_eligibility_changed"))
+          bookmarkPolicy.message(event.messageId);
         if(event.type==="chat.room.reactions_changed"||event.type==="chat.room.reaction_eligibility_changed"){
           if(process.env.CHAT_MESSAGE_REACTIONS_ENABLED==="true")dispatcher.receive(notification.channel,notification.payload);
           return;
@@ -281,7 +322,7 @@ export function createRealtimeServer<Events extends EventContract<Events> = Serv
       const stopped = Promise.allSettled([
         attempt(() => observability.stop()), attempt(() => listener.stop()),
         attempt(() => dispatcher.stop()), attempt(() => monitor.stop()),
-        attempt(() => groupUnread.stop()), attempt(() => groupNotifications.stop()), attempt(() => moderation.stop()),
+        attempt(() => bookmarkPolicy.stop()), attempt(() => groupUnread.stop()), attempt(() => groupNotifications.stop()), attempt(() => moderation.stop()),
         attempt(() => typing.stop()), attempt(() => presence.stop()),
         attempt(() => rooms.stop()), attempt(() => connectionManager.stop()),
         attempt(() => authenticator.stop()), attempt(() => cleanup.stop()),

@@ -1,3 +1,4 @@
+import { bookmarkSettings } from "./bookmarks";
 import { createHmac } from "node:crypto";
 import type { Pool } from "pg";
 import type { TrustedMessagingActor } from "../messaging/actor";
@@ -61,8 +62,8 @@ export function createRoomSearchRepository(pool: Pick<Pool,"connect">, options: 
           cursor: more ? codec().encode(actor,roomId,"message-search-v1",{...current,criteria:binding,upper,position:items.at(-1)!.messageSequence,expires:cursor?.expires??String(Date.now()+600000)}) : null };
       });
     },
-    async context(actor: TrustedMessagingActor, input: { roomId:string; context:string; messageId:string; cursor?:string; signal?:AbortSignal }): Promise<RoomSearchWindow> {
-      validateRoomFields(input,["roomId","context","messageId","cursor","signal"]);
+    async context(actor: TrustedMessagingActor, input: { roomId:string; context:string; messageId:string; saved?:boolean; cursor?:string; signal?:AbortSignal }): Promise<RoomSearchWindow> {
+      validateRoomFields(input,["roomId","context","messageId","cursor","signal","saved"]);
       const roomId = validateRoomUuid(input.roomId), messageId = validateRoomUuid(input.messageId);
       return run(actor,roomId,input.context,input.signal,async tx => {
         const current = await state(actor,roomId,tx), cursor = input.cursor ? decode(actor,roomId,"message-search-window-v1",input.cursor,current) : null;
@@ -71,6 +72,10 @@ export function createRoomSearchRepository(pool: Pick<Pool,"connect">, options: 
         const base = [roomId,tx.actor.identityId,tx.context.membership!.historyStartSequence,upper];
         const target = (await tx.client.query<ChatRoomMessage>(roomSearchWindowSql("target"),[...base,messageId,1])).rows[0];
         if (!target) throw new RoomSearchTargetError();
+        if(input.saved && (!bookmarkSettings() || !(await tx.client.query(`SELECT FROM chat_room_message_bookmark b
+          WHERE "ownerIdentityId"=$1 AND "roomId"=$2 AND "messageId"=$3 AND active AND "admissionAt"=$4
+            AND NOT EXISTS(SELECT FROM chat_room_moderation_case WHERE "messageId"=$3 AND protected)`,
+          [tx.actor.identityId,roomId,messageId,tx.context.membership!.joinedAt])).rowCount))throw new RoomSearchTargetError();
         let rows:ChatRoomMessage[], older:boolean, newer:boolean;
         if (cursor) {
           const position = validateRoomSequence(cursor.position), old = cursor.direction==="older";

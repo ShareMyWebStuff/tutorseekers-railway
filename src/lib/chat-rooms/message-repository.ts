@@ -1,3 +1,5 @@
+import {bookmarkSettings,bookmarkBatch,changeBookmark,savedPage,removeSaved,requireSavedScope} from "./bookmarks";
+import type {BookmarkCommand} from "../../../shared/chat-bookmarks";
 import {isReactionCode,reactionBatchSize,type ReactionCommand} from "../../../shared/chat-room-reactions";
 import {reactionBatch,changeReaction,reactionLimit,reactionRate} from "./reactions";
 import {canManagePins,changePin,nextPinRevision,orderedPinsSql,pinLimit} from "./pins";
@@ -96,6 +98,7 @@ async function roomProjection(tx: ChatRoomTransaction): Promise<RoomChatRoom> {
   const activeMembers = (await tx.client.query<{ count: number }>('SELECT count(*)::int AS count FROM chat_room_member WHERE "roomId"=$1 AND "membershipStatus"=\'active\'', [room.id])).rows[0].count;
   return { id: room.id, name: room.name, description: room.description, subject: room.subject, educationLevel: room.educationLevel,
     rules: room.rules, visibility: room.visibility, audience: room.audience, status: room.status as RoomChatRoom["status"], postingMode: room.postingMode,
+    ...(bookmarkSettings()?{bookmarksEnabled:true}:{}),
     ...(reactionLimit()?{reactionLimit:reactionLimit()}:{}),
     ...(pinLimit()?{pinsEnabled:true}:{}),
     expiresAt: room.expiresAt, activeMembers, maxMembers: room.maxMembers, canSend,
@@ -177,6 +180,39 @@ export function createRoomMessageRepository(pool: Pick<Pool, "connect">, options
       departure: canLeaveRoom(tx.context).allowed ? { leaveToken: createRoomMemberActionCodec(secret()).encode(actor, roomId, "leave", { status: "active", generation: member.membershipGeneration, version: member.version }), moderator: member.membershipRole === "moderator" } : null };
   };
   return Object.freeze({
+    bookmarks(actor:TrustedMessagingActor,input:{roomId:string;context:string;ids:readonly string[]}){
+      validateRoomFields(input,["roomId","context","ids"]);
+      const roomId=validateRoomUuid(input.roomId);
+      if(!Array.isArray(input.ids)||!input.ids.length||input.ids.length>200)throw new ChatRoomError("INVALID_INPUT");
+      const ids=input.ids.map(id=>validateRoomUuid(id));
+      if(new Set(ids).size!==ids.length)throw new ChatRoomError("INVALID_INPUT");
+      return withChatRoomTransaction(pool,actor,{roomId},async tx=>{
+        context(actor,roomId,tx,input.context);
+        return bookmarkBatch(tx,ids,{actor,secret:secret(),fence:fence(tx)});
+      });
+    },
+    setBookmark(actor:TrustedMessagingActor,input:BookmarkCommand & {roomId:string;context:string}){
+      validateRoomFields(input,["roomId","context","messageId","saved","revision"]);
+      const roomId=validateRoomUuid(input.roomId),messageId=validateRoomUuid(input.messageId);
+      if(typeof input.saved!=="boolean"||typeof input.revision!=="string")throw new ChatRoomError("INVALID_INPUT");
+      return withChatRoomTransaction(pool,actor,{roomId},async tx=>{
+        context(actor,roomId,tx,input.context);
+        return changeBookmark(tx,{...input,messageId},{actor,secret:secret(),fence:fence(tx)});
+      });
+    },
+    saved(actor:TrustedMessagingActor,scope:string,input:unknown,signal?:AbortSignal){
+      return withChatRoomTransaction(pool,actor,{signal},async tx=>{
+        requireSavedScope(tx,actor,scope);
+        await tx.client.query("SET LOCAL statement_timeout='2s'");
+        return savedPage(tx,input,{actor,secret:secret()});
+      });
+    },
+    removeSaved(actor:TrustedMessagingActor,scope:string,input:unknown){
+      return withChatRoomTransaction(pool,actor,{},async tx=>{
+        requireSavedScope(tx,actor,scope);
+        return removeSaved(tx,input,{actor,secret:secret()});
+      });
+    },
     reactions(actor:TrustedMessagingActor,input:{roomId:string;context:string;ids:readonly string[]}){
       validateRoomFields(input,["roomId","context","ids"]);
       const roomId=validateRoomUuid(input.roomId);
@@ -315,8 +351,8 @@ export function createRoomMessageRepository(pool: Pick<Pool, "connect">, options
       });
     },
     rateLimit(actor: TrustedMessagingActor, input: Readonly<{ action: RoomMessageRateAction }>): Promise<Readonly<{ allowed: boolean; retryAfter: number }>> {
-      validateRoomFields(input, ["action"]); const action = validateRoomEnum(input.action, ["message-read", "message-send","mention-search","reaction-write","reaction-read"] as const);
-      const maximum = action==="reaction-write" ? reactionRate() : action==="mention-search" ? mentionSettings().searches
+      validateRoomFields(input, ["action"]); const action = validateRoomEnum(input.action, ["message-read", "message-send","mention-search","reaction-write","reaction-read","bookmark-write","bookmark-read"] as const);
+      const maximum = action==="bookmark-write" ? bookmarkSettings()?.rate??1 : action==="reaction-write" ? reactionRate() : action==="mention-search" ? mentionSettings().searches
         : action==="message-send" ? sendLimit : readLimit;
       return withChatRoomTransaction(pool, actor, { write: true }, async tx => (await tx.client.query<{ allowed: boolean; retryAfter: number }>(`WITH moment AS MATERIALIZED (SELECT clock_timestamp() AS now), updated AS (
         INSERT INTO chat_room_message_rate_limit ("userId",action,"windowExpiresAt","requestCount") SELECT $1,$2,now+interval '60 seconds',1 FROM moment
