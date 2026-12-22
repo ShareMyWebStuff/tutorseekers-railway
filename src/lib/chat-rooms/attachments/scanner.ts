@@ -1,10 +1,21 @@
 import {createConnection} from "node:net";
 import {once} from "node:events";
-import {scannerSettings} from "./config";
+import {maxSignatureHours,scannerSettings} from "./config";
 import {InvalidFile} from "./storage";
 
 export type Scanner={ready(signal:AbortSignal):Promise<void>;scan(bytes:Buffer,signal:AbortSignal):Promise<void>};
-export function clamScanner(config=scannerSettings()):Scanner{
+class InvalidReply extends Error {}
+const hour=3600000;
+export function signatures(version:string,now=Date.now()){
+  const match=/^ClamAV [^/\s]+\/\d+\/([A-Za-z]{3} [A-Za-z]{3} +\d{1,2} \d\d:\d\d:\d\d \d{4})$/.exec(version);
+  const stamp=match?Date.parse(match[1]+" UTC"):NaN;
+  const ageMs=now-stamp;
+  const date=new Date(stamp).toUTCString().replace(
+    /^(\w+), (\d\d) (\w+) (\d{4}) (\S+) GMT$/,"$1 $3 $2 $5 $4");
+  if(!Number.isFinite(ageMs)||ageMs< -hour||date!==match?.[1].replace(/ +(?=\d )/," 0"))return {ageMs:null,reason:"invalid_response"} as const;
+  return {ageMs,reason:ageMs>maxSignatureHours*hour?"stale":null} as const;
+}
+export function clamScanner(config=scannerSettings()):Scanner & {probe(signal:AbortSignal):Promise<ReturnType<typeof signatures>>}{
   async function command(command:string,owner:AbortSignal,bytes?:Buffer){
     const signal=AbortSignal.any([owner,AbortSignal.timeout(config.timeout)]);
     signal.throwIfAborted();
@@ -16,9 +27,9 @@ export function clamScanner(config=scannerSettings()):Scanner{
         socket.on("error",reject);
         socket.on("close",()=>reject(Error("Scanner closed")));
         socket.on("data",chunk=>{
-          if(!sent){reject(Error("Premature scanner response"));return;}
+          if(!sent){reject(new InvalidReply());return;}
           result+=chunk.toString("ascii");
-          if(result.length>1024)reject(Error("Invalid scanner reply"));
+          if(result.length>1024)reject(new InvalidReply());
           else if(result.endsWith("\0"))resolve(result.slice(0,-1));
         });
       });
@@ -34,16 +45,24 @@ export function clamScanner(config=scannerSettings()):Scanner{
       }
       sent=true;
       return await reply;
+    }catch(error){
+      if(signal.aborted)throw signal.reason;
+      throw error;
     }finally{socket.destroy();}
   }
+  async function probe(signal:AbortSignal){
+    try{
+      if(await command("PING",signal)!=="PONG")throw new InvalidReply();
+      return signatures(await command("VERSION",signal));
+    }catch(error){
+      if(error instanceof InvalidReply)return {ageMs:null,reason:"invalid_response"} as const;
+      throw error;
+    }
+  }
   return {
+    probe,
     async ready(signal){
-      if(await command("PING",signal)!=="PONG")throw Error("Scanner not ready");
-      const version=await command("VERSION",signal);
-      const stamp=Date.parse(version.split("/")[2]+" UTC");
-      const age=Date.now()-stamp;
-      if(!version.startsWith("ClamAV ")||!Number.isFinite(age)||age< -3600000||age>72*3600000)
-        throw Error("Scanner signatures unavailable or stale");
+      if((await probe(signal)).reason)throw Error("Scanner signatures unavailable or stale");
     },
     async scan(bytes,signal){
       const result=await command("INSTREAM",signal,bytes);

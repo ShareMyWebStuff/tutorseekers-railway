@@ -1,5 +1,5 @@
 {
-  "migrationDigest": "044e24f7bca36cce4225202cdbe4310575fd6c9052d409d77a0f8829c18b0f1e",
+  "migrationDigest": "490492cdc0712b20cea8035fe6b3a0ced2eb5c474dca73d3b2605e8dce320286",
   "catalog": {
     "column:account_group_notification_preference.content": {
       "type": "text",
@@ -121,6 +121,14 @@
       "type": "timestamp with time zone",
       "required": true
     },
+    "column:chat_room_attachment.failureOccurredAt": {
+      "type": "timestamp with time zone",
+      "required": false
+    },
+    "column:chat_room_attachment.failureRecordedAt": {
+      "type": "timestamp with time zone",
+      "required": false
+    },
     "column:chat_room_attachment.id": {
       "type": "uuid",
       "required": true
@@ -148,6 +156,10 @@
     "column:chat_room_attachment.ownerId": {
       "type": "uuid",
       "required": true
+    },
+    "column:chat_room_attachment.processingFailure": {
+      "type": "text",
+      "required": false
     },
     "column:chat_room_attachment.published": {
       "type": "timestamp with time zone",
@@ -1304,6 +1316,11 @@
       "type": "f",
       "valid": true,
       "definition": "FOREIGN KEY (\"userId\") REFERENCES \"user\"(id) ON DELETE CASCADE"
+    },
+    "constraint:chat_room_attachment.chat_attachment_failure_shape": {
+      "type": "c",
+      "valid": true,
+      "definition": "CHECK ((((\"processingFailure\" IS NULL) AND (\"failureOccurredAt\" IS NULL) AND (\"failureRecordedAt\" IS NULL)) OR ((\"processingFailure\" IS NOT NULL) AND (\"failureOccurredAt\" IS NOT NULL) AND (\"failureRecordedAt\" IS NOT NULL) AND (\"failureOccurredAt\" <= \"failureRecordedAt\") AND (((status = 'rejected'::text) AND (\"processingFailure\" = 'retry_exhausted'::text)) OR ((status = 'expired'::text) AND (\"processingFailure\" = ANY (ARRAY['final_lease_expired'::text, 'processing_deadline_exceeded'::text])))))))"
     },
     "constraint:chat_room_attachment.chat_room_attachment_attempts_check": {
       "type": "c",
@@ -2667,6 +2684,15 @@
       "volatility": "v",
       "securityDefiner": false
     },
+    "function:chat_record_attachment_failure()": {
+      "body": "\nDECLARE\n  recorded timestamptz := clock_timestamp();\nBEGIN\n  IF OLD.\"processingFailure\" IS NOT NULL OR NEW.\"failureOccurredAt\" IS NOT NULL\n      OR NEW.\"failureRecordedAt\" IS NOT NULL THEN\n    RAISE EXCEPTION 'immutable processing outcome' USING ERRCODE='23514';\n  END IF;\n  IF NEW.\"processingFailure\" IS NULL THEN RETURN NEW; END IF;\n  IF NEW.\"processingFailure\"='retry_exhausted' AND OLD.status='scanning'\n      AND OLD.attempts=3 AND NEW.status='rejected' AND NEW.reason='service' THEN\n    NEW.\"failureOccurredAt\"=recorded;\n  ELSIF NEW.\"processingFailure\"='final_lease_expired' AND OLD.status='scanning'\n      AND OLD.attempts=3 AND OLD.due<=recorded AND NEW.status='expired' THEN\n    NEW.\"failureOccurredAt\"=OLD.due;\n  ELSIF NEW.\"processingFailure\"='processing_deadline_exceeded' AND OLD.status IN ('queued','scanning')\n      AND OLD.expires<=recorded AND NEW.status='expired' THEN\n    NEW.\"failureOccurredAt\"=OLD.expires;\n  ELSE\n    RAISE EXCEPTION 'invalid processing outcome' USING ERRCODE='23514';\n  END IF;\n  NEW.\"failureRecordedAt\"=recorded;\n  RETURN NEW;\nEND ",
+      "result": "trigger",
+      "settings": [
+        "search_path=pg_catalog"
+      ],
+      "volatility": "v",
+      "securityDefiner": false
+    },
     "function:chat_room_audit_metadata_valid(value jsonb)": {
       "body": "\nDECLARE item record;\nBEGIN\n  IF pg_catalog.jsonb_typeof(value)<>'object' THEN RETURN false; END IF;\n  FOR item IN SELECT * FROM pg_catalog.jsonb_each(value) LOOP\n    IF pg_catalog.jsonb_typeof(item.value)<>'string' THEN RETURN false; END IF;\n    IF item.key IN ('previousRole','role') THEN\n      IF (item.value#>>'{}') NOT IN ('member','moderator') THEN RETURN false; END IF;\n    ELSIF item.key IN ('previousStatus','status') THEN\n      IF (item.value#>>'{}') NOT IN ('draft','active','locked','archived','suspended','left','removed','restricted','banned') THEN RETURN false; END IF;\n    ELSIF item.key IN ('authority','previousAuthority','newAuthority') THEN\n      IF (item.value#>>'{}') NOT IN ('platform_admin','room_owner','room_moderator') THEN RETURN false; END IF;\n    ELSIF item.key IN ('restrictionStatus','previousRestrictionStatus') THEN\n      IF (item.value#>>'{}') NOT IN ('removed','restricted','banned') THEN RETURN false; END IF;\n    ELSIF item.key='source' THEN\n      IF (item.value#>>'{}') NOT IN ('canonical','legacy_unknown','draft_integrity') THEN RETURN false; END IF;\n    ELSE RETURN false;\n    END IF;\n  END LOOP;\n  RETURN true;\nEND;\n",
       "result": "boolean",
@@ -3263,6 +3289,11 @@
       "ready": true,
       "valid": true,
       "definition": "CREATE UNIQUE INDEX chat_attachment_rate_limit_pkey ON chat_attachment_rate_limit USING btree (\"ownerId\", action)"
+    },
+    "index:chat_attachment_recent_failure": {
+      "ready": true,
+      "valid": true,
+      "definition": "CREATE INDEX chat_attachment_recent_failure ON chat_room_attachment USING btree (\"failureRecordedAt\") WHERE (\"failureRecordedAt\" IS NOT NULL)"
     },
     "index:chat_content_burst": {
       "ready": true,
@@ -3899,6 +3930,15 @@
       "arguments": "",
       "condition": "CREATE TRIGGER chat_attachment_guard BEFORE INSERT OR DELETE OR UPDATE ON __schema__.chat_room_attachment FOR EACH ROW EXECUTE FUNCTION chat_guard_attachment()",
       "attributes": "",
+      "localFunction": true
+    },
+    "trigger:chat_room_attachment.chat_attachment_record_failure": {
+      "type": 19,
+      "enabled": "O",
+      "function": "chat_record_attachment_failure",
+      "arguments": "",
+      "condition": "CREATE TRIGGER chat_attachment_record_failure BEFORE UPDATE OF \"processingFailure\", \"failureOccurredAt\", \"failureRecordedAt\" ON __schema__.chat_room_attachment FOR EACH ROW EXECUTE FUNCTION chat_record_attachment_failure()",
+      "attributes": "25 26 27",
       "localFunction": true
     },
     "trigger:chat_room_audit_event.chat_room_audit_guard": {

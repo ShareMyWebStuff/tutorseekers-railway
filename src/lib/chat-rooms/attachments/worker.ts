@@ -29,7 +29,7 @@ export async function processFile(job:Job,store:ObjectStore,scanner:Scanner,sign
   return {...proofs,download:proofs.download};
 }
 
-export async function workOnce(db:Pick<Pool,"query">,processJob:(job:Job)=>Promise<Artifacts>){
+export async function workOnce(db:Pick<Pool,"query">,processJob:(job:Job)=>Promise<Artifacts>,onExhausted?:()=>void){
   if(!uploading())return "paused";
   const job=(await db.query<Job>(`WITH next AS (
     SELECT id FROM chat_room_attachment WHERE status IN ('queued','scanning') AND attempts<3
@@ -48,24 +48,39 @@ export async function workOnce(db:Pick<Pool,"query">,processJob:(job:Job)=>Promi
   }catch(error){
     const unsafe=error instanceof InvalidFile;
     const status=unsafe||job.attempts>=3?"rejected":"queued";
-    await db.query(`UPDATE chat_room_attachment SET status=$3,reason=$4,
-      due=clock_timestamp()+interval '30 seconds'*attempts WHERE id=$1 AND lease=$2 AND status='scanning'`,
+    const failed=await db.query(`UPDATE chat_room_attachment SET status=$3,reason=$4,
+      "processingFailure"=CASE WHEN $4='service' AND attempts=3 THEN 'retry_exhausted' END,
+      due=clock_timestamp()+interval '30 seconds'*attempts WHERE id=$1 AND lease=$2 AND status='scanning'
+      AND due>clock_timestamp() AND expires>clock_timestamp()`,
       [job.id,job.lease,status,unsafe?"invalid":"service"]);
+    if(failed.rowCount&&!unsafe&&status==="rejected")onExhausted?.();
     return unsafe?"rejected":"processing_failure";
   }
 }
 
-export async function cleanup(db:Pick<Pool,"query">,store:ObjectStore,dryRun=false){
-  const now="clock_timestamp()";
+export async function cleanup(db:Pick<Pool,"query">,store:ObjectStore,dryRun=false,
+  onRetired?:(counts:{overdue:number;exhausted:number})=>void){
+  const now="statement_timestamp()";
   const eligible=`"messageId" IS NULL AND cleaned IS NULL AND
     (expires<=${now} OR status IN ('expired','rejected') OR (status='scanning' AND due<=${now} AND attempts=3))`;
   if(dryRun)return (await db.query(`SELECT status,count(*)::int AS count,sum(bytes)::text AS bytes,
     count(*) FILTER(WHERE ${eligible})::int AS reclaimable FROM chat_room_attachment GROUP BY status`)).rows;
   // Lock against publication, make the row terminal, then release all DB
   // locks before deletion. A grace period outlasts interrupted PUTs and leases.
-  await db.query(`WITH stale AS (SELECT id FROM chat_room_attachment WHERE ${eligible}
+  // Classify against the same snapshot as eligibility. A final abandoned
+  // lease takes precedence if both deadlines have elapsed.
+  const retired=await db.query<{overdue:boolean;exhausted:boolean}>(`WITH stale AS (
+      SELECT id,status IN ('queued','scanning') AND expires<=statement_timestamp() AS overdue,
+        status='scanning' AND due<=statement_timestamp() AND attempts=3 AS exhausted
+      FROM chat_room_attachment WHERE ${eligible}
       AND status NOT IN ('expired','rejected') ORDER BY expires LIMIT 50 FOR UPDATE SKIP LOCKED)
-    UPDATE chat_room_attachment a SET status='expired' FROM stale WHERE a.id=stale.id`);
+    UPDATE chat_room_attachment a SET status='expired',
+      "processingFailure"=CASE WHEN stale.exhausted THEN 'final_lease_expired'
+        WHEN stale.overdue THEN 'processing_deadline_exceeded' END
+    FROM stale WHERE a.id=stale.id
+    RETURNING stale.overdue,stale.exhausted`);
+  onRetired?.({overdue:retired.rows.filter(row=>row.overdue).length,
+    exhausted:retired.rows.filter(row=>row.exhausted).length});
   const expired=await db.query<{id:string;lease:string}>(`WITH next AS (
       SELECT id FROM chat_room_attachment WHERE status IN ('expired','rejected') AND cleaned IS NULL
       AND "messageId" IS NULL AND greatest(expires,due)<clock_timestamp()-interval '5 minutes'

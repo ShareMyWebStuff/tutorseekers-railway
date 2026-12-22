@@ -17,13 +17,21 @@ export interface ObjectStore {
   remove(id:string,part:Part,signal:AbortSignal):Promise<void>;
   ready(signal:AbortSignal):Promise<void>;
 }
-export function s3Storage(config=storageSettings()):ObjectStore{
+export type Bucket="quarantine"|"published";
+export function s3Storage(config=storageSettings()):ObjectStore & {
+  probe(bucket:Bucket,signal:AbortSignal):Promise<void>;close():void;
+}{
   const {options,quarantine,published}=config;
   const client=new S3Client({...options,requestChecksumCalculation:"WHEN_REQUIRED",maxAttempts:1});
   const ref=(id:string,part:Part)=>({Bucket:part==="source"?quarantine:published,Key:"chat/v1/"+id+"/"+part});
+  async function probe(bucket:Bucket,abortSignal:AbortSignal){
+    await client.send(new HeadBucketCommand({Bucket:config[bucket]}),{abortSignal});
+  }
   return {
+    probe,close:()=>client.destroy(),
     async ready(abortSignal){
-      for(const Bucket of [quarantine,published])await client.send(new HeadBucketCommand({Bucket}),{abortSignal});
+      await probe("quarantine",abortSignal);
+      await probe("published",abortSignal);
     },
     async put(id,part,Body,ContentLength,abortSignal){
       await client.send(new PutObjectCommand({...ref(id,part),Body,ContentLength,IfNoneMatch:"*",ContentType:"application/octet-stream"}),{abortSignal});

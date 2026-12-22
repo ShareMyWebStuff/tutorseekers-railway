@@ -252,6 +252,8 @@ test("deployment preflight qualifies isolated catalog, roles, read-only executio
   });
   for (const [name, sql] of [
     ["missing protection retirement", "DROP TRIGGER chat_room_retire_protected_pin ON chat_room_moderation_case"],
+    ["missing attachment outcome trigger", "DROP TRIGGER chat_attachment_record_failure ON chat_room_attachment"],
+    ["missing failure window index", "DROP INDEX chat_attachment_recent_failure"],
     ["missing attachment guard", "DROP TRIGGER chat_attachment_guard ON chat_room_attachment"],
     ["missing revision guard", "DROP TRIGGER chat_room_revision_guard ON chat_room_message_revision"],
     ["missing report version guard", "DROP TRIGGER chat_room_report_revision_guard ON chat_room_message_report"],

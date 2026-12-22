@@ -521,13 +521,23 @@ to pass for the reviewed revision. The [automated security suite](ts-chat-027-ha
 uses disposable PostGIS, MinIO and ClamAV. Production enablement still needs
 separate Cloudflare R2 staging qualification and explicit release approval.
 
+Before starting a monitored worker, provision the [read-only monitor role](chat-attachment-operations.md#private-configuration)
+and supply CHAT_ATTACHMENT_MONITOR_DATABASE_URL. Verify `npm run --silent chat:attachments:status`
+from an independent private process. Check the queue and flags even during
+rollback. Keep attachment diagnostics separate from web readiness.
+
 Follow the [attachment runbook](ts-chat-027-handover.md) for limits, bucket
 isolation, scanner settings, rollback and acceptance tests. Leave both feature
 flags false throughout setup. Apply 046 after 045, then 047 with the migration
 role. For an existing 046 installation, deploy compatible realtime listeners
 and web clients before applying 047. Drain old listeners and refresh active
 tabs before relying on independent withdrawal. The replacement trigger
-function preserves the records, evidence and existing grants. Run preflight
+function preserves the records, evidence and existing grants. Apply 048 after
+047 in a lock window for the table constraint and partial index build. Drain
+older workers first so retirements cannot bypass recording. Grant the new
+worker write column and [monitor reads](chat-attachment-operations.md#private-configuration)
+before starting updated workers or status checks. No historical backfill is
+possible for ambiguous retirements. Leave 048 installed on rollback. Run preflight
 against the updated manifest. Schedule the 046 ALTER TABLE during
 a suitable lock window. Retain existing foundation grants. Substitute actual
 restricted role and schema names below. Keep the web and worker roles
@@ -546,7 +556,7 @@ GRANT SELECT ("ownerId",action,until_at,requests),
   ON chat_attachment_rate_limit TO chat_web;
 GRANT USAGE ON SCHEMA public TO chat_file_worker;
 GRANT SELECT (id,kind,bytes,checksum,status,due,expires,attempts,lease,cleaned,"messageId"),
-  UPDATE (status,due,attempts,lease,approved,artifacts,reason,cleaned)
+  UPDATE (status,due,attempts,lease,approved,artifacts,reason,cleaned,"processingFailure")
   ON chat_room_attachment TO chat_file_worker;
 ```
 
