@@ -158,7 +158,9 @@ export function createRealtimeServer<Events extends EventContract<Events> = Serv
     if(shuttingDown)return;
     const emit=connectionManager.emitToSession as ConnectionManager<ServerToClientEvents>["emitToSession"];
     emit(sessionId,"chat:content-changed",{version:1,reset});
-    if(bookmarks)emitBookmark(sessionId,true);
+    // Edits change previews, not bookmark authority. Reserve withdrawal
+    // for policy changes so continuous edits cannot starve saved navigation.
+    if(bookmarks)emitBookmark(sessionId,reset);
   };
   const edits=projectionPolicy(emitContent);
   const protectedContent=projectionPolicy(id=>emitContent(id,true));

@@ -103,14 +103,16 @@ async function fixture(t: TestContext) {
   await controller.verify();
   const root = createRoot(dom.window.document.getElementById("root")!);
   let selected = roomId;
+  const invalidations:boolean[]=[];
   function Probe() {
-    const value = useRealtimeRoomMessages({ roomId: selected, controller, enabled: true, ready: true, canRefresh: () => controller.getSnapshot().access === "ready", beforeUpdate: () => false, accessChanged() { controller.conceal(); void controller.verify(); }, unavailable(confirmed) { if (confirmed) controller.deny(); } });
+    const value = useRealtimeRoomMessages({ roomId: selected, controller,
+      contentChanged(reset){invalidations.push(reset);controller.contentChanged();}, enabled: true, ready: true, canRefresh: () => controller.getSnapshot().access === "ready", beforeUpdate: () => false, accessChanged() { controller.conceal(); void controller.verify(); }, unavailable(confirmed) { if (confirmed) controller.deny(); } });
     return createElement("p", null, value);
   }
   const render = async () => act(async () => { root.render(createElement(StrictMode, null, createElement(RealtimeControllerProvider, { controller: realtime, authentication: { status: "authenticated", userId: "one", sessionId: "one", expiresAt: Date.now() + 60_000 } }, createElement(Probe)))); await flushWork(); });
   const settle = async (milliseconds = 130) => act(async () => { await new Promise(resolve => setTimeout(resolve, milliseconds)); await flushWork(); });
   t.after(async () => { await act(async () => root.unmount()); controller.stop(); dom.window.close(); for (const [key, value] of previous) { if (value) Object.defineProperty(globalThis, key, value); else Reflect.deleteProperty(globalThis, key); } });
-  return { realtime, controller, reads, render, settle, root, dom, page(value: RoomMessagePage) { currentPage = value; }, async room(value: string) { selected = value; await render(); } };
+  return { realtime, controller, reads, invalidations, render, settle, root, dom, page(value: RoomMessagePage) { currentPage = value; }, async room(value: string) { selected = value; await render(); } };
 }
 
 test("StrictMode subscribes with six bounded listeners including content, moderation and mention resets, catches up after ACK and cleans obsolete rooms", async t => {
@@ -125,6 +127,23 @@ test("StrictMode subscribes with six bounded listeners including content, modera
   await act(async () => { view.realtime.emit("chat:room:changed", { version: 1, ...current }); await flushWork(); }); await view.settle();
   assert.equal(view.reads.length, 0);
   await act(async () => view.root.unmount()); assert.equal(view.realtime.eventCount, 0);
+});
+
+test("Strict Mode conceals every safeguarding reset immediately and coalesces the authority read",async t=>{
+  const view=await fixture(t);
+  await view.render();
+  view.controller.setDraft("Unsent composer");
+  await act(async()=>{
+    for(let i=0;i<100;i++)view.realtime.emit("chat:content-changed",{version:1,reset:true});
+    assert.deepEqual(view.invalidations,Array(100).fill(true));
+    assert.equal(view.reads.length,0);
+  });
+  await view.settle();
+  assert.equal(view.reads.length,1);
+  assert.equal(view.controller.getSnapshot().draft,"Unsent composer");
+  await act(async()=>view.root.unmount());
+  view.realtime.emit("chat:content-changed",{version:1,reset:true});
+  assert.equal(view.invalidations.length,100);assert.equal(view.realtime.eventCount,0);
 });
 
 test("duplicate/out-of-order room hints coalesce; reconnect catches up without another message", async t => {

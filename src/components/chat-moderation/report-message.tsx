@@ -8,12 +8,14 @@ import { roomReportCategories, roomReportCategoryLabels, type RoomReportCategory
 import { createModerationApi } from "../../lib/chat-rooms/client/moderation-api";
 import { MessagingClientError, isAbort } from "../../lib/messaging/client/errors";
 import { subscribeLocalAuthInvalidation } from "../realtime/auth-invalidation";
-import {EditDialog,type EditControls} from "../chat-messages/edit-dialog";
+import type {EditControls} from "../chat-messages/edit-dialog";
+import {editDeadline} from "../chat-messages/edit-projection";
+import {useEditExpired} from "../chat-messages/use-edit-expiry";
 import { Button } from "../ui/button";
 
 export function MessageReportAction({ roomId, roomName, context, message, ready, reporting, userId, sessionId,reply,pin,bookmark,editing }: { editing?:EditControls;roomId: string; roomName: string; context: string; message: RoomChatMessage; ready: boolean; userId?: string; sessionId?: string; reporting(messageId: string, active: boolean): void;reply?:()=>void;bookmark?:{saved:boolean;busy:boolean;toggle():void};pin?:{pinned:boolean;busy:boolean;toggle():void} }) {
   if (!userId || !sessionId || message.isOwnMessage&&!reply&&!pin&&!bookmark&&!editing || message.removed) return null;
-  return <ReportOwner editing={editing} key={JSON.stringify([roomId, message.id, userId, sessionId,editing?.reset])} roomId={roomId} roomName={roomName} context={context} message={message} ready={ready} reporting={reporting} userId={userId} sessionId={sessionId} reply={reply} pin={pin} bookmark={bookmark} />;
+  return <ReportOwner editing={editing} key={JSON.stringify([roomId, message.id, userId, sessionId,context])} roomId={roomId} roomName={roomName} context={context} message={message} ready={ready} reporting={reporting} userId={userId} sessionId={sessionId} reply={reply} pin={pin} bookmark={bookmark} />;
 }
 function ReportOwner({ roomId, roomName, context, message, ready, reporting, userId, sessionId,reply,pin,bookmark,editing }: { editing?:EditControls;roomId: string; roomName: string; context: string; message: RoomChatMessage; ready: boolean; reporting(messageId: string, active: boolean): void; userId: string; sessionId: string;reply?:()=>void;bookmark?:{saved:boolean;busy:boolean;toggle():void};pin?:{pinned:boolean;busy:boolean;toggle():void} }) {
   const api = useMemo(() => createModerationApi({ userId, sessionId }), [userId, sessionId]);
@@ -22,17 +24,16 @@ function ReportOwner({ roomId, roomName, context, message, ready, reporting, use
   const request = useRef<AbortController | null>(null), active = useRef(false), enabled = useRef(ready), attempt = useRef<{ payload: string; id: string } | null>(null), trigger = useRef<HTMLButtonElement>(null), menuOpen = useRef(false);
   const denied = useRef(false), displayed=useRef(0);
   const selectedReply=useRef(false),openingEdit=useRef(false);
-  const [mode,setMode]=useState<"edit"|"history"|null>(null);
-  const [deadline,setDeadline]=useState(false);
-  useEffect(()=>{
-    if(!menu||!message.editUntil)return;
-    const timer=setTimeout(()=>setDeadline(true),Math.max(0,Date.parse(message.editUntil)-Date.now()));
-    return ()=>clearTimeout(timer);
-  },[menu,message.editUntil]);
-  const openEdit=(next:"edit"|"history")=>{openingEdit.current=true;setMode(next);};
-  const editable=editing?.canSend&&message.editToken&&!deadline;
+  const deadline=editDeadline(message);
+  const expired=useEditExpired(deadline,menu);
+  const openEdit=(next:"edit"|"history")=>{
+    if(!editing||!enabled.current||(next==="edit"&&deadline<=performance.now()))return;
+    openingEdit.current=true;
+    editing.open(next,trigger);
+  };
+  const editable=editing?.canSend&&message.editToken&&!expired;
   useLayoutEffect(() => { enabled.current = ready && !blocked && !message.removed; if (!enabled.current) request.current?.abort(); }, [ready, blocked, message.removed]);
-  useLayoutEffect(() => { reporting(message.id, menu || open || !!mode); return () => reporting(message.id, false); }, [menu, open, mode, reporting, message.id]);
+  useLayoutEffect(() => { reporting(message.id, menu || open); return () => reporting(message.id, false); }, [menu, open, reporting, message.id]);
   useEffect(() => {
     active.current = true;
     const unsubscribe = subscribeLocalAuthInvalidation(action => { if (action === "suspend") { enabled.current = false; request.current?.abort(); setBlocked(true); } else if (!denied.current) setBlocked(false); });
@@ -81,8 +82,7 @@ function ReportOwner({ roomId, roomName, context, message, ready, reporting, use
         {!message.isOwnMessage&&<DropdownMenu.Item className="flex min-h-11 cursor-pointer items-center gap-2 rounded px-3 py-2 text-sm outline-none focus:bg-secondary data-[disabled]:opacity-50" disabled={completed !== null} onSelect={() => { if (enabled.current) { displayed.current=message.editRevision??0; setOpen(true); setError(""); reporting(message.id, true); } }}><Flag aria-hidden="true" className="size-4" />{completed ? "Report received" : "Report message"}</DropdownMenu.Item>}
       </DropdownMenu.Content></DropdownMenu.Portal>
     </DropdownMenu.Root>
-    {mode&&presentation&&editing&&(mode==="history"?message.canViewEdits:editing.canSend)&&
-      <EditDialog key={mode==="history"?message.editRevision:mode} mode={mode} controls={editing} roomId={roomId} message={message} context={context} close={()=>setMode(null)} trigger={trigger}/>}
+
     <Dialog.Root open={open && presentation} onOpenChange={changeOpen}>
       <Dialog.Portal><Dialog.Overlay className="fixed inset-0 z-50 bg-ink-navy/45" /><Dialog.Content className="fixed bottom-0 left-0 z-50 max-h-[95dvh] w-full space-y-4 overflow-y-auto rounded-t-2xl border border-border bg-background p-5 outline-none sm:bottom-auto sm:left-1/2 sm:top-1/2 sm:w-[calc(100%-2rem)] sm:max-w-xl sm:-translate-x-1/2 sm:-translate-y-1/2 sm:rounded-xl sm:p-7" onEscapeKeyDown={event => { if (pending) event.preventDefault(); }} onCloseAutoFocus={event => { if (!enabled.current || trigger.current?.closest("[hidden],[inert]")) event.preventDefault(); else { event.preventDefault(); trigger.current?.focus({ preventScroll: true }); } }}>
         <Dialog.Title className="text-xl font-semibold">Report message</Dialog.Title>

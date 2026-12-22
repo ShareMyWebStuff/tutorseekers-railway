@@ -1,3 +1,4 @@
+import {createEditProjection} from "./edit-projection";
 import {validReactionLimit} from "../../../shared/chat-room-reactions";
 import {validMentions,validRecipientLimit} from "../../../shared/chat-room-mentions";
 import type { RoomChatMessage, RoomChatRoom, RoomMessagePage, RoomMessageReconciliation, RoomMessageSendResult, RoomMessageVisibility } from "@/lib/chat-rooms/message-types";
@@ -51,9 +52,10 @@ function page(value: unknown): value is RoomMessagePage {
     && [value.olderCursor, value.newerCursor, value.rangeBeforeCursor, value.rangeAfterCursor].every(token);
 }
 
-export function createRoomChatTransport(roomId: string, context: string): ChatTransport {
+export function createRoomChatTransport(roomId: string, context: string, edits=createEditProjection()): ChatTransport {
   const endpoint = `/api/chat-rooms/${roomId}/messages`;
   const request = async (path: string, signal: AbortSignal, body?: unknown) => {
+    const observe=edits.begin();
     const response = await fetch(endpoint + path, {
       method: body === undefined ? "GET" : "POST", credentials: "same-origin", cache: "no-store",
       signal: AbortSignal.any([signal, AbortSignal.timeout(12_000)]),
@@ -72,36 +74,42 @@ export function createRoomChatTransport(roomId: string, context: string): ChatTr
       // that a send was rejected before persistence. Retain its original UUID.
       throw new RoomChatRequestError(503);
     }
-    return value;
+    if(signal.aborted)throw new RoomChatRequestError(503);
+    return {value,observe};
   };
   return {
     async reconcile(query, signal) {
-      const value = await request("/reconcile", signal, query);
+      const {value,observe} = await request("/reconcile", signal, query);
       const result = value.result;
       if (!record(result) || !page(result.page) || typeof result.reset !== "boolean" || !Array.isArray(result.allowedIds)
         || result.allowedIds.length > 200 || new Set(result.allowedIds).size !== result.allowedIds.length
         || !result.allowedIds.every(id => typeof id === "string" && query.ids.includes(id))
         || !selection(result.replyTarget,query.replyTargetId)
         || result.updatedMessages !== undefined && (!Array.isArray(result.updatedMessages) || result.updatedMessages.length > 200 || !result.updatedMessages.every(message) || new Set(result.updatedMessages.map(item => item.id)).size !== result.updatedMessages.length || !result.updatedMessages.every(item => query.ids.includes(item.id) && (result.allowedIds as string[]).includes(item.id)))) throw new RoomChatRequestError(503);
+      result.page.items.forEach(observe);
+      (result as RoomMessageReconciliation).updatedMessages?.forEach(observe);
       return result as RoomMessageReconciliation;
     },
     async read(query, signal) {
       const params = new URLSearchParams(query);
-      const value = await request(params.size ? "?" + params.toString() : "", signal);
+      const {value,observe} = await request(params.size ? "?" + params.toString() : "", signal);
       if (!page(value.page)) throw new RoomChatRequestError(503);
+      value.page.items.forEach(observe);
       return value.page;
     },
     async authority(ids, signal,replyTargetId): Promise<RoomMessageVisibility> {
-      const value = await request("/authority", signal, { ids,...(replyTargetId?{replyTargetId}:{}) });
+      const {value,observe} = await request("/authority", signal, { ids,...(replyTargetId?{replyTargetId}:{}) });
       const result = value.result;
       if (!record(result) || !room(result.room) || !selection(result.replyTarget,replyTargetId) || typeof result.visibilityKey !== "string" || !Array.isArray(result.allowedIds) || result.allowedIds.length > 200 || !result.allowedIds.every(id => typeof id === "string" && ids.includes(id))
         || result.updatedMessages !== undefined && (!Array.isArray(result.updatedMessages) || result.updatedMessages.length > 200 || !result.updatedMessages.every(message) || new Set(result.updatedMessages.map(item => item.id)).size !== result.updatedMessages.length || !result.updatedMessages.every(item => ids.includes(item.id) && (result.allowedIds as string[]).includes(item.id)))) throw new RoomChatRequestError(503);
+      (result as RoomMessageVisibility).updatedMessages?.forEach(observe);
       return result as RoomMessageVisibility;
     },
     async send(attempt, signal): Promise<RoomMessageSendResult> {
-      const value = await request("", signal, { body: attempt.body, clientMessageId: attempt.id,...(attempt.mentions?{mentions:attempt.mentions}:{}),...(attempt.replyToMessageId===undefined?{}:{replyToMessageId:attempt.replyToMessageId}) });
+      const {value,observe} = await request("", signal, { body: attempt.body, clientMessageId: attempt.id,...(attempt.mentions?{mentions:attempt.mentions}:{}),...(attempt.replyToMessageId===undefined?{}:{replyToMessageId:attempt.replyToMessageId}) });
       const result = value.result;
       if (!record(result) || !message(result.message) || typeof result.idempotent !== "boolean") throw new RoomChatRequestError(503);
+      observe(result.message);
       return result as RoomMessageSendResult;
     },
   };

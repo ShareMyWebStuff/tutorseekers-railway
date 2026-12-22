@@ -40,10 +40,13 @@ export function editRights(tx:ChatRoomTransaction,auth:Auth,message:ChatRoomMess
   const config=editSettings(),member=tx.context.membership!;
   if(!config || !policy || policy.protected || message.senderIdentityId!==tx.actor.identityId
      || message.createdAt<member.joinedAt || BigInt(message.messageSequence)<BigInt(member.historyStartSequence))return indicator;
-  const deadline=Date.parse(message.createdAt)+config.minutes*60000;
+  const created=Date.parse(message.createdAt),deadline=created+config.minutes*60000;
+  // A send can create the row just after the transaction's policy clock
+  // sample. Never advertise a lifetime longer than the original window.
+  const editServerNow=new Date(Math.max(created,tx.context.now)).toISOString();
   return {...indicator,...(revision?{canViewEdits:true}:{}),
     ...(!policy.frozen && revision<config.maximum && canSendRoomMessage(tx.context).allowed && deadline>tx.context.now
-      ?{editUntil:new Date(deadline).toISOString(),editToken:token(tx,auth,message.id,revision,message.moderationRevision??"0",policy)}:{})};
+      ?{editServerNow,editUntil:new Date(deadline).toISOString(),editToken:token(tx,auth,message.id,revision,message.moderationRevision??"0",policy)}:{})};
 }
 
 // Historical labels remain anonymous. Only an explicit audited case inspection

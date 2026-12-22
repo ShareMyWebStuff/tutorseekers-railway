@@ -113,3 +113,138 @@ test("the editor honours real rate feedback and the original one-minute deadline
   assert(await modal.getByRole("button",{name:"Save changes"}).isDisabled());
   assert.equal((await f.pool.query('SELECT FROM chat_room_message_revision WHERE "messageId"=$1',[id])).rowCount,1);
 });
+
+test("generic safeguarding in two rooms conceals and revalidates only the active draft",{timeout:200000},async t=>{
+  replyEnvironment(t,{CHAT_MESSAGE_EDITING_ENABLED:"true",CHAT_MESSAGE_EDIT_WINDOW_MINUTES:"15",
+    CHAT_MESSAGE_EDIT_MAX_REVISIONS:"5",CHAT_MESSAGE_EDIT_LIMIT_PER_MINUTE:"20",CHAT_MESSAGE_BOOKMARKS_ENABLED:"true"});
+  const f=await moderationBrowserFixture(t),a=f.moderationRooms.ordinary.id,b=f.moderationRooms.safeguarding.id;
+  const send=async(room:string,text:string)=>(await f.sendModerationMessage(room,text,"guardian")).message.id;
+  const id=await send(a,"Geometry class"),other=await send(a,"Other lesson"),foreign=await send(b,"Another room");
+  const peer=await f.signInPersona("student");
+  await f.openChat(peer.page,b);await f.openChat(peer.page,a);
+  const {page}=await f.signInPersona("guardian");
+  await f.openChat(page,a);
+  const composer=page.getByRole("textbox",{name:"Message",exact:true});
+  await composer.fill("Separate composer");
+  const actions=page.locator('article[data-message-id="'+id+'"]').getByRole("button",{name:"Message actions"});
+  await actions.click();await page.getByRole("menuitem",{name:"Edit message"}).click();
+  const input=page.getByRole("textbox",{name:"Message text"}),draft="An unsaved local correction";
+  await input.fill(draft);
+  let mutations=0;
+  page.on("request",request=>{if(request.url().endsWith("/edit"))mutations++;});
+  const web=createRoomMessageRepository(f.pool,{secret:replySecret});
+  const edit=async(roomId:string,messageId:string,body:string,actor=f.members.student.actor)=>{
+    const context=(await web.openShell(actor,{roomId})).context;
+    const m=(await web.read(actor,{roomId,context})).items.find(m=>m.id===messageId)!;
+    await web.edit(actor,{roomId,context,messageId,clientEditId:randomUUID(),revision:m.editToken!,body});
+  };
+  for(const room of [b,a]){
+    const unrelated=await f.sendModerationMessage(room,"Practice question","student");
+    const confirmed=page.waitForResponse(r=>r.ok()&&r.url().endsWith("/messages/reconcile"));
+    await edit(room,unrelated.message.id,"Corrected practice question");
+    await confirmed;
+    assert.equal(await input.inputValue(),draft);
+  }
+  for(const [room,target] of [[b,foreign],[a,other],[a,id]]){
+    let release!:()=>void;
+    const gate=new Promise<void>(resolve=>{release=resolve;});
+    await page.route("**/messages/reconcile",async route=>{
+      const response=await route.fetch();await gate;await route.fulfill({response});
+    });
+    try{
+      if(target===id){
+        const result=await f.request(peer.context,"POST","/api/chat-rooms/"+a+"/messages/"+id+"/reports",
+          {messageRevision:1,category:"child_safeguarding",information:"Fictional evidence",clientReportId:randomUUID()},await f.chatContext(peer.page,a));
+        assert.equal(result.status(),200);
+      }else await f.reportMessage(peer.page,room,target,"child_safeguarding");
+      await page.getByRole("status").filter({hasText:"Checking editing access"}).waitFor();
+      if(target===other)await edit(a,id,"Concurrent correction",f.members.guardian.actor);
+      assert.equal(await page.locator("#edit-feedback").count(),0);
+      assert.equal(await page.getByRole("button",{name:"Save changes"}).count(),0);
+      assert.equal(await page.locator("textarea").evaluateAll(nodes=>nodes.some(n=>n instanceof HTMLTextAreaElement&&n.value==="An unsaved local correction")),false);
+    }finally{release();}
+    await page.unrouteAll({behavior:"wait"});
+    await page.getByText("Checking editing access…",{exact:true}).waitFor({state:"detached"});
+    // The accessible modal hides background controls from the accessibility tree.
+    assert.equal(await page.locator("#room-message").inputValue(),"Separate composer");
+    if(target===id){
+      assert.equal(await input.count(),0);
+      await actions.click();assert.equal(await page.getByRole("menuitem",{name:"Edit message"}).count(),0);
+    }else{
+      await input.waitFor();assert.equal(await input.inputValue(),draft);
+      if(target===other){
+        await page.getByRole("dialog").getByText("Concurrent correction",{exact:true}).waitFor();
+        assert(await page.getByRole("button",{name:"Save changes"}).isDisabled());
+      }
+    }
+  }
+  assert.equal(mutations,0);
+});
+
+test("an authenticated edit reconciles a delayed saved context without losing navigation",{timeout:180000},async t=>{
+  replyEnvironment(t,{CHAT_MESSAGE_EDITING_ENABLED:"true",CHAT_MESSAGE_EDIT_WINDOW_MINUTES:"15",
+    CHAT_MESSAGE_EDIT_MAX_REVISIONS:"5",CHAT_MESSAGE_EDIT_LIMIT_PER_MINUTE:"20",CHAT_MESSAGE_BOOKMARKS_ENABLED:"true"});
+  const f=await moderationBrowserFixture(t),roomId=f.moderationRooms.ordinary.id;
+  const id=(await f.sendModerationMessage(roomId,"Lesson one","guardian")).message.id;
+  const {page}=await f.signInPersona("student");
+  await f.openChat(page,roomId);
+  const row=page.locator('article[data-message-id="'+id+'"]');
+  await row.getByRole("button",{name:"Message actions"}).click();
+  await page.getByRole("menuitem",{name:"Save message"}).click();await row.getByText("Saved",{exact:true}).waitFor();
+  await f.navigate(page,"/chat-rooms/saved");
+  await page.locator("main li").filter({hasText:"Lesson one"}).waitFor();
+  let held=false,release!:()=>void;
+  const gate=new Promise<void>(resolve=>{release=resolve;});
+  const calls:unknown[]=[];
+  await page.route("**/messages/search-context",async route=>{
+    calls.push(route.request().postDataJSON());
+    const response=await route.fetch();
+    if(calls.length===1){held=true;await gate;}
+    await route.fulfill({response});
+  });
+  try{
+    await f.navigate(page,"/chat-rooms/"+roomId+"/chat#saved="+id);
+    await untilTutor(()=>held,"Saved context never started");
+    const web=createRoomMessageRepository(f.pool,{secret:replySecret}),actor=f.members.guardian.actor;
+    const scope={roomId,context:(await web.openShell(actor,{roomId})).context};
+    const message=(await web.read(actor,scope)).items.find(m=>m.id===id)!;
+    const updated=page.waitForResponse(async r=>r.url().endsWith("/messages/reconcile")&&r.ok()&&
+      (await r.text()).includes("Lesson two"));
+    await web.edit(actor,{...scope,messageId:id,clientEditId:randomUUID(),revision:message.editToken!,body:"Lesson two"});
+    await updated;
+  }finally{release();}
+  await row.getByText("Lesson two",{exact:true}).waitFor();
+  await page.getByText(/Historical messages\. Return/).waitFor();
+  assert.deepEqual(calls,[{messageId:id,saved:true}]);
+  assert(!await page.getByText(/selected message is unavailable/).count());
+});
+
+test("device clock changes do not grant edits after server expiry",{timeout:150000},async t=>{
+  replyEnvironment(t,{CHAT_MESSAGE_EDITING_ENABLED:"true",CHAT_MESSAGE_EDIT_WINDOW_MINUTES:"15",
+    CHAT_MESSAGE_EDIT_MAX_REVISIONS:"5",CHAT_MESSAGE_EDIT_LIMIT_PER_MINUTE:"20"});
+  const f=await moderationBrowserFixture(t),room=f.moderationRooms.ordinary.id;
+  const id=(await f.sendModerationMessage(room,"Timetable","guardian")).message.id;
+  const {page}=await f.signInPersona("guardian");
+  await f.openChat(page,room);
+  const actions=page.locator('article[data-message-id="'+id+'"]').getByRole("button",{name:"Message actions"});
+  const item=page.getByRole("menuitem",{name:"Edit message"});
+  await page.evaluate(()=>{const start=Date.now();Date.now=()=>start+86400000;});
+  await actions.click();await item.click();
+  const input=page.getByRole("textbox",{name:"Message text"});
+  await input.fill("New timetable");
+  await page.evaluate(()=>{const start=Date.now();Date.now=()=>start-172800000;});
+  let posts=0,release!:()=>void;
+  const gate=new Promise<void>(resolve=>{release=resolve;});
+  await page.route("**/messages/"+id+"/edit",async route=>{
+    posts++;await gate;
+    await route.fulfill({status:409,json:{ok:false,error:{code:"EDIT_WINDOW_EXPIRED"}}});
+  });
+  try{
+    await input.press("Control+Enter");await untilTutor(()=>posts===1,"No edit request");
+    assert(await page.getByRole("button",{name:"Save changes"}).isDisabled());
+  }finally{release();}
+  await page.getByRole("alert").filter({hasText:"The time to edit this message has ended."}).waitFor();
+  await page.evaluate(()=>{const start=Date.now();Date.now=()=>start+86400000;});
+  await actions.click();await page.getByRole("menu").waitFor();
+  assert.equal(await item.count(),0);assert.equal(posts,1);
+});

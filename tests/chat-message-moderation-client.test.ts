@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { createRoomChatController, removedRoomMessageText, type ChatTransport } from "../src/components/chat-messages/controller";
+import { createRoomChatController, RoomChatRequestError, removedRoomMessageText, type ChatTransport } from "../src/components/chat-messages/controller";
 import { RoomMessageHistory } from "../src/components/chat-messages/message-history";
 import { visibleRoomUnreadPrefix } from "../src/components/chat-messages/room-unread-controller";
 import type { RoomChatMessage, RoomChatRoom, RoomMessagePage, RoomMessageReconciliation, RoomMessageSendResult, RoomMessageVisibility } from "../src/lib/chat-rooms/message-types";
@@ -25,7 +25,7 @@ const assertRedacted = (value: RoomChatMessage | undefined, revision: string) =>
 
 test("an older edit projection never replaces a newer body and removal clears every editing right", async () => {
   const original=message(1,"0",false,true);
-  const current={...original,body:"Current replacement",editRevision:2,editToken:"a".repeat(43),editUntil:"2026-12-19T10:15:00.000Z",canViewEdits:true as const};
+  const current={...original,body:"Current replacement",editRevision:2,editToken:"a".repeat(43),editUntil:"2026-12-19T10:15:00.000Z",editServerNow:"2026-12-19T10:01:00.000Z",canViewEdits:true as const};
   const f=fixture([current]);
   await f.controller.verify();
   f.controller.setDraft("A separate question");
@@ -41,6 +41,7 @@ test("an older edit projection never replaces a newer body and removal clears ev
   const item=f.controller.getSnapshot().messages[0];
   assertRedacted(item,"1");
   assert(!item.editToken&&!item.editUntil&&!item.editRevision&&!item.canViewEdits);
+  assert.equal(item.editServerNow,undefined);
   assert.equal(f.controller.getSnapshot().draft,"A separate question");
   f.controller.stop();
 });
@@ -134,4 +135,38 @@ test("visible unread prefixes skip removed gaps and never rewind to a restored m
   assert.deepEqual(visibleRoomUnreadPrefix(messages, "message-3", new Set(["message-3", "message-5"])), ["message-3", "message-5"]);
   assert.deepEqual(visibleRoomUnreadPrefix(messages, "message-3", new Set(["message-5"])), []);
   assert.deepEqual(visibleRoomUnreadPrefix(messages, "message-2", new Set(messages.map(item => item.id))), []);
+});
+
+test("100 resets during a retained read get one paced follow-up and never commit stale rights",async t=>{
+  t.mock.timers.enable({apis:["Date","setTimeout"],now:10000});
+  const target=message(1,"0",false,true),f=fixture([target]);
+  t.after(()=>f.controller.stop());
+  await f.controller.verify();
+  const held=deferred<RoomMessageReconciliation>();
+  const result={allowedIds:[target.id],page:page([],"newer"),reset:false,updatedMessages:[target]};
+  let calls=0;
+  f.transport.reconcile=async()=>++calls===1?held.promise:result;
+  const pending=f.controller.reconcileLive(true);
+  for(let i=0;i<100;i++){
+    f.controller.contentChanged();
+    void f.controller.reconcileLive(true);
+  }
+  held.resolve({...result,updatedMessages:[{...target,editToken:"obsolete"}]});
+  await pending;
+  assert.equal(f.controller.getSnapshot().messages[0].editToken,undefined);
+  t.mock.timers.tick(2099);await flush();assert.equal(calls,1);
+  t.mock.timers.tick(1);await flush();assert.equal(calls,2);
+  t.mock.timers.tick(60000);await flush();assert.equal(calls,2);
+});
+
+test("rate-limited revalidation waits for Retry-After and terminal failure retires access",async t=>{
+  t.mock.timers.enable({apis:["Date","setTimeout"],now:10000});
+  const f=fixture();t.after(()=>f.controller.stop());await f.controller.verify();
+  let calls=0;
+  f.transport.reconcile=async()=>{if(++calls===1)throw new RoomChatRequestError(429,"RATE_LIMITED",4000);throw new RoomChatRequestError(403,"FORBIDDEN");};
+  f.controller.contentChanged();await f.controller.reconcileLive();
+  f.controller.contentChanged();await f.controller.reconcileLive();
+  t.mock.timers.tick(3999);await flush();assert.equal(calls,1);
+  t.mock.timers.tick(1);await flush();assert.equal(calls,2);
+  assert.equal(f.controller.getSnapshot().access,"denied");assert.equal(f.controller.getSnapshot().messages.length,0);
 });

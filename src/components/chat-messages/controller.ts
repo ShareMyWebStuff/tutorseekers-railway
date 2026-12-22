@@ -136,7 +136,7 @@ export function createRoomChatController(initial: RoomChatSeed, transport: ChatT
     }
     moderation.set(id, { revision, removed });
   };
-  const redact = (message: RoomChatMessage, revision = projectionRevision(message)): RoomChatMessage => {const safe={ ...message, body: removedRoomMessageText, displayName: "Participant", removed: true, moderationRevision: revision.toString() };delete safe.editToken;delete safe.editUntil;delete safe.editRevision;delete safe.canViewEdits;delete safe.mentions;delete safe.replyTo;return safe;};
+  const redact = (message: RoomChatMessage, revision = projectionRevision(message)): RoomChatMessage => {const safe={ ...message, body: removedRoomMessageText, displayName: "Participant", removed: true, moderationRevision: revision.toString() };delete safe.editToken;delete safe.editUntil;delete safe.editServerNow;delete safe.editRevision;delete safe.canViewEdits;delete safe.mentions;delete safe.replyTo;return safe;};
   const concealReplies = () => {
     blocks = blocks.map(block => ({...block, items:block.items.map(concealQuote)}));
     if (state.replyTarget) replyVersion++;

@@ -18,6 +18,7 @@ async function fixture(t:TestContext){
   const own=await scope(),peer=await scope(f.p),owner=await scope(f.o);
   const message=(await f.send(f.v,roomId,original,undefined,key)).message,messageId=message.id;
   assert(message.editToken);
+  assert(message.editServerNow&&Date.parse(message.editServerNow)<Date.parse(message.editUntil!));
   const target={...own,messageId};
   const read=async()=>(await f.web.read(f.v,own)).items.find(m=>m.id===messageId)!;
   const command=(body="Revised geometry",revision=message.editToken!)=>({...target,revision,body,clientEditId:randomUUID()});
@@ -69,7 +70,7 @@ test("identity, idempotency, current projections, notifications and evidence",as
   assert.deepEqual(await state(),before);
   const current=await f.read();assert.equal(current.editRevision,1);assert.equal(current.createdAt,f.message.createdAt);
   const other=await web.read(p,peer),visible=other.items.find(m=>m.id===messageId)!;
-  assert(!visible.editToken&&!visible.canViewEdits);assert(!JSON.stringify(other).includes(f.original));
+  assert(!visible.editToken&&!visible.canViewEdits);assert.equal(visible.editServerNow,undefined);assert(!JSON.stringify(other).includes(f.original));
   const quote=other.items.find(m=>m.id===reply.message.id)?.replyTo;
   assert(quote?.status==="available"&&quote.preview===command.body&&quote.id===messageId);
   assert.equal((await query("geometry"))[0].id,messageId);assert.deepEqual(await query("algebra"),[]);

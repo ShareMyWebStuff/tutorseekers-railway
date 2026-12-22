@@ -129,8 +129,8 @@ There is no new sequence, read-cursor change, email, notification or unread even
 The existing listener batches message IDs and checks current room access,
 history and bilateral blocks for connected users including the author, then
 validates sessions. The socket carries only a generic `chat:content-changed`
-version/reset hint. Saved pages receive their existing private reset regardless
-of whether a bookmark exists. No second connection, polling or per-recipient
+version/reset hint. Saved pages receive a generic change for ordinary edits and a reset for
+authority changes, regardless of whether a bookmark exists. No second connection, polling or per-recipient
 query is needed. Queues use the existing 512-key cap and connected-session
 slices. Protection uses the existing eligibility transition even with
 reactions disabled.
@@ -155,7 +155,7 @@ An older reader could display obsolete originals. Preserve the migration,
 evidence, report binding and compatible cleanup worker. No deployment is
 part of this ticket.
 
-## Validation
+## Original TS-CHAT-026 validation
 
 Local checks used Node 24, headless Chromium and disposable loopback
 PostgreSQL/PostGIS. Database fixtures and browser suites ran serially.
@@ -223,6 +223,124 @@ revision primary key in 0.028 ms. A rare replacement term used both full-text
 GIN indexes and the revision key in 2.076 ms. Saved search evaluates current
 text across a bounded private set and had the highest observed end-to-end
 repository time. These timings describe this fixture only.
+
+## TS-CHAT-026A · Editing reliability and realtime recovery
+
+The corrections below follow the review of `3028a50`. No migration, new
+service, environment variable, database query per message or socket is needed.
+
+### Historical navigation (CHAT-R60)
+
+The old content handler aborted the context request before a window existed.
+The search controller now distinguishes the user's navigation from the
+background request using the same single request slot. A content hint during
+a context read leaves it in flight and marks the retained window for one
+authority check. A burst does not allocate an event queue. Submitted searches
+reuse their submitted criteria. The live scheduler still coalesces initial
+hints over 100 ms and spaces subsequent starts by 2,100 ms.
+
+An edit changes bookmark previews without revoking saved access. It now sends
+a normal bookmark change. Policy changes retain the generic reset and
+synchronously withdraw the saved window. A reset during a pending read
+fences its result and requests one fresh saved context, including `saved:true`
+and the latest cursor. This does not increment the focus revision or move a
+reader back to the original position. A user choosing a different message or
+returning to latest retires the saved intent. An obsolete completion cannot
+release another request's busy state. Read progress stays suspended until
+explicitly resumed. A 429 preserves the cooldown and exposes an explicit
+recovery action. Reconnect requires fresh HTTP authority.
+
+### Draft ownership (CHAT-R61)
+
+The workspace owns a single editor outside the replaceable message rows.
+Its key binds the user, session, room, admission context, message and mode.
+The expected edit token stays with the local draft. A generic protection
+reset advances a workspace generation before rendering. Requests capture it
+before fetch, so a response from an earlier check cannot re-authorise the
+editor. The change uses the existing retained-message projections. No
+message IDs, report details or room information were added to generic events.
+
+The editor removes its controls and text from the DOM, aborts pending work
+and holds the draft in component memory during the check. Open history closes
+immediately. Only a matching current projection with editing rights can show
+the draft again. A different version requires explicit conflict review.
+A removed, protected or ineligible message, lost posting rights, changed
+identity or admission, or retired workspace destroys the editor. Temporary
+checks can leave the draft concealed. The user can cancel without submitting.
+No draft is persisted and no mutation is replayed automatically.
+
+### Time contract (CHAT-R62)
+
+Authorised HTTP message projections carrying `editToken` now include
+`editServerNow`, an ISO UTC timestamp from the database policy check,
+bounded below by the database creation time for a just-inserted message.
+The original `editUntil` is unchanged. Non-authors receive neither field.
+The browser subtracts the timestamps and anchors the difference at the
+monotonic request start, charging network, decoding and rendering time.
+It rounds down by one millisecond. Missing or malformed timing cannot enable
+editing. A symbol on the local projection carries the deadline through object
+copies. Rendering or reopening does not restart the lifetime.
+
+Only an open action menu or editor subscribes to an expiry timer. The
+workspace conceals on hide or freeze and requires revalidation on return.
+A server `EDIT_WINDOW_EXPIRED` closes the operation, announces expiry and
+requests reconciliation without another POST. Browser timing never replaces
+the database check after locks. Conservative timing can remove the action
+slightly early on slow connections. An older web response without the new
+timestamp leaves the action unavailable until a current projection arrives.
+
+### Measured request ownership
+
+| Scenario | Observed behaviour |
+| --- | --- |
+| One hint at 100 ms during delayed saved navigation | 1 context read, 1 retained-window check, 0 cancellations |
+| 100 hints during context, reply or page navigation | 1 context read and 1 trailing check |
+| 100 bookmark resets during a saved read | 1 original read, 1 replacement with the same cursor and saved flag |
+| Unrelated safeguarding in either room | 0 automatic edit submissions, recovery through the existing read |
+| 100 resets before a live read in Strict Mode | 1 live read, 0 remaining listeners after unmount |
+| 100 resets during a live read | 1 held read and 1 paced follow-up, 0 further reads after advancing 60 seconds |
+| Expiry returned during an outstanding save | 1 POST, 0 automatic retries, announcement and disabled action |
+| Explicit new navigation or return to latest | 1 abort, respectively 1 or 0 replacement contexts |
+| Concurrent edits on the same revision | 2 attempts, 1 accepted revision and 1 conflict |
+
+The controlled reproduction passed at 15 ms on the reviewed baseline and
+failed at 300, 500, 2,200 and 7,400 ms. All five now pass. Controlled time
+covers a matching device clock, offsets of ±24 hours, changes in both
+directions, late decoding, reopening, timer disposal and resume. Real
+Chromium sessions cover delayed saved context, a second room, unrelated
+edits, protected drafts and history, a concurrent revision during the
+authority check and independent composer text. The browser test injects
+the expired response to control its timing. The database suite separately
+waits across the real deadline with the lock held.
+
+### Corrective validation
+
+The final local runs used the same application and test sources throughout.
+All commands exited successfully, with no failed, skipped or cancelled tests.
+The focused unit counts overlap the full suite.
+
+| Local checks | Results |
+| --- | --- |
+| `npm test` | 3,455/3,455 |
+| `npm run chat:test:` edits, search, bookmarks, replies, mentions, pins, reactions | 12, 94, 52, 73, 19, 17, 33 passed respectively |
+| Live client and moderation client unit files | 28/28 |
+| Editing, search, bookmarks and replies `:db` scripts | 19, 33, 19 and 39 passed, 110 total |
+| Editing, live, reliability, search, bookmarks, moderation, safeguarding, unread and notifications browser suites | 5, 12, 1, 19, 1, 21, 1, 20 and 16 passed, 96 total |
+| Lint, messaging, chat, deploy, realtime, realtime client and performance typechecks, application and realtime builds | Passed |
+
+The first browser run used the earlier production bundle and exposed a
+fixture that only changed the fragment in an already mounted room. The
+test now follows the saved collection into the room. After rebuilding, the
+modal correctly hid background controls from accessibility queries. The
+composer assertion reads the underlying textarea while the editor is open.
+The test still verifies the exact unsent text. Isolated PostGIS fixtures
+ran serially. Cleanup verified no leftover schemas, temporary roles or client
+sessions and removed the disposable container, volume and credentials.
+
+Actual operating-system suspension and physical device clock changes were
+simulated. The existing policy of retiring private UI on loss of session,
+subscription or foreground authority can discard an unsaved draft. An
+authorisation failure takes precedence over recovery.
 
 ## Manual acceptance
 

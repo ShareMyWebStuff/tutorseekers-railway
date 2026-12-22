@@ -86,7 +86,7 @@ export function projectMessage(message: RoomChatMessage): RoomChatMessage {
   if(message.mentions!==undefined && (message.removed||!validMentions(message.body,message.mentions,true)))throw new MessageHttpError(503,"UNAVAILABLE");
   if(message.replyTo!==undefined&&(!isRoomReplyQuote(message.replyTo)||message.removed))throw new MessageHttpError(503,"UNAVAILABLE");
   return { ...(message.editRevision && !message.removed?{editRevision:message.editRevision}:{}),
-    ...(message.isOwnMessage && !message.removed && message.editToken?{editToken:message.editToken,editUntil:message.editUntil}:{}),
+    ...(message.isOwnMessage && !message.removed && message.editToken?{editToken:message.editToken,editUntil:message.editUntil,editServerNow:message.editServerNow}:{}),
     ...(message.isOwnMessage && !message.removed && message.canViewEdits?{canViewEdits:true}:{}),
     id: message.id, body: message.body, ...(message.mentions?{mentions:message.mentions.map(({start,end,label,isCurrentUser})=>({start,end,label,isCurrentUser}))}:{}), createdAt: message.createdAt, displayName: message.displayName, isOwnMessage: message.isOwnMessage,
     ...(message.removed === undefined ? {} : { removed: message.removed }),
