@@ -22,10 +22,11 @@ function diagnostics(output: string) {
   const locations = output.match(/[a-z0-9-]+(?:\.test)?\.tsx?(?::\d+:\d+|\(\d+,\d+\): error TS\d+)/gi);
   const categories = ["Command failed", "Failed to type check", "Compilation failed", "timeout", "timed out", "unhealthy", "connection refused", "denied",
     "no space left", "rate limit", "429", "stale", "not found", "failed to solve", "ERR_ASSERTION",
-    "strict mode violation", "ECONNREFUSED", "ERR_TEST_FAILURE", "ENOENT", "EADDRINUSE", "EACCES"];
+    "strict mode violation", "browserType.launch", "profile directory", "ProcessSingleton", "SingletonSocket",
+    "socket path", "path too long", "sandbox", "shared libraries", "SIGTRAP", "SIGABRT", "ECONNREFUSED", "ERR_TEST_FAILURE", "ENOENT", "EADDRINUSE", "EACCES"];
   const found = categories.filter(label => output.toLowerCase().includes(label.toLowerCase()));
   const failed = [...output.matchAll(/^not ok (\d+) - ([a-zA-Z ,.-]{1,120})\r?$/gm)].map(m => m[2]);
-  return [...new Set([...failed, ...locations ?? [], ...found])].slice(0, 8).join(", ");
+  return [...new Set([...failed, ...found, ...locations ?? []])].slice(0, 8).join(", ");
 }
 
 type Options = { timeout?: number; cleanup?: boolean; quiet?: boolean };
@@ -123,12 +124,17 @@ async function main() {
   const root = resolve("dist");
   await mkdir(root, { recursive: true });
   if (await realpath(root) !== resolve(await realpath("."), "dist")) throw Error("Refusing redirected dist directory");
-  const temp = resolve(root, project);
+  const artifacts = resolve(root, project);
+  // Linux Chromium creates its singleton socket underneath TMPDIR. A nested
+  // checkout can exhaust sockaddr_un before Chrome opens its first page.
+  const temp = process.platform === "linux" ? resolve("/tmp", project) : artifacts;
   const dispose = async () => {
     try {
       await compose("Remove " + project, ["down", "--volumes", "--remove-orphans", "--timeout", "10"], { cleanup: true, timeout: 90 });
     } finally {
-      await rm(temp, { recursive: true, force: true, maxRetries: 4 });
+      for (const path of new Set([temp, artifacts])) {
+        await rm(path, { recursive: true, force: true, maxRetries: 4 });
+      }
     }
   };
   if (cleanup) return dispose();
@@ -140,6 +146,7 @@ async function main() {
   await run("Docker engine", "docker", ["info", "--format", "{{.ServerVersion}}"], base);
   await mkdir(temp, { mode: 0o700 });
   try {
+    if (artifacts !== temp) await mkdir(artifacts, { mode: 0o700 });
     console.log("Disposable Compose project " + project);
     if (github && process.env.GITHUB_OUTPUT) await appendFile(process.env.GITHUB_OUTPUT, `project=${project}\n`);
     await compose("Build MinIO", ["build", "minio"], { timeout: 720 });
@@ -160,7 +167,7 @@ async function main() {
     if (github) console.log("::add-mask::" + env.BETTER_AUTH_SECRET);
     const services = { ...env, NODE_ENV: "test" as const, CHAT_TEST_DATABASE_URL: database, CHAT_ATTACHMENT_WORKER_DATABASE_URL: database,
       CHAT_ATTACHMENT_TEST_PROJECT: project, CHAT_LIVE_BROWSER_WEB_URL: env.BETTER_AUTH_URL, CHAT_LIVE_BROWSER_REALTIME_URL: live,
-      CHAT_LIVE_BROWSER_SCREENSHOTS: resolve(temp, "browser"), CHAT_TUTOR_BROWSER_EXECUTABLE: executable,
+      CHAT_LIVE_BROWSER_SCREENSHOTS: resolve(artifacts, "browser"), CHAT_TUTOR_BROWSER_EXECUTABLE: executable,
       CHAT_ATTACHMENTS_ENABLED: "true", CHAT_ATTACHMENT_DELIVERY_ENABLED: "true", CHAT_ATTACHMENT_INTEGRATION: "isolated",
       CHAT_ATTACHMENT_SCANNER_HOST: "127.0.0.1", CHAT_ATTACHMENT_SCANNER_PORT: scanner, CHAT_ATTACHMENT_SCAN_TIMEOUT_SECONDS: "60",
       CHAT_STORAGE_ENDPOINT: "http://127.0.0.1:" + minio, CHAT_STORAGE_PROVIDER: "s3", CHAT_STORAGE_REGION: "us-east-1",
