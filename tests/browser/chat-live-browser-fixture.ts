@@ -115,6 +115,7 @@ export async function liveRoomBrowserFixture(t: TestContext) {
     'SELECT (id,"roomId","senderIdentityId","messageSequence","createdAt","mentionRecipients") ON chat_room_message',
     'SELECT ("userId",enabled,sound,content,revision,"updatedAt") ON account_group_notification_preference',
     'SELECT ("roomId","identityId","admissionAt",mode,"muteUntil",revision,"updatedAt") ON chat_room_notification_preference',
+    'SELECT ("roomId","messageId","routeId","reactorIdentityId") ON chat_room_message_reaction',
     'SELECT ("messageId","roomId",removed,revision,"changeSequence") ON chat_room_message_moderation',
     'SELECT (id,"roomId","messageId",protected,"authorAuthority") ON chat_room_moderation_case',
     'SELECT ("caseId","reporterIdentityId") ON chat_room_message_report',
@@ -209,7 +210,7 @@ export async function liveRoomBrowserFixture(t: TestContext) {
       if(event==="chat:room:mentions-reset")wire.mentionResets++;
       wire.roomEvents++;
       outgoing.set(socket.data.userId!, (outgoing.get(socket.data.userId!) ?? 0) + 1);
-      wire.minimalEvents &&= args.length === 1 && (event === "chat:room:unavailable" ? isRoomUnavailableEvent(args[0]) : ["chat:room:changed", "chat:room:access-changed", "chat:room:mentions-reset", "chat:room:pins-changed"].includes(event) && isRoomChangedEvent(args[0]));
+      wire.minimalEvents &&= args.length === 1 && (event === "chat:room:unavailable" ? isRoomUnavailableEvent(args[0]) : ["chat:room:changed", "chat:room:access-changed", "chat:room:mentions-reset", "chat:room:pins-changed", "chat:room:reactions-changed", "chat:room:reactions-reset"].includes(event) && isRoomChangedEvent(args[0]));
       });
     });
     await instance.listen();

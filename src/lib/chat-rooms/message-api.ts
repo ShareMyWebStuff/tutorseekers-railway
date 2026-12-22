@@ -1,3 +1,5 @@
+import {isReactionCode,reactionBatchSize} from "../../../shared/chat-room-reactions";
+import {ReactionCapacityError} from "./reactions";
 import {PinCapacityError} from "./pins";
 import { MentionBudgetError } from "./mentions";
 import { validMentions } from "../../../shared/chat-room-mentions";
@@ -14,7 +16,7 @@ import { isRoomReplyQuote } from "../../../shared/chat-room-replies";
 
 export type RoomMessageApiService = Readonly<{
   actor: TrustedMessagingActor;
-  repository: Pick<ReturnType<typeof createRoomMessageRepository>, "read" | "send" | "validateVisible" | "reconcile" | "rateLimit"> & Partial<Pick<ReturnType<typeof createRoomMessageRepository>,"suggest"|"pins"|"setPin">>;
+  repository: Pick<ReturnType<typeof createRoomMessageRepository>, "read" | "send" | "validateVisible" | "reconcile" | "rateLimit"> & Partial<Pick<ReturnType<typeof createRoomMessageRepository>,"reactions"|"setReaction"|"suggest"|"pins"|"setPin">>;
 }>;
 type Dependencies = Readonly<{ getService(headers: Headers): Promise<RoomMessageApiService>; trustedOrigins(): readonly string[] }>;
 const messages = {
@@ -69,6 +71,7 @@ function projectRoom(room: RoomChatRoom): RoomChatRoom {
     rules: room.rules, visibility: room.visibility, audience: room.audience, status: room.status, postingMode: room.postingMode,
     expiresAt: room.expiresAt, activeMembers: room.activeMembers, maxMembers: room.maxMembers, canSend: room.canSend,
     readOnlyMessage: room.readOnlyMessage, canLeave: room.canLeave, canManage: room.canManage,
+    ...(room.reactionLimit?{reactionLimit:room.reactionLimit}:{}),
     ...(room.pinsEnabled?{pinsEnabled:true}:{}),
     ...(room.canModerateMessages === undefined ? {} : { canModerateMessages: room.canModerateMessages }),
     ...(room.canManageMembers === undefined ? {} : { canManageMembers: room.canManageMembers }),
@@ -107,7 +110,7 @@ function projectSend(result: RoomMessageSendResult): RoomMessageSendResult {
  * authenticated encryption binds the account/session/room/original membership.
  * No sender, generation, read cursor or role is accepted from the browser. */
 export function createRoomMessageApi(dependencies: Dependencies) {
-  async function execute(request: Request, method: "GET" | "POST", sending: boolean, operation: (service: RoomMessageApiService, context: string) => Promise<Response>,suggestion=false) {
+  async function execute(request: Request, method: "GET" | "POST", sending: boolean, operation: (service: RoomMessageApiService, context: string) => Promise<Response>,lane?:"mention-search"|"reaction-write"|"reaction-read") {
     try {
       if (request.method !== method) {
         const response = json({ ok: false, error: { code: "FORBIDDEN", message: messages.FORBIDDEN } }, 405);
@@ -115,13 +118,14 @@ export function createRoomMessageApi(dependencies: Dependencies) {
       }
       assertManagementRequestOrigin(request, method, dependencies.trustedOrigins());
       const service = await dependencies.getService(request.headers);
-      const rate = await service.repository.rateLimit(service.actor, { action: suggestion?"mention-search":sending ? "message-send" : "message-read" });
+      const rate = await service.repository.rateLimit(service.actor, { action: lane ?? (sending ? "message-send" : "message-read") });
       if (!rate.allowed) {
         if (!Number.isFinite(rate.retryAfter) || rate.retryAfter < 0) throw new MessageHttpError(503, "UNAVAILABLE");
         throw new MessageHttpError(429, "RATE_LIMITED", Math.max(1, Math.ceil(rate.retryAfter)));
       }
       return await operation(service, opaque(request.headers.get("X-Chat-Context"), true));
     } catch (error) {
+      if(error instanceof ReactionCapacityError)return json({ok:false,error:{code:"REACTION_LIMIT",maximum:error.maximum}},409);
       if(error instanceof PinCapacityError)return json({ok:false,error:{code:"PIN_LIMIT",maximum:error.maximum}},409);
       const mapped = mapError(error, sending), response = json({ ok: false, error: { code: mapped.code, message: mapped.message } }, mapped.status);
       if (mapped.retryAfter !== undefined) response.headers.set("Retry-After", String(mapped.retryAfter));
@@ -155,6 +159,24 @@ export function createRoomMessageApi(dependencies: Dependencies) {
         ...(query.has("after") ? { after: opaque(query.get("after")) } : {}), ...(limit === null ? {} : { limit: Number(limit) }) });
       return json({ ok: true, page: projectPage(page) });
     }),
+    reactions:(request:Request,id:string)=>execute(request,"POST",false,async(service,context)=>{
+      managementSearchParameters(request,[]);
+      const {ids}=validateRoomFields(await readManagementJson(request),["ids"]);
+      if(!Array.isArray(ids)||!ids.length||ids.length>reactionBatchSize)throw new MessageHttpError(400,"INVALID_INPUT");
+      if(!service.repository.reactions)throw new MessageHttpError(503,"UNAVAILABLE");
+      const {items}=await service.repository.reactions(service.actor,{roomId:roomId(id),context,ids:ids.map(value=>validateRoomUuid(value))});
+      return json({ok:true,items:items.map(({id,canAdd,revision,reactions})=>({id,canAdd,revision,
+        reactions:reactions.map(({code,count,selected})=>({code,count,selected}))}))});
+    },"reaction-read"),
+    setReaction:(request:Request,id:string)=>execute(request,"POST",true,async(service,context)=>{
+      managementSearchParameters(request,[]);
+      const {messageId,code,selected,revision}=validateRoomFields(await readManagementJson(request),["messageId","code","selected","revision"]);
+      if(!isReactionCode(code)||typeof selected!=="boolean")throw new MessageHttpError(400,"INVALID_INPUT");
+      if(!service.repository.setReaction)throw new MessageHttpError(503,"UNAVAILABLE");
+      const changed=await service.repository.setReaction(service.actor,{roomId:roomId(id),context,
+        messageId:validateRoomUuid(messageId),code,selected,revision:opaque(revision)});
+      return json({ok:true,changed});
+    },"reaction-write"),
     pins:(request:Request,id:string)=>execute(request,"GET",false,async(service,context)=>{
       managementSearchParameters(request,[]);
       if(!service.repository.pins)throw new MessageHttpError(503,"UNAVAILABLE");
@@ -176,7 +198,7 @@ export function createRoomMessageApi(dependencies: Dependencies) {
       if(!service.repository.suggest)throw new MessageHttpError(503,"UNAVAILABLE");
       const items=await service.repository.suggest(service.actor,{roomId:roomId(id),context,query:input.query as string,limit:input.limit===undefined?10:input.limit as number});
       return json({ok:true,items:items.map(({label,reference})=>({label,reference}))});
-    },true),
+    },"mention-search"),
     send: (request: Request, id: string) => execute(request, "POST", true, async (service, context) => {
       managementSearchParameters(request, []);
       const body = validateRoomFields(await readManagementJson(request), ["body", "clientMessageId","replyToMessageId","mentions"]);

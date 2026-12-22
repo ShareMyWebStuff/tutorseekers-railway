@@ -373,3 +373,58 @@ GRANT INSERT ("pinMessageId")
    Keep retirement active and never reverse the repair by reactivating pins.
    Drain writers before reverting binaries and use a forward migration for
    any schema correction. See the [handover](ts-chat-023-handover.md).
+
+## Group message reactions (042)
+
+For TS-CHAT-024A, include the [043 rollout](#reaction-eligibility-correction-043) before enabling reactions.
+
+1. Keep `CHAT_MESSAGE_REACTIONS_ENABLED=false` on Railway web and realtime.
+   Set `CHAT_MESSAGE_MAX_REACTIONS_PER_USER=3` and
+   `CHAT_MESSAGE_REACTION_LIMIT_PER_MINUTE=60` on web. Drain writers, take a
+   recoverable backup and run the database before-migration preflight above.
+2. Apply `042_chat_room_message_reactions.sql` after 041 through the normal
+   migration service. Plan for the check constraint validation on the room
+   rate-limit table. Apply these incremental grants before resuming writes.
+   Substitute the actual schema and principals. Invoker triggers need the web
+   grants even with reactions disabled. Realtime readiness checks routing
+   access. Keep the existing user, membership and moderation grants.
+
+```sql
+GRANT SELECT ("roomId","messageId","reactorIdentityId","admissionAt","reactionCode",active,revision,"routeId"),
+      INSERT ("roomId","messageId","reactorIdentityId","admissionAt","reactionCode",revision),
+      UPDATE (active,revision,"routeId")
+  ON application_schema.chat_room_message_reaction TO web_writer;
+GRANT SELECT ("roomId","messageId","reactorIdentityId","routeId")
+  ON application_schema.chat_room_message_reaction TO realtime_reader;
+```
+
+3. Run the database, realtime and web after-migration checks under their
+   respective roles. Check the new triggers in the deployment manifest.
+   Confirm that realtime cannot read the admission, code, active flag or
+   revision. Neither service needs DELETE or trigger function EXECUTE.
+4. Roll out realtime, then web. Verify listener health, restricted writer
+   moderation and membership removal. Retire old instances before enabling
+   realtime processing, then enable web consistently and refresh clients.
+   Check the [manual acceptance list](ts-chat-024-handover.md#manual-acceptance).
+5. To disable, switch off web creation and presentation first, refresh open
+   sessions and then disable realtime handling. Keep 042, grants, stored
+   rows and withdrawal triggers in place. Drain before reverting binaries
+   and use a reviewed forward migration for any database correction.
+
+## Reaction eligibility correction (043)
+
+Keep reactions disabled on web and realtime during the transition. For an
+existing rollout, disable web first, refresh active clients and drain writers.
+Follow the backup and database before-migration checks above. Apply
+`043_chat_room_reaction_eligibility.sql` through the migration service after
+042. It replaces the invoker function used by the existing triggers. Keep
+the same restricted grants. The deployment manifest checks its new body.
+
+Run the database, realtime and web after-migration checks. Roll out all
+realtime instances before web, then refresh old clients. Older listeners
+cannot interpret the new internal event and older browsers ignore the new
+reset. Confirm readiness and test a readable message with no selections
+and one with only a blocked reactor in staging. Enable realtime first and
+then web. If rollback is necessary, disable web, refresh sessions and
+disable realtime. Leave 043 and all retirement guards in place. Use a
+forward fix before re-enabling. No new configuration is needed.

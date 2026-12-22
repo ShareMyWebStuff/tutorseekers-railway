@@ -35,12 +35,22 @@ function cooldowns(scope?: string) {
   return { current, defer };
 }
 
+// A request keeps its original IDs. Each slot lasts only as long as the
+// message stays continuously displayed in this navigation.
+export type RequestWindow = Readonly<{
+  ids: readonly string[];
+  navigation: string;
+  slots: ReadonlyMap<string, symbol>;
+}>;
 type Options<List, Command> = {
   empty: List;
   scope?: string;
   manualReview?: boolean;
-  send(signal: AbortSignal, command?: Command): Promise<Response>;
-  parse(data: unknown): List | undefined;
+  reactions?: boolean;
+  window?(): RequestWindow;
+  compatible?(requested: RequestWindow, command?: Command): boolean;
+  send(signal: AbortSignal, command?: Command, window?:RequestWindow): Promise<Response>;
+  parse(data: unknown, window: RequestWindow | undefined, previous: List): List | undefined;
   accepts(list: List, command: Command): boolean;
   success(command: Command): string;
 };
@@ -54,7 +64,7 @@ export function pinRequests<List extends object, Command extends object>(options
   let state = empty, enabled = false, dirty = false, disposed = false;
   let invalidated = false;
   let unauthorized: (() => void) | undefined;
-  let pending: AbortController | undefined;
+  let pending: { owner: AbortController; window?: RequestWindow; command?: Command } | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let wake: ReturnType<typeof setTimeout> | undefined;
   let timeout: ReturnType<typeof setTimeout> | undefined;
@@ -64,7 +74,7 @@ export function pinRequests<List extends object, Command extends object>(options
   }
   function abort() {
     clearTimeout(timeout);
-    const owner = pending;
+    const owner = pending?.owner;
     pending = undefined;
     owner?.abort();
   }
@@ -90,14 +100,16 @@ export function pinRequests<List extends object, Command extends object>(options
     if (!timer) timer = setTimeout(() => {
       timer = undefined;
       void run();
-    }, Math.max(delay, limits.current().read - Date.now()));
+    }, Math.max(delay, options.reactions && invalidated && !state.busy ? 600 : 0, limits.current().read - Date.now()));
   }
   function failure(write: boolean) {
     update({ ...options.empty, busy: false, failed: true,
-      feedback: write ? "Could not confirm the change. Check the current pins and try again." : "" });
+      feedback: write && options.reactions ? "Could not confirm the reaction. Check the current selection." : write ? "Could not confirm the change. Check the current pins and try again." : "" });
   }
   async function run(command?: Command) {
     if (!enabled || pending) return;
+    const window=options.window?.();
+    if (window && !window.ids.length) return;
     const lane = command ? "send" : "read";
     syncLimits();
     if (limits.current()[lane] > Date.now()) {
@@ -110,21 +122,22 @@ export function pinRequests<List extends object, Command extends object>(options
     const refreshingHint = !command && invalidated;
     if (!command) invalidated = false;
     const owner = new AbortController();
-    pending = owner;
+    pending = { owner, window, command };
+    const current = () => pending?.owner === owner && window?.navigation === options.window?.().navigation;
     timeout = setTimeout(() => {
-      if (pending !== owner) return;
+      if (!current()) return;
       abort();
       failure(!!command);
-      if (dirty) { dirty = false; refresh(); }
+      if (dirty || (command && options.reactions)) { dirty = false; refresh(); }
     }, 10_000);
     if (command || options.manualReview) update({ busy: true, feedback: "" });
     try {
-      const response = await options.send(owner.signal, command);
-      if (owner !== pending) return;
+      const response = await options.send(owner.signal, command, window);
+      if (!current()) return;
       const status = response.status;
       if (status === 401 || status === 403 || status === 404) {
         dirty = !!command && status !== 401 && !options.manualReview;
-        update({ ...options.empty, failed: true, busy: false, feedback: "Pinned messages are unavailable." });
+        update({ ...options.empty, failed: true, busy: false, feedback: options.reactions ? "Reactions are unavailable." : "Pinned messages are unavailable." });
         if (status === 401) { stop(); unauthorized?.(); }
         return;
       }
@@ -142,15 +155,20 @@ export function pinRequests<List extends object, Command extends object>(options
         return;
       }
       const data = await response.json();
-      if (owner !== pending) return;
+      if (!current()) return;
       if (!command) {
-        const list = response.ok && options.parse(data);
+        const list = response.ok && options.parse(data, window, state);
         if (!list) throw new Error("Unavailable");
-        if (!dirty) update({ ...list, failed: false, busy: false });
+        // Ordinary reaction bursts may continue indefinitely. Authority
+        // invalidation uses retire(), which aborts even a decoding response.
+        if (!dirty || options.reactions) update({ ...list, failed: false, busy: false });
         return;
       }
       const maximum = data?.error?.maximum;
-      if (status === 409 && data?.error?.code === "PIN_LIMIT" && Number.isInteger(maximum) && maximum >= 1 && maximum <= 20) {
+      if (options.reactions && status===409 && data?.error?.code==="REACTION_LIMIT" && Number.isInteger(maximum) && maximum>=1 && maximum<=6) {
+        update({busy:false,feedback:`You can choose up to ${maximum} ${maximum===1?"reaction":"reactions"} per message.`});
+        dirty=true;
+      } else if (!options.reactions && status === 409 && data?.error?.code === "PIN_LIMIT" && Number.isInteger(maximum) && maximum >= 1 && maximum <= 20) {
         update({ busy: false, feedback: `This room already has ${maximum} pinned ${maximum === 1 ? "message" : "messages"}. Unpin a message before pinning another.` });
       } else if (response.ok && data?.ok === true && typeof data.changed === "boolean") {
         dirty = !options.manualReview;
@@ -161,12 +179,12 @@ export function pinRequests<List extends object, Command extends object>(options
         if (status === 409 && !options.manualReview) dirty = true;
       }
     } catch {
-      if (owner === pending) {
+      if (current()) {
         failure(!!command);
         if (command && !options.manualReview) dirty = true;
       }
     } finally {
-      if (owner === pending) {
+      if (current()) {
         clearTimeout(timeout);
         pending = undefined;
         if (dirty) { dirty = false; refresh(); }
@@ -185,6 +203,23 @@ export function pinRequests<List extends object, Command extends object>(options
       if (!options.manualReview) return run();
     },
     stop,
+    windowChanged(retain: (previous: List) => List, navigating: boolean) {
+      if (!enabled || !options.window) return;
+      const obsolete = navigating || !options.window().ids.length ||
+        (pending && !(pending.window && options.compatible?.(pending.window, pending.command)));
+      if (obsolete) {
+        // Drop uncertain selections along with their owner. Never replay a write.
+        abort();
+        dirty = invalidated = false;
+        update({ ...(state.busy ? options.empty : retain(state)), busy: false, feedback: "", failed: false });
+      } else {
+        // Keep pending reads, mutations and their timeouts. refresh() either
+        // sets the single dirty bit or keeps the existing scheduled deadline.
+        update(retain(state));
+      }
+      if (options.window().ids.length) refresh();
+      else { clearTimeout(timer); timer=undefined; }
+    },
     dispose() { disposed = true; stop(); listeners.clear(); },
     retire() {
       if (!enabled) return;

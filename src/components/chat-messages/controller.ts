@@ -46,6 +46,7 @@ export type RoomChatState = Readonly<{
   sendFailure: RoomChatSendFailure | null; sendCooldownUntil: number | null;
   replyTarget:Extract<RoomReplyQuote,{status:"available"}>|null;replyInvalidated:boolean;
   quotesReady: boolean;
+  historyAuthority: number;
 }>;
 export type ChatTransport = Readonly<{
   read(query: Readonly<{ before?: string; after?: string }>, signal: AbortSignal): Promise<RoomMessagePage>;
@@ -99,7 +100,7 @@ export function createRoomChatController(initial: RoomChatSeed, transport: ChatT
     access: "checking", room: initial.room ?? null, messages: unique(seed?.items ?? []), ownMessages: [], draft: "", failed: [], rejected: [], sending: false, historyLoading: false, livePending: false,
     olderCursor: initial.page?.olderCursor ?? null, newerCursor: initial.page?.newerCursor ?? null, hasMoreNewer: initial.page?.hasMoreNewer ?? false,
     error: "", notice: "", revision: 0, movement: "initial", sendFailure: null, sendCooldownUntil: null,replyTarget:null,replyInvalidated:false,
-    quotesReady: subscribed,mentions:[],mentionsInvalidated:false,mentionEpoch:0,
+    historyAuthority: 0, quotesReady: subscribed,mentions:[],mentionsInvalidated:false,mentionEpoch:0,
   };
   const listeners = new Set<() => void>(), requests = new Set<AbortController>();
   const postingExpiry = createPostingMuteReconciler(() => { void verifyHistory("verify", true, true); }, clock);
@@ -252,6 +253,10 @@ export function createRoomChatController(initial: RoomChatSeed, transport: ChatT
       ...(clipped && edge === "newest" ? { newerCursor: blocks.at(-1)?.after ?? null, hasMoreNewer: true } : {}),
     });
   };
+  // A visibility reset can leave all displayed IDs unchanged. Keep this
+  // boundary separate from the revision advanced by ordinary live appends.
+  const historyAuthority = (sameVisibility: boolean, requested: Set<string>, allowed: Set<string>) =>
+    sameVisibility && [...requested].every(id => allowed.has(id)) ? state.historyAuthority : state.historyAuthority + 1;
   const replace = (page: RoomMessagePage, own: readonly RoomChatMessage[] = []) => {
     page = { ...page, items: protectMessages(page.items) };
     blocks = page.items.length ? [blockFor(page)] : []; visibilityKey = page.visibilityKey;
@@ -331,7 +336,8 @@ export function createRoomChatController(initial: RoomChatSeed, transport: ChatT
           blocks = blocks.map(block => ({ ...block, items: block.items.filter(message => allowed.has(message.id)) }));
           const sameVisibility = !result.reset && result.page.visibilityKey === visibilityKey;
           const lateOwn = sameVisibility ? state.ownMessages.filter(message => !requested.has(message.id)) : [];
-          publish({ room: result.page.room, messages: unique(blocks.flatMap(block => block.items)), ownMessages: state.ownMessages.filter(message => allowed.has(message.id) || lateOwn.includes(message)) });
+          publish({ historyAuthority: historyAuthority(sameVisibility && direction !== "initial", requested, allowed),
+            room: result.page.room, messages: unique(blocks.flatMap(block => block.items)), ownMessages: state.ownMessages.filter(message => allowed.has(message.id) || lateOwn.includes(message)) });
           if (initialRead || result.reset || result.page.direction === "initial") replace(result.page, lateOwn);
           else if (result.page.visibilityKey !== visibilityKey) {
             // An invalid response cannot expose a partial page from a changed
@@ -373,7 +379,8 @@ export function createRoomChatController(initial: RoomChatSeed, transport: ChatT
         blocks = blocks.map(block => ({ ...block, items: block.items.filter(message => allowed.has(message.id)) }));
         const sameVisibility = authority.visibilityKey === visibilityKey;
         const lateOwn = () => sameVisibility ? state.ownMessages.filter(message => !requested.has(message.id)) : [];
-        publish({ room: authority.room, messages: unique(blocks.flatMap(block => block.items)), ownMessages: state.ownMessages.filter(message => allowed.has(message.id) || sameVisibility && !requested.has(message.id)) });
+        publish({ historyAuthority: historyAuthority(sameVisibility && direction !== "initial", requested, allowed),
+          room: authority.room, messages: unique(blocks.flatMap(block => block.items)), ownMessages: state.ownMessages.filter(message => allowed.has(message.id) || sameVisibility && !requested.has(message.id)) });
         if (authority.visibilityKey !== visibilityKey || direction === "initial") {
           requiresInitialRead = true;
           blocks = []; publish({ messages: [], ownMessages: lateOwn() });
@@ -391,6 +398,7 @@ export function createRoomChatController(initial: RoomChatSeed, transport: ChatT
             if (silent && beforeApply) { preserveWindow = beforeApply(); if (!preserveWindow) readingOlder = false; }
             validateProgress(page, known, silent || recoveringRead);
             if (page.visibilityKey !== visibilityKey) {
+              publish({ historyAuthority: state.historyAuthority + 1 });
               requiresInitialRead = true;
               blocks = []; publish({ messages: [], ownMessages: [] });
               page = await transport.read({}, controller.signal);

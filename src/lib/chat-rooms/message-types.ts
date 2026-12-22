@@ -10,6 +10,7 @@ export type RoomChatRoom = Readonly<{
   postingMode: RoomPostingMode; expiresAt: string | null; activeMembers: number; maxMembers: number;
   canSend: boolean; readOnlyMessage: string | null; canLeave: boolean; canManage: boolean; canModerateMessages?: boolean; canManageMembers?: boolean;
   pinsEnabled?:boolean;
+  reactionLimit?:number;
   postingMute?: PostingMuteStatus; repliesEnabled?:boolean; mentionsEnabled?:boolean; mentionRecipientLimit?:number;
 }>;
 export type RoomMessagePage = Readonly<{
@@ -22,7 +23,7 @@ export type RoomChatBootstrap = Readonly<{ room: RoomChatRoom; context: string; 
 export type RoomChatShell = Readonly<{ context: string; departure: RoomDepartureAction | null }>;
 export type RoomMessageSendResult = Readonly<{ message: RoomChatMessage; idempotent: boolean }>;
 export type RoomMessageVisibility = Readonly<{ allowedIds: readonly string[]; updatedMessages?: readonly RoomChatMessage[]; visibilityKey: string; room: RoomChatRoom;replyTarget?:RoomReplyQuote }>;
-export type RoomMessageRateAction = "message-read" | "message-send" | "mention-search";
+export type RoomMessageRateAction = "message-read" | "message-send" | "mention-search" | "reaction-write" | "reaction-read";
 export type RoomMessageReadInput = Readonly<{ roomId: string; context: string; before?: string; after?: string; limit?: number }>;
 export type RoomMessageReconcileInput = RoomMessageReadInput & Readonly<{ ids: readonly string[]; visibilityKey?: string;replyTargetId?:string }>;
 export type RoomMessageReconciliation = Readonly<{ page: RoomMessagePage; allowedIds: readonly string[]; updatedMessages?: readonly RoomChatMessage[]; reset: boolean;replyTarget?:RoomReplyQuote }>;

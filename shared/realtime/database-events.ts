@@ -8,6 +8,8 @@ export const databaseEventFields = Object.freeze({
   "chat.moderation.investigator_withdrawn": ["userId"],
   "chat.notifications.preference_changed": ["userId", "roomId"],
   "chat.room.read_changed": ["userId"],
+  "chat.room.reaction_eligibility_changed": ["roomId", "messageId"],
+  "chat.room.reactions_changed": ["roomId", "messageId", "routeId"],
   "chat.room.pins_changed": ["roomId", "messageId"],
   "chat.room.message_created": ["roomId", "messageId"],
   "chat.room.access_changed": ["roomId"],
@@ -74,8 +76,12 @@ export function validateDatabaseRealtimeEvent(value: unknown): DatabaseRealtimeE
       ? Object.freeze({ ...envelope, type: "chat.notifications.preference_changed", userId: value.userId, roomId: value.roomId }) : null;
     case "chat.room.read_changed": return isIdentifier(value.userId)
       ? Object.freeze({ ...envelope, type: "chat.room.read_changed", userId: value.userId }) : null;
+    case "chat.room.reactions_changed": return typeof value.roomId==="string" && uuid.test(value.roomId)
+      && typeof value.messageId==="string" && uuid.test(value.messageId) && typeof value.routeId==="string" && uuid.test(value.routeId)
+      ? Object.freeze({...envelope,type:"chat.room.reactions_changed",roomId:value.roomId,messageId:value.messageId,routeId:value.routeId}) : null;
+    case "chat.room.reaction_eligibility_changed":
     case "chat.room.pins_changed": return typeof value.roomId === "string" && uuid.test(value.roomId) && typeof value.messageId === "string" && uuid.test(value.messageId)
-      ? Object.freeze({ ...envelope, type: "chat.room.pins_changed", roomId: value.roomId, messageId: value.messageId }) : null;
+      ? Object.freeze({ ...envelope, type: value.type, roomId: value.roomId, messageId: value.messageId }) : null;
     case "chat.room.message_created": return typeof value.roomId === "string" && uuid.test(value.roomId) && typeof value.messageId === "string" && uuid.test(value.messageId)
       ? Object.freeze({ ...envelope, type: "chat.room.message_created", roomId: value.roomId, messageId: value.messageId }) : null;
     case "chat.room.access_changed": return typeof value.roomId === "string" && uuid.test(value.roomId)

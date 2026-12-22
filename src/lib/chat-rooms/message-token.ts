@@ -5,7 +5,7 @@ import { validateMembershipGeneration, validateRoomSequence } from "./validation
 
 export type RoomMessageFence = Readonly<{ generation: string; history: string; revision: string; admission?: string }>;
 type Token = RoomMessageFence & Readonly<{ position?: string; visibility?: string }>;
-type MessageKind = "context" | "before" | "after" | "read" | "pins";
+type MessageKind = "context" | "before" | "after" | "read" | "pins" | "reactions";
 type PlatformSelection = Readonly<{ messageId: string; version: string; position: string; pinned: boolean; expires: number }>;
 const domain = "tutorseekers/room-message-workspace/v1";
 const conflict = (): never => { throw new ChatRoomError("CONFLICT"); };

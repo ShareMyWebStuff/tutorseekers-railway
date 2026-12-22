@@ -6,7 +6,7 @@ import type { MessagingNotificationStore } from "./messaging-store";
 import { setImmediate } from "node:timers/promises";
 
 type AllDatabaseEventHandlers = {
-  [Type in DatabaseRealtimeEvent["type"]]: (event: Extract<DatabaseRealtimeEvent, { type: Type }>) => Promise<void>;
+  [Type in DatabaseRealtimeEvent["type"]]: (event: Extract<DatabaseRealtimeEvent, { type: Type }>, routes?:readonly string[]) => Promise<void>;
 };
 export type DatabaseEventHandlers = Pick<AllDatabaseEventHandlers, "session.revoked" | "user.access_changed"> & Partial<Omit<AllDatabaseEventHandlers, "session.revoked" | "user.access_changed">>;
 

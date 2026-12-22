@@ -3,6 +3,8 @@
 import { Component, useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode, type RefObject } from "react";
 import { flushSync } from "react-dom";
 import { ArrowLeft, ArrowDown, RefreshCw, Send, Users, Search,X } from "lucide-react";
+import {createReactionController} from "./reaction-controller";
+import {useRoomReactions,ReactionStatus,ReactionControls} from "./room-reactions";
 import {createPinController} from "./pin-controller";
 import {RoomPins,useRoomPins} from "./room-pins";
 import { createRoomSearchController } from "./search-controller";
@@ -40,23 +42,26 @@ async function sessionScope(userId: string, sessionId: string) {
   return btoa(String.fromCharCode(...new Uint8Array(bytes))).replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "");
 }
 type ScrollPosition = { id: string | null; top: number; scrollTop: number; nearBottom: boolean; kind: "older" | "newer" | "initial" | "unread" | "verify" | "sent" };
-type DividerViewportProps = { boundary: string | null; revision: number; ready: boolean; history: RefObject<HTMLDivElement | null>; children: ReactNode };
-type DividerViewportSnapshot = { id: string; top: number };
+type DividerViewportProps = { reactionItems?:readonly unknown[]; boundary: string | null; revision: number; ready: boolean; history: RefObject<HTMLDivElement | null>; children: ReactNode };
+type DividerViewportSnapshot = { id: string; top: number; followBottom:boolean };
 
-/** Capture immediately before React changes the divider. Earlier resizing,
+/** Capture immediately before React changes the divider or reaction rows. Earlier resizing,
  * reflow or page scrolling must never be mistaken for that commit's movement. */
 class UnreadDividerViewport extends Component<DividerViewportProps, object, DividerViewportSnapshot | null> {
   getSnapshotBeforeUpdate(previous: Readonly<DividerViewportProps>): DividerViewportSnapshot | null {
-    if (!previous.ready || !this.props.ready || previous.revision !== this.props.revision || previous.boundary === this.props.boundary) return null;
+    if (!previous.ready || !this.props.ready || previous.revision !== this.props.revision ||
+      (previous.boundary === this.props.boundary && previous.reactionItems === this.props.reactionItems)) return null;
     const element = this.props.history.current;
     if (!element) return null;
     const bounds = element.getBoundingClientRect();
     const anchor = [...element.querySelectorAll<HTMLElement>("article[data-message-id]")].find(item => item.getBoundingClientRect().bottom > bounds.top + 3);
-    return bounds.height > 0 && anchor?.dataset.messageId ? { id: anchor.dataset.messageId, top: anchor.getBoundingClientRect().top - bounds.top } : null;
+    return bounds.height > 0 && anchor?.dataset.messageId ? { id: anchor.dataset.messageId, top: anchor.getBoundingClientRect().top - bounds.top,
+      followBottom: previous.boundary===this.props.boundary && element.scrollHeight-element.scrollTop-element.clientHeight<=2 } : null;
   }
   componentDidUpdate(_previous: Readonly<DividerViewportProps>, _state: Readonly<object>, snapshot?: DividerViewportSnapshot | null) {
     const element = this.props.history.current;
     if (!snapshot || !element) return;
+    if (snapshot.followBottom) { element.scrollTop=element.scrollHeight; return; }
     const anchor = [...element.querySelectorAll<HTMLElement>("article[data-message-id]")].find(item => item.dataset.messageId === snapshot.id);
     if (anchor) element.scrollTop += anchor.getBoundingClientRect().top - element.getBoundingClientRect().top - snapshot.top;
   }
@@ -68,6 +73,7 @@ class UnreadDividerViewport extends Component<DividerViewportProps, object, Divi
 export function RoomChatWorkspace({ roomId, shell, scope, query }: { roomId: string; shell: RoomChatShell; scope: string; query: DirectoryQuery }) {
   const [controller] = useState(() => createRoomChatController({...shell, awaitSubscription:true}, createRoomChatTransport(roomId, shell.context)));
   const [unreadController] = useState(() => createRoomUnreadController(createRoomUnreadTransport(roomId, shell.context)));
+  const [reactionController]=useState(()=>createReactionController(roomId,shell.context,scope));
   const [pinController]=useState(()=>createPinController(roomId,shell.context,fetch,scope));
   const [searchController]=useState(()=>createRoomSearchController(createRoomSearchTransport(roomId,shell.context)));
   const searchState=useSyncExternalStore(searchController.subscribe,searchController.getSnapshot,searchController.getServerSnapshot);
@@ -193,7 +199,7 @@ export function RoomChatWorkspace({ roomId, shell, scope, query }: { roomId: str
       searchController.retireMentions();
       return controller.retireMentions();
     }),
-    messageModerated: (id,_revision,removed)=>{flushSync(()=>{pinController.retire();searchController.moderated(id);});if(removed===false)void searchController.refreshWindow();},
+    messageModerated: (id,_revision,removed)=>{flushSync(()=>{reactionController.retire();pinController.retire();searchController.moderated(id);});if(removed===false)void searchController.refreshWindow();},
     canRefresh: () => !suspended.current && document.visibilityState !== "hidden" && controller.getSnapshot().access === "ready",
     beforeUpdate: () => capture("newer", true),
     accessChanged: () => {
@@ -294,6 +300,12 @@ export function RoomChatWorkspace({ roomId, shell, scope, query }: { roomId: str
 
   const ready = state.access === "ready";
   const searchReady=ready&&occupancySource!==null;
+  const displayedMessages=searchState.window?.items??(searchState.historical?[]:[...state.messages,...state.ownMessages]);
+  const reactionsEnabled=searchReady&&state.quotesReady&&!!state.room?.reactionLimit;
+  const reactionState=useRoomReactions(reactionController,reactionsEnabled?occupancySource:null,
+    reactionsEnabled?displayedMessages.filter(message=>!message.removed).map(message=>message.id).join(","):"",
+    searchState.historical?"history-"+searchState.navigationRevision:"live",
+    JSON.stringify([state.historyAuthority,state.room?.canSend,state.room?.reactionLimit]),()=>void verifySession());
   const pinsEnabled=searchReady&&state.quotesReady&&state.room?.pinsEnabled===true;
   const pins=useRoomPins(pinController,pinsEnabled?occupancySource:null,()=>void verifySession());
   const pinnedIds=new Set(pinsEnabled?pins.items.map(item=>item.id):[]);
@@ -327,7 +339,7 @@ export function RoomChatWorkspace({ roomId, shell, scope, query }: { roomId: str
     if(accepted&&latest.window?.targetId===messageId&&!latest.contextBusy) {searchController.close(true);focusSearchTarget();}
     else if(quoted&&canAct()&&!latest.contextBusy&&["stale","error"].includes(latest.status)){
       setQuoteNotice("Original message unavailable. Check current room access or try again.");
-      if(latest.unavailableId===messageId){pinController.retire();controller.originalUnavailable(messageId);void controller.reconcileLive(true);void searchController.refreshWindow();}
+      if(latest.unavailableId===messageId){reactionController.retire();pinController.retire();controller.originalUnavailable(messageId);void controller.reconcileLive(true);void searchController.refreshWindow();}
       else{conceal();void verifySession();}
     }
   };
@@ -397,6 +409,7 @@ export function RoomChatWorkspace({ roomId, shell, scope, query }: { roomId: str
             {unreadState.error && <p role="status" className="w-full text-xs text-muted-foreground">{unreadState.error}</p>}
           </div>
         </header>
+        {reactionsEnabled&&<ReactionStatus state={reactionState} controller={reactionController}/>}
         {pinsEnabled&&<div data-room-pin-action className="max-h-[21%] shrink-0 overflow-y-auto overscroll-contain has-[p:only-child:empty]:hidden">
           <RoomPins pins={pins} controller={pinController} view={originalNavigation}/>
         </div>}
@@ -412,7 +425,12 @@ export function RoomChatWorkspace({ roomId, shell, scope, query }: { roomId: str
             {searchState.window?.olderCursor&&<Button type="button" variant="outline" className="min-h-11" disabled={searchState.contextBusy||searchState.limited} onClick={()=>void searchController.view(searchState.window!.targetId,searchState.window!.olderCursor!)}>Earlier context messages</Button>}
             {!searchState.historical&&state.olderCursor && <div className="text-center"><Button type="button" variant="outline" className="min-h-11" disabled={state.sending || state.historyLoading} onClick={() => run("older", controller.older)}>Load older messages</Button></div>}
             {!searchState.historical&&!state.messages.length && !state.ownMessages.length && <p className="py-10 text-center text-sm text-muted-foreground">No messages are available in your current history.</p>}
-            <UnreadDividerViewport history={history} boundary={searchState.historical?null:visibleUnreadBoundary} ready={ready} revision={state.revision}><RoomMessageHistory pinnedIds={pinnedIds} messages={searchState.window?.items??(searchState.historical?[]:[...state.messages,...state.ownMessages])} clock={clock} provisionalIds={searchState.historical?undefined:new Set(state.ownMessages.map(m=>m.id))} firstUnreadId={searchState.historical?null:visibleUnreadBoundary} actions={renderMessageActions} ownActions={renderMessageActions} viewOriginal={originalNavigation} /></UnreadDividerViewport>
+            <UnreadDividerViewport reactionItems={reactionsEnabled?reactionState.items:undefined} history={history} boundary={searchState.historical?null:visibleUnreadBoundary} ready={ready} revision={state.revision}><RoomMessageHistory pinnedIds={pinnedIds} messages={displayedMessages}
+              reactions={message=>{
+                const item=reactionState.byId.get(message.id);
+                return item&&<ReactionControls item={item} busy={reactionState.busy||reactionState.sendBlocked}
+                  choose={code=>{if(canAct())void reactionController.choose(message.id,code);}}/>;
+              }} clock={clock} provisionalIds={searchState.historical?undefined:new Set(state.ownMessages.map(m=>m.id))} firstUnreadId={searchState.historical?null:visibleUnreadBoundary} actions={renderMessageActions} ownActions={renderMessageActions} viewOriginal={originalNavigation} /></UnreadDividerViewport>
             {searchState.window?.newerCursor&&<Button type="button" variant="outline" className="min-h-11" disabled={searchState.contextBusy||searchState.limited} onClick={()=>void searchController.view(searchState.window!.targetId,searchState.window!.newerCursor!)}>Later context messages</Button>}
             {!searchState.historical&&state.hasMoreNewer && <div className="text-center"><Button type="button" variant="outline" className="min-h-11" disabled={state.sending || state.historyLoading} onClick={() => run("newer", controller.refresh)}>Load newer messages</Button></div>}
           </div>

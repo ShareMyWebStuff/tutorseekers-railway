@@ -1,3 +1,4 @@
+import {validReactionLimit} from "../../../shared/chat-room-reactions";
 import {validMentions,validRecipientLimit} from "../../../shared/chat-room-mentions";
 import type { RoomChatMessage, RoomChatRoom, RoomMessagePage, RoomMessageReconciliation, RoomMessageSendResult, RoomMessageVisibility } from "@/lib/chat-rooms/message-types";
 import { RoomChatRequestError, removedRoomMessageText, type ChatTransport } from "./controller";
@@ -30,6 +31,7 @@ function room(value: unknown): value is RoomChatRoom {
     && (value.canModerateMessages === undefined || typeof value.canModerateMessages === "boolean")
     && (value.canManageMembers === undefined || typeof value.canManageMembers === "boolean")
     && (value.mentionRecipientLimit===undefined||validRecipientLimit(value.mentionRecipientLimit))
+    && (value.reactionLimit===undefined||validReactionLimit(value.reactionLimit))
     && (value.pinsEnabled===undefined||typeof value.pinsEnabled==="boolean")
     && (value.mentionsEnabled===undefined||typeof value.mentionsEnabled==="boolean")
     && (value.repliesEnabled===undefined||typeof value.repliesEnabled==="boolean")
