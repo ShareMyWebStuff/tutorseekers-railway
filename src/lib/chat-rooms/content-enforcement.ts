@@ -47,11 +47,11 @@ export async function enforceChatContent(tx: ChatRoomTransaction, roomId: string
     return { policy, fingerprint, now };
   } catch (error) { if (!(error instanceof ContentPolicyError)) observe("enforcement_failure"); throw error; }
 }
-export async function recordChatAcceptance(tx: ChatRoomTransaction, roomId: string, messageId: string, acceptance: Acceptance | null) {
+export async function recordChatAcceptance(tx: ChatRoomTransaction, roomId: string, messageId: string, acceptance: Acceptance | null, revision = 0) {
   if (!acceptance) return;
   const { policy, fingerprint, now } = acceptance;
   try {
-  await tx.client.query(`INSERT INTO chat_room_content_acceptance ("messageId","identityId","roomId",fingerprint,"acceptedAt","expiresAt") VALUES ($1,$2,$3,$4,$5::timestamptz,$5::timestamptz+($6::int*interval '1 second'))`, [messageId, tx.actor.identityId, roomId, fingerprint, now, Math.max(policy.burstSeconds, policy.duplicateSeconds)]);
+  await tx.client.query(`INSERT INTO chat_room_content_acceptance ("messageId","identityId","roomId",fingerprint,"acceptedAt","expiresAt",revision) VALUES ($1,$2,$3,$4,$5::timestamptz,$5::timestamptz+($6::int*interval '1 second'),$7)`, [messageId, tx.actor.identityId, roomId, fingerprint, now, Math.max(policy.burstSeconds, policy.duplicateSeconds),revision]);
   // Bounded opportunistic global reclamation. Skip locked rows, avoiding cycles
   // with concurrent owners. Expired metadata is never used for admission.
   await tx.client.query(contentCleanupDelete, [32]);

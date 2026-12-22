@@ -1,3 +1,4 @@
+import {validEditHistory} from "../../../../shared/chat-room-edits";
 import type { RoomModerationActionInput, RoomModerationAuditItem, RoomModerationCandidate, RoomModerationCaseDetail, RoomModerationCaseSummary, RoomModerationEvidence, RoomModerationInspectionInput, RoomModerationQueue, RoomModerationQueueInput, RoomModerationReporterDetails, RoomReportAcknowledgement, RoomReportInput } from "../../../../shared/chat-room-moderation";
 import { roomModerationActions, roomModerationPriorities, roomModerationStatuses, roomReportCategories } from "../../../../shared/chat-room-moderation";
 import { messagingExpectedSessionHeader, messagingExpectedUserHeader } from "../../../../shared/messaging";
@@ -42,14 +43,16 @@ export function isModerationQueue(value: unknown): value is RoomModerationQueue 
     && new Set(value.items.map(item => item.id)).size === value.items.length && (value.nextCursor === null || text(value.nextCursor, 4096)) && counter(value.total) && counter(value.outstanding);
 }
 function evidence(value: unknown): value is RoomModerationEvidence {
-  return object(value) && fields(value, ["caseId", "revision", "message", "actions", "nextCursor",...("pin" in value?["pin"]:[])])
+  return object(value) && fields(value, ["caseId", "revision", "message", "actions", "nextCursor",...("versions" in value?["versions"]:[]),...("pin" in value?["pin"]:[])])
+    && (!("versions" in value)||validEditHistory(value.versions,true))
     && (!("pin" in value) || object(value.pin) && fields(value.pin,["pinned","revision"]) && typeof value.pin.pinned==="boolean" && text(value.pin.revision,1600)) && uuid(value.caseId) && counter(value.revision) && (value.nextCursor === null || text(value.nextCursor, 4096)) && object(value.message) && fields(value.message, ["id", "body", "createdAt", "authorLabel", "removed"])
     && uuid(value.message.id) && text(value.message.body, 10000) && date(value.message.createdAt) && nullableName(value.message.authorLabel) && typeof value.message.removed === "boolean"
     && Array.isArray(value.actions) && value.actions.length <= 30 && value.actions.every(audit);
 }
 function reporters(value: unknown): value is RoomModerationReporterDetails {
   return object(value) && fields(value, ["caseId", "revision", "reports", "nextCursor"]) && uuid(value.caseId) && counter(value.revision) && (value.nextCursor === null || text(value.nextCursor, 4096))
-    && Array.isArray(value.reports) && value.reports.length <= 50 && value.reports.every(row => object(row) && fields(row, ["id", "category", "information", "reporterIdentityId", "reporterLabel", "createdAt"])
+    && Array.isArray(value.reports) && value.reports.length <= 50 && value.reports.every(row => object(row) && fields(row, ["id", "category", "information", "reporterIdentityId", "reporterLabel", "createdAt",...("messageRevision" in row?["messageRevision"]:[])])
+      && (row.messageRevision===undefined || typeof row.messageRevision==="number" && Number.isInteger(row.messageRevision) && row.messageRevision>=1 && row.messageRevision<=20)
       && uuid(row.id) && uuid(row.reporterIdentityId) && roomReportCategories.includes(row.category as never) && text(row.information, 2000) && nullableName(row.reporterLabel) && date(row.createdAt));
 }
 

@@ -103,6 +103,7 @@ export function RoomChatWorkspace({ roomId, shell, scope, query }: { roomId: str
   const unreadOpened = useRef(false), unreadPositionMessage = useRef<string | null>(null), unreadPositionPending = useRef(false);
   const state = useSyncExternalStore(controller.subscribe, controller.getSnapshot, controller.getServerSnapshot);
   const session = authClient.useSession();
+  const [editReset,setEditReset]=useState(0);
   const [clock, setClock] = useState<ChatClock>(null);
   const [jump, setJump] = useState(false);
   const [occupancySource, setOccupancySource] = useState<RoomOccupancySource | null>(null);
@@ -219,6 +220,12 @@ export function RoomChatWorkspace({ roomId, shell, scope, query }: { roomId: str
       searchController.retireMentions();
       return controller.retireMentions();
     }),
+    contentChanged:reset=>{
+      if(reset)flushSync(()=>setEditReset(value=>value+1));
+      controller.contentChanged();
+      pinController.retire();
+      searchController.contentChanged();
+    },
     messageModerated: (id,_revision,removed)=>{flushSync(()=>{bookmarkController.retire();reactionController.retire();pinController.retire();searchController.moderated(id);});if(removed===false)void searchController.refreshWindow();},
     canRefresh: () => !suspended.current && document.visibilityState !== "hidden" && controller.getSnapshot().access === "ready",
     beforeUpdate: () => capture("newer", true),
@@ -439,6 +446,10 @@ export function RoomChatWorkspace({ roomId, shell, scope, query }: { roomId: str
       toggle:()=>{if(canAct())void bookmarkController.submit({messageId:id,saved:!item.saved,revision:item.revision});}};
   };
   const renderMessageActions=(message:RoomChatMessage)=><MessageReportAction roomId={roomId} roomName={room?.name??""} context={shell.context} message={message} ready={ready} reporting={reporting} userId={userId} sessionId={sessionId}
+    editing={searchReady&&state.quotesReady&&message.isOwnMessage&&(message.editToken||message.canViewEdits)?{
+      canSend:!!room?.canSend,reset:editReset,
+      refresh:()=>{if(!canAct())return;capture("verify",true);controller.contentChanged();pinController.retire();searchController.contentChanged();void controller.reconcileLive(true);}
+    }:undefined}
     bookmark={bookmarkAction(message.id)}
     pin={pinsEnabled&&room?.canSend&&pins.revision?{pinned:pinnedIds.has(message.id),busy:pins.busy||pins.sendBlocked,toggle:()=>{if(canAct())void pinController.toggle(message.id);}}:undefined}
     reply={searchReady&&state.quotesReady&&room?.canSend&&room.repliesEnabled?()=>chooseReply(message):undefined} />;

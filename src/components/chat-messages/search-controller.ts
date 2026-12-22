@@ -70,6 +70,14 @@ export function createRoomSearchController(transport:SearchTransport,denied:()=>
         controller.invalidate();
       }
     },
+    contentChanged(){
+      if(!ready||stopped)return;
+      const repeat=state.open&&!!state.submitted;
+      cancel(false);
+      if(state.submitted)update({items:[],cursor:null,status:"stale",notice:"Message content changed. Check the latest results."});
+      if(repeat&&!cooling())void controller.submit(false,true);
+      if(state.window)void controller.refreshWindow();
+    },
     moderated(messageId:string){cancel(false);const affected=state.window?.items.some(i=>i.id===messageId),quotes=state.window?.items.some(i=>i.replyTo?.status==="available"&&i.replyTo.id===messageId);
       const window=affected&&!quotes?null:quotes&&state.window?{...state.window,items:state.window.items.filter(i=>i.id!==messageId).map(i=>i.replyTo?.status==="available"&&i.replyTo.id===messageId?{...i,replyTo:{status:"unavailable" as const}}:i)}:state.window;
       const safeWindow=window?.items.some(m=>m.mentions)?{...window,items:window.items.map(m=>m.mentions?{...m,mentions:undefined}:m)}:window;
@@ -84,10 +92,10 @@ export function createRoomSearchController(transport:SearchTransport,denied:()=>
         update({window:{...window,items:window.items.flatMap(m=>fresh.has(m.id)?[fresh.get(m.id)!]:[])},...(result.replyTarget?.status!=="available"?{selectedId:null}:{})});
       },error=>{if(error instanceof RoomChatRequestError&&error.status===429)update({notice:"Quoted originals could not be refreshed. Choose a context action to check again."});else failure(error);});
     },
-    async submit(more=false){
+    async submit(more=false,repeat=false){
       if(!ready || stopped || cooling())return;
       let criteria:RoomSearchCriteria;
-      try{criteria=more&&state.submitted?state.submitted:validateRoomSearch({query:state.query,...(state.fromDate?{fromDate:state.fromDate}:{}),...(state.toDate?{toDate:state.toDate}:{}),mineOnly:state.mineOnly});}
+      try{criteria=(more||repeat)&&state.submitted?state.submitted:validateRoomSearch({query:state.query,...(state.fromDate?{fromDate:state.fromDate}:{}),...(state.toDate?{toDate:state.toDate}:{}),mineOnly:state.mineOnly});}
       catch(error){cancel();update({status:"error",notice:error instanceof Error?error.message:"Check your search criteria."});return;}
       if(more&&(!state.cursor || state.items.length>=100))return;
       const cursor=more?state.cursor:null, previous=more?state.items:[];

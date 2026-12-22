@@ -4,6 +4,17 @@ import {chatFixture,seedChatMember,chatActorFor} from "./chat-test-helpers";
 import {createChatRoomRepository} from "../src/lib/chat-rooms/repository";
 import {createRoomMessageRepository} from "../src/lib/chat-rooms/message-repository";
 import {createRoomModerationRepository} from "../src/lib/chat-rooms/moderation-repository";
+// The migration and plan tests measure 037 on a historical database. Bring
+// that fixture up to the current reader schema before exercising today's DAL.
+export async function upgradeReplyFixture(f:Pick<Awaited<ReturnType<typeof chatFixture>>,"applyMigration">){
+  for(const migration of ["039_chat_room_message_pins.sql",
+    "040_chat_room_platform_pin_review.sql",
+    "041_chat_room_protected_pin_retirement.sql",
+    "042_chat_room_message_reactions.sql",
+    "043_chat_room_reaction_eligibility.sql",
+    "044_chat_room_message_bookmarks.sql",
+    "045_chat_room_message_edits.sql"])await f.applyMigration(migration);
+}
 export const replySecret="fictional-reply-fixture-secret-at-least-thirty-two-characters";
 export function replyEnvironment(t:Pick<TestContext,"after">,settings:Record<string,string>={}){
  const values={CHAT_MESSAGE_REPLIES_ENABLED:"true",CHAT_ROOM_MODERATION_ENABLED:"true",CHAT_CONTENT_CONTROLS_ENABLED:"false",CHAT_SPAM_CONTROLS_ENABLED:"false",...settings};

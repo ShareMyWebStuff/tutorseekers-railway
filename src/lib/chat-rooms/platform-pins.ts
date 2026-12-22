@@ -1,3 +1,4 @@
+import {latestRevisionSql} from "../../../shared/server/room-message-visibility-sql";
 import type { Pool } from "pg";
 import { roomReplyPreview } from "../../../shared/chat-room-replies";
 import { roomMessageNotRemovedSql } from "../../../shared/server/room-message-visibility-sql";
@@ -33,9 +34,10 @@ export function platformPinOperations(pool: Pick<Pool, "connect">, secret: strin
             SELECT id FROM chat_room_message WHERE "roomId"=$1
             ORDER BY "messageSequence" DESC LIMIT 10
           ), active AS MATERIALIZED (${orderedPinsSql})
-          SELECT m.id,m.body,m."createdAt",a."messageId" IS NOT NULL AS pinned
+          SELECT m.id,COALESCE(edited.body,m.body) AS body,m."createdAt",a."messageId" IS NOT NULL AS pinned
           FROM (SELECT id FROM recent UNION SELECT "messageId" FROM active) candidates
           JOIN chat_room_message m ON m.id=candidates.id AND m."roomId"=$1
+          ${latestRevisionSql("m")}
           LEFT JOIN active a ON a."messageId"=m.id
           WHERE (a."messageId" IS NOT NULL OR m."createdAt">=statement_timestamp()-interval '24 hours')
             AND ${eligible}

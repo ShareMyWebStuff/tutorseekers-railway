@@ -18,6 +18,9 @@ export function isRoomChatMessage(value: unknown): value is RoomChatMessage {
     && typeof value.displayName === "string" && value.displayName.length <= 500 && typeof value.isOwnMessage === "boolean"
     && typeof value.createdAt === "string" && Number.isFinite(Date.parse(value.createdAt))
     && (value.removed === undefined || typeof value.removed === "boolean")
+    && (value.editRevision===undefined || value.removed!==true && typeof value.editRevision==="number" && Number.isInteger(value.editRevision) && value.editRevision>=1 && value.editRevision<=20)
+    && (value.editToken===undefined || value.isOwnMessage && !value.removed && typeof value.editToken==="string" && /^[A-Za-z0-9_-]{43}$/.test(value.editToken) && typeof value.editUntil==="string" && Number.isFinite(Date.parse(value.editUntil)))
+    && (value.canViewEdits===undefined || value.canViewEdits===true && value.isOwnMessage && !value.removed && !!value.editRevision)
     && (value.moderationRevision === undefined || typeof value.moderationRevision === "string" && /^(0|[1-9][0-9]{0,18})$/.test(value.moderationRevision) && BigInt(value.moderationRevision) <= BigInt("9223372036854775807"))
     && (value.mentions===undefined||value.removed!==true&&validMentions(value.body,value.mentions,true))
     && (value.replyTo===undefined||value.removed!==true&&isRoomReplyQuote(value.replyTo))

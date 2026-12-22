@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import {isRoomUnreadChangedEvent} from "../../../shared/realtime/room-unread-events";
 import { useRoomRealtime } from "@/components/realtime/realtime-bindings";
 import { isRoomChangedEvent, isRoomUnavailableEvent, type RoomSubscriptionInput } from "../../../shared/realtime/room-events";
 import type { RoomChatController } from "./controller";
@@ -9,6 +10,7 @@ import type { RoomOccupancySource } from "./room-occupancy-controller";
 import { isRoomMessageModerated } from "../../../shared/realtime/room-moderation-events";
 
 type Options = {
+  contentChanged?(reset:boolean):void;
   mentionsChanged?():boolean;
   roomId: string; controller: RoomChatController; enabled: boolean; ready: boolean;
   canRefresh(): boolean;
@@ -37,10 +39,12 @@ export function useRealtimeRoomMessages(options: Options) {
     const cancelRetry = () => { if (retryTimer) clearTimeout(retryTimer); retryTimer = undefined; pendingRetry = false; };
     const desired: RoomSubscriptionInput = { roomId: options.roomId, subscriptionId: crypto.randomUUID() };
     const matches = (value: { roomId: string; subscriptionId: string }) => value.roomId === desired.roomId && value.subscriptionId === desired.subscriptionId;
+    let pendingContent=false;
     const refresh = createRoomLiveRefresh(async () => {
       if (stopped || !subscribed) return false;
       const owner = latest.current;
       if (!owner.canRefresh()) return false;
+      if(pendingContent){pendingContent=false;owner.contentChanged?.(false);}
       await owner.controller.reconcileLive(false, owner.beforeUpdate);
       if (stopped) return false;
       const snapshot = owner.controller.getSnapshot();
@@ -77,6 +81,12 @@ export function useRealtimeRoomMessages(options: Options) {
     // Register before subscribing: an event preceding the acknowledgement must
     // not fall into the initial-load/subscription gap.
     const cleanups = [
+      subscribeEvent("chat:content-changed",value=>{
+        if(stopped||!isRoomUnreadChangedEvent(value))return;
+        if(value.reset){pendingContent=false;latest.current.contentChanged?.(true);}
+        else pendingContent=true;
+        if(subscribed)refresh.signal();
+      }),
       subscribeEvent("chat:room:mentions-reset",value=>{
         if(stopped||!isRoomChangedEvent(value)||!matches(value))return;
         if (latest.current.mentionsChanged?.() ?? controller.retireMentions()) connected();

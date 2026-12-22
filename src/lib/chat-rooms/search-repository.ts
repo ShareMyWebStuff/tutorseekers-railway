@@ -88,7 +88,7 @@ export function createRoomSearchRepository(pool: Pick<Pool,"connect">, options: 
           rows=[...before.slice(0,25).reverse(),target,...after.slice(0,25)];older=before.length>25;newer=after.length>25;
         }
         const token = (direction:string,position:string) => codec().encode(actor,roomId,"message-search-window-v1",{...current,target:messageId,direction,position,upper,expires:cursor?.expires??String(Date.now()+600000)});
-        return {targetId:messageId,items:await projectMessages(tx,rows),olderCursor:older&&rows.length?token("older",rows[0].messageSequence):null,newerCursor:newer&&rows.length?token("newer",rows.at(-1)!.messageSequence):null};
+        return {targetId:messageId,items:await projectMessages(tx,rows,{actor,secret:secret()}),olderCursor:older&&rows.length?token("older",rows[0].messageSequence):null,newerCursor:newer&&rows.length?token("newer",rows.at(-1)!.messageSequence):null};
       });
     },
   });

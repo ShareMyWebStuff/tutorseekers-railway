@@ -1,3 +1,5 @@
+import {versions} from "./edits";
+import {latestRevisionSql} from "../../../shared/server/room-message-visibility-sql";
 import {canManageEvidencePin} from "./permissions";
 import {changePin,nextPinRevision,pinLimit,pinTarget,PinCapacityError} from "./pins";
 import { createHash, randomUUID } from "node:crypto";
@@ -179,17 +181,18 @@ export function createRoomModerationRepository(pool: Pick<Pool, "connect">, opti
     async report(actor: TrustedMessagingActor, input: Readonly<{ roomId: string; messageId: string; context: string; report: RoomReportInput }>): Promise<RoomReportAcknowledgement> {
       assertEnabled(); validateRoomFields(input, ["roomId", "messageId", "context", "report"]);
       const roomId = validateRoomUuid(input.roomId), messageId = validateRoomUuid(input.messageId), report = validateRoomReport(input.report);
-      const requestFingerprint = fingerprint([roomId, messageId, report.category, report.information]);
+      const requestFingerprint = fingerprint([roomId, messageId, report.category, report.information,...(report.messageRevision?[report.messageRevision]:[])]);
       return withChatRoomTransaction(pool, actor, { roomId, write: true }, async tx => {
         if (!canReadRoomMessages(tx.context).allowed) unavailable();
         const original = createRoomMessageTokenCodec(secret()).decode(actor, roomId, "context", input.context), current = roomMessageFence(tx);
         if (!sameRoomMessageFence(original, current) || original.generation !== current.generation) conflict();
-        const message = (await tx.client.query<{ id: string }>(`SELECT message.id FROM chat_room_message message LEFT JOIN chat_room_message_moderation state ON state."messageId"=message.id
+        const message = (await tx.client.query<{ id: string;current:number }>(`SELECT message.id,COALESCE(edited.revision,0) AS current FROM chat_room_message message ${latestRevisionSql()} LEFT JOIN chat_room_message_moderation state ON state."messageId"=message.id
           WHERE message.id=$1 AND message."roomId"=$2 AND message."senderIdentityId"<>$3 AND message."messageSequence">=$4::bigint
             AND COALESCE(state.removed,false)=false AND ${unblockedIdentityPredicate('message."senderIdentityId"', '$3::uuid')}`, [messageId, roomId, tx.actor.identityId, tx.context.membership!.historyStartSequence])).rows[0];
         if (!message) unavailable();
         const existing = (await tx.client.query<{ id: string; createdAt: string; requestFingerprint: string }>(`SELECT id,${utc('"createdAt"')} AS "createdAt","requestFingerprint" FROM chat_room_message_report WHERE "reporterIdentityId"=$1 AND "clientReportId"=$2`, [tx.actor.identityId, report.clientReportId])).rows[0];
         if (existing) { if (existing.requestFingerprint !== requestFingerprint) conflict(); return { id: existing.id, createdAt: existing.createdAt, idempotent: true }; }
+        if(message.current!==(report.messageRevision??0))conflict();
         const active = (await tx.client.query<{ id: string; createdAt: string; requestFingerprint: string; category: RoomReportInput["category"] }>(`SELECT id,${utc('"createdAt"')} AS "createdAt","requestFingerprint",category FROM chat_room_message_report WHERE "messageId"=$1 AND "reporterIdentityId"=$2 AND active`, [messageId, tx.actor.identityId])).rows[0];
         const safeguarding = isProtectedRoomReportCategory(report.category);
         if (active) {
@@ -201,8 +204,8 @@ export function createRoomModerationRepository(pool: Pick<Pool, "connect">, opti
         const caseRow = (await tx.client.query<{ id: string; status: CaseRow["status"]; protected: boolean }>(`INSERT INTO chat_room_moderation_case("messageId","roomId",category,protected,priority,status)
           VALUES($1,$2,$3,$4,CASE WHEN $4 THEN 'high' ELSE 'normal' END,CASE WHEN $4 THEN 'escalated' ELSE 'open' END)
           ON CONFLICT("messageId") DO UPDATE SET "messageId"=chat_room_moderation_case."messageId" RETURNING id,status,protected`, [messageId, roomId, report.category, safeguarding])).rows[0];
-        const receipt = (await tx.client.query<{ id: string; createdAt: string }>(`INSERT INTO chat_room_message_report("caseId","messageId","reporterIdentityId",category,information,"clientReportId","requestFingerprint") VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING id,${utc('"createdAt"')} AS "createdAt"`,
-        [caseRow.id, messageId, tx.actor.identityId, report.category, report.information, report.clientReportId, requestFingerprint])).rows[0];
+        const receipt = (await tx.client.query<{ id: string; createdAt: string }>(`INSERT INTO chat_room_message_report("caseId","messageId","reporterIdentityId",category,information,"clientReportId","requestFingerprint","messageRevision") VALUES($1,$2,$3,$4,$5,$6,$7,$8) RETURNING id,${utc('"createdAt"')} AS "createdAt"`,
+        [caseRow.id, messageId, tx.actor.identityId, report.category, report.information, report.clientReportId, requestFingerprint,report.messageRevision??0])).rows[0];
         const resultingStatus = caseRow.protected || safeguarding ? "escalated" : activeStatuses.includes(caseRow.status) ? caseRow.status : "open";
         await tx.client.query(`UPDATE chat_room_moderation_case SET "reportCount"="reportCount"+1,protected=protected OR $2,
           category=CASE WHEN $2 AND category<>ALL($5::text[]) THEN $4 ELSE category END,
@@ -288,8 +291,9 @@ export function createRoomModerationRepository(pool: Pick<Pool, "connect">, opti
       return caseTransaction(actor, caseId, true, async (tx, row) => {
         if (request.revision !== row.revision) conflict();
         await audit(tx, row, { kind: "evidence_inspected", authority: row.authority, reasonCode: "inspection", text: request.reason });
-        const message = (await tx.client.query<RoomModerationEvidence["message"]>(`SELECT message.id,message.body,${utc('message."createdAt"')} AS "createdAt",left(author.name,1000) AS "authorLabel",$2::boolean AS removed
-          FROM chat_room_message message LEFT JOIN messaging_identity author_identity ON author_identity.id=message."senderIdentityId" LEFT JOIN "user" author ON author.id=author_identity."userId" WHERE message.id=$1`, [row.messageId, row.removed])).rows[0];
+        const message = (await tx.client.query<RoomModerationEvidence["message"]>(`SELECT message.id,CASE WHEN $3 THEN message.body ELSE COALESCE(edited.body,message.body) END AS body,${utc('message."createdAt"')} AS "createdAt",left(author.name,1000) AS "authorLabel",$2::boolean AS removed
+          FROM chat_room_message message ${latestRevisionSql()} LEFT JOIN messaging_identity author_identity ON author_identity.id=message."senderIdentityId" LEFT JOIN "user" author ON author.id=author_identity."userId" WHERE message.id=$1`, [row.messageId, row.removed,row.authority==="platform_admin"])).rows[0];
+        const history=row.authority==="platform_admin"?await versions(tx,row.messageId,true):undefined;
         if (!message) unavailable();
         const page = await readActions(tx, row.id, true, { actor, revision: row.revision, cursor: request.cursor });
         // Only the already inspected, unprotected case message can be pinned.
@@ -298,7 +302,7 @@ export function createRoomModerationRepository(pool: Pick<Pool, "connect">, opti
           canManageEvidencePin(tx.context) ? await pinTarget(tx,row.messageId,"1") : undefined;
         const pin=target ? {pinned:target.active,revision:createRoomMessageTokenCodec(secret()).encode(actor,
           row.roomId+"/"+row.id,"pins",{generation:row.revision,history:"1",revision:row.moderationRevision,position:await nextPinRevision(tx)})}:undefined;
-        return { ...(pin?{pin}:{}),caseId: row.id, revision: row.revision, message, actions: page.items, nextCursor: page.nextCursor };
+        return { ...(history && history.length>1?{versions:history}:{}),...(pin?{pin}:{}),caseId: row.id, revision: row.revision, message, actions: page.items, nextCursor: page.nextCursor };
       });
     },
     setEvidencePin(actor:TrustedMessagingActor,input:{caseId:string;revision:string;pinned:boolean}){
@@ -324,13 +328,13 @@ export function createRoomModerationRepository(pool: Pick<Pool, "connect">, opti
         await audit(tx, row, { kind: "reporter_details_accessed", authority: row.authority, reasonCode: "reporter_access", text: request.reason });
         const codec = createDirectoryCursorCodec(secret()), scope = cursorScope(actor, ["reporters", row.id, row.revision]);
         const cursor = request.cursor ? codec.decode(scope, "my-rooms", request.cursor) : null;
-        const rows = (await tx.client.query<RoomModerationReporterDetails["reports"][number] & { cursorRevision: string }>(`SELECT report.id,report.category,report.information,report."reporterIdentityId",left(account.name,1000) AS "reporterLabel",${utc('report."createdAt"')} AS "createdAt",md5(report.id::text) AS "cursorRevision"
+        const rows = (await tx.client.query<RoomModerationReporterDetails["reports"][number] & { cursorRevision: string }>(`SELECT report.id,report."messageRevision",report.category,report.information,report."reporterIdentityId",left(account.name,1000) AS "reporterLabel",${utc('report."createdAt"')} AS "createdAt",md5(report.id::text) AS "cursorRevision"
           FROM chat_room_message_report report LEFT JOIN messaging_identity identity ON identity.id=report."reporterIdentityId" LEFT JOIN "user" account ON account.id=identity."userId"
           WHERE report."caseId"=$1 AND ($2::uuid IS NULL OR (report."createdAt",report.id)>(SELECT "createdAt",id FROM chat_room_message_report WHERE id=$2 AND "caseId"=$1))
           ORDER BY report."createdAt",report.id LIMIT $3`, [row.id, cursor?.id ?? null, roomModerationLimits.reporters + 1])).rows;
         if (cursor && cursor.revision !== createHash("md5").update(cursor.id).digest("hex")) invalidModerationInput();
         const page = rows.slice(0, roomModerationLimits.reporters), last = page.at(-1);
-        return { caseId: row.id, revision: row.revision, reports: page.map(report => ({ id: report.id, category: report.category, information: report.information, reporterIdentityId: report.reporterIdentityId, reporterLabel: report.reporterLabel, createdAt: report.createdAt })), nextCursor: rows.length > roomModerationLimits.reporters && last ? codec.encode(scope, "my-rooms", { id: last.id, revision: last.cursorRevision }) : null };
+        return { caseId: row.id, revision: row.revision, reports: page.map(report => ({ ...(report.messageRevision?{messageRevision:report.messageRevision}:{}),id: report.id, category: report.category, information: report.information, reporterIdentityId: report.reporterIdentityId, reporterLabel: report.reporterLabel, createdAt: report.createdAt })), nextCursor: rows.length > roomModerationLimits.reporters && last ? codec.encode(scope, "my-rooms", { id: last.id, revision: last.cursorRevision }) : null };
       });
     },
     candidates(actor: TrustedMessagingActor, input: Readonly<{ caseId: string }>): Promise<readonly RoomModerationCandidate[]> {

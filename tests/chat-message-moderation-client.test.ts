@@ -23,6 +23,28 @@ const assertRedacted = (value: RoomChatMessage | undefined, revision: string) =>
   assert(value); assert.equal(value.body, removedRoomMessageText); assert.equal(value.displayName, "Participant"); assert.equal(value.removed, true); assert.equal(value.moderationRevision, revision);
 };
 
+test("an older edit projection never replaces a newer body and removal clears every editing right", async () => {
+  const original=message(1,"0",false,true);
+  const current={...original,body:"Current replacement",editRevision:2,editToken:"a".repeat(43),editUntil:"2026-12-19T10:15:00.000Z",canViewEdits:true as const};
+  const f=fixture([current]);
+  await f.controller.verify();
+  f.controller.setDraft("A separate question");
+  f.transport.authority=async ids=>({allowedIds:ids,room,visibilityKey:"blocks-1",updatedMessages:[{...original,body:"Obsolete replacement",editRevision:1}]});
+  await f.controller.verify();
+  assert.equal(f.controller.getSnapshot().messages[0].body,current.body);
+  const held=deferred<RoomMessageReconciliation>();
+  f.transport.reconcile=()=>held.promise;
+  const pending=f.controller.reconcileLive(true);await flush();
+  f.controller.moderated({messageId:original.id,revision:"1",removed:true});
+  held.resolve({allowedIds:[original.id],page:page([],"newer"),reset:false,updatedMessages:[current]});
+  await pending;
+  const item=f.controller.getSnapshot().messages[0];
+  assertRedacted(item,"1");
+  assert(!item.editToken&&!item.editUntil&&!item.editRevision&&!item.canViewEdits);
+  assert.equal(f.controller.getSnapshot().draft,"A separate question");
+  f.controller.stop();
+});
+
 test("removal hints immediately conceal only the retained target and preserve composer/window state", async () => {
   const f = fixture(); await f.controller.verify(); f.controller.setDraft("Unsaved mathematics");
   const before = f.controller.getSnapshot(); f.controller.moderated({ messageId: "message-1", revision: "1", removed: true });

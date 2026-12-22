@@ -460,3 +460,56 @@ GRANT SELECT,
    Keep migration 044, its privileges, triggers and references. Drain writers
    before binary rollback and check manifest compatibility. Use a reviewed
    forward migration for repairs. Never restore retired associations.
+
+## Group message editing (045)
+
+1. Check backups and run database preflight against the ledger through 044.
+   Leave `CHAT_MESSAGE_EDITING_ENABLED=false` on web. Supply all three
+   decimal integers explicitly, without leading zeros, spaces or signs.
+
+   | Web variable | Recommended value | Allowed |
+   | --- | ---: | ---: |
+   | `CHAT_MESSAGE_EDIT_WINDOW_MINUTES` | 15 | 1–60 |
+   | `CHAT_MESSAGE_EDIT_MAX_REVISIONS` | 5 | 1–20 |
+   | `CHAT_MESSAGE_EDIT_LIMIT_PER_MINUTE` | 20 | 1–120 |
+
+   Enabling requires the literal `true` and all three valid limits. Invalid
+   settings turn off participant editing and history. Lowering a limit leaves
+   existing evidence and current content in place.
+2. Drain web writers and the chat content cleanup worker. Apply
+   `045_chat_room_message_edits.sql` once with the migration service.
+   Plan for exclusive locks on the rate, report and short-lived spam metadata
+   tables, including replacement of the latter's primary key. Use the matching
+   deployment manifest and preserve all existing grants. Substitute actual
+   identifiers in this grant template.
+
+```sql
+GRANT SELECT, INSERT ("messageId","roomId",revision,"actorIdentityId",
+                      "clientEditId",body,"mentionSpans")
+  ON application_schema.chat_room_message_revision TO web_writer;
+GRANT SELECT ("messageRevision"), INSERT ("messageRevision")
+  ON application_schema.chat_room_message_report TO web_writer;
+GRANT SELECT (revision), INSERT (revision)
+  ON application_schema.chat_room_content_acceptance TO web_writer;
+GRANT SELECT (revision)
+  ON application_schema.chat_room_content_acceptance TO content_maintenance;
+```
+
+3. Deny UPDATE, DELETE, TRUNCATE and direct trigger execution on the new
+   evidence store. Realtime, maintenance and push workers need no access to
+   revision rows. Check database, web and realtime after-migration preflight
+   with their own credentials. Verify cleanup with its restricted login.
+4. Roll out the compatible cleanup worker, realtime and web in that order.
+   Keep editing off until all readers support revisions, drain old instances
+   and refresh old tabs. Verify history, sending, moderation, search and
+   unchanged access without edit actions. Enable on web only, refresh clients
+   and follow the [acceptance checks](ts-chat-026-handover.md#manual-acceptance).
+   The listener understands edit invalidations regardless of the web flag.
+5. For rollback disable the web flag on all instances and refresh sessions.
+   Retain 045, its grants, the compatible listener and the revised readers,
+   reporter and cleanup code. Once even one revision exists an earlier web
+   binary can expose superseded originals and associate reports incorrectly.
+   Old cleanup code can also group separate acceptances. Use a compatible
+   flag-off release or forward repair. If unavailable, take chat offline
+   while repairing. Never delete revisions, rewrite originals or roll the
+   database back to discard accepted evidence.

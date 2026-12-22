@@ -42,7 +42,7 @@ test("CHAT-R37 native restricted logins support sends, replay, exact allowances 
     if (writes.update) await f.pool.query(`GRANT UPDATE(${quote(writes.update)}) ON "${table}" TO "${web.role}"`);
     if (writes.delete) await f.pool.query(`GRANT DELETE ON "${table}" TO "${web.role}"`);
   }
-  await f.pool.query(`GRANT SELECT("messageId","expiresAt"),DELETE,UPDATE("messageId") ON chat_room_content_acceptance TO "${maintenance.role}"`);
+  await f.pool.query(`GRANT SELECT("messageId","expiresAt",revision),DELETE,UPDATE("messageId") ON chat_room_content_acceptance TO "${maintenance.role}"`);
   for (const lane of ["realtime", "notification"]) { const r = await login(lane); await assert.rejects(r.pool.query("SELECT * FROM chat_room_content_acceptance"), denied); }
   const repository = createChatRoomRepository(web.pool);
   const send = (body: string, room = 0, clientMessageId = randomUUID()) => repository.persistMessage(actor, { roomId: rooms[room].id, expectedGeneration: "0", body, clientMessageId });

@@ -55,7 +55,7 @@ export function RoomMessageHistory({ messages, clock, provisional = false,provis
           </div>}
           <p className="break-words text-sm leading-relaxed whitespace-pre-wrap [overflow-wrap:anywhere]">{message.removed ? "This message has been removed by a moderator." : <MessageBody message={message}/>}</p>
           {!pending&&!message.removed&&reactions?.(message)}
-          <p className="text-right text-[11px] text-ink-navy/75"><time dateTime={message.createdAt} title={fullTime} aria-label={fullTime}>{shortTime}{clock ? "" : " UTC"}</time>{pending ? " · Sent; checking history" : ""}</p>
+          <p className="text-right text-[11px] text-ink-navy/75">{!!message.editRevision&&!message.removed&&<span>Edited · </span>}<time dateTime={message.createdAt} title={fullTime} aria-label={fullTime}>{shortTime}{clock ? "" : " UTC"}</time>{pending ? " · Sent; checking history" : ""}</p>
         </div>
         {!message.removed&&(message.isOwnMessage?ownActions?.(message):!pending&&actions?.(message))}
       </article>

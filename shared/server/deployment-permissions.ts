@@ -12,7 +12,8 @@ export const webWrites: Readonly<Record<string, Writes>> = {
   chat_room: { insert: fields("ownershipType ownerIdentityId createdByIdentityId name description rules subject educationLevel visibility audience status postingMode maxMembers expiresAt"), update: fields("name description rules subject educationLevel visibility audience status postingMode maxMembers expiresAt nextMessageSequence") },
   chat_room_member: { insert: fields("roomId identityId membershipRole"), update: fields("membershipRole membershipStatus restrictionRevision lastReadSequence") },
   chat_room_message: { insert: fields("roomId senderIdentityId senderMembershipGeneration body clientMessageId replyToMessageId mentionSpans") },
-  chat_room_content_acceptance: { insert: fields("messageId identityId roomId fingerprint acceptedAt expiresAt"), update: ["messageId"], delete: true },
+  chat_room_message_revision: { insert: fields("messageId roomId revision actorIdentityId clientEditId body mentionSpans") },
+  chat_room_content_acceptance: { insert: fields("messageId identityId roomId fingerprint acceptedAt expiresAt revision"), update: ["messageId"], delete: true },
   chat_room_audit_event: { insert: fields("roomId actorIdentityId eventType targetIdentityId metadata pinMessageId") },
   chat_room_message_bookmark: { insert: fields("roomId messageId ownerIdentityId admissionAt"), update: fields("active revision admissionAt savedAt") },
   chat_room_message_reaction: { insert: fields("roomId messageId reactorIdentityId admissionAt reactionCode revision"), update: fields("active revision routeId") },
@@ -30,7 +31,7 @@ export const webWrites: Readonly<Record<string, Writes>> = {
   chat_room_search_rate_limit: rate("userId"),
   chat_room_moderation_rate_limit: rate("userId lane period"),
   chat_room_moderation_case: { insert: fields("messageId roomId category protected priority status"), update: fields("messageId category reportCount protected priority status assignedIdentityId duplicateOfCaseId decisionAuthority") },
-  chat_room_message_report: { insert: fields("caseId messageId reporterIdentityId category information clientReportId requestFingerprint"), update: ["active"] },
+  chat_room_message_report: { insert: fields("caseId messageId reporterIdentityId category information clientReportId requestFingerprint messageRevision"), update: ["active"] },
   chat_room_moderation_action: { insert: fields("caseId roomId messageId reportId actorIdentityId authority kind previousStatus resultingStatus reasonCode protectedText clientActionId requestFingerprint correlationId") },
   chat_room_message_moderation: { insert: fields("messageId roomId removed removalAuthority protectedRemoval removalActionId lastActionId"), update: fields("removed removalAuthority protectedRemoval removalActionId lastActionId") },
   chat_room_member_moderation_operation: { insert: fields("roomId targetIdentityId actorIdentityId authority action reasonCode protectedNotes clientActionId requestFingerprint restrictionAuthority previousStatus resultingStatus previousGeneration resultingGeneration previousVersion resultingVersion resultingRestrictionRevision resultingAdmission auditIds postingMuteVersion previousPostingMute resultingPostingMute durationOption postingMuteExpiresAt") },
@@ -63,9 +64,9 @@ const columns = (table: string, names: string, category: string): Protection[] =
  * identifiers, protected/authorAuthority, removed/revision/changeSequence available.
  * This is an explicit sensitivity inventory, not the complement of a column list. */
 export const realtimeProtected: readonly Protection[] = [
-  ...columns("chat_room_content_acceptance", "messageId identityId roomId fingerprint acceptedAt expiresAt", "accepted-message policy metadata"),
+  ...columns("chat_room_content_acceptance", "messageId identityId roomId fingerprint acceptedAt expiresAt revision", "accepted-message policy metadata"),
   ...columns("chat_room_moderation_action", "protectedText reasonCode authority previousStatus resultingStatus reportId correlationId clientActionId requestFingerprint createdAt", "moderation evidence"),
-  ...columns("chat_room_message_report", "information category clientReportId requestFingerprint id messageId active createdAt", "report evidence"),
+  ...columns("chat_room_message_report", "messageRevision information category clientReportId requestFingerprint id messageId active createdAt", "report evidence"),
   ...columns("chat_room_moderation_case", "category priority status reportCount assignedIdentityId duplicateOfCaseId decisionAuthority createdAt updatedAt resolvedAt revision", "case investigation metadata"),
   ...columns("chat_room_message_moderation", "decisionAuthority removalAuthority protectedRemoval removalActionId lastActionId updatedAt", "moderation decision provenance"),
   ...columns("chat_room_posting_mute", "reasonCode imposedByIdentityId revokedByIdentityId authority imposedAt createdAt updatedAt version", "posting moderation provenance"),
@@ -76,7 +77,7 @@ export const realtimeProtected: readonly Protection[] = [
   ...columns("session", "token ipAddress userAgent impersonatedBy", "authentication and session metadata"),
   ...columns("user", "email emailVerified image banReason", "private account information"),
   ...["account", "verification"].map(table => ({ table, column: null, category: "authentication credentials" })),
-  ...["chat_room_message_bookmark", "chat_room_message_pin", "chat_room_audit_event", "chat_room_restriction", "chat_room_member_moderation_operation"].map(table => ({ table, column: null, category: "membership evidence and audit history" })),
+  ...["chat_room_message_revision", "chat_room_message_bookmark", "chat_room_message_pin", "chat_room_audit_event", "chat_room_restriction", "chat_room_member_moderation_operation"].map(table => ({ table, column: null, category: "membership evidence and audit history" })),
   ...["chat_room_admin_create_request", "chat_room_tutor_create_request", "chat_room_invitation", "chat_room_membership_request",
     ...Object.keys(webWrites).filter(table => table.endsWith("_rate_limit"))].map(table => ({ table, column: null, category: "private workflow and operation metadata" })),
 ];

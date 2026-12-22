@@ -3,7 +3,7 @@ import { roomRepliesEnabled } from "./reply-policy";
 import {validateNewMentions,type DecodedMentions} from "./mentions";
 import { enforceChatContent, lockContentSender, recordChatAcceptance } from "./content-enforcement";
 import { publishRealtimeEvent } from "../../../shared/server/realtime-event-publisher";
-import { roomMessageNotRemovedSql, safeRoomMessageColumns } from "../../../shared/server/room-message-visibility-sql";
+import { latestRevisionSql, roomMessageNotRemovedSql, safeRoomMessageColumns } from "../../../shared/server/room-message-visibility-sql";
 import type { TrustedMessagingActor } from "../messaging/actor";
 import { loadPostingMuteStates } from "./posting-mutes";
 import { validateUserId } from "../messaging/validation";
@@ -605,7 +605,7 @@ export async function persistRoomMessageInTransaction(tx: ChatRoomTransaction, i
   if (sendNow !== undefined) allow(canSendRoomMessage({ ...tx.context, now: sendNow, postingMute: undefined, expectedGeneration: undefined }));
   if (input.key) {
     const existing = (await tx.client.query<ChatRoomMessage & { matchesBody: boolean }>(`SELECT ${safeRoomMessageColumns()},(message.body=$3 AND message."mentionSpans"=$5::jsonb AND message."replyToMessageId" IS NOT DISTINCT FROM $4::uuid) AS "matchesBody"
-      FROM chat_room_message message LEFT JOIN chat_room_message_moderation moderation ON moderation."messageId"=message.id
+      FROM chat_room_message message ${latestRevisionSql()} LEFT JOIN chat_room_message_moderation moderation ON moderation."messageId"=message.id
       WHERE message."senderIdentityId"=$1 AND message."clientMessageId"=$2`, [tx.actor.identityId, input.key, input.body,replyTo,spans])).rows[0];
     if (existing) {
       const { matchesBody, ...message } = existing;
@@ -643,7 +643,7 @@ export async function persistRoomMessageInTransaction(tx: ChatRoomTransaction, i
 export async function listRoomMessagesInTransaction(tx: ChatRoomTransaction, input: Readonly<{ roomId: string; generation: string; limit: number; before: string | null; after: string | null }>): Promise<ChatRoomPage<ChatRoomMessage>> {
   allow(canReadRoomMessages({ ...tx.context, expectedGeneration: undefined }));
   currentGeneration(currentMember(tx.context), input.generation);
-  const result = await tx.client.query<ChatRoomMessage>(`SELECT ${safeRoomMessageColumns()} FROM chat_room_message message
+  const result = await tx.client.query<ChatRoomMessage>(`SELECT ${safeRoomMessageColumns()} FROM chat_room_message message ${latestRevisionSql()}
     LEFT JOIN chat_room_message_moderation moderation ON moderation."messageId"=message.id
     WHERE message."roomId"=$1 AND message."messageSequence">=$2::bigint AND ($3::bigint IS NULL OR message."messageSequence"<$3)
       AND ($4::bigint IS NULL OR message."messageSequence">$4) AND ${unblockedIdentityPredicate('message."senderIdentityId"', '$6::uuid')}

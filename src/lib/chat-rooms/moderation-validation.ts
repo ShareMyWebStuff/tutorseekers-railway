@@ -12,8 +12,10 @@ export function moderationText(value: unknown, required = true): string {
   return value.trim();
 }
 export function validateRoomReport(value: unknown): RoomReportInput {
-  const body = validateRoomFields(value, ["category", "information", "clientReportId"]), category = validateRoomEnum(body.category, roomReportCategories);
-  return { category, information: moderationText(body.information, category === "other"), clientReportId: validateRoomUuid(body.clientReportId) };
+  const body = validateRoomFields(value, ["category", "information", "clientReportId","messageRevision"]), category = validateRoomEnum(body.category, roomReportCategories);
+  const revision=body.messageRevision;
+  if(revision!==undefined && (typeof revision!=="number" || !Number.isInteger(revision) || revision<0 || revision>20))return invalidModerationInput();
+  return { ...(revision?{messageRevision:revision}:{}),category, information: moderationText(body.information, category === "other"), clientReportId: validateRoomUuid(body.clientReportId) };
 }
 export function validateModerationInspection(value: unknown): RoomModerationInspectionInput {
   const body = validateRoomFields(value, ["revision", "reason", "cursor"]);
