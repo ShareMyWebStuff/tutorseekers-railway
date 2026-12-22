@@ -137,11 +137,6 @@ test("private group files, drafts, keyboard, mobile preview, authorised download
   await peer.page.bringToFront();
   const [download]=await Promise.all([peer.page.waitForEvent("download"),article.getByRole("button",{name:"Download"}).first().press("Enter")]);
   assert.deepEqual(await readFile(await download.path()),text.buffer);
-  await preview.press("Enter");
-  await dialog.getByRole("img").waitFor();
-  const {id}= (await f.pool.query('SELECT "messageId" AS id FROM chat_room_attachment WHERE name=$1',["Shape.png"])).rows[0];
-  await f.reportMessage(peer.page,roomId,id,"child_safeguarding");
-  await dialog.waitFor({state:"hidden"});await preview.waitFor({state:"hidden"});
 
   // R66: withdraw just one attached image with a mounted portal. No
   // successful HTTP read may race the immediate realtime concealment.
@@ -207,7 +202,7 @@ test("private group files, drafts, keyboard, mobile preview, authorised download
     prepared.resolve();
     await release.promise;
     try { await route.fulfill({ response }); } finally { finished.resolve(); }
-  });
+  }, { times: 1 });
   await delayed.click();
   await prepared.promise;
   try {
@@ -266,6 +261,16 @@ test("private group files, drafts, keyboard, mobile preview, authorised download
     `SELECT id FROM chat_room_attachment WHERE "roomId"=$1 AND status='withdrawn' AND name='Second.png'`, [roomId]);
   assert.equal(await store.size(retained.rows[0].id, "source", signal), image.length);
   assert(await store.size(retained.rows[0].id, "download", signal));
-  t.diagnostic("Attachment browser security checks complete");
 
+  // The safeguarding report emits its own protected-content reset. Exercise
+  // it last so a late reset cannot close the next test's independent preview.
+  await viewer.bringToFront();
+  await preview.waitFor();
+  await preview.press("Enter");
+  await dialog.getByRole("img").waitFor();
+  const {id}= (await f.pool.query('SELECT "messageId" AS id FROM chat_room_attachment WHERE name=$1',["Shape.png"])).rows[0];
+  await f.reportMessage(peer.page,roomId,id,"child_safeguarding");
+  await dialog.waitFor({state:"hidden"});await preview.waitFor({state:"hidden"});
+
+  t.diagnostic("Attachment browser security checks complete");
 });
