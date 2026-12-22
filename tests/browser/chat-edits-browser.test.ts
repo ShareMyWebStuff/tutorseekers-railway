@@ -248,3 +248,112 @@ test("device clock changes do not grant edits after server expiry",{timeout:1500
   await actions.click();await page.getByRole("menu").waitFor();
   assert.equal(await item.count(),0);assert.equal(posts,1);
 });
+
+for(const scenario of ["limited","unavailable","expired","withdrawn","cancel"] as const)
+test("concealed saved edit recovery "+scenario,{timeout:180000},async t=>{
+  replyEnvironment(t,{CHAT_MESSAGE_EDITING_ENABLED:"true",CHAT_MESSAGE_EDIT_WINDOW_MINUTES:"15",
+    CHAT_MESSAGE_EDIT_MAX_REVISIONS:"5",CHAT_MESSAGE_EDIT_LIMIT_PER_MINUTE:"20",CHAT_MESSAGE_BOOKMARKS_ENABLED:"true"});
+  const f=await moderationBrowserFixture(t),roomId=f.moderationRooms.ordinary.id,other=f.moderationRooms.safeguarding.id;
+  const unrelated=(await f.sendModerationMessage(other,"Another lesson","guardian")).message.id;
+  const original=(await f.sendModerationMessage(roomId,"My earlier message","guardian")).message.id;
+  const combined=scenario==="expired";
+  if(combined)await f.pool.query(`INSERT INTO chat_room_message("roomId","senderIdentityId","senderMembershipGeneration",body)
+    SELECT $1,$2,0,'Course topic '||n FROM generate_series(1,30)n`,[roomId,f.members.student.identityId]);
+  const target=combined?(await f.sendModerationMessage(roomId,"My saved lesson","guardian")).message.id:original;
+  const peer=await f.signInPersona("student");
+  await f.openChat(peer.page,other);await f.openChat(peer.page,roomId);
+  const {page}=await f.signInPersona("guardian");
+  await f.openChat(page,roomId);
+  const row=(id:string)=>page.locator('article[data-message-id="'+id+'"]');
+  const actions=(id:string)=>row(id).getByRole("button",{name:"Message actions"});
+  await actions(target).click();await page.getByRole("menuitem",{name:"Save message"}).click();
+  await row(target).getByText("Saved",{exact:true}).waitFor();
+  await f.navigate(page,"/chat-rooms/saved");
+  const link=page.locator("main li").getByRole("link",{name:/View original/});
+  const href=await link.getAttribute("href");assert(href);
+  await f.navigate(page,href);
+  await page.getByText(/Historical messages\. Return/).waitFor();
+  if(combined){
+    await page.getByRole("button",{name:"Earlier context messages"}).click();
+    await row(original).waitFor();
+    assert.equal(await row(target).count(),0);
+  }
+  const composer=page.locator("#room-message");
+  await composer.fill("Unsent composer question");
+  await actions(original).click();await page.getByRole("menuitem",{name:"Edit message"}).click();
+  const input=page.getByRole("textbox",{name:"Message text"});
+  const draft="Unsent Δ draft 📐\n  line two  ";
+  await input.fill(draft);
+  const progress=async()=>(await f.pool.query('SELECT "lastReadSequence" FROM chat_room_member WHERE "identityId"=$1 AND "roomId"=$2',
+    [f.members.guardian.identityId,roomId])).rows[0].lastReadSequence;
+  const before=await progress();
+  let mutations=0,verifiedExpiry=false;
+  const requests:{messageId:string;saved:boolean;cursor?:string}[]=[];
+  page.on("request",r=>{if(r.url().endsWith("/edit"))mutations++;});
+  await page.route("**/messages/search-context",async route=>{
+    const body=route.request().postDataJSON();requests.push(body);
+    if(combined&&requests.length===1){
+      assert(body.cursor);
+      const cursor=await f.expireContextCursor(page,roomId,body.cursor);
+      const response=await route.fetch({postData:{...body,cursor}});
+      assert.equal(response.status(),409);
+      assert.equal((await response.json()).error.code,"SEARCH_CONTEXT_CURSOR_EXPIRED");
+      verifiedExpiry=true;
+      await route.fulfill({response});return;
+    }
+    if(requests.length===(combined?2:1)){
+      const limited=scenario==="limited";
+      await route.fulfill({status:limited?429:503,headers:limited?{"Retry-After":"2"}:{},
+        json:{ok:false,error:{code:limited?"RATE_LIMITED":"UNAVAILABLE"}}});return;
+    }
+    await route.continue();
+  });
+  await f.reportMessage(peer.page,other,unrelated,"child_safeguarding");
+  const retry=page.getByRole("button",{name:"Check editing access"});
+  await retry.waitFor();
+  if(scenario==="limited"){
+    assert(await retry.isDisabled());await page.getByText(/Please wait before checking editing access/).waitFor();
+    await untilTutor(async()=>await retry.isEnabled(),"Editing access cooldown failed to release");
+  }
+  await page.getByText(/Your draft has been kept temporarily/).waitFor();
+  assert.equal(await input.count(),0);
+  assert.equal(await page.getByRole("dialog",{name:"Edit message"}).count(),0);
+  assert.equal(await page.locator("textarea").evaluateAll(nodes=>nodes.some(n=>n instanceof HTMLTextAreaElement&&n.value.includes("Unsent Δ"))),false);
+  assert(!(await page.locator("body").textContent())?.includes("Unsent Δ"));
+  assert(!(await page.locator("body").ariaSnapshot()).includes("Unsent Δ"));
+  assert.equal(requests.length,combined?2:1);
+  if(combined){
+    assert(verifiedExpiry);
+    const web=createRoomMessageRepository(f.pool,{secret:replySecret}),actor=f.members.guardian.actor;
+    const scope={roomId,context:(await web.openShell(actor,{roomId})).context};
+    const message=(await web.read(actor,scope)).items.find(m=>m.id===original)!;
+    await web.edit(actor,{...scope,messageId:original,clientEditId:randomUUID(),revision:message.editToken!,body:"Other device revision"});
+  }
+  if(scenario==="withdrawn")await f.reportMessage(peer.page,roomId,original,"child_safeguarding");
+  if(scenario==="cancel")await page.getByRole("button",{name:"Cancel edit"}).click();
+  await page.getByRole("button",{name:combined||scenario==="cancel"?"Check message access":"Check editing access"}).press("Enter");
+  if(scenario==="cancel"){
+    await row(original).waitFor();
+    assert.equal(await input.count(),0);
+    assert.equal(await retry.count(),0);
+  }else if(scenario==="withdrawn"){
+    await page.getByText(/The selected message is unavailable/).waitFor();
+    assert.equal(await input.count(),0);assert.equal(await retry.count(),0);
+    assert.equal(await page.getByRole("button",{name:"Cancel edit"}).count(),0);
+  }else{
+    await input.waitFor();
+    assert.equal(await input.inputValue(),draft);
+    await untilTutor(()=>input.evaluate(node=>document.activeElement===node),"Restored editor did not receive focus");
+    if(combined){
+      await page.getByRole("dialog").getByText("Other device revision",{exact:true}).waitFor();
+      assert(await page.getByRole("button",{name:"Save changes"}).isDisabled());
+      assert.equal(await row(original).count(),0);
+    }
+    await input.press("Escape");
+    if(combined)await page.getByText(/previous view expired/).waitFor();
+  }
+  assert.equal(await composer.inputValue(),"Unsent composer question");
+  assert.equal(await progress(),before);
+  assert.equal(mutations,0);assert.equal(requests.length,combined?3:2);
+  for(const request of requests.slice(combined?1:0))assert.deepEqual(request,{messageId:target,saved:true});
+});

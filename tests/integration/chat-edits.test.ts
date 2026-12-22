@@ -2,7 +2,12 @@ import assert from "node:assert/strict";
 import {randomUUID} from "node:crypto";
 import {test,type TestContext} from "node:test";
 import {replyFixture,replySecret,replyEnvironment} from "../chat-reply-test-helpers";
-import {chatFixture,waitForChatCondition} from "../chat-test-helpers";
+import {createRoomWorkflowTokenCodec} from "../../src/lib/chat-rooms/invitation-token";
+import {createRoomSearchApi} from "../../src/lib/chat-rooms/search-api";
+import {expiredContextCode,RoomSearchContextExpiredError,RoomSearchTargetError} from "../../src/lib/chat-rooms/search-types";
+import {createMessagingRepository} from "../../src/lib/messaging/repository";
+import {ChatRoomError} from "../../src/lib/chat-rooms/types";
+import {chatActorFor,chatFixture,waitForChatCondition} from "../chat-test-helpers";
 import {createRoomSearchRepository} from "../../src/lib/chat-rooms/search-repository";
 import {createRoomMessageApi} from "../../src/lib/chat-rooms/message-api";
 import {savedScope} from "../../src/lib/chat-rooms/bookmarks";
@@ -283,4 +288,62 @@ test("room expiry and spam accounting guard edits as well as original sends",asy
   await waitForChatCondition(async()=>(await f.pool.query('SELECT clock_timestamp()>="expiresAt" AS expired FROM chat_room WHERE id=$1',[f.roomId])).rows[0].expired,"Room expiry");
   await assert.rejects(f.web.edit(f.v,f.command("Past deadline",latest.editToken)));
   await assert.rejects(f.web.history(f.v,f.target));
+});
+
+test("only authenticated, visible, correctly bound historical cursors qualify for expiry recovery",async t=>{
+  const f=await fixture(t),{v,roomId,web,own,p,peer,pool}=f;
+  const repository=createRoomSearchRepository(pool,{secret:replySecret});
+  await pool.query(`INSERT INTO chat_room_message ("roomId","senderIdentityId","senderMembershipGeneration",body)
+    SELECT $1,$2,0,'Exercise '||n FROM generate_series(1,64)n`,[roomId,f.viewer.identityId]);
+  const messageId=(await web.read(v,own)).items[18].id;
+  const target={...own,messageId};
+  const toggle=async(saved:boolean)=>{
+    const [item]=(await web.bookmarks(v,{...own,ids:[messageId]})).items;
+    await web.setBookmark(v,{...target,revision:item.revision,saved});
+  };
+  await toggle(true);
+  const page=await repository.context(v,{...target,saved:true});
+  assert(page.olderCursor&&page.newerCursor);
+  const purpose="message-search-window-v1",codec=createRoomWorkflowTokenCodec(replySecret);
+  const data=codec.decode(v,roomId,purpose,page.olderCursor);
+  const expire=(extra:Record<string,string>={})=>codec.encode(v,roomId,purpose,{...data,expires:String(Date.now()-1000),...extra});
+  const cursor=expire(),input={...target,cursor};
+  const rejected=(e:unknown)=>e instanceof ChatRoomError&&!(e instanceof RoomSearchContextExpiredError);
+  const api=createRoomSearchApi({getService:async()=>({actor:v,repository}),trustedOrigins:()=>["http://localhost:3000"]});
+  const call=(token?:string)=>api.context(new Request("http://localhost:3000/api/context",{method:"POST",
+    headers:{Origin:"http://localhost:3000","Content-Type":"application/json","X-Chat-Context":own.context},
+    body:JSON.stringify({messageId,saved:true,cursor:token})}),roomId);
+  const expired=await call(cursor);
+  assert.equal(expired.status,409);assert.equal((await expired.json()).error.code,expiredContextCode);
+  assert.equal((await call()).status,200);
+  const later=codec.decode(v,roomId,purpose,page.newerCursor);
+  await assert.rejects(repository.context(v,{...input,cursor:codec.encode(v,roomId,purpose,{...later,expires:String(Date.now()-1)})}),RoomSearchContextExpiredError);
+  const tampered=cursor.slice(0,-10)+"AAAAAAAAAA";
+  for(const token of [tampered,expire({target:f.messageId}),expire({direction:"sideways"}),expire({position:"999999"}),
+    expire({expires:"invalid"}),expire({upper:"999999"}),expire({extra:"unexpected"}),expire({fence:"other"}),
+    codec.encode(v,roomId,"message-search-v1",data)])
+    await assert.rejects(repository.context(v,{...input,cursor:token}),rejected);
+  assert.equal((await (await call(tampered)).json()).error.code,"CONFLICT");
+  await assert.rejects(repository.context(p,{...input,...peer}),rejected);
+  const sessionId=randomUUID();
+  await pool.query(`INSERT INTO session (id,"expiresAt",token,"updatedAt","userId") VALUES ($1,clock_timestamp()+interval '1 hour',$2,clock_timestamp(),$3)`,
+    [sessionId,randomUUID(),f.viewer.userId]);
+  const second=await chatActorFor({...f.viewer,sessionId});
+  await assert.rejects(repository.context(second,{...input,context:(await web.openShell(second,{roomId})).context}),rejected);
+  const other=await f.make();
+  await assert.rejects(repository.context(v,{...input,roomId:other.id,context:(await web.openShell(v,{roomId:other.id})).context}),rejected);
+  await toggle(false);
+  await assert.rejects(repository.context(v,{...input,saved:true}),RoomSearchTargetError);
+  await assert.rejects(repository.context(v,{...target,saved:true}),RoomSearchTargetError);
+  await toggle(true);
+  await f.moderation.report(p,{...peer,messageId,report:{category:"child_safeguarding",information:"Fictional evidence",clientReportId:randomUUID()}});
+  await assert.rejects(repository.context(v,{...input,saved:true}),RoomSearchTargetError);
+  await assert.rejects(repository.context(v,{...target,saved:true}),RoomSearchTargetError);
+  await createMessagingRepository(pool).blockUser(v,f.peerAccount.userId);
+  await assert.rejects(repository.context(v,input),rejected);
+  const member=(await pool.query('SELECT "membershipGeneration",version FROM chat_room_member WHERE "roomId"=$1 AND "identityId"=$2',[roomId,f.viewer.identityId])).rows[0];
+  const left=await f.core.leaveRoom(v,{roomId,expectedGeneration:member.membershipGeneration,expectedVersion:member.version});
+  await assert.rejects(repository.context(v,input),rejected);
+  await f.core.joinRoom(v,{roomId,expectedGeneration:left.membershipGeneration});
+  await assert.rejects(repository.context(v,{...input,context:(await web.openShell(v,{roomId})).context}),rejected);
 });

@@ -12,17 +12,20 @@ import {roomRetryAfterMs} from "./retry-after";
 type Trigger=RefObject<HTMLButtonElement|null>;
 export type EditControls={canSend:boolean;open(mode:"edit"|"history",trigger:Trigger):void};
 export type EditSelection={owner:string;original:RoomChatMessage;mode:"edit"|"history";trigger:Trigger};
-type Props={roomId:string;context:string;message:RoomChatMessage;mode:"edit"|"history";checking:boolean;retry?:()=>void;refresh():void;onExpired():void;
+type Props={roomId:string;context:string;message:RoomChatMessage;mode:"edit"|"history";checking:boolean;limitedAccess:boolean;temporaryAccess:boolean;retry?:()=>void;refresh():void;onExpired():void;
   close():void;trigger:RefObject<HTMLButtonElement|null>};
 
-export function EditDialog({roomId,context,message,mode,checking,retry:retryAuthority,refresh,onExpired,close,trigger}:Props){
+export function EditDialog({roomId,context,message,mode,checking,limitedAccess,temporaryAccess,retry:retryAuthority,refresh,onExpired,close,trigger}:Props){
   const history=mode==="history",endpoint=`/api/chat-rooms/${roomId}/messages/${message.id}/${mode}`;
   const [draft,setDraft]=useState(message.body),[expected,setExpected]=useState(message.editToken);
   const [busy,setBusy]=useState(history),[error,setError]=useState(""),[denied,setDenied]=useState(false);
   const [items,setItems]=useState<EditVersion[]>([]),[conflict,setConflict]=useState(false);
   const [limited,setLimited]=useState(false);
   const deadline=editDeadline(message);
-  const expired=useEditExpired(deadline,!history&&!checking);
+  const expired=useEditExpired(deadline,!history);
+  // The original monotonic deadline keeps running during a concealed check.
+  // Drop the operation without exposing its textarea, even for one paint.
+  useLayoutEffect(()=>{if(checking&&expired)onExpired();},[checking,expired,onExpired]);
   const posting=useRef(false);
   const controller=useRef<AbortController|null>(null),attempt=useRef<{body:string;revision:string;clientEditId:string}|null>(null);
   const area=useRef<HTMLTextAreaElement>(null),retry=useRef<ReturnType<typeof setTimeout>|undefined>(undefined);
@@ -82,8 +85,10 @@ export function EditDialog({roomId,context,message,mode,checking,retry:retryAuth
     finally{if(!signal.aborted){posting.current=false;setBusy(false);}}
   };
   if(checking)return <div className="flex items-center gap-2">
-    <p role="status">Checking editing access…</p>
-    {retryAuthority&&<Button type="button" variant="outline" onClick={retryAuthority}>Check editing access</Button>}
+    <p role="status">{limitedAccess?"Your draft is temporarily hidden. Please wait before checking editing access again.":
+      temporaryAccess?"We couldn’t verify your editing access. Your draft has been kept temporarily. Check your access to continue.":
+      "Checking editing access…"}</p>
+    {retryAuthority&&<Button type="button" disabled={limitedAccess} variant="outline" onClick={retryAuthority}>Check editing access</Button>}
     <Button type="button" variant="outline" onClick={close}>Cancel edit</Button>
   </div>;
   return <Dialog.Root open onOpenChange={open=>{if(!open)close();}}>

@@ -1,19 +1,22 @@
 import type { RoomSearchCriteria, RoomSearchPage, RoomSearchResult, RoomSearchWindow } from "../../lib/chat-rooms/search-types";
+import {expiredContextCode} from "../../lib/chat-rooms/search-types";
 import { validateRoomSearch } from "../../lib/chat-rooms/search-validation";
 import { RoomChatRequestError, type RoomChatClock } from "./controller";
-import type {RoomMessageVisibility} from "../../lib/chat-rooms/message-types";
+import type {RoomChatMessage,RoomMessageVisibility} from "../../lib/chat-rooms/message-types";
 export type SearchTransport = {
   search(criteria:RoomSearchCriteria & {cursor?:string},signal:AbortSignal):Promise<RoomSearchPage>;
   context(messageId:string,cursor:string|undefined,signal:AbortSignal,saved?:boolean):Promise<RoomSearchWindow>;
   revalidate?(ids:readonly string[],targetId:string,signal:AbortSignal):Promise<RoomMessageVisibility>;
 };
+export type ContextAccess="idle"|"checking"|"verified"|"temporary"|"limited"|"withdrawn";
 export type SearchState = Readonly<{
+  contextAccess:ContextAccess; contextRefreshed:boolean; detachedEdit:RoomChatMessage|null;
   open:boolean; query:string; fromDate:string; toDate:string; mineOnly:boolean;
   items:readonly RoomSearchResult[]; cursor:string|null; submitted:RoomSearchCriteria|null;
   status:"initial"|"searching"|"results"|"empty"|"error"|"stale"|"limited"; notice:string;
   cooldownUntil:number; limited:boolean; window:RoomSearchWindow|null; historical:boolean; readPaused:boolean; contextBusy:boolean; selectedId:string|null; navigationRevision:number; unavailableId:string|null; closeFocus:"trigger"|"selection";
 }>;
-const initial:SearchState={open:false,query:"",fromDate:"",toDate:"",mineOnly:false,items:[],cursor:null,submitted:null,status:"initial",notice:"",cooldownUntil:0,limited:false,window:null,historical:false,readPaused:false,contextBusy:false,selectedId:null,navigationRevision:0,unavailableId:null,closeFocus:"trigger"};
+const initial:SearchState={contextAccess:"idle",contextRefreshed:false,detachedEdit:null,open:false,query:"",fromDate:"",toDate:"",mineOnly:false,items:[],cursor:null,submitted:null,status:"initial",notice:"",cooldownUntil:0,limited:false,window:null,historical:false,readPaused:false,contextBusy:false,selectedId:null,navigationRevision:0,unavailableId:null,closeFocus:"trigger"};
 const defaultClock:RoomChatClock={now:()=>Date.now(),setTimeout:(callback,delay)=>globalThis.setTimeout(callback,delay),clearTimeout:timer=>globalThis.clearTimeout(timer)};
 export function createRoomSearchController(transport:SearchTransport,denied:()=>void=()=>undefined,time:RoomChatClock|(()=>number)=defaultClock) {
   const clock=typeof time==="function"?{...defaultClock,now:time}:time;
@@ -21,13 +24,15 @@ export function createRoomSearchController(transport:SearchTransport,denied:()=>
   let state:SearchState=initial, ready=false, epoch=0, intent=0, active:Operation|null=null, stopped=false;
   let timer:ReturnType<typeof setTimeout>|null=null,timerEpoch=0;
   let refreshPending=false, searchPending=false, savedPending=false;
-  let savedPosition:{id:string;cursor?:string}|null=null;
+  type Position={id:string;cursor?:string;saved:boolean;quoted:boolean;expired:boolean};
+  let position:Position|null=null,editorId:string|null=null;
+  const retryable=()=>state.contextAccess==="temporary"||state.contextAccess==="limited";
   // Background work borrows the request slot. It never owns a user's
   // navigation intent. Each kind of outstanding work takes just one bit.
   const drain=()=>{
     if(active||!ready||stopped||cooling())return;
-    if(savedPending&&savedPosition){
-      void controller.view(savedPosition.id,savedPosition.cursor,false,true,true);
+    if(savedPending&&position?.saved){
+      void controller.retryContext();
     }else if(refreshPending&&state.window){
       void controller.refreshWindow();
     }else if(searchPending&&state.open&&state.submitted){
@@ -40,7 +45,7 @@ export function createRoomSearchController(transport:SearchTransport,denied:()=>
   const update=(patch:Partial<SearchState>)=>{state={...state,...patch};for(const listener of listeners)listener();};
   const settledStatus=()=>state.items.length?"results" as const:state.submitted?"empty" as const:"initial" as const;
   const clearTimer=()=>{timerEpoch++;if(timer!==null)clock.clearTimeout(timer);timer=null;};
-  const expireCooldown=()=>{clearTimer();update({limited:false,cooldownUntil:0,...(state.status==="limited"?{status:settledStatus(),notice:"You can search again. Nothing has been submitted automatically."}:{})});};
+  const expireCooldown=()=>{clearTimer();update({limited:false,cooldownUntil:0,...(state.contextAccess==="limited"?{contextAccess:"temporary" as const}:{}),...(state.status==="limited"?{status:settledStatus(),notice:"You can search again. Nothing has been submitted automatically."}:{})});};
   const scheduleCooldown=()=>{
     clearTimer();if(stopped||!state.limited)return;const owner=timerEpoch,deadline=state.cooldownUntil;
     timer=clock.setTimeout(()=>{if(stopped||owner!==timerEpoch)return;timer=null;if(clock.now()<deadline)scheduleCooldown();else expireCooldown();},Math.max(0,deadline-clock.now()));
@@ -49,7 +54,9 @@ export function createRoomSearchController(transport:SearchTransport,denied:()=>
   // Retirement, rather than an obsolete finally block, releases operation state.
   // Accepted conversation windows are never owned by a pending replacement.
   const cancel=(newIntent=true)=>{const old=active;epoch++;if(newIntent)intent++;
-    refreshPending=searchPending=savedPending=false;active=null;old?.abort.abort();if(old)update({contextBusy:false,...(state.status==="searching"?{status:settledStatus()}:{}),notice:""});};
+    refreshPending=searchPending=savedPending=false;active=null;old?.abort.abort();if(old)update({contextBusy:false,
+      ...(state.contextAccess==="checking"?{contextAccess:state.window?"verified" as const:"temporary" as const}:{}),
+      ...(state.status==="searching"?{status:settledStatus()}:{}),notice:""});};
   const failure=(error:unknown)=>{
     if(error instanceof RoomChatRequestError) {
       if(error.status===401 || error.status===403 || error.status===404 && error.code!=="MESSAGE_UNAVAILABLE") { cancel();clearTimer();ready=false;update({...initial});denyAccess();return; }
@@ -59,6 +66,15 @@ export function createRoomSearchController(transport:SearchTransport,denied:()=>
       if(error.code==="MESSAGE_UNAVAILABLE") {update({items:[],cursor:null,window:null,selectedId:null,status:"stale",notice:"This message is no longer available. Submit your search again for current results."});return;}
     }
     update({items:[],cursor:null,window:null,selectedId:null,status:"error",notice:"Search is temporarily unavailable. Your criteria have been kept; try again."});
+  };
+  const contextFailure=(error:unknown)=>{
+    // Never drain a queued reset into an automatic retry of a failed read.
+    savedPending=refreshPending=searchPending=false;
+    const status=error instanceof RoomChatRequestError?error.status:503;
+    const access=status===429?"limited":status>=500||status===408?"temporary":"withdrawn";
+    update({contextAccess:access,detachedEdit:null,contextBusy:false,contextRefreshed:false,
+      window:null,selectedId:null});
+    failure(error);
   };
   const request=async <T>(kind:Operation["kind"],begin:Partial<SearchState>,operation:(signal:AbortSignal)=>Promise<T>,accept:(value:T)=>void,onFailure=failure)=>{
     if(kind==="refresh"||kind==="repeat"){
@@ -86,6 +102,10 @@ export function createRoomSearchController(transport:SearchTransport,denied:()=>
     return false;
   };
   const controller={
+    trackEditor(id:string|null){
+      editorId=id;
+      if(state.detachedEdit&&state.detachedEdit.id!==id)update({detachedEdit:null});
+    },
     subscribe(listener:()=>void){listeners.add(listener);return()=>listeners.delete(listener);},getSnapshot:()=>state,getServerSnapshot:()=>initial,
     navigationEpoch:()=>intent,
     setDenied(listener:()=>void){denyAccess=listener;},
@@ -93,9 +113,9 @@ export function createRoomSearchController(transport:SearchTransport,denied:()=>
     open(){if(ready){update({open:true,readPaused:true,closeFocus:"trigger"});}},
     close(selected=false){if(!selected)cancel();else searchPending=false;update({open:false,items:[],cursor:null,status:"initial",notice:"",contextBusy:false,closeFocus:selected?"selection":"trigger"});},
     edit(patch:Partial<Pick<SearchState,"query"|"fromDate"|"toDate"|"mineOnly">>){if(ready)update(patch);},
-    clear(){cancel();update({...initial,open:state.open,cooldownUntil:state.cooldownUntil,limited:state.limited,readPaused:state.readPaused,historical:state.historical,window:state.window,selectedId:state.selectedId,navigationRevision:state.navigationRevision});},
-    invalidate(){cancel(false);update({items:[],cursor:null,window:null,selectedId:null,contextBusy:false,status:state.submitted?"stale":"initial",notice:state.submitted?"Check current access, then submit your search again.":""});},
-    deny(){savedPosition=null;cancel();clearTimer();ready=false;update({...initial});},
+    clear(){cancel();update({...initial,contextAccess:state.contextAccess,detachedEdit:state.detachedEdit,open:state.open,cooldownUntil:state.cooldownUntil,limited:state.limited,readPaused:state.readPaused,historical:state.historical,window:state.window,selectedId:state.selectedId,navigationRevision:state.navigationRevision});},
+    invalidate(){cancel(false);editorId=null;update({contextAccess:"withdrawn",detachedEdit:null,contextRefreshed:false,items:[],cursor:null,window:null,selectedId:null,contextBusy:false,status:state.submitted?"stale":"initial",notice:state.submitted?"Check current access, then submit your search again.":""});},
+    deny(){position=null;editorId=null;cancel();clearTimer();ready=false;update({...initial});},
     retireMentions(){
       // Historical context has its own requests and can outlive the live window.
       if (active?.kind === "context" || active?.kind === "refresh" || state.window?.items.some(m=>m.mentions?.length)) {
@@ -113,29 +133,37 @@ export function createRoomSearchController(transport:SearchTransport,denied:()=>
     },
     recoverSaved(target:string,reset=false){
       if(!ready||stopped||!state.historical)return;
-      if(savedPosition?.id!==target)return;
+      if(!position?.saved||position.id!==target)return;
+      if(reset&&retryable())return;
       if(!reset&&(active||state.window))return;
       if(state.open&&state.submitted)update({items:[],cursor:null,status:"stale",notice:"Check current access, then submit your search again."});
       // A bookmark reset withdraws the old snapshot synchronously. The
       // outstanding response cannot publish. Only its successor may do so.
-      savedPending=true;
+      const limited=cooling();
+      savedPending=!limited;
       refreshPending=false;
-      update({window:null,selectedId:null,readPaused:true,contextBusy:!cooling()});
+      update({window:null,selectedId:null,readPaused:true,contextBusy:!limited,detachedEdit:null,
+        contextAccess:limited?"limited":"checking",contextRefreshed:false});
       drain();
     },
-    moderated(messageId:string){cancel(false);const affected=state.window?.items.some(i=>i.id===messageId),quotes=state.window?.items.some(i=>i.replyTo?.status==="available"&&i.replyTo.id===messageId);
+    moderated(messageId:string){cancel(false);
+      if(messageId===editorId||messageId===position?.id)update({contextAccess:"withdrawn",detachedEdit:null});
+      const affected=state.window?.items.some(i=>i.id===messageId),quotes=state.window?.items.some(i=>i.replyTo?.status==="available"&&i.replyTo.id===messageId);
       const window=affected&&!quotes?null:quotes&&state.window?{...state.window,items:state.window.items.filter(i=>i.id!==messageId).map(i=>i.replyTo?.status==="available"&&i.replyTo.id===messageId?{...i,replyTo:{status:"unavailable" as const}}:i)}:state.window;
       const safeWindow=window?.items.some(m=>m.mentions)?{...window,items:window.items.map(m=>m.mentions?{...m,mentions:undefined}:m)}:window;
       update({items:state.items.filter(i=>i.id!==messageId),cursor:null,window:safeWindow,selectedId:affected?null:state.selectedId,contextBusy:false,status:"stale",notice:"Message visibility changed. Submit again for current results."});},
     async refreshWindow(){
       if(!ready||stopped||!state.window||!transport.revalidate||cooling()){refreshPending=false;return;}
       if(active){refreshPending=true;return;}refreshPending=false;const window=state.window;
-      await request("refresh",{},signal=>transport.revalidate!(window.items.map(m=>m.id),window.targetId,signal),result=>{
+      const ids=window.items.map(m=>m.id);
+      if(editorId&&state.detachedEdit?.id===editorId&&!ids.includes(editorId))ids.push(editorId);
+      await request("refresh",{},signal=>transport.revalidate!(ids,window.targetId,signal),result=>{
         if(state.window!==window)return;
-        if(!result.updatedMessages){update({window:null,selectedId:null,notice:"This historical context is no longer available. Check current access."});return;}
+        if(!result.updatedMessages){update({contextAccess:"withdrawn",detachedEdit:null,window:null,selectedId:null,notice:"This historical context is no longer available. Check current access."});return;}
         const allowed=new Set(result.allowedIds),fresh=new Map(result.updatedMessages.filter(m=>!m.removed&&allowed.has(m.id)).map(m=>[m.id,m]));
-        update({window:{...window,items:window.items.flatMap(m=>fresh.has(m.id)?[fresh.get(m.id)!]:[])},...(result.replyTarget?.status!=="available"?{selectedId:null}:{})});
-      });
+        update({contextAccess:"verified",detachedEdit:editorId&&state.detachedEdit?fresh.get(editorId)??null:null,
+          window:{...window,items:window.items.flatMap(m=>fresh.has(m.id)?[fresh.get(m.id)!]:[])},...(result.replyTarget?.status!=="available"?{selectedId:null}:{})});
+      },contextFailure);
     },
     async submit(more=false,repeat=false){
       if(!ready || stopped || cooling())return;
@@ -149,21 +177,65 @@ export function createRoomSearchController(transport:SearchTransport,denied:()=>
         update({items,cursor:items.length>=100?null:page.cursor,status:items.length?"results":"empty",notice:items.length?`${items.length} search results${items.length>=100?". Refine your search to find more.":"."}`:"No matching messages."});
       });
     },
-    prepareSaved(target?:string){savedPosition=target?{id:target}:null;cancel();update({readPaused:true,historical:true,window:null,selectedId:null});},
-    async view(messageId:string,cursor?:string,quoted=false,saved=false,recovery=false){
+    prepareSaved(target?:string){position=target?{id:target,saved:true,quoted:false,expired:false}:null;cancel();update({readPaused:true,historical:true,window:null,selectedId:null});},
+    retryContext():Promise<boolean>{
+      if(!position||active||!ready||stopped||cooling())return Promise.resolve(false);
+      return controller.view(position.id,position.cursor,position.quoted,position.saved,true);
+    },
+    async view(messageId:string,cursor?:string,quoted=false,saved=false,recovery=false):Promise<boolean>{
       if(!ready || stopped || cooling())return false;
-      savedPosition=saved?{id:messageId,cursor}:null;
-      const revision=state.navigationRevision+(!recovery||!state.navigationRevision?1:0);
-      return request("context",{contextBusy:true,readPaused:true,unavailableId:null,notice:"Checking message access…"},signal=>transport.context(messageId,cursor,signal,saved),window=>update({window,historical:true,selectedId:messageId,navigationRevision:revision,notice:"Historical message selected. Return to latest messages to resume live reading."}),error=>{
+      if(!recovery)editorId=null;
+      const owner:Position={id:messageId,cursor,quoted,saved,expired:recovery&&!!position?.expired};
+      position=owner;
+      const read=async(signal:AbortSignal)=>{
+        let window:RoomSearchWindow;
+        try{
+          window=await transport.context(messageId,cursor,signal,saved);
+        }catch(error){
+          if(signal.aborted||position!==owner||!cursor||!(error instanceof RoomChatRequestError)
+            ||error.status!==409||error.code!==expiredContextCode)throw error;
+          // Retire before awaiting anything else. Even a failed or superseded
+          // replacement cannot put this cursor back into the retry position.
+          delete owner.cursor;
+          owner.expired=true;
+          savedPending=refreshPending=false;
+          update({window:null,selectedId:null,detachedEdit:null,historical:true,readPaused:true});
+          signal.throwIfAborted();
+          window=await transport.context(messageId,undefined,signal,saved);
+        }
+        signal.throwIfAborted();
+        let detachedEdit:RoomChatMessage|null=null;
+        const id=editorId;
+        if(!savedPending&&id&&id!==messageId&&!window.items.some(m=>m.id===id)){
+          // A cursor-free window may not contain the draft's message. The
+          // saved target cannot confer authority for that separate message.
+          if(!transport.revalidate)throw new RoomChatRequestError(503);
+          const check=await transport.revalidate([id],id,signal);
+          if(!check.updatedMessages)throw new RoomChatRequestError(503);
+          if(editorId===id&&check.room.canSend&&check.allowedIds.includes(id))
+            detachedEdit=check.updatedMessages.find(m=>m.id===id&&!m.removed)??null;
+        }
+        return {window,detachedEdit};
+      };
+      return request("context",{contextBusy:true,contextAccess:"checking",contextRefreshed:false,readPaused:true,
+        unavailableId:null,notice:"Checking message access…"},read,({window,detachedEdit})=>{
+        const refreshed=owner.expired;
+        owner.expired=false;
+        update({window,historical:true,selectedId:messageId,contextAccess:"verified",contextRefreshed:refreshed,
+          detachedEdit:editorId===detachedEdit?.id?detachedEdit:null,
+          navigationRevision:state.navigationRevision+(!recovery||refreshed||!state.navigationRevision?1:0),
+          notice:refreshed?"Your message context has been refreshed because the previous view expired.":
+            "Historical message selected. Return to latest messages to resume live reading."});
+      },error=>{
         if(quoted&&error instanceof RoomChatRequestError&&error.code==="MESSAGE_UNAVAILABLE"){
-          update({unavailableId:messageId,status:"stale",notice:"Original message unavailable.",window:state.window?{...state.window,items:state.window.items.filter(m=>m.id!==messageId).map(m=>m.replyTo?.status==="available"&&m.replyTo.id===messageId?{...m,replyTo:{status:"unavailable" as const}}:m)}:null,...(state.selectedId===messageId?{selectedId:null}:{})});
-        }else failure(error);
+          update({contextAccess:"withdrawn",detachedEdit:null,unavailableId:messageId,status:"stale",notice:"Original message unavailable.",window:state.window?{...state.window,items:state.window.items.filter(m=>m.id!==messageId).map(m=>m.replyTo?.status==="available"&&m.replyTo.id===messageId?{...m,replyTo:{status:"unavailable" as const}}:m)}:null,...(state.selectedId===messageId?{selectedId:null}:{})});
+        }else contextFailure(error);
       });
     },
     resumeReading(){if(!state.open&&!state.historical)update({readPaused:false});},
-    cancelNavigation(){savedPosition=null;cancel();return intent;},
-    latest(owner?:number){if(stopped||owner!==undefined&&owner!==intent)return false;savedPosition=null;cancel();update({open:false,items:[],cursor:null,status:"initial",notice:"",historical:false,readPaused:false,window:null,selectedId:null,contextBusy:false});return true;},
-    dispose(){savedPosition=null;cancel();clearTimer();stopped=true;ready=false;state=initial;listeners.clear();},
+    cancelNavigation(){position=null;editorId=null;cancel();return intent;},
+    latest(owner?:number){if(stopped||owner!==undefined&&owner!==intent)return false;position=null;editorId=null;cancel();update({open:false,items:[],cursor:null,status:"initial",notice:"",contextAccess:"idle",detachedEdit:null,contextRefreshed:false,historical:false,readPaused:false,window:null,selectedId:null,contextBusy:false});return true;},
+    dispose(){position=null;editorId=null;cancel();clearTimer();stopped=true;ready=false;state=initial;listeners.clear();},
   };
   return controller;
 }

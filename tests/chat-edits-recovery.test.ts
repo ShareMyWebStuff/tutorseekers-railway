@@ -1,7 +1,9 @@
 import {test} from "node:test";
 import assert from "node:assert/strict";
 import {createEditProjection,currentEditProjection,editDeadline,editPresentation,watchEditDeadline} from "../src/components/chat-messages/edit-projection";
-import type {RoomChatMessage} from "../src/lib/chat-rooms/message-types";
+import {RoomChatRequestError} from "../src/components/chat-messages/controller";
+import type {RoomChatMessage,RoomChatRoom} from "../src/lib/chat-rooms/message-types";
+import {createRoomSearchController} from "../src/components/chat-messages/search-controller";
 import {createRoomSearchTransport} from "../src/components/chat-messages/search-transport";
 
 const base=Date.UTC(2026,0,1);
@@ -73,10 +75,10 @@ test("100 resets fence delayed rights until a fresh response for the same messag
   let generation=0;
   for(let i=0;i<100;i++)generation=edits.invalidate();
   const old=own();stale(old);
-  const present=(m?:RoomChatMessage,canSend=true,waiting=false)=>editPresentation("edit",original,m,generation,canSend,waiting);
+  const present=(m?:RoomChatMessage,canSend=true,waiting=false)=>editPresentation("edit",original,m,generation,canSend,waiting?"checking":"verified");
   assert.equal(present(original),"checking");assert.equal(present(old),"checking");
   assert.equal(present(undefined,true,true),"checking");
-  assert.equal(editPresentation("history",original,original,generation,true,false),"withdraw");
+  assert.equal(editPresentation("history",original,original,generation,true,"verified"),"withdraw");
   for(const extra of [{id:"other"},{isOwnMessage:false},{removed:true},{editToken:undefined},{editToken:undefined,canViewEdits:true as const}]){
     const withdrawn=own(extra);edits.begin()(withdrawn);assert.equal(present(withdrawn),"withdraw");
   }
@@ -94,4 +96,120 @@ test("a saved context cancelled during JSON decoding cannot publish or stamp a m
   await Promise.resolve();abort.abort();
   release({ok:true,result:{targetId:original.id,items:[original],olderCursor:null,newerCursor:null}});
   await assert.rejects(read);assert.equal(editDeadline(original),0);
+});
+
+for(const fault of [429,500,502,503,504,"network","timeout","decode","malformed","empty"] as const)
+test("saved editor remains concealed until a manual retry after "+fault,async t=>{
+  t.mock.timers.enable({apis:["Date","setTimeout"],now:base});
+  const requests:{messageId:string;saved?:boolean;cursor?:string}[]=[];
+  const initial=own(),edits=createEditProjection(()=>Date.now()-base);
+  const success=(message:RoomChatMessage)=>Response.json({ok:true,result:{
+    targetId:initial.id,items:[message],olderCursor:null,newerCursor:null}});
+  t.mock.method(globalThis,"fetch",async (url:string,init:RequestInit)=>{
+    assert(url.endsWith("/search-context"));requests.push(JSON.parse(String(init.body)));
+    if(requests.length===1)return success(initial);
+    if(requests.length===3)return success(own({editRevision:1,editToken:"b".repeat(43),body:"Remote version"}));
+    if(fault==="network")throw new TypeError("Network unavailable");
+    if(fault==="timeout")throw new DOMException("Timeout","TimeoutError");
+    if(fault==="decode")return new Response("{");
+    if(fault==="empty")return Response.json({ok:true,result:{targetId:initial.id,items:[],olderCursor:null,newerCursor:null}});
+    if(fault==="malformed")return Response.json({ok:true,result:{items:[]}});
+    return new Response("",{status:fault,headers:{"Retry-After":"4"}});
+  });
+  const c=createRoomSearchController(createRoomSearchTransport("room","admission",edits));
+  t.after(()=>c.dispose());c.setReady(true);
+  assert(await c.view(initial.id,undefined,false,true));
+  c.trackEditor(initial.id);
+  let generation=0;
+  const present=()=>editPresentation("edit",initial,c.getSnapshot().window?.items[0],generation,true,c.getSnapshot().contextAccess);
+  assert.equal(present(),"show");
+  generation=edits.invalidate();c.recoverSaved(initial.id,true);
+  assert.equal(present(),"checking");assert(c.getSnapshot().contextBusy);
+  await new Promise<void>(resolve=>setImmediate(resolve));
+  assert(!c.getSnapshot().contextBusy);
+  assert.equal(c.getSnapshot().contextAccess,fault===429?"limited":"temporary");
+  assert.equal(present(),"checking");
+  for(let i=0;i<100;i++){c.recoverSaved(initial.id,true);c.contentChanged();}
+  if(fault===429){
+    t.mock.timers.tick(3999);assert(!await c.retryContext());assert(c.getSnapshot().limited);
+    t.mock.timers.tick(1);assert(!c.getSnapshot().limited);assert.equal(present(),"checking");
+  }
+  assert.equal(requests.length,2);
+  assert(await c.retryContext());assert.equal(present(),"show");
+  assert.notEqual(c.getSnapshot().window!.items[0].editToken,initial.editToken);
+  assert.deepEqual(requests,Array(3).fill({messageId:initial.id,saved:true}));
+  assert(c.getSnapshot().historical&&c.getSnapshot().readPaused);
+});
+
+for(const outcome of ["visible","protected","removed","denied","cancel","dispose","posting","missing"])test("independent authority for an off-page draft: "+outcome,async t=>{
+  const edits=createEditProjection(()=>0),original=own(),target=own({id:"target"});
+  const calls:(string|undefined)[]=[];
+  let checks=0,release!:()=>void;
+  const gate=new Promise<void>(resolve=>{release=resolve;});
+  const c=createRoomSearchController({
+    search:async()=>assert.fail("Unexpected search"),
+    context:async(id,cursor,_signal,saved)=>{
+      calls.push(cursor);assert.equal(id,target.id);assert(saved);
+      if(calls.length===2)throw new RoomChatRequestError(409,"SEARCH_CONTEXT_CURSOR_EXPIRED");
+      if(calls.length===3||calls.length===4)throw new RoomChatRequestError(503);
+      const item=calls.length===1?original:target;
+      edits.begin()(item);return {targetId:id,items:[item],olderCursor:null,newerCursor:null};
+    },
+    revalidate:async(ids,id)=>{
+      assert.deepEqual(ids,[original.id]);assert.equal(id,original.id);
+      checks++;await gate;
+      if(outcome==="denied")throw new RoomChatRequestError(403);
+      const fresh=own(outcome==="protected"?{editToken:undefined}:outcome==="removed"?{removed:true}:{editToken:"c".repeat(43),editRevision:2});
+      edits.begin()(fresh);
+      return {room:{canSend:outcome!=="posting"} as RoomChatRoom,
+        allowedIds:outcome==="missing"?[]:ids,updatedMessages:[fresh],visibilityKey:"current"};
+    },
+  });
+  c.setReady(true);t.after(()=>c.dispose());
+  assert(await c.view(target.id,"earlier",false,true));c.trackEditor(original.id);
+  const generation=edits.invalidate();
+  c.recoverSaved(target.id,true);await new Promise<void>(resolve=>setImmediate(resolve));
+  assert.equal(c.getSnapshot().contextAccess,"temporary");
+  assert(!await c.retryContext());assert.equal(c.getSnapshot().contextAccess,"temporary");
+  const pending=c.retryContext();await new Promise<void>(resolve=>setImmediate(resolve));
+  assert.equal(c.getSnapshot().detachedEdit,null);assert.equal(c.getSnapshot().contextAccess,"checking");
+  if(outcome==="cancel")c.trackEditor(null);
+  if(outcome==="dispose")c.dispose();
+  release();await pending;
+  assert.equal(checks,1);assert.deepEqual(calls,["earlier","earlier",undefined,undefined,undefined]);
+  const s=c.getSnapshot();
+  assert.equal(editPresentation("edit",original,s.detachedEdit??undefined,generation,true,s.contextAccess),
+    outcome==="visible"?"show":"withdraw");
+  if(outcome==="visible")assert.notEqual(s.detachedEdit!.editToken,original.editToken);
+});
+
+for(const cause of ["deadline","session","admission","removal","membership"] as const)
+test("concealed draft retirement after a temporary failure: "+cause,async t=>{
+  t.mock.timers.enable({apis:["setTimeout","Date"],now:base});
+  const now=()=>Date.now()-base,edits=createEditProjection(now),message=own();
+  let reads=0,expirations=0;
+  const c=createRoomSearchController({
+    search:async()=>assert.fail("Unexpected search"),
+    context:async id=>{
+      if(++reads>1)throw new RoomChatRequestError(503);
+      edits.begin()(message);
+      return {targetId:id,items:[message],olderCursor:null,newerCursor:null};
+    },
+  });
+  t.after(()=>c.dispose());c.setReady(true);
+  assert(await c.view(message.id,undefined,false,true));c.trackEditor(message.id);
+  const stop=watchEditDeadline(editDeadline(message),()=>{expirations++;c.trackEditor(null);},now);
+  c.recoverSaved(message.id,true);await new Promise<void>(resolve=>setImmediate(resolve));
+  assert.equal(c.getSnapshot().contextAccess,"temporary");
+  if(cause==="deadline"){
+    t.mock.timers.tick(9998);assert.equal(expirations,0);
+    t.mock.timers.tick(1);assert.equal(expirations,1);
+  }else{
+    if(cause==="removal")c.moderated(message.id);
+    else if(cause==="admission")c.setReady(false);
+    else c.deny();
+    assert.equal(editPresentation("edit",message,undefined,0,true,c.getSnapshot().contextAccess),"withdraw");
+  }
+  stop();t.mock.timers.tick(60000);
+  assert.equal(expirations,cause==="deadline"?1:0);assert.equal(reads,2);
 });

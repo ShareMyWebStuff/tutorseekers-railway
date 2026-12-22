@@ -134,3 +134,79 @@ test("an open search cannot replace its pending context with a background search
   f.c.close(true);await turn();f.selected();
   assert.equal(f.c.getSnapshot().query,"calculus");assert.equal(f.checks(),1);
 });
+
+const expiry=()=>new RoomChatRequestError(409,"SEARCH_CONTEXT_CURSOR_EXPIRED");
+for(const [kind,saved,quoted] of [["saved",true,false],["search",false,false],["reply",false,true]] as const)
+for(const cursor of ["earlier","later"])test("authenticated expiry around "+kind+" target "+cursor,async t=>{
+  const f=fixture(t);
+  f.c.edit({query:"geometry"});
+  const first=f.c.view("chosen",undefined,quoted,saved);f.calls[0].resolve();await first;
+  const page=f.c.view("chosen","previous",quoted,saved);f.calls[1].resolve();await page;
+  const pending=f.c.view("chosen",cursor,quoted,saved);
+  const before=f.c.getSnapshot().navigationRevision;
+  const intent=f.c.navigationEpoch();
+  for(let i=0;i<100;i++)f.c.contentChanged();
+  f.calls[2].reject(expiry());await turn();
+  assert(f.c.getSnapshot().contextBusy);assert(f.c.getSnapshot().readPaused);
+  assert.equal(f.c.getSnapshot().window,null);
+  assert.equal(f.calls.length,4);assert.equal(f.calls[3].cursor,undefined);
+  assert.equal(f.calls[3].id,"chosen");assert.equal(f.calls[3].saved,saved);
+  f.calls[3].resolve();assert(await pending);await turn();
+  f.selected();assert(f.c.getSnapshot().contextRefreshed);assert.equal(f.c.getSnapshot().query,"geometry");
+  assert.equal(f.c.navigationEpoch(),intent);assert.equal(f.c.getSnapshot().navigationRevision,before+1);
+  assert.equal(f.calls.length,4);assert.equal(f.checks(),0);
+});
+
+for(const code of [429,503,409])test("failed cursor-free recovery stays cursor-free after "+code,async t=>{
+  const f=fixture(t),load=f.saved();f.calls[0].resolve();await load;
+  const pending=f.c.view("chosen","earlier",false,true);
+  for(let i=0;i<100;i++)f.c.recoverSaved("chosen",true);
+  f.calls[1].reject(expiry());await turn();assert.equal(f.calls[2].cursor,undefined);
+  f.calls[2].reject(new RoomChatRequestError(code,code===409?"CONFLICT":"UNAVAILABLE",3000));
+  assert(!await pending);await turn();assert.equal(f.calls.length,3);
+  assert.equal(f.c.getSnapshot().contextAccess,code===409?"withdrawn":code===429?"limited":"temporary");
+  if(code===429){
+    await f.tick(2999);assert(!await f.c.retryContext());assert.equal(f.calls.length,3);
+    await f.tick(1);assert.equal(f.calls.length,3);
+  }
+  const retry=f.c.retryContext();assert.equal(f.calls[3].cursor,undefined);assert(f.calls[3].saved);
+  f.calls[3].resolve();assert(await retry);f.selected();assert(f.c.getSnapshot().contextRefreshed);
+});
+
+test("generic conflicts and expiry without a cursor never trigger automatic recovery",async t=>{
+  const f=fixture(t);
+  for(const cursor of [undefined,"invalid"]){
+    f.calls.length=0;
+    const pending=f.c.view("chosen",cursor,false,true);
+    f.calls[0].reject(cursor?new RoomChatRequestError(409,"CONFLICT"):expiry());
+    assert(!await pending);await turn();
+    assert.equal(f.calls.length,1);assert.equal(f.c.getSnapshot().window,null);
+  }
+});
+
+for(const action of ["navigate","latest","withdraw","moderated","deny","dispose"])test("obsolete cursor-free request after "+action,async t=>{
+  const f=fixture(t),load=f.saved();f.calls[0].resolve();await load;
+  const pending=f.c.view("chosen","later",false,true);f.calls[1].reject(expiry());await turn();
+  if(action==="navigate"){
+    const next=f.c.view("newer");f.calls[3].resolve();assert(await next);
+  }else if(action==="withdraw")f.c.setReady(false);
+  else if(action==="moderated")f.c.moderated("chosen");
+  else if(action==="latest")f.c.latest();
+  else if(action==="deny")f.c.deny();
+  else f.c.dispose();
+  assert(f.calls[2].signal.aborted);
+  const current=f.c.getSnapshot();
+  if(action==="navigate")f.calls[2].reject(new RoomChatRequestError(503));
+  else f.calls[2].resolve();
+  assert(!await pending);assert.equal(f.c.getSnapshot(),current);
+  if(action==="navigate")f.selected("newer");else assert.equal(current.window,null);
+});
+
+for(const status of [401,403,404])test("saved target or account withdrawn during fallback "+status,async t=>{
+  const f=fixture(t),pending=f.c.view("chosen","older",false,true);
+  f.calls[0].reject(expiry());await turn();
+  f.calls[1].reject(new RoomChatRequestError(status,status===404?"MESSAGE_UNAVAILABLE":"FORBIDDEN"));
+  assert(!await pending);await turn();assert.equal(f.calls.length,2);
+  assert.equal(f.c.getSnapshot().window,null);assert(!f.c.getSnapshot().contextBusy);
+  assert(!["temporary","limited","checking"].includes(f.c.getSnapshot().contextAccess));
+});

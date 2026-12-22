@@ -1,3 +1,4 @@
+import type {ContextAccess} from "./search-controller";
 import type {RoomChatMessage} from "../../lib/chat-rooms/message-types";
 
 // Local stamps survive object spreads but cannot be supplied in JSON.
@@ -26,10 +27,11 @@ export function createEditProjection(now=()=>performance.now()){
 }
 export const currentEditProjection=(message:Stamped,generation:number)=>message[stamp]?.generation===generation;
 export function editPresentation(mode:"edit"|"history",original:RoomChatMessage,message:RoomChatMessage|undefined,
-  generation:number,canSend:boolean,waitingForSavedContext:boolean){
+  generation:number,canSend:boolean,access:ContextAccess){
   if(mode==="edit"&&!canSend)return "withdraw";
-  if(!message)return waitingForSavedContext&&mode==="edit"?"checking":"withdraw";
-  if(message.id!==original.id||!message.isOwnMessage||message.removed)return "withdraw";
+  if(access==="withdrawn"||message&&(message.id!==original.id||!message.isOwnMessage||message.removed))return "withdraw";
+  if(access==="checking"||access==="limited"||access==="temporary")return mode==="edit"?"checking":"withdraw";
+  if(!message)return "withdraw";
   if(!currentEditProjection(message,generation)){
     // Absent rights on a fresh response mean withdrawal, not a pending read.
     if(!message.editToken&&!message.canViewEdits)return "withdraw";

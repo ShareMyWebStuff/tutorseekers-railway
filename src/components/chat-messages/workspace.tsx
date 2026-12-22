@@ -108,6 +108,9 @@ export function RoomChatWorkspace({ roomId, shell, scope, query }: { roomId: str
   const session = authClient.useSession();
   const [editGeneration,setEditGeneration]=useState(0);
   const [selection,setSelection]=useState<EditSelection|null>(null);
+  useLayoutEffect(()=>{
+    searchController.trackEditor(selection?.mode==="edit"?selection.original.id:null);
+  },[searchController,selection]);
   const [expiredEdit,setExpiredEdit]=useState<string|null>(null);
   const [clock, setClock] = useState<ChatClock>(null);
   const [jump, setJump] = useState(false);
@@ -379,7 +382,7 @@ export function RoomChatWorkspace({ roomId, shell, scope, query }: { roomId: str
     if(node){node.tabIndex=-1;node.focus({preventScroll:true});node.scrollIntoView({block:"center",behavior:window.matchMedia?.("(prefers-reduced-motion: reduce)").matches?"instant":"smooth"});}
   },[searchController]);
   useEffect(()=>{
-    if(!searchState.historical||!searchState.selectedId)return;
+    if(!searchState.historical||!searchState.selectedId||selection)return;
     // Search closes its own dialog and already owns the focus transition.
     // Only the saved deep link has to wait for the initial document layout.
     if(!savedTarget.current){focusSearchTarget();return;}
@@ -390,9 +393,10 @@ export function RoomChatWorkspace({ roomId, shell, scope, query }: { roomId: str
       }
     });
     return ()=>cancelAnimationFrame(frame);
-  },[searchState.historical,searchState.selectedId,searchState.navigationRevision,focusSearchTarget,searchController]);
+  },[searchState.historical,searchState.selectedId,searchState.navigationRevision,focusSearchTarget,searchController,selection]);
   const navigateMessage=async(messageId:string,quoted=false)=>{
     if(!canAct())return;
+    setSelection(null);
     clearSavedTarget();
     if(quoted)setQuoteNotice("");
     const navigation=searchController.view(messageId,undefined,quoted),owner=searchController.navigationEpoch();
@@ -409,7 +413,7 @@ export function RoomChatWorkspace({ roomId, shell, scope, query }: { roomId: str
   const viewSearchResult=(result:RoomSearchResult)=>navigateMessage(result.id);
   const chooseReply=(message:RoomChatMessage)=>{if(!canAct()||!searchReady)return;composerFocusIntent.current++;latestAfterSearch.current=false;capture("verify",true);if(controller.selectReply(message))textarea.current?.focus({preventScroll:true});};
   const cancelReply=()=>{composerFocusIntent.current++;latestAfterSearch.current=false;capture("verify",true);controller.cancelReply();textarea.current?.focus({preventScroll:true});};
-  const returnToLatest=async()=>{if(!canAct())return;clearSavedTarget();const owner=searchController.cancelNavigation(),focusOwner=composerFocusIntent.current;capture("initial");await controller.latest();if(canAct()){latestAfterSearch.current=focusOwner===composerFocusIntent.current;if(!searchController.latest(owner))latestAfterSearch.current=false;}else latestAfterSearch.current=false;};
+  const returnToLatest=async()=>{if(!canAct())return;setSelection(null);clearSavedTarget();const owner=searchController.cancelNavigation(),focusOwner=composerFocusIntent.current;capture("initial");await controller.latest();if(canAct()){latestAfterSearch.current=focusOwner===composerFocusIntent.current;if(!searchController.latest(owner))latestAfterSearch.current=false;}else latestAfterSearch.current=false;};
   useLayoutEffect(()=>{if(ready&&!searchState.historical&&latestAfterSearch.current){latestAfterSearch.current=false;const element=history.current;if(element){element.scrollTop=element.scrollHeight;element.focus({preventScroll:true});}}},[ready,searchState.historical,state.revision]);
   const picker=useMentionPicker(controller,state,roomId,shell.context,textarea,ready&&occupancySource!==null);
   const changeDraft = (value: string,nativeEvent?:Event) => {
@@ -459,10 +463,12 @@ export function RoomChatWorkspace({ roomId, shell, scope, query }: { roomId: str
   // A saved window may disappear while its authority is rechecked. Keep
   // the editor outside the row, bound to the original session and admission.
   const editOwner=JSON.stringify([userId,sessionId,roomId,shell.context]);
-  const selectedMessage=selection&&displayedMessages.find(m=>m.id===selection.original.id);
+  const selectedMessage=selection&&(displayedMessages.find(m=>m.id===selection.original.id)??searchState.detachedEdit);
+  const access=searchState.historical?searchState.contextAccess:"idle";
+  const recovering=access==="temporary"||access==="limited";
   const presentation=selection&&selection.owner===editOwner&&searchReady&&state.quotesReady
     ?editPresentation(selection.mode,selection.original,selectedMessage??undefined,editGeneration,!!room?.canSend,
-      searchState.historical&&searchState.contextBusy):"withdraw";
+      access):"withdraw";
   if(selection&&presentation==="withdraw")setSelection(null);
   if (state.access === "denied") return <RoomChatUnavailable href={backHref} />;
   const refreshEdit=()=>{
@@ -488,9 +494,11 @@ export function RoomChatWorkspace({ roomId, shell, scope, query }: { roomId: str
   return <DirectorySessionActionsContext.Provider value={{ ready, canAct, clearProtectedRoom: () => flushSync(deny), announce: controller.announce, notice: state.notice, membershipChanged: false }}>
     {selection&&presentation!=="withdraw"&&<EditDialog
       key={JSON.stringify([selection.owner,selection.original.id,selection.mode])}
-      roomId={roomId} message={selectedMessage||selection.original} context={shell.context}
+      roomId={roomId} message={presentation==="checking"?selection.original:selectedMessage||selection.original} context={shell.context}
       mode={selection.mode} trigger={selection.trigger} checking={presentation==="checking"}
-      retry={searchState.historical&&searchState.window&&!searchState.limited?()=>void searchController.refreshWindow():undefined}
+      limitedAccess={searchState.limited} temporaryAccess={recovering}
+      retry={recovering?()=>void searchController.retryContext():
+        searchState.historical&&searchState.window&&!searchState.contextBusy?()=>void searchController.refreshWindow():undefined}
       refresh={refreshEdit} close={()=>setSelection(null)}
       onExpired={()=>{setExpiredEdit(selection.original.id);setSelection(null);}}/>}
     {expiredEdit&&ready&&<p role="alert">The time to edit this message has ended.</p>}
@@ -528,12 +536,21 @@ export function RoomChatWorkspace({ roomId, shell, scope, query }: { roomId: str
         <div className="flex min-h-0 min-w-0 flex-1 flex-col gap-3">
         <div className={`relative flex ${pinsEnabled&&pins.items.length?"min-h-0":room.repliesEnabled?"min-h-24":"min-h-0"} flex-1 flex-col overflow-hidden rounded-2xl border border-border bg-card shadow-sm`}>
           <div ref={history} role="region" aria-label="Room message history" tabIndex={0} className={`min-h-0 flex-1 space-y-3 overflow-y-auto overscroll-contain p-3 focus-visible:outline-2 focus-visible:outline-inset sm:p-5 ${searchState.selectedId?'[&_article:focus]:outline-2 [&_article:focus]:outline-beacon-gold':''}`} onPointerDown={()=>searchController.resumeReading()} onKeyDown={()=>searchController.resumeReading()} onScroll={() => { const element = history.current; if (element) setJump(element.scrollHeight - element.scrollTop - element.clientHeight > 90); }}>
-            {searchState.historical&&<div className="space-y-2"><p role="status" className="text-sm">{searchState.contextBusy?"Checking historical message access…":searchState.window?"Historical messages. Return to latest to resume live reading.":"The selected message is unavailable. Return to latest or search again."}</p>{!searchState.window&&!searchState.contextBusy&&<Button type="button" variant="outline" className="min-h-11" disabled={searchState.limited||!searchReady} onClick={()=>{if(savedTarget.current)searchController.recoverSaved(savedTarget.current);else searchController.open();}}>Check message access</Button>}<Button type="button" variant="outline" className="min-h-11" disabled={state.historyLoading} onClick={()=>void returnToLatest()}>Return to latest messages</Button></div>}
+            {searchState.historical&&<div className="space-y-2">
+              <p role="status" className="text-sm">{searchState.contextBusy?"Checking historical message access…":
+                recovering?"Message access could not be checked. Try again when available.":
+                searchState.window?"Historical messages. Return to latest to resume live reading.":
+                "The selected message is unavailable. Return to latest or search again."}</p>
+              {searchState.contextRefreshed&&<p role="status" className="text-sm">Your message context has been refreshed because the previous view expired.</p>}
+              {!searchState.window&&!searchState.contextBusy&&<Button type="button" variant="outline" className="min-h-11"
+                disabled={searchState.limited||!searchReady} onClick={()=>void searchController.retryContext()}>Check message access</Button>}
+              <Button type="button" variant="outline" className="min-h-11" disabled={state.historyLoading} onClick={()=>void returnToLatest()}>Return to latest messages</Button>
+            </div>}
             {searchState.readPaused&&!searchState.historical&&!searchState.open&&<div className="space-y-2"><p className="text-xs text-muted-foreground">Search hasn’t marked messages as read. Resume live reading when you’re ready.</p><Button type="button" variant="outline" className="min-h-11" onPointerDown={event=>event.stopPropagation()} onKeyDown={event=>event.stopPropagation()} onClick={()=>void returnToLatest()}>Resume live reading</Button></div>}
             {searchState.contextBusy&&!searchState.historical&&<p role="status" className="text-sm">Checking historical message access…</p>}
             {searchState.limited&&!searchState.open&&<p role="status" className="text-sm">Please wait before loading message context. Actions become available after the cooldown; nothing retries automatically.</p>}
             {quoteNotice&&!searchState.open&&<p role="status" className="text-sm">{quoteNotice}</p>}
-            {searchState.window?.olderCursor&&<Button type="button" variant="outline" className="min-h-11" disabled={searchState.contextBusy||searchState.limited} onClick={()=>void searchController.view(searchState.window!.targetId,searchState.window!.olderCursor!,false,!!savedTarget.current)}>Earlier context messages</Button>}
+            {searchState.window?.olderCursor&&<Button type="button" variant="outline" className="min-h-11" disabled={searchState.contextBusy||searchState.limited} onClick={()=>{setSelection(null);void searchController.view(searchState.window!.targetId,searchState.window!.olderCursor!,false,!!savedTarget.current);}}>Earlier context messages</Button>}
             {!searchState.historical&&state.olderCursor && <div className="text-center"><Button type="button" variant="outline" className="min-h-11" disabled={state.sending || state.historyLoading} onClick={() => run("older", controller.older)}>Load older messages</Button></div>}
             {!searchState.historical&&!state.messages.length && !state.ownMessages.length && <p className="py-10 text-center text-sm text-muted-foreground">No messages are available in your current history.</p>}
             <UnreadDividerViewport reactionItems={reactionsEnabled?reactionState.items:undefined} history={history} boundary={searchState.historical?null:visibleUnreadBoundary} ready={ready} revision={state.revision}><RoomMessageHistory savedIds={new Set([...bookmarks.byId.values()].filter(item=>item.saved).map(item=>item.id))} pinnedIds={pinnedIds} messages={displayedMessages}
@@ -542,7 +559,7 @@ export function RoomChatWorkspace({ roomId, shell, scope, query }: { roomId: str
                 return item&&<ReactionControls item={item} busy={reactionState.busy||reactionState.sendBlocked}
                   choose={code=>{if(canAct())void reactionController.choose(message.id,code);}}/>;
               }} clock={clock} provisionalIds={searchState.historical?undefined:new Set(state.ownMessages.map(m=>m.id))} firstUnreadId={searchState.historical?null:visibleUnreadBoundary} actions={renderMessageActions} ownActions={renderMessageActions} viewOriginal={originalNavigation} /></UnreadDividerViewport>
-            {searchState.window?.newerCursor&&<Button type="button" variant="outline" className="min-h-11" disabled={searchState.contextBusy||searchState.limited} onClick={()=>void searchController.view(searchState.window!.targetId,searchState.window!.newerCursor!,false,!!savedTarget.current)}>Later context messages</Button>}
+            {searchState.window?.newerCursor&&<Button type="button" variant="outline" className="min-h-11" disabled={searchState.contextBusy||searchState.limited} onClick={()=>{setSelection(null);void searchController.view(searchState.window!.targetId,searchState.window!.newerCursor!,false,!!savedTarget.current);}}>Later context messages</Button>}
             {!searchState.historical&&state.hasMoreNewer && <div className="text-center"><Button type="button" variant="outline" className="min-h-11" disabled={state.sending || state.historyLoading} onClick={() => run("newer", controller.refresh)}>Load newer messages</Button></div>}
           </div>
           {(jump || state.hasMoreNewer || state.livePending) && <Button type="button" variant="secondary" className="absolute right-4 bottom-3 min-h-11 shadow-md" disabled={state.sending || state.historyLoading} onClick={() => { if(searchState.historical || searchState.readPaused)void returnToLatest();else run("initial", controller.latest); }}><ArrowDown className="size-4" aria-hidden="true" />Jump to latest</Button>}

@@ -342,6 +342,121 @@ simulated. The existing policy of retiring private UI on loss of session,
 subscription or foreground authority can discard an unsaved draft. An
 authorisation failure takes precedence over recovery.
 
+## TS-CHAT-026B · Temporary draft recovery and historical cursor expiry
+
+At `bbd7f9c`, a saved-context check that ended with HTTP 429 or 503
+changed the edit presentation from checking to withdrawn. A separate
+reproduction sent the same earlier-page cursor on navigation, reset and
+manual retry. All three requests still required saved access.
+
+### Concealed edits (CHAT-R63)
+
+The controller now reports whether access is being checked, verified,
+temporarily unavailable, rate limited or withdrawn. A finished request
+alone cannot establish loss of access. During a check or a temporary
+failure the mounted editor holds one draft and its expected revision in
+memory. The workspace binds the selection to the user, session, room,
+admission context and message. It removes the editor controls and text
+from the DOM and accessibility tree and closes protected history. The
+original server-relative editing deadline continues to run.
+
+Network errors, timeouts, unreadable successful responses and temporary
+server errors leave **Check editing access** and **Cancel edit** available.
+A 429 also disables retry until the existing bounded `Retry-After` timer
+releases it. The timer sends no request. Retrying reads current authority
+with the authenticated session and original room context. A fresh projection
+for the same message must grant editing rights before the editor and its
+focus return. A new revision displays the current body and blocks saving
+until the author resolves the conflict. Recovery never submits the draft.
+
+Cancellation, deadline expiry while concealed, confirmed denial, loss of
+posting rights, removal, protection, changed admission, session or workspace
+retirement, and deliberate navigation retire the editor. Losing trusted
+foreground or subscription state can still discard unsaved work. No draft
+survives a page reload. Aborted reads and late responses cannot reopen an
+editor, replace a newer selection or release another request's slot.
+
+### Historical context (CHAT-R64)
+
+`POST /api/chat-rooms/{roomId}/messages/search-context` can now return
+HTTP 409 with `ok: false` and `error.code: "SEARCH_CONTEXT_CURSOR_EXPIRED"`.
+The repository checks the authenticated workflow token, purpose, actor,
+session, room, membership fence, visibility, target, direction, bounds and
+cursor shape. It checks target access and any required active bookmark
+before returning this error. Tampered tokens, changed authority, missing
+targets and generic conflicts retain their separate rejection paths.
+Search result pagination and the saved collection's `SAVED_CURSOR_EXPIRED`
+contract are unchanged.
+
+For earlier or later pages reached through search, replies or saved
+messages, the controller deletes the rejected cursor before its one
+automatic replacement request. The request keeps the target and any
+`saved: true` requirement. Search criteria survive. Recovery keeps reading
+paused, announces the refresh and centres the authorised window around
+the target. The exact former page can be lost. If the replacement fails,
+**Check message access** uses the corrected cursor-free position. A second
+conflict cannot recursively trigger recovery. Explicit navigation or
+returning to latest supersedes the request.
+
+If the edited message falls outside the recovered page, the controller
+checks that message separately through the existing authority endpoint.
+The saved target alone cannot unlock its draft. Only the editor uses the
+extra projection. Subsequent refreshes batch it with the retained IDs.
+There is no per-message query loop, new permission, migration, polling,
+socket, persistent storage, notification or change to mutation idempotency.
+
+### Request counts
+
+Counts exclude opening the editor and initial navigation. The controller
+tests use deferred responses and controlled clocks. Each row describes a
+separate run. A later invalidation of a newer snapshot can require another
+check.
+
+| Scenario | Observed requests |
+| --- | --- |
+| HTTP 429 | 1 failed read, 0 early or timer retries, 1 manual read |
+| HTTP 503 | 1 failed read, 1 manual read |
+| Authenticated expiry | 1 cursor request, 1 automatic cursor-free read |
+| Failed replacement (429, 503 or 409) | 2 reads total before user action, 0 further automatic reads |
+| Manual retry after failure | 1 additional read with no cursor and the original saved flag |
+| Expiry, 503 and off-page edit | 3 context reads including manual retry, 1 independent check of the edited ID, 0 automatic edits |
+| 100 invalidations | 1 context read and 1 trailing authority check for ordinary hints. 100 saved resets during a rejected cursor request were covered by its 1 replacement. During temporary failure 100 resets triggered 0 reads. |
+
+### Verification
+
+The authenticated Chromium scenarios followed a private bookmark into
+historical navigation. A real report in another room invalidated access.
+The browser tests injected HTTP 429 and 503 and checked textarea values,
+DOM text and the accessibility snapshot while concealed. Recovery restored
+the exact multiline Unicode draft, spacing and focus. The separate composer
+and database read cursor stayed unchanged. Cancellation and subsequent
+safeguarding of the original both removed the draft.
+
+The combined case used an earlier page and the real API. The fixture
+reissued the authenticated cursor with elapsed expiry using the test
+session and workflow codec, avoiding a ten-minute wait. After the 409
+and a simulated 503, a separate device edit changed the revision.
+**Check message access** recovered a page without the edited message.
+Its independent projection showed the new version in the editor and
+blocked saving while preserving the unsent text. The browser issued
+zero edit requests. Notification workers were disabled in this fixture.
+Notification delivery is tested separately.
+
+| Local verification | Result |
+| --- | --- |
+| `npm test` | 3,497 passed |
+| Editing, search, bookmarks and replies unit scripts | 35, 113, 52 and 73 passed (overlap with the full suite) |
+| Editing, search and bookmarks integration scripts | 20, 33 and 19 passed on disposable PostGIS databases |
+| Lint, messaging, chat, deploy, realtime, realtime client and performance typechecks | Passed |
+| Application and realtime builds | Passed |
+| Browser suites for editing, live, reliability, search, bookmarks, moderation, safeguarding, unread and notifications | 10, 12, 1, 19, 1, 21, 1, 20 and 16 passed (101 total) |
+
+All 26 requested commands exited successfully on the same runtime and
+test sources. No tests were skipped. Database and browser suites ran
+serially. The cleanup audit found no fixture schemas, temporary roles or
+client sessions across the three test databases. The disposable container,
+anonymous volume and private fixture credentials were removed.
+
 ## Manual acceptance
 
 - With editing off, check there are no participant actions or editing requests.

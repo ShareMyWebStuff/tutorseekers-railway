@@ -175,7 +175,7 @@ test("R57 Retry-After applies to the corrected first page",async t=>{
 
 test("R57 generic conflict and malformed error never trigger expiry recovery",async t=>{
   const f=fixture(t);await f.second();
-  for(const error of [{ok:false,error:{code:"CONFLICT"}},{ok:true,error:expired.error}]){
+  for(const error of [{ok:false,error:{code:"CONFLICT"}},{ok:false,error:{code:"SEARCH_CONTEXT_CURSOR_EXPIRED"}},{ok:true,error:expired.error}]){
     f.controller.retry();f.tick();assert.equal(f.calls.at(-1)?.body.cursor,page.cursor);
     const count=f.calls.length;await f.reply(error,409);f.tick(30000);
     assert.equal(f.calls.length,count);assert(f.state().failed);

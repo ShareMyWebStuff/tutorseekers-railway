@@ -8,6 +8,7 @@ import type { TestContext } from "node:test";
 import { betterAuth } from "better-auth";
 import { chromium, type Browser, type BrowserContext, type Page, type APIResponse, type Response as BrowserResponse } from "playwright-core";
 import { createAuthOptions } from "../../src/lib/auth-options.js";
+import {createRoomWorkflowTokenCodec} from "../../src/lib/chat-rooms/invitation-token";
 import { createMessagingActorResolver, type TrustedMessagingActor } from "../../src/lib/messaging/actor.js";
 import { createChatRoomRepository } from "../../src/lib/chat-rooms/repository.js";
 import { roomColumns } from "../../src/lib/chat-rooms/transactions.js";
@@ -248,5 +249,14 @@ export async function tutorBrowserFixture(t: TestContext) {
     await writeFile(resolve(screenshots, `failure-${scenario}-diagnostics.json`), `${JSON.stringify(value, null, 2)}\n`);
   };
   console.log("Tutor browser runtime:", JSON.stringify({ engine: "chromium", version: browser.version(), webOrigin: web.origin, ownedSchema: true, notificationWorkers: false }));
-  return { ...database, web, browser, members, repository, rooms, signIn, authenticate, observe, screenshot, screenshots, room, diagnose, diagnostics };
+  // Exercise production cursor classification without waiting ten minutes.
+  // Only the expiry changes. The test server owns the session and key.
+  async function expireContextCursor(page:Page,roomId:string,cursor:string){
+    const cookie=(await page.context().cookies(web.origin)).map(c=>c.name+"="+c.value).join("; ");
+    const actor=await resolveActor(new Headers({cookie}));
+    const codec=createRoomWorkflowTokenCodec(secret),purpose="message-search-window-v1";
+    const claims=codec.decode(actor,roomId,purpose,cursor);
+    return codec.encode(actor,roomId,purpose,{...claims,expires:String(Date.now()-1000)});
+  }
+  return { ...database, web, browser, members, repository, rooms, expireContextCursor, signIn, authenticate, observe, screenshot, screenshots, room, diagnose, diagnostics };
 }

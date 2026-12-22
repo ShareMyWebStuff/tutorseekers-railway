@@ -11,4 +11,8 @@ export class RoomSearchInputError extends ChatRoomError {
     super("INVALID_INPUT"); this.message=searchCode === "NO_SEARCH_TERMS" ? "Enter words or numbers to search for." : "Use 2–100 characters, at most 10 terms and valid UTC dates in order.";
   }
 }
+export const expiredContextCode="SEARCH_CONTEXT_CURSOR_EXPIRED";
+export class RoomSearchContextExpiredError extends ChatRoomError {
+  constructor(){super("CONFLICT");this.message="This message context expired. Check current access again.";}
+}
 export class RoomSearchTargetError extends ChatRoomError { constructor() { super("CONFLICT");this.message="This message is no longer available."; } }
