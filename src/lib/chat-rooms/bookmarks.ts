@@ -24,6 +24,9 @@ export function bookmarkSettings(){
   const rate=bounded(process.env.CHAT_MESSAGE_BOOKMARK_LIMIT_PER_MINUTE??"60",300);
   return limit && rate ? {limit,rate} : null;
 }
+export class SavedCursorExpiredError extends ChatRoomError {
+  constructor(){super("CONFLICT");}
+}
 export class BookmarkCapacityError extends ChatRoomError {
   constructor(readonly maximum:number){super("CONFLICT");}
 }
@@ -141,7 +144,7 @@ export async function savedPage(tx:ChatRoomTransaction,input:unknown,{actor,secr
   const {query,roomId,cursor}=savedCriteria(input);
   const binding=JSON.stringify([query,roomId]),codec=createRoomWorkflowTokenCodec(secret);
   const after=cursor===undefined?null:codec.decode(actor,binding,"saved-page",cursor);
-  if(after&&Number(after.expires)<=Date.now())conflict();
+  if(after&&Number(after.expires)<=Date.now())throw new SavedCursorExpiredError();
   const {rows}=await tx.client.query<Omit<SavedCard,"revision">&{version:string;expiresAt:Date|null;rooms:SavedPage["rooms"];cutoff:string}>(
     savedPageSql,[tx.actor.identityId,roomId,query,after?.time??null,after?.id??null]);
   const items=rows.filter(row=>row.id).slice(0,savedPageSize).map(({id,roomId,roomName,displayName,preview,createdAt,savedAt,reply,version})=>({
@@ -149,7 +152,9 @@ export async function savedPage(tx:ChatRoomTransaction,input:unknown,{actor,secr
     revision:codec.encode(actor,id,"saved-remove",{version})
   }));
   const last=items.at(-1),expires=String(Date.now()+600000);
-  return {items,expiresAt:rows[0].expiresAt?.toISOString()??null,rooms:rows[0].rooms,cleanup:codec.encode(actor,"saved","cleanup",{cutoff:rows[0].cutoff,expires}),
+  // The cleanup cutoff is PostgreSQL statement_timestamp(), from the same
+  // statement as the eligible rooms' earliest expiry.
+  return {items,serverNow:new Date(rows[0].cutoff).toISOString(),expiresAt:rows[0].expiresAt?.toISOString()??null,rooms:rows[0].rooms,cleanup:codec.encode(actor,"saved","cleanup",{cutoff:rows[0].cutoff,expires}),
     cursor:last&&rows.length>savedPageSize?codec.encode(actor,binding,"saved-page",{time:last.savedAt,id:last.id,expires}):null};
 }
 

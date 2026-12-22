@@ -5,6 +5,8 @@ import {replyEnvironment,replyFixture,replySecret} from "../chat-reply-test-help
 import {createMemberManagementRepository} from "../../src/lib/chat-rooms/member-management-repository";
 import {createMessagingRepository} from "../../src/lib/messaging/repository";
 import {createRoomSearchRepository} from "../../src/lib/chat-rooms/search-repository";
+import {createRoomWorkflowTokenCodec} from "../../src/lib/chat-rooms/invitation-token";
+import {createRoomMessageApi} from "../../src/lib/chat-rooms/message-api";
 import {BookmarkCapacityError,bookmarkBatchSql,savedPageSql,savedScope} from "../../src/lib/chat-rooms/bookmarks";
 
 async function fixture(t:TestContext){
@@ -50,6 +52,43 @@ test("private references, duplicate commands, stale revisions and owner isolatio
   assert((await f.list()).items[0].savedAt>card.savedAt);
   assert(!await f.web.removeSaved(f.v,savedScope(f.v),{messageId:card.id,revision:card.revision}));
   assert((await f.read())[0].saved);assert((await f.read(f.p))[0].saved);
+});
+
+test("R56 collection clock and minimum eligibility deadline come from PostgreSQL",async t=>{
+  const f=await fixture(t);
+  await f.write(await f.token());
+  assert.equal((await f.list()).expiresAt,null);
+  const other=await f.make(),otherMessage=(await f.send(f.v,other.id,"Practice")).message.id;
+  const scope=await f.scope(f.v);
+  const context=(await f.web.openShell(f.v,{roomId:other.id})).context;
+  const [item]=(await f.web.bookmarks(f.v,{roomId:other.id,context,ids:[otherMessage]})).items;
+  await f.web.setBookmark(f.v,{roomId:other.id,context,messageId:otherMessage,revision:item.revision,saved:true});
+  const clock=async()=>Number((await f.pool.query("SELECT floor(extract(epoch FROM clock_timestamp())*1000) AS ms")).rows[0].ms);
+  await f.pool.query(`UPDATE chat_room SET "expiresAt"=clock_timestamp()+interval '2 hours' WHERE id=$1`,[scope.roomId]);
+  const {rows}=await f.pool.query(`UPDATE chat_room SET "expiresAt"=clock_timestamp()+interval '1 hour'
+    WHERE id=$1 RETURNING "expiresAt"`,[other.id]);
+  const before=await clock(),result=await f.list({query:"Lesson",roomId:f.roomId}),after=await clock();
+  assert.equal(result.expiresAt,rows[0].expiresAt.toISOString());
+  assert(before<=Date.parse(result.serverNow)&&Date.parse(result.serverNow)<=after);
+  assert.equal(result.rooms.length,2);assert.equal(result.items.length,1);
+});
+
+test("R57 only authenticated expired saved cursors get a dedicated no-store 409",async t=>{
+  const f=await fixture(t),origin="http://localhost:3355";
+  const api=createRoomMessageApi({trustedOrigins:()=>[origin],getService:async()=>({actor:f.v,repository:f.web})});
+  const codec=createRoomWorkflowTokenCodec(replySecret);
+  const cursor=(actor=f.v,query="")=>codec.encode(actor,JSON.stringify([query,null]),"saved-page",
+    {time:new Date().toISOString(),id:f.messageId,expires:String(Date.now()-1)});
+  const send=(value:string)=>api.saved(new Request(origin+"/bookmarks/search",{method:"POST",
+    headers:{Origin:origin,"Content-Type":"application/json","X-Chat-Context":savedScope(f.v)},
+    body:JSON.stringify({query:"",cursor:value})}));
+  const response=await send(cursor());
+  assert.equal(response.status,409);assert.match(response.headers.get("cache-control")! ,/no-store/);
+  assert.deepEqual(await response.json(),{ok:false,error:{code:"SAVED_CURSOR_EXPIRED"}});
+  for(const value of [cursor()+"x",cursor(f.p),cursor(f.v,"another")]){
+    const bad=await send(value);assert.equal(bad.status,409);
+    assert.equal((await bad.json()).error.code,"CONFLICT");
+  }
 });
 
 test("session, administrator, nonmember, cross-room and history fences",async t=>{

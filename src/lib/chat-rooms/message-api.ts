@@ -1,4 +1,5 @@
-import {bookmarkSettings,BookmarkCapacityError,savedCriteria} from "./bookmarks";
+import {savedCursorExpired} from "../../../shared/chat-bookmarks";
+import {bookmarkSettings,BookmarkCapacityError,SavedCursorExpiredError,savedCriteria} from "./bookmarks";
 import {isReactionCode,reactionBatchSize} from "../../../shared/chat-room-reactions";
 import {ReactionCapacityError} from "./reactions";
 import {PinCapacityError} from "./pins";
@@ -129,6 +130,7 @@ export function createRoomMessageApi(dependencies: Dependencies) {
       }
       return await operation(service, opaque(request.headers.get("X-Chat-Context"), true));
     } catch (error) {
+      if(error instanceof SavedCursorExpiredError)return json({ok:false,error:{code:savedCursorExpired}},409);
       if(error instanceof BookmarkCapacityError)return json({ok:false,error:{code:"BOOKMARK_LIMIT",maximum:error.maximum}},409);
       if(error instanceof ReactionCapacityError)return json({ok:false,error:{code:"REACTION_LIMIT",maximum:error.maximum}},409);
       if(error instanceof PinCapacityError)return json({ok:false,error:{code:"PIN_LIMIT",maximum:error.maximum}},409);

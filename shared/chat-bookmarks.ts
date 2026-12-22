@@ -10,8 +10,10 @@ export type SavedPage = Readonly<{
   rooms:readonly {id:string;name:string}[];
   cursor:string|null;
   cleanup:string;
+  serverNow:string;
   expiresAt:string|null;
 }>;
+export const savedCursorExpired="SAVED_CURSOR_EXPIRED";
 export const savedPageSize=25;
 // Keep authenticated chat navigation on the directory's full-document path.
 export const savedMessagesHref="/chat-rooms/saved";

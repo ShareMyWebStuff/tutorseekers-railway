@@ -88,7 +88,7 @@ and the encrypted room context elsewhere.
 | --- | --- | --- |
 | `/{roomId}/bookmarks` | `ids`, 1–200 distinct message UUIDs | Eligible `items` containing id, saved and revision |
 | `/{roomId}/bookmarks/change` | `messageId, saved, revision` | `changed` boolean |
-| `/bookmarks/search` | `query` (empty for browse), optional `roomId, cursor` | Up to 25 cards, room options, next cursor, cleanup capability and next room expiry |
+| `/bookmarks/search` | `query` (empty for browse), optional `roomId, cursor` | Up to 25 cards, room options, next cursor, cleanup capability, `serverNow` and next room expiry |
 | `/bookmarks/remove` | `messageId, revision` or only the cleanup revision | `changed` boolean |
 | `/{roomId}/search-context` | `messageId, saved:true` and optional context cursor | Current authorised history, at most 51 messages |
 
@@ -104,9 +104,34 @@ derive room options solely from eligible originals. Only eligible results
 are paginated. The keyset uses descending saved time with microseconds and
 message UUID. Cursors bind the account, session, normalised query and room
 and expire in ten minutes. A new save above the current page appears on
-return to page one. There is no frozen collection snapshot. An expired
-cursor can be cleared by resubmitting the search. Superseded requests
-cannot install earlier results.
+return to page one. There is no frozen collection snapshot. Superseded
+requests cannot install earlier results.
+
+### TS-CHAT-025A · Cursor recovery and mutation feedback
+
+After verifying the actor, scope, action and filter binding, an expired
+saved-page cursor returns HTTP 409 with
+`{"ok":false,"error":{"code":"SAVED_CURSOR_EXPIRED"}}`. Tampering, a
+different owner or different filters still produce an ordinary conflict.
+This error never includes the token or information about eligible messages.
+
+The collection controller owns the applied query, room and a bounded stack
+of page positions. On that specific error for a continuation it clears the
+stack and old results, retains both applied filters and requests page one
+once. A successful read announces the reset through the existing status
+region. Unsubmitted form edits are separate and survive reconciliation.
+Retry uses the corrected first-page criteria even after an error. The same
+path handles a read triggered by a removal, reconnect, eligibility change
+or private hint. A 429 defers work until the existing read deadline.
+
+An ordinary save or removal reports success only when the server confirms
+`changed:true`. For `changed:false`, feedback waits for an authoritative
+read. In a room it can confirm an already satisfied selection. On a saved
+page a visible newer save remains selected. Absence from that page yields
+neutral feedback because filters and pagination can exclude a valid save.
+Bulk cleanup uses identical wording for both outcomes. Reconciliation
+failure exposes Retry, and uncertain writes are never sent again
+automatically. Pins and reactions retain their original feedback.
 
 ## Realtime and recovery
 
@@ -122,7 +147,31 @@ hints for current readers independently of bookmark existence. This works
 outside the room. The existing unread reset path covers membership,
 blocking, account and recovery changes. The client discards projections
 on authority changes and disconnection, then rechecks on reconnection.
-A deadline withdraws the saved page at the earliest eligible room expiry.
+The saved-page response includes the PostgreSQL statement timestamp as
+`serverNow` alongside the earliest eligible room's `expiresAt`. Both are
+UTC ISO timestamps with millisecond precision. The query reuses its
+existing cleanup cutoff, with no extra round trip. Null expiry means no
+timer. The controller rejects missing or malformed clock metadata.
+
+For CHAT-R56 the controller adds the server interval to the monotonic
+request start, subtracting one millisecond for timestamp precision. This
+charges request, response and decoding time to the lifetime. Device clock
+skew or a clock change cannot extend it. The mounted controller also uses
+monotonic elapsed time for Retry-After. It owns one cancellable expiry
+timer and checks the deadline again on focus. Hiding, freezing or leaving
+the document withdraws the collection and aborts requests. Returning
+requires fresh session-authorised data, including after suspended timers.
+
+A page with 150 ms or less remaining is withheld because that is the
+normal reconciliation delay. An unusable deadline gets at most one
+automatic reconciliation. A repeated elapsed deadline leaves the page
+empty with an explicit Retry. The same deadline cannot revive a collection
+after its timer fired. Under high latency this can hide cards slightly
+early. Replacing results, retiring access or unmounting cancels obsolete
+work. Clients require a server that provides `serverNow`. Refresh old
+clients after a coordinated web rollout. Migration 044 and its privileges
+are unchanged.
+
 Live history reads retain only overlapping, continuously displayed slots
 and coalesce changes into a trailing read. Navigation and invalidation
 cancel obsolete work. No polling or additional sockets are used.
@@ -150,7 +199,7 @@ Verify the manifest with all three preflight roles before rollout. Roll back
 by disabling web, refreshing sessions, then disabling realtime. Retain the
 schema, privileges and lifecycle triggers. No production changes were made.
 
-## Qualification
+## Original TS-CHAT-025 qualification
 
 The isolated local PostgreSQL/PostGIS fixture used 1,001 room members,
 10,000 historical messages, 50,000 other owners' references and a viewer
@@ -213,6 +262,49 @@ anonymous volume and temporary configuration were removed. The three
 loopback ports were reusable and pre-existing containers and volumes were
 preserved.
 
+## TS-CHAT-025A verification
+
+The controller regressions use a simulated monotonic clock, independent
+wall-clock changes and explicitly released responses. Counts below refer
+to collection reads in each measured interval, excluding setup unless
+the initial read is specified.
+
+| Case | Observed requests |
+| --- | --- |
+| Device 24 hours fast, matching or 24 hours slow | One initial read before expiry in every case |
+| Repeated unusable deadlines | Initial read and one automatic reconciliation, then no reads for 60 simulated seconds |
+| Expired cursor on page two, three or Previous | One rejected continuation and one first-page request |
+| Page-one recovery fails | Two reads, then a third only on manual Retry with no cursor |
+| 100 hints during stale removal reconciliation | One write, one reconciliation read and one trailing read |
+| Expiry reconciliation returns 429 | Zero reads during the two-second cooldown, one at the deadline |
+
+The PostgreSQL integration suite checks the earliest eligible expiry across
+rooms and authenticates expired, tampered, wrong-owner and wrong-filter
+cursors. Chromium injects the typed cursor response and elapsed deadline
+at the transport boundary. It checks keyboard recovery, retained filters,
+page number, accessible feedback and a real competing session's remove
+and re-save. These cases avoid waiting ten minutes for a token to expire.
+
+### TS-CHAT-025A local results
+
+| Check | Result |
+| --- | --- |
+| `npm test` | 3,416 passed, zero skipped |
+| Focused bookmarks, pins and reactions | 52, 17 and 33 passed |
+| Bookmark, pin and reaction database suites | 19, 26 and 22 passed |
+| Search, reply and mention database suites | 33, 39 and 12 passed |
+| `npm run chat:test:bookmarks:browser` | One Chromium scenario passed on the final build |
+| Chat, messaging, deployment, realtime, realtime client and performance typechecks | All passed |
+| Lint, Next.js build and realtime build | All passed |
+
+The first ten controller regressions failed on the reviewed baseline.
+The corrected suite includes 41 new controller cases. The bookmark
+fixture measured 20.324 ms for page one, 21.009 ms for page two, 20.424 ms
+filtered, 22.861 ms for search and 1.277 ms for 200 indicators. These are
+individual local query timings. The cleanup audit found no fixture schemas,
+temporary roles or other client sessions in the three disposable databases.
+The test container, anonymous volume and temporary credentials were removed.
+
 ## Manual acceptance
 
 - [ ] Enable in staging with two accounts, two sessions for one participant and two rooms.
@@ -220,6 +312,9 @@ preserved.
 - [ ] Exercise a pin, a reaction, a reply and a mention. Keep a draft while opening the list.
 - [ ] Search, filter, clear and page in both directions. Open a historical original and check focus, highlighting and read cursor.
 - [ ] Remove from both entry points. Check focus after removing the last card and order after re-saving.
+- [ ] Expire a page-two cursor while filtering. Confirm the page-one announcement and retained filters.
+- [ ] Re-save from another session, then try the older removal. Check the newer save remains.
+- [ ] Change the device clock and background the tab across expiry. Verify withdrawal before reuse.
 - [ ] Test keyboard, screen reader and reduced motion at 320, 375, 768, 1280 and 1920 pixels.
 - [ ] Check a low quota, cleanup of hidden references and Retry-After during reconnect.
 - [ ] Block, revoke a session, switch accounts, leave and rejoin. Confirm no obsolete previews or controls.

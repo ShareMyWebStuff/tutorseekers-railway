@@ -165,4 +165,57 @@ test("private saved messages across two live rooms, history, recovery and withdr
   await page.getByRole("button",{name:"Next page"}).press("Enter");
   await page.getByRole("heading",{name:"Page 2"}).waitFor();assert.equal(await cards.count(),1);
   await page.getByRole("button",{name:"Previous page"}).press("Enter");await card("Reply example").waitFor();
+
+  const roomFilter=page.getByRole("combobox",{name:"Room",exact:true});
+  await roomFilter.selectOption(other);await field.fill("example");await field.press("Enter");
+  await untilTutor(()=>page.locator("h2:focus").isVisible(),"filtered results focus");
+  const requests:Record<string,unknown>[]=[];
+  await page.route("**/bookmarks/search",async route=>{
+    const body=route.request().postDataJSON();requests.push(body);
+    if(body.cursor)await route.fulfill({status:409,json:{ok:false,error:{code:"SAVED_CURSOR_EXPIRED"}}});
+    else await route.continue();
+  });
+  await page.getByRole("button",{name:"Next page"}).press("Enter");
+  const status=page.locator('main [role="status"]');
+  await status.filter({hasText:"back on the first page"}).waitFor();
+  assert.equal(requests.length,2);assert(requests[0].cursor);
+  assert.deepEqual(requests[1],{query:"example",roomId:other});
+  assert.equal(await field.inputValue(),"example");assert.equal(await roomFilter.inputValue(),other);
+  await page.getByRole("heading",{name:"Page 1"}).waitFor();
+  assert.equal(await page.getByRole("button",{name:"Previous page"}).count(),0);
+  await page.unrouteAll({behavior:"wait"});
+
+  // The browser has already submitted its removal when a second session
+  // removes and re-saves the same original. Forward the old capability intact.
+  const messageId=reply.message.id;
+  let writes=0;
+  await page.route("**/bookmarks/remove",async route=>{
+    writes++;
+    for(const saved of [false,true]){
+      const [item]=(await repo.bookmarks(actor,{roomId:other,context,ids:[messageId]})).items;
+      assert(await repo.setBookmark(actor,{roomId:other,context,messageId,revision:item.revision,saved}));
+    }
+    const response=await route.fetch();
+    assert.equal(response.status(),200);assert.deepEqual(await response.json(),{ok:true,changed:false});
+    await route.fulfill({response});
+  });
+  await card("Reply example").getByRole("button",{name:"Remove from saved"}).press("Enter");
+  await status.filter({hasText:"still saved"}).waitFor();
+  assert.equal(writes,1);assert.doesNotMatch(await status.innerText(),/Removed from saved/);
+  await card("Reply example").waitFor();
+  assert((await repo.bookmarks(actor,{roomId:other,context,ids:[messageId]})).items[0].saved);
+  await page.unrouteAll({behavior:"wait"});
+
+  // Exercise the real page with a database deadline already consumed in transit.
+  let elapsedReads=0;
+  await page.route("**/bookmarks/search",async route=>{
+    elapsedReads++;
+    const response=await route.fetch(),data=await response.json();
+    assert.equal(response.status(),200);assert(data.serverNow);
+    await route.fulfill({response,json:{...data,expiresAt:data.serverNow}});
+  });
+  await page.getByRole("button",{name:"Clear filters"}).press("Enter");
+  await retry.waitFor();assert.equal(elapsedReads,2);assert.equal(await cards.count(),0);
+  await page.unrouteAll({behavior:"wait"});
+  await retry.press("Enter");await card("Reply example").waitFor();
 });

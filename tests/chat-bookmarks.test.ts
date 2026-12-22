@@ -178,7 +178,7 @@ test("search supersession fences delayed previews, owner change and retirement c
   const calls:((response:Response)=>void)[]=[];
   const controller=createSavedController(randomUUID(),()=>new Promise(resolve=>calls.push(resolve)));
   t.after(()=>controller.dispose());
-  const response=(id:string)=>Response.json({ok:true,rooms:[{id:b,name:"Room"}],cleanup:revision,cursor:null,expiresAt:null,
+  const response=(id:string)=>Response.json({ok:true,rooms:[{id:b,name:"Room"}],cleanup:revision,cursor:null,serverNow:new Date().toISOString(),expiresAt:null,
     items:[{id,roomId:b,roomName:"Room",preview:"Example",displayName:"Author",reply:false,
       createdAt:new Date().toISOString(),savedAt:new Date().toISOString(),revision}]});
   void controller.start();controller.search({query:"Exam"});t.mock.timers.tick(610);

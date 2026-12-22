@@ -1,4 +1,5 @@
-import {savedPageSize,type BookmarkCommand,type BookmarkState,type SavedCriteria,type SavedPage} from "../../../shared/chat-bookmarks";
+import {savedExpiry} from "./saved-expiry";
+import {savedCursorExpired,savedPageSize,type BookmarkCommand,type BookmarkState,type SavedCriteria,type SavedPage} from "../../../shared/chat-bookmarks";
 import {messageWindow} from "./message-window";
 import {pinRequests} from "./pin-controller";
 
@@ -14,9 +15,13 @@ function parseBatch(data:unknown,ids:readonly string[]){
   }
   return {items:data.items as BookmarkState[]};
 }
+function timestamp(value:unknown):value is string {
+  return typeof value==="string" && value.length===24 && Number.isFinite(Date.parse(value))
+    && new Date(value).toISOString()===value;
+}
 function parsePage(data:unknown):SavedPage|undefined{
   if(!object(data)||data.ok!==true||!Array.isArray(data.items)||data.items.length>savedPageSize||
-    !(data.expiresAt===null||typeof data.expiresAt==="string"&&Number.isFinite(Date.parse(data.expiresAt)))||
+    !timestamp(data.serverNow)||!(data.expiresAt===null||timestamp(data.expiresAt))||
     !Array.isArray(data.rooms)||data.rooms.length>1000||!token(data.cleanup)||!(data.cursor===null||token(data.cursor)))return;
   const rooms=new Set<string>(),ids=new Set<string>();
   for(const room of data.rooms){
@@ -30,7 +35,7 @@ function parsePage(data:unknown):SavedPage|undefined{
       typeof row.savedAt!=="string"||!Number.isFinite(Date.parse(row.savedAt)))return;
     ids.add(row.id);
   }
-  return {items:data.items,rooms:data.rooms,cursor:data.cursor,cleanup:data.cleanup,expiresAt:data.expiresAt};
+  return {items:data.items,rooms:data.rooms,cursor:data.cursor,cleanup:data.cleanup,serverNow:data.serverNow,expiresAt:data.expiresAt};
 }
 function post(request:typeof fetch,path:string,context:string,body:unknown,signal:AbortSignal){
   return request("/api/chat-rooms/"+path,{method:"POST",cache:"no-store",credentials:"same-origin",redirect:"error",signal,
@@ -42,18 +47,73 @@ export function createBookmarkController(roomId:string,context:string,scope:stri
     empty:{items:[]},scope:"chat-bookmarks:"+scope,bookmarks:true,...view.options,
     send:(signal,command,requested)=>post(request,roomId+"/bookmarks"+(command?"/change":""),context,command??{ids:requested!.ids},signal),
     accepts:(list,c)=>list.items.some(item=>item.id===c.messageId&&item.revision===c.revision&&item.saved!==c.saved),
-    success:c=>c.saved?"Message saved.":"Removed from saved.",
+    success(command,changed){
+      if(changed)return command.saved?"Message saved.":"Removed from saved.";
+      return list=>{
+        const item=list.items.find(row=>row.id===command.messageId);
+        if(!item||item.saved!==command.saved)return "Your saved messages have been refreshed.";
+        return item.saved?"This message is already saved.":"This message is no longer saved.";
+      };
+    },
   });
   return {...requests,setWindow:view.bind(requests.windowChanged)};
 }
-export function createSavedController(scope:string,request:typeof fetch=fetch){
-  let criteria:SavedCriteria={query:""};
-  const requests=pinRequests<SavedPage,{messageId?:string;revision:string}>({
-    empty:{items:[],rooms:[],cursor:null,cleanup:"",expiresAt:null},scope:"chat-bookmarks:"+scope,bookmarks:true,
-    send:(signal,command)=>post(request,command?"bookmarks/remove":"bookmarks/search",scope,command??criteria,signal),
-    parse:parsePage,
+type Collection=SavedPage & {pageNumber:number;filtered:boolean};
+type Removal={messageId?:string;revision:string};
+export function createSavedController(scope:string,request:typeof fetch=fetch,now=()=>performance.now()){
+  let filters:Omit<SavedCriteria,"cursor">={query:""};
+  // The active cursor is always the last entry. React owns only the
+  // editable inputs, so a reset cannot leave a previous cursor behind.
+  const pages:(string|undefined)[]=[undefined];
+  const expiry=savedExpiry(now,()=>requests.retire());
+  const requests=pinRequests<Collection,Removal>({
+    empty:{items:[],rooms:[],cursor:null,cleanup:"",serverNow:"",expiresAt:null,pageNumber:1,filtered:false},
+    scope:"chat-bookmarks:"+scope,bookmarks:true,
+    send(signal,command){
+      if(command)return post(request,"bookmarks/remove",scope,command,signal);
+      expiry.begin();
+      return post(request,"bookmarks/search",scope,{...filters,cursor:pages.at(-1)},signal);
+    },
+    savedPage:{
+      now,cancel:expiry.cancel,
+      observe:expiry.observe,
+      recoverCursor(status,data){
+        if(status!==409||!pages.at(-1)||!object(data)||data.ok!==false||
+          !object(data.error)||data.error.code!==savedCursorExpired)return false;
+        pages.length=1;
+        return true;
+      },
+    },
+    parse(data){
+      const page=parsePage(data);
+      return page&&{...page,pageNumber:pages.length,filtered:!!filters.query||!!filters.roomId};
+    },
     accepts:(list,c)=>!!c.revision&&(c.messageId?list.items.some(item=>item.id===c.messageId&&item.revision===c.revision):list.cleanup===c.revision),
-    success:c=>c.messageId?"Removed from saved.":"Unavailable bookmarks cleared.",
+    success(command,changed){
+      // Do not indicate whether a bulk cleanup found any hidden references.
+      if(!command.messageId)return ()=>"Unavailable bookmark cleanup complete.";
+      if(changed)return "Removed from saved.";
+      return list=>list.items.some(item=>item.id===command.messageId)
+        ?"This message is still saved.":"Your saved messages have been refreshed.";
+    },
   });
-  return {...requests,search(next:SavedCriteria){criteria={...next};requests.retire();}};
+  return {
+    ...requests,
+    checkExpiry:expiry.check,
+    search({query,roomId}:Omit<SavedCriteria,"cursor">){
+      filters={query,roomId};pages.length=1;
+      expiry.reset();requests.retire();
+    },
+    next(){
+      const {cursor,busy}=requests.getSnapshot();
+      if(busy||!cursor||pages.length>=40)return;
+      pages.push(cursor);requests.retire();
+    },
+    previous(){
+      const {cleanup,busy}=requests.getSnapshot();
+      if(busy||!cleanup||pages.length<=1)return;
+      pages.pop();requests.retire();
+    },
+    retry(){expiry.reset();requests.retry();},
+  };
 }

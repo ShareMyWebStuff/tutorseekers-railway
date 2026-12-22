@@ -20,8 +20,33 @@ export function useBookmarkEvents(controller:{start(onUnauthorized:()=>void):unk
       }
     });
     const access=subscribeEvent("chat:unread-changed",value=>{if(isRoomUnreadChangedEvent(value)&&value.reset)withdraw();});
-    void controller.start(()=>unauthorized());
-    return ()=>{off();access();controller.stop();};
+    const start=()=>void controller.start(()=>unauthorized());
+    if(typeof owner!=="string"){
+      start();
+      return ()=>{off();access();controller.stop();};
+    }
+    // A browser may pause performance.now() as well as timers during
+    // suspension. Discard the page and require a fresh authenticated read.
+    let suspended=document.hidden;
+    const pause=()=>{suspended=true;controller.stop();};
+    const resume=()=>{
+      if(suspended&&!document.hidden){suspended=false;start();}
+    };
+    const visibility=()=>{if(document.hidden)pause();else resume();};
+    document.addEventListener("visibilitychange",visibility);
+    document.addEventListener("freeze",pause);
+    document.addEventListener("resume",resume);
+    window.addEventListener("pagehide",pause);
+    window.addEventListener("pageshow",resume);
+    if(!suspended)start();
+    return ()=>{
+      document.removeEventListener("visibilitychange",visibility);
+      document.removeEventListener("freeze",pause);
+      document.removeEventListener("resume",resume);
+      window.removeEventListener("pagehide",pause);
+      window.removeEventListener("pageshow",resume);
+      off();access();controller.stop();
+    };
   },[controller,active,scope,subscribeEvent,authority,owner]);
   return active;
 }
