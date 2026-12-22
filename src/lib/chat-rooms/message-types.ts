@@ -3,7 +3,7 @@ import type { PostingMuteStatus } from "../../../shared/chat-room-posting-mutes"
 import type { RoomAudience, RoomPostingMode, RoomVisibility } from "./types";
 import type { RoomReplyQuote } from "../../../shared/chat-room-replies";
 
-export type RoomChatMessage = import("../../../shared/chat-room-edits").EditRights & Readonly<{ mentions?:readonly import("../../../shared/chat-room-mentions").MentionView[]; id: string; body: string; createdAt: string; displayName: string; isOwnMessage: boolean; removed?: boolean; moderationRevision?: string;replyTo?:RoomReplyQuote }>;
+export type RoomChatMessage = import("../../../shared/chat-room-edits").EditRights & Readonly<{ attachments?:readonly import("../../../shared/chat-attachments").AttachmentCard[]; mentions?:readonly import("../../../shared/chat-room-mentions").MentionView[]; id: string; body: string; createdAt: string; displayName: string; isOwnMessage: boolean; removed?: boolean; moderationRevision?: string;replyTo?:RoomReplyQuote }>;
 export type RoomChatRoom = Readonly<{
   id: string; name: string; description: string | null; subject: string | null; educationLevel: string | null;
   rules: string | null; visibility: RoomVisibility; audience: RoomAudience; status: "active" | "locked" | "archived";
@@ -11,6 +11,7 @@ export type RoomChatRoom = Readonly<{
   canSend: boolean; readOnlyMessage: string | null; canLeave: boolean; canManage: boolean; canModerateMessages?: boolean; canManageMembers?: boolean;
   pinsEnabled?:boolean;
   bookmarksEnabled?:boolean;
+  attachmentLimits?:import("../../../shared/chat-attachments").AttachmentLimits;
   reactionLimit?:number;
   postingMute?: PostingMuteStatus; repliesEnabled?:boolean; mentionsEnabled?:boolean; mentionRecipientLimit?:number;
 }>;

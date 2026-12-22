@@ -1,3 +1,5 @@
+import {cards,attachmentIds} from "./attachments/data";
+import {limits,uploading} from "./attachments/config";
 import {acceptEdit,authorHistory,editPolicySql,editRights,editSettings,type EditCommand} from "./edits";
 import {latestRevisionSql} from "../../../shared/server/room-message-visibility-sql";
 import {bookmarkSettings,bookmarkBatch,changeBookmark,savedPage,removeSaved,requireSavedScope} from "./bookmarks";
@@ -72,11 +74,12 @@ export async function projectMessages(tx: ChatRoomTransaction, messages: readonl
   const projections = (await tx.client.query<{protected:boolean;frozen:boolean;caseRevision:string;id:string;spans:DecodedMentions["spans"];displayName:string;isReply:boolean;parentId:string|null;parentName:string;preview:string;parentRevision:string}>(roomReplyProjectionSql,[messages.map(m=>m.id),tx.context.room!.id,tx.context.membership!.historyStartSequence,tx.actor.identityId])).rows;
   const mentions=await mentionViews(tx,projections,messages);
   const byId=new Map(projections.map(p=>[p.id,p]));
-  return messages.map(message => ({ ...editRights(tx,auth,message,byId.get(message.id)), id: message.id, body: message.body, createdAt: message.createdAt,
+  const files=await cards(tx,[...new Set([...messages.filter(m=>!m.removed).map(m=>m.id),...projections.flatMap(p=>p.parentId?[p.parentId]:[])])]);
+  return messages.map(message => ({ ...(files.has(message.id)&&!message.removed?{attachments:files.get(message.id)}:{}), ...editRights(tx,auth,message,byId.get(message.id)), id: message.id, body: message.body, createdAt: message.createdAt,
     ...(mentions.has(message.id)?{mentions:mentions.get(message.id)}:{}),
     displayName: message.removed ? "Participant" : byId.get(message.id)?.displayName ?? "Former member",
     isOwnMessage: message.senderIdentityId === tx.actor.identityId, removed: message.removed === true, moderationRevision: message.moderationRevision ?? "0",
-    ...(!message.removed&&byId.get(message.id)?.isReply?{replyTo:byId.get(message.id)!.parentId?{status:"available" as const,id:byId.get(message.id)!.parentId!,displayName:byId.get(message.id)!.parentName,preview:byId.get(message.id)!.preview,moderationRevision:byId.get(message.id)!.parentRevision}:{status:"unavailable" as const}}:{}) }));
+    ...(!message.removed&&byId.get(message.id)?.isReply?{replyTo:byId.get(message.id)!.parentId?{status:"available" as const,id:byId.get(message.id)!.parentId!,displayName:byId.get(message.id)!.parentName,preview:roomReplyPreview((files.has(byId.get(message.id)!.parentId!)?"[Attachment] ":"")+byId.get(message.id)!.preview)||"Message unavailable",moderationRevision:byId.get(message.id)!.parentRevision}:{status:"unavailable" as const}}:{}) }));
 }
 
 export const retainedMessagesSql=`SELECT ${safeRoomMessageColumns()} FROM chat_room_message message ${latestRevisionSql()}
@@ -93,7 +96,7 @@ async function retainedMessages(auth:{actor:TrustedMessagingActor;secret:string}
 }
 function selectedReply(id:string|undefined,rows:readonly RoomChatMessage[]):{replyTarget?:RoomReplyQuote}{
   if(id===undefined)return{};const target=rows.find(m=>m.id===id&&!m.removed);
-  return{replyTarget:target?{status:"available",id:target.id,displayName:target.displayName,preview:roomReplyPreview(target.body),moderationRevision:target.moderationRevision??"0"}:{status:"unavailable"}};
+  return{replyTarget:target?{status:"available",id:target.id,displayName:target.displayName,preview:roomReplyPreview((target.attachments?.length?"[Attachment] ":"")+target.body)||"Message unavailable",moderationRevision:target.moderationRevision??"0"}:{status:"unavailable"}};
 }
 
 async function roomProjection(tx: ChatRoomTransaction): Promise<RoomChatRoom> {
@@ -102,6 +105,7 @@ async function roomProjection(tx: ChatRoomTransaction): Promise<RoomChatRoom> {
   const activeMembers = (await tx.client.query<{ count: number }>('SELECT count(*)::int AS count FROM chat_room_member WHERE "roomId"=$1 AND "membershipStatus"=\'active\'', [room.id])).rows[0].count;
   return { id: room.id, name: room.name, description: room.description, subject: room.subject, educationLevel: room.educationLevel,
     rules: room.rules, visibility: room.visibility, audience: room.audience, status: room.status as RoomChatRoom["status"], postingMode: room.postingMode,
+    ...(canSend&&uploading()?{attachmentLimits:limits()}:{}),
     ...(bookmarkSettings()?{bookmarksEnabled:true}:{}),
     ...(reactionLimit()?{reactionLimit:reactionLimit()}:{}),
     ...(pinLimit()?{pinsEnabled:true}:{}),
@@ -263,7 +267,7 @@ export function createRoomMessageRepository(pool: Pick<Pool, "connect">, options
         const visible=new Map(messages.filter(m=>!m.removed).map(m=>[m.id,m]));
         const items=ids.flatMap(id=>{
           const m=visible.get(id);
-          return m?[{id,displayName:m.displayName,preview:roomReplyPreview(m.body),createdAt:m.createdAt}]:[];
+          return m?[{id,displayName:m.displayName,preview:roomReplyPreview((m.attachments?.length?"[Attachment] ":"")+m.body)||"Message unavailable",createdAt:m.createdAt}]:[];
         });
         if(!canManagePins(tx.context))return {items};
         return {items,revision:codec().encode(actor,roomId,"pins",{...fence(tx),position:await nextPinRevision(tx)})};
@@ -335,15 +339,18 @@ export function createRoomMessageRepository(pool: Pick<Pool, "connect">, options
         return { allowedIds: updatedMessages.map(row => row.id), updatedMessages, reset, page: await page(actor, roomId, tx, reset ? {} : input, key),...selectedReply(replyTargetId,retained) };
       });
     },
-    send(actor: TrustedMessagingActor, input: Readonly<{ roomId: string; context: string; body: string; clientMessageId: string;mentions?:unknown;replyToMessageId?:string }>): Promise<RoomMessageSendResult> {
-      validateRoomFields(input, ["roomId", "context", "body", "clientMessageId","replyToMessageId","mentions"]); const roomId = validateRoomUuid(input.roomId), body = validateRoomMessageBody(input.body), key = validateRoomUuid(input.clientMessageId);
+    send(actor: TrustedMessagingActor, input: Readonly<{ roomId: string; context: string; body: string; clientMessageId: string;attachmentIds?:unknown;mentions?:unknown;replyToMessageId?:string }>): Promise<RoomMessageSendResult> {
+      validateRoomFields(input, ["roomId", "context", "body", "clientMessageId","replyToMessageId","mentions","attachmentIds"]);
+      const files=attachmentIds(input.attachmentIds);
+      const roomId = validateRoomUuid(input.roomId), body = files.length&&input.body===""?"":validateRoomMessageBody(input.body), key = validateRoomUuid(input.clientMessageId);
       const replyToMessageId=input.replyToMessageId===undefined?undefined:validateRoomUuid(input.replyToMessageId);
       const mentions=input.mentions===undefined?undefined:mentionCodec(secret(),actor,roomId).decode(body,input.mentions);
       return withChatRoomTransaction(pool, actor, { roomId, write: true, postingMute: true, targetUserIds:mentions?.claims.map(c=>c.userId) }, async tx => {
         const original = context(actor, roomId, tx, input.context);
         let saved: Awaited<ReturnType<typeof persistRoomMessageInTransaction>>;
         try {
-          saved = await persistRoomMessageInTransaction(tx, { roomId, generation: fence(tx).generation, body, key, mentions,...(replyToMessageId?{replyToMessageId}:{}),
+          saved = await persistRoomMessageInTransaction(tx, { roomId, generation: fence(tx).generation, body, key, mentions,
+            ...(files.length?{files:{ids:files,session:getMessagingActorIdentity(actor).sessionId}}:{}),...(replyToMessageId?{replyToMessageId}:{}),
             ...(original.admission === undefined ? {} : { replayGenerationFloor: original.generation }) });
         } catch (error) {
           // Canonical persistence retains its internal policy-denial contract.

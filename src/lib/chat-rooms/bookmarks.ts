@@ -1,3 +1,4 @@
+import {delivery} from "./attachments/config";
 import {latestRevisionSql} from "../../../shared/server/room-message-visibility-sql";
 import {createHash} from "node:crypto";
 import {savedPageSize,type BookmarkState,type BookmarkCommand,type SavedCard,type SavedPage} from "../../../shared/chat-bookmarks";
@@ -115,13 +116,14 @@ const eligible=`WITH hidden AS MATERIALIZED (${blockedRoomIdentitiesSql("$1::uui
  AND ${roomReadAccessSql({room:"r",member:"rm",user:"u",profile:"mp",owner:"tutor",ownerProfile:"op",identity:"$1",blockedIdentities:"hidden"})}
 )`;
 const utc=(column:string)=>`to_char(${column} AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`;
-export const savedPageSql=`${eligible},
+const savedSql=(files:boolean)=>`${eligible},
  page AS (
-   SELECT e.*,m."createdAt",m."senderIdentityId",left(m.body,360) AS preview,m."replyToMessageId" IS NOT NULL AS reply
-   FROM eligible e JOIN LATERAL (SELECT COALESCE(edited.body,original.body) AS body,original."createdAt",original."senderIdentityId",original."replyToMessageId"
+   SELECT e.*,m."createdAt",m."senderIdentityId",left(${files?`CASE WHEN m.names IS NULL THEN '' ELSE '[Attachment] ' END||`:""}m.body,360) AS preview,m."replyToMessageId" IS NOT NULL AS reply
+   FROM eligible e JOIN LATERAL (SELECT COALESCE(edited.body,original.body) AS body,${files?`(SELECT string_agg(a.name||' '||replace(a.name,'.',' '),' ') FROM chat_room_attachment a
+       WHERE a."messageId"=original.id AND a.status='attached') AS names,`:""}original."createdAt",original."senderIdentityId",original."replyToMessageId"
      FROM chat_room_message original ${latestRevisionSql("original")} WHERE original.id=e.id LIMIT 1) m ON true
    WHERE ($2::uuid IS NULL OR e."roomId"=$2)
-     AND ($3::text='' OR to_tsvector('simple',m.body) @@ plainto_tsquery('simple',$3))
+     AND ($3::text='' OR to_tsvector('simple',m.body${files?`||' '||coalesce(m.names,'')`:''}) @@ plainto_tsquery('simple',$3))
      AND ($4::timestamptz IS NULL OR (e."savedAt",e.id)<($4,$5::uuid))
    ORDER BY e."savedAt" DESC,e.id DESC LIMIT ${savedPageSize+1}
  )
@@ -134,6 +136,7 @@ export const savedPageSql=`${eligible},
  LEFT JOIN page p ON true LEFT JOIN messaging_identity ai ON ai.id=p."senderIdentityId"
  LEFT JOIN "user" author ON author.id=ai."userId" ORDER BY p."savedAt" DESC,p.id DESC`;
 
+export const savedPageSql=savedSql(false);
 export function savedCriteria(input:unknown){
   const data=validateRoomFields(input,["query","roomId","cursor"]);
   if(typeof data.query!=="string" || (data.cursor!==undefined && typeof data.cursor!=="string"))return invalid();
@@ -147,7 +150,7 @@ export async function savedPage(tx:ChatRoomTransaction,input:unknown,{actor,secr
   const after=cursor===undefined?null:codec.decode(actor,binding,"saved-page",cursor);
   if(after&&Number(after.expires)<=Date.now())throw new SavedCursorExpiredError();
   const {rows}=await tx.client.query<Omit<SavedCard,"revision">&{version:string;expiresAt:Date|null;rooms:SavedPage["rooms"];cutoff:string}>(
-    savedPageSql,[tx.actor.identityId,roomId,query,after?.time??null,after?.id??null]);
+    delivery()?savedSql(true):savedPageSql,[tx.actor.identityId,roomId,query,after?.time??null,after?.id??null]);
   const items=rows.filter(row=>row.id).slice(0,savedPageSize).map(({id,roomId,roomName,displayName,preview,createdAt,savedAt,reply,version})=>({
     id,roomId,roomName,displayName,preview,createdAt,savedAt,reply,
     revision:codec.encode(actor,id,"saved-remove",{version})

@@ -25,12 +25,19 @@ function matchingPage(edited:boolean) {
   (SELECT message.id,message."messageSequence" FROM ${source} WHERE (SELECT n FROM population)>100
     AND ${matches} ORDER BY message."messageSequence" DESC LIMIT $10)`;
 }
-export const roomSearchSql = `WITH selected AS MATERIALIZED (
-  (${matchingPage(false)}) UNION ALL (${matchingPage(true)})
+export const messageSearchSql = (files:boolean) => `WITH selected AS MATERIALIZED (
+  (${matchingPage(false)}) UNION${files?"":" ALL"} (${matchingPage(true)})
+  ${files?`UNION (SELECT message.id,message."messageSequence" FROM chat_room_message message
+    JOIN chat_room_attachment file ON file."messageId"=message.id AND file.status='attached'
+    WHERE ${searchPredicate} AND to_tsvector('simple'::regconfig,file.name||' '||replace(file.name,'.',' ')) @@ plainto_tsquery('simple'::regconfig,$6)
+      AND NOT EXISTS(SELECT FROM chat_room_moderation_case c WHERE c."messageId"=message.id AND c.protected)
+    GROUP BY message.id ORDER BY message."messageSequence" DESC LIMIT $10)`:""}
   ORDER BY "messageSequence" DESC LIMIT $10
 )
 SELECT message.id,message."messageSequence"::text,
-  left(ts_headline('simple'::regconfig,COALESCE(edited.body,message.body),plainto_tsquery('simple'::regconfig,$6),
+  left(ts_headline('simple'::regconfig,COALESCE(edited.body,message.body)${files?`||coalesce((SELECT ' '||string_agg(a.name,' ' ORDER BY ordinal)
+    FROM chat_room_attachment a WHERE a."messageId"=message.id AND a.status='attached'
+    AND NOT EXISTS(SELECT FROM chat_room_moderation_case c WHERE c."messageId"=message.id AND c.protected)),'')`:""},plainto_tsquery('simple'::regconfig,$6),
     'StartSel=, StopSel=, MaxFragments=1, MinWords=12, MaxWords=35, FragmentDelimiter= … '),240) AS preview,
   COALESCE(NULLIF(left(btrim(author.name),100),''),'Former member') AS "displayName",
   to_char(message."createdAt" AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS "createdAt",
@@ -39,6 +46,8 @@ SELECT message.id,message."messageSequence"::text,
   LEFT JOIN messaging_identity identity ON identity.id=message."senderIdentityId"
   LEFT JOIN "user" author ON author.id=identity."userId"
   ORDER BY message."messageSequence" DESC`;
+export const roomSearchSql=messageSearchSql(false);
+export const attachmentSearchSql=messageSearchSql(true);
 
 export function roomSearchWindowSql(direction:"target"|"older"|"newer") {
   const condition=direction==="target"?'message.id=$5::uuid':`message."messageSequence"${direction==="older"?"<":">"}$5::bigint`;

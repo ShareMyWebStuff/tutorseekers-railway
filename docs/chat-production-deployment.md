@@ -513,3 +513,44 @@ GRANT SELECT (revision)
    flag-off release or forward repair. If unavailable, take chat offline
    while repairing. Never delete revisions, rewrite originals or roll the
    database back to discard accepted evidence.
+
+## Group file release (TS-CHAT-027)
+
+Follow the [attachment runbook](ts-chat-027-handover.md) for limits, bucket
+isolation, scanner settings, rollback and acceptance tests. Leave both feature
+flags false throughout setup. Apply 046 after 045 with the migration role and
+verify the regenerated deployment manifest. Schedule the ALTER TABLE during
+a suitable lock window. Retain existing foundation grants. Substitute actual
+restricted role and schema names below. Keep the web and worker roles
+separate, with no inherited owner or public write rights.
+
+```sql
+GRANT SELECT ("attachmentIds"), INSERT ("attachmentIds")
+  ON chat_room_message TO chat_web;
+GRANT SELECT (id,"roomId","ownerId",admission,"sessionHash","requestId",name,
+  kind,bytes,status,created,expires,received,reason,artifacts,"messageId",ordinal),
+  INSERT ("roomId","ownerId",admission,"sessionHash","requestId",name,kind,bytes,expires),
+  UPDATE (status,checksum,"messageId",ordinal,published)
+  ON chat_room_attachment TO chat_web;
+GRANT SELECT ("ownerId",action,until_at,requests),
+  INSERT ("ownerId",action,until_at,requests), UPDATE (until_at,requests)
+  ON chat_attachment_rate_limit TO chat_web;
+GRANT USAGE ON SCHEMA public TO chat_file_worker;
+GRANT SELECT (id,kind,bytes,checksum,status,due,expires,attempts,lease,cleaned,"messageId"),
+  UPDATE (status,due,attempts,lease,approved,artifacts,reason,cleaned)
+  ON chat_room_attachment TO chat_file_worker;
+```
+
+The existing web grant for chat_room_message must cover all original columns
+for original-send comparison. The worker needs database CONNECT and the
+application search path. Neither role needs attachment DELETE. Avoid granting
+realtime or general maintenance access to file tables, attachment IDs,
+worker credentials or storage. Revoke any inherited default grants and verify
+effective column privileges. The preflight checks required web columns and
+realtime leaks. Check the separate worker role using the integration test and
+a staged canary. A worker health check alone cannot prove update privileges.
+
+Provision private storage, scanner and worker, check cleanup, deploy compatible
+realtime then web readers, validate with delivery first, and enable uploads
+last. Run the normal database, web and realtime preflights above. Roll back by
+pausing uploads while retaining compatible readers and durable evidence.

@@ -1,3 +1,4 @@
+import {attachmentIds} from "./attachments/data";
 import {EditError,editSettings} from "./edits";
 import {savedCursorExpired} from "../../../shared/chat-bookmarks";
 import {bookmarkSettings,BookmarkCapacityError,SavedCursorExpiredError,savedCriteria} from "./bookmarks";
@@ -75,6 +76,7 @@ function projectRoom(room: RoomChatRoom): RoomChatRoom {
     rules: room.rules, visibility: room.visibility, audience: room.audience, status: room.status, postingMode: room.postingMode,
     expiresAt: room.expiresAt, activeMembers: room.activeMembers, maxMembers: room.maxMembers, canSend: room.canSend,
     readOnlyMessage: room.readOnlyMessage, canLeave: room.canLeave, canManage: room.canManage,
+    ...(room.attachmentLimits?{attachmentLimits:room.attachmentLimits}:{}),
     ...(room.bookmarksEnabled?{bookmarksEnabled:true}:{}),
     ...(room.reactionLimit?{reactionLimit:room.reactionLimit}:{}),
     ...(room.pinsEnabled?{pinsEnabled:true}:{}),
@@ -85,7 +87,8 @@ function projectRoom(room: RoomChatRoom): RoomChatRoom {
 export function projectMessage(message: RoomChatMessage): RoomChatMessage {
   if(message.mentions!==undefined && (message.removed||!validMentions(message.body,message.mentions,true)))throw new MessageHttpError(503,"UNAVAILABLE");
   if(message.replyTo!==undefined&&(!isRoomReplyQuote(message.replyTo)||message.removed))throw new MessageHttpError(503,"UNAVAILABLE");
-  return { ...(message.editRevision && !message.removed?{editRevision:message.editRevision}:{}),
+  return { ...(message.attachments?.length&&!message.removed?{attachments:message.attachments.map(({id,name,kind,bytes,width,height})=>({id,name,kind,bytes,...(width&&height?{width,height}:{})}))}:{}),
+    ...(message.editRevision && !message.removed?{editRevision:message.editRevision}:{}),
     ...(message.isOwnMessage && !message.removed && message.editToken?{editToken:message.editToken,editUntil:message.editUntil,editServerNow:message.editServerNow}:{}),
     ...(message.isOwnMessage && !message.removed && message.canViewEdits?{canViewEdits:true}:{}),
     id: message.id, body: message.body, ...(message.mentions?{mentions:message.mentions.map(({start,end,label,isCurrentUser})=>({start,end,label,isCurrentUser}))}:{}), createdAt: message.createdAt, displayName: message.displayName, isOwnMessage: message.isOwnMessage,
@@ -263,10 +266,11 @@ export function createRoomMessageApi(dependencies: Dependencies) {
     },"mention-search"),
     send: (request: Request, id: string) => execute(request, "POST", true, async (service, context) => {
       managementSearchParameters(request, []);
-      const body = validateRoomFields(await readManagementJson(request), ["body", "clientMessageId","replyToMessageId","mentions"]);
+      const body = validateRoomFields(await readManagementJson(request), ["body", "clientMessageId","replyToMessageId","mentions","attachmentIds"]);
+      const files=attachmentIds(body.attachmentIds);
       if(body.mentions!==undefined && !validMentions(validateRoomMessageBody(body.body),body.mentions,false))throw new MessageHttpError(400,"INVALID_INPUT");
       const result = await service.repository.send(service.actor, { roomId: roomId(id), context,
-        body: validateRoomMessageBody(body.body), ...(body.mentions===undefined?{}:{mentions:body.mentions}), clientMessageId: validateRoomUuid(body.clientMessageId),...(body.replyToMessageId===undefined?{}:{replyToMessageId:validateRoomUuid(body.replyToMessageId)}) });
+        body: files.length&&(body.body===""||body.body===undefined)?"":validateRoomMessageBody(body.body), ...(files.length?{attachmentIds:files}:{}), ...(body.mentions===undefined?{}:{mentions:body.mentions}), clientMessageId: validateRoomUuid(body.clientMessageId),...(body.replyToMessageId===undefined?{}:{replyToMessageId:validateRoomUuid(body.replyToMessageId)}) });
       return json({ ok: true, result: projectSend(result) });
     }),
     authority: (request: Request, id: string) => execute(request, "POST", false, async (service, context) => {

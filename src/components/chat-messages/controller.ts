@@ -9,7 +9,7 @@ import { roomReplyPreview,type RoomReplyQuote } from "../../../shared/chat-room-
 export class RoomChatRequestError extends Error {
   constructor(readonly status: number, readonly code = "UNAVAILABLE", readonly retryAfterMs = roomRetryFallbackMs) { super("Room chat request failed."); }
 }
-export type ChatAttempt = Readonly<{ mentions?:readonly MentionSpan[]; id: string; body: string;replyToMessageId?:string }>;
+export type ChatAttempt = Readonly<{ attachmentIds?:readonly string[]; mentions?:readonly MentionSpan[]; id: string; body: string;replyToMessageId?:string }>;
 export type RoomChatSendFailure = "unknown" | "validation" | "rate-limit" | "conflict" | "posting-restricted" | "access-lost" | "infrastructure";
 export type RejectedChatAttempt = ChatAttempt & Readonly<{ kind: "validation" | "rate-limit" | "conflict" | "posting-restricted" }>;
 export const maximumRejectedMessages = 5;
@@ -37,6 +37,7 @@ export type RoomChatClock = Readonly<{ now(): number; setTimeout(callback: () =>
 const defaultClock: RoomChatClock = { now: () => Date.now(), setTimeout: (callback, delay) => globalThis.setTimeout(callback, delay), clearTimeout: timer => globalThis.clearTimeout(timer) };
 type Block = Readonly<{ items: readonly RoomChatMessage[]; before: string | null; after: string | null }>;
 export type RoomChatState = Readonly<{
+  sentAttachments?:readonly string[];
   access: "checking" | "ready" | "temporary" | "denied";
   room: RoomChatRoom | null; messages: readonly RoomChatMessage[]; ownMessages: readonly RoomChatMessage[];
   mentions:readonly Selection[];mentionsInvalidated:boolean;mentionEpoch:number;
@@ -136,7 +137,7 @@ export function createRoomChatController(initial: RoomChatSeed, transport: ChatT
     }
     moderation.set(id, { revision, removed });
   };
-  const redact = (message: RoomChatMessage, revision = projectionRevision(message)): RoomChatMessage => {const safe={ ...message, body: removedRoomMessageText, displayName: "Participant", removed: true, moderationRevision: revision.toString() };delete safe.editToken;delete safe.editUntil;delete safe.editServerNow;delete safe.editRevision;delete safe.canViewEdits;delete safe.mentions;delete safe.replyTo;return safe;};
+  const redact = (message: RoomChatMessage, revision = projectionRevision(message)): RoomChatMessage => {const safe={ ...message, body: removedRoomMessageText, displayName: "Participant", removed: true, moderationRevision: revision.toString() };delete safe.attachments;delete safe.editToken;delete safe.editUntil;delete safe.editServerNow;delete safe.editRevision;delete safe.canViewEdits;delete safe.mentions;delete safe.replyTo;return safe;};
   const concealReplies = () => {
     blocks = blocks.map(block => ({...block, items:block.items.map(concealQuote)}));
     if (state.replyTarget) replyVersion++;
@@ -505,7 +506,7 @@ export function createRoomChatController(initial: RoomChatSeed, transport: ChatT
       const clearComposer = ownsComposer(attempt);
       owners.delete(attempt);
       if (clearComposer) replyVersion++;
-      publish({ ownMessages: own, failed: state.failed.filter(failed => failed.id !== attempt.id), sending: false,
+      publish({ sentAttachments:attempt.attachmentIds, ownMessages: own, failed: state.failed.filter(failed => failed.id !== attempt.id), sending: false,
         ...(clearComposer ? {draft:"",replyTarget:null,mentions:[],mentionsInvalidated:false} : {}),
         movement: "sent", revision: state.revision + 1, notice: "Message sent." });
       trim("oldest");
@@ -662,14 +663,14 @@ export function createRoomChatController(initial: RoomChatSeed, transport: ChatT
     selectReply(message:RoomChatMessage){
       if(stopped||state.access!=="ready"||!state.quotesReady||!state.room?.canSend||!state.room.repliesEnabled)return false;
       const safe=protect(message);if(safe.removed)return false;replyVersion++;
-      publish({replyTarget:{status:"available",id:safe.id,displayName:safe.displayName,preview:roomReplyPreview(safe.body),moderationRevision:safe.moderationRevision??"0"},replyInvalidated:false,error:"",notice:"Reply selected. Your draft is unchanged.",revision:state.revision+1});return true;
+      publish({replyTarget:{status:"available",id:safe.id,displayName:safe.displayName,preview:roomReplyPreview((safe.attachments?.length?"[Attachment] ":"")+safe.body)||"Message unavailable",moderationRevision:safe.moderationRevision??"0"},replyInvalidated:false,error:"",notice:"Reply selected. Your draft is unchanged.",revision:state.revision+1});return true;
     },
     cancelReply(){replyVersion++;publish({replyTarget:null,replyInvalidated:false,notice:"Reply cancelled. Your draft is unchanged.",revision:state.revision+1});},
-    send() {
+    send(attachmentIds:readonly string[] = []) {
       if(state.mentionsInvalidated){publish({error:"Clear unavailable mentions before sending."});return Promise.resolve();}
       if(state.replyInvalidated){publish({error:"The original message is unavailable. Choose another original or cancel the reply before sending."});return Promise.resolve();}
-      if (!state.draft.trim() || [...state.draft].length > 10000 || /\u0000|\p{Cs}/u.test(state.draft)) { publish({ error: "Enter a message of up to 10,000 characters." }); return Promise.resolve(); }
-      const unresolved = state.failed.find(item => item.body === state.draft && sameMentions(item.mentions,state.mentions) && item.replyToMessageId === state.replyTarget?.id);
+      if ((!state.draft.trim() && !attachmentIds.length) || [...state.draft].length > 10000 || /\u0000|\p{Cs}/u.test(state.draft)) { publish({ error: "Enter a message of up to 10,000 characters." }); return Promise.resolve(); }
+      const unresolved = state.failed.find(item => item.body === state.draft && (item.attachmentIds??[]).join()===attachmentIds.join() && sameMentions(item.mentions,state.mentions) && item.replyToMessageId === state.replyTarget?.id);
       if (unresolved) {
         if (ownsComposer(unresolved)) return submit(unresolved);
         publish({error:"This matches an unconfirmed message. Choose Retry message to check it, or Dismiss reminder before sending a new copy."});
@@ -678,7 +679,7 @@ export function createRoomChatController(initial: RoomChatSeed, transport: ChatT
       const limitError=mentionLimitError(state.mentions,state.room?.mentionRecipientLimit);
       if(limitError){publish({error:limitError});return Promise.resolve();}
       if (state.failed.length >= 5) { publish({ error: "Retry your unconfirmed messages before sending another new message." }); return Promise.resolve(); }
-      return submit({ id: uuid(), body: state.draft,...(state.mentions.length?{mentions:state.mentions.map(({start,end,reference})=>({start,end,reference}))}:{}),...(state.replyTarget?{replyToMessageId:state.replyTarget.id}:{}) });
+      return submit({ id: uuid(), body: state.draft,...(attachmentIds.length?{attachmentIds:[...attachmentIds]}:{}),...(state.mentions.length?{mentions:state.mentions.map(({start,end,reference})=>({start,end,reference}))}:{}),...(state.replyTarget?{replyToMessageId:state.replyTarget.id}:{}) });
     },
     retry(id: string) { const attempt = state.failed.find(item => item.id === id); return attempt ? submit(attempt) : Promise.resolve(); },
     restoreRejected(id: string): boolean {

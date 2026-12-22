@@ -12,7 +12,7 @@ export function createEditProjection(now=()=>performance.now()){
     begin(){
       const owner=generation,started=now();
       return (message:Stamped)=>{
-        if(!message.editToken&&!message.canViewEdits)return;
+        if(!message.editToken&&!message.canViewEdits&&!message.attachments?.length)return;
         const until=Date.parse(message.editUntil??"");
         const server=typeof message.editServerNow==="string"?Date.parse(message.editServerNow):NaN;
         const lifetime=until-Date.parse(message.createdAt);

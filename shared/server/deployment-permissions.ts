@@ -11,7 +11,9 @@ const rate = (keys: string): Writes => ({ insert: fields(`${keys} windowExpiresA
 export const webWrites: Readonly<Record<string, Writes>> = {
   chat_room: { insert: fields("ownershipType ownerIdentityId createdByIdentityId name description rules subject educationLevel visibility audience status postingMode maxMembers expiresAt"), update: fields("name description rules subject educationLevel visibility audience status postingMode maxMembers expiresAt nextMessageSequence") },
   chat_room_member: { insert: fields("roomId identityId membershipRole"), update: fields("membershipRole membershipStatus restrictionRevision lastReadSequence") },
-  chat_room_message: { insert: fields("roomId senderIdentityId senderMembershipGeneration body clientMessageId replyToMessageId mentionSpans") },
+  chat_room_message: { insert: fields("roomId senderIdentityId senderMembershipGeneration body clientMessageId replyToMessageId mentionSpans attachmentIds") },
+  chat_room_attachment: { insert: fields("roomId ownerId admission sessionHash requestId name kind bytes expires"), update: fields("status checksum messageId ordinal published") },
+  chat_attachment_rate_limit: { insert: fields("ownerId action until_at requests"), update: fields("until_at requests") },
   chat_room_message_revision: { insert: fields("messageId roomId revision actorIdentityId clientEditId body mentionSpans") },
   chat_room_content_acceptance: { insert: fields("messageId identityId roomId fingerprint acceptedAt expiresAt revision"), update: ["messageId"], delete: true },
   chat_room_audit_event: { insert: fields("roomId actorIdentityId eventType targetIdentityId metadata pinMessageId") },
@@ -43,6 +45,7 @@ export const webWrites: Readonly<Record<string, Writes>> = {
 /** These projections deliberately omit unused bookkeeping columns. Other chat
  * projections use complete room/member/state records from the existing loaders. */
 export const webReadColumns: Readonly<Record<string, readonly string[]>> = {
+  chat_room_attachment: fields("id roomId ownerId admission sessionHash requestId name kind bytes status created expires received reason artifacts messageId ordinal"),
   chat_room_audit_event: fields("id roomId actorIdentityId eventType targetIdentityId metadata createdAt"),
   chat_room_message_pin: fields("roomId messageId createdAt active revision"),
   // ON CONFLICT arbiters and EXCLUDED expressions also require SELECT access.
@@ -72,12 +75,12 @@ export const realtimeProtected: readonly Protection[] = [
   ...columns("chat_room_posting_mute", "reasonCode imposedByIdentityId revokedByIdentityId authority imposedAt createdAt updatedAt version", "posting moderation provenance"),
   ...columns("chat_room_member", "lastReadSequence lastReadAt", "private room read activity"),
   ...columns("chat_room_message_reaction", "reactionCode active revision admissionAt", "private reaction state"),
-  ...columns("chat_room_message", "body clientMessageId senderMembershipGeneration replyToMessageId mentionSpans", "stored message content and client metadata"),
+  ...columns("chat_room_message", "body clientMessageId senderMembershipGeneration replyToMessageId mentionSpans attachmentIds", "stored message content and client metadata"),
   ...columns("message", "body", "stored private message content"),
   ...columns("session", "token ipAddress userAgent impersonatedBy", "authentication and session metadata"),
   ...columns("user", "email emailVerified image banReason", "private account information"),
   ...["account", "verification"].map(table => ({ table, column: null, category: "authentication credentials" })),
-  ...["chat_room_message_revision", "chat_room_message_bookmark", "chat_room_message_pin", "chat_room_audit_event", "chat_room_restriction", "chat_room_member_moderation_operation"].map(table => ({ table, column: null, category: "membership evidence and audit history" })),
+  ...["chat_attachment_rate_limit", "chat_room_attachment", "chat_room_message_revision", "chat_room_message_bookmark", "chat_room_message_pin", "chat_room_audit_event", "chat_room_restriction", "chat_room_member_moderation_operation"].map(table => ({ table, column: null, category: "membership evidence and audit history" })),
   ...["chat_room_admin_create_request", "chat_room_tutor_create_request", "chat_room_invitation", "chat_room_membership_request",
     ...Object.keys(webWrites).filter(table => table.endsWith("_rate_limit"))].map(table => ({ table, column: null, category: "private workflow and operation metadata" })),
 ];

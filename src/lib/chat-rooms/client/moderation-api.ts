@@ -42,11 +42,13 @@ export function isModerationQueue(value: unknown): value is RoomModerationQueue 
     && Array.isArray(value.items) && value.items.length <= 25 && value.items.every(summary)
     && new Set(value.items.map(item => item.id)).size === value.items.length && (value.nextCursor === null || text(value.nextCursor, 4096)) && counter(value.total) && counter(value.outstanding);
 }
+import {validCards} from "../../../../shared/chat-attachments";
 function evidence(value: unknown): value is RoomModerationEvidence {
-  return object(value) && fields(value, ["caseId", "revision", "message", "actions", "nextCursor",...("versions" in value?["versions"]:[]),...("pin" in value?["pin"]:[])])
+  return object(value) && fields(value, ["caseId", "revision", "message", "actions", "nextCursor",...("attachments" in value?["attachments"]:[]),...("versions" in value?["versions"]:[]),...("pin" in value?["pin"]:[])])
+    && (!("attachments" in value)||validCards(value.attachments))
     && (!("versions" in value)||validEditHistory(value.versions,true))
     && (!("pin" in value) || object(value.pin) && fields(value.pin,["pinned","revision"]) && typeof value.pin.pinned==="boolean" && text(value.pin.revision,1600)) && uuid(value.caseId) && counter(value.revision) && (value.nextCursor === null || text(value.nextCursor, 4096)) && object(value.message) && fields(value.message, ["id", "body", "createdAt", "authorLabel", "removed"])
-    && uuid(value.message.id) && text(value.message.body, 10000) && date(value.message.createdAt) && nullableName(value.message.authorLabel) && typeof value.message.removed === "boolean"
+    && uuid(value.message.id) && (value.message.body===""||text(value.message.body, 10000)) && date(value.message.createdAt) && nullableName(value.message.authorLabel) && typeof value.message.removed === "boolean"
     && Array.isArray(value.actions) && value.actions.length <= 30 && value.actions.every(audit);
 }
 function reporters(value: unknown): value is RoomModerationReporterDetails {
