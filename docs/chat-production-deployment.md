@@ -521,6 +521,11 @@ to pass for the reviewed revision. The [automated security suite](ts-chat-027-ha
 uses disposable PostGIS, MinIO and ClamAV. Production enablement still needs
 separate Cloudflare R2 staging qualification and explicit release approval.
 
+Before starting a monitored worker, provision the [read-only monitor role](chat-attachment-operations.md#private-configuration)
+and supply CHAT_ATTACHMENT_MONITOR_DATABASE_URL. Verify `npm run --silent chat:attachments:status`
+from an independent private process. Check the queue and flags even during
+rollback. Keep attachment diagnostics separate from web readiness.
+
 Follow the [attachment runbook](ts-chat-027-handover.md) for limits, bucket
 isolation, scanner settings, rollback and acceptance tests. Leave both feature
 flags false throughout setup. Apply 046 after 045, then 047 with the migration

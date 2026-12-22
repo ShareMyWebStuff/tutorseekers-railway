@@ -16,6 +16,9 @@ import {createRoomSearchRepository} from "../../src/lib/chat-rooms/search-reposi
 import {createMessagingRepository} from "../../src/lib/messaging/repository";
 import type {Scanner} from "../../src/lib/chat-rooms/attachments/scanner";
 
+import {monitorSettings} from "../../src/lib/chat-rooms/attachments/config";
+import {queueParams,queueSql,readQueue,type Queue} from "../../src/lib/chat-rooms/attachments/queue";
+
 async function setup(t:TestContext){
   const f=await replyFixture(t);
   replyEnvironment(t,{CHAT_ATTACHMENTS_ENABLED:"true",CHAT_ATTACHMENT_DELIVERY_ENABLED:"true",
@@ -30,7 +33,8 @@ async function setup(t:TestContext){
   const bytes=Buffer.from("Private geometry exercise");
   const meta=()=>({requestId:randomUUID(),name:"Worksheet.txt",type:"text/plain",bytes:bytes.length});
   const put=(id:string,content=bytes)=>upload(files(),store,id,new Request("http://localhost/content",{method:"PUT",body:new Uint8Array(content)}));
-  const work=(scanner:Scanner=clean)=>workOnce(f.pool,job=>processFile(job,store,scanner,new AbortController().signal));
+  const work=(scanner:Scanner=clean,onExhausted?:()=>void)=>
+    workOnce(f.pool,job=>processFile(job,store,scanner,new AbortController().signal),onExhausted);
   const stage=async()=>{
     const {id}=await files().initiate(meta());
     await put(id);assert.equal(await work(),"approved");return id;
@@ -326,11 +330,12 @@ test("scanner faults back off, exhaust three leases and never grant delivery or 
         "UPDATE chat_room_attachment SET status='scanning',due=clock_timestamp() WHERE id=$1 AND status='queued'", [id]);
       assert.equal(update.rowCount, 1);
     }
-    let called = false;
+    let called = false, exhausted = 0;
     assert.equal(await f.work({
       async ready() { if (!index) { called = true; throw Error(failure); } },
       async scan() { called = true; throw Error(failure); },
-    }), "processing_failure");
+    },()=>{exhausted++;}), "processing_failure");
+    assert.equal(exhausted,index===2?1:0);
     assert(called);
     const { rows: [row] } = await f.pool.query(
       "SELECT status,reason,approved,artifacts,attempts,due>clock_timestamp() AS delayed FROM chat_room_attachment WHERE id=$1", [id]);
@@ -340,5 +345,113 @@ test("scanner faults back off, exhaust three leases and never grant delivery or 
     await assert.rejects(f.publish([id]));
     await assert.rejects(f.files(f.p, f.peer).resolve(id, false));
     assert(!f.objects.has(id + "download"));
+  }
+});
+
+test("restricted queue snapshot observes claims without blocking or touching retained evidence",async t=>{
+  const f=await setup(t),role="files_monitor_"+f.schema.slice(-32);
+  const first=await f.stage(),second=await f.stage();
+  await f.publish([first,second]);
+  await f.pool.query("UPDATE chat_room_attachment SET status='withdrawn' WHERE id=$1",[second]);
+  const url=new URL(f.connectionString);
+  url.searchParams.set("options","-c search_path="+f.schema+" -c role="+role);
+  const restricted=new Pool({connectionString:url.href});
+  await f.pool.query("CREATE ROLE "+role+" NOLOGIN");
+  try{
+    await f.pool.query(`GRANT USAGE ON SCHEMA "${f.schema}" TO ${role};
+      GRANT SELECT(status,due,expires,received,attempts,reason,approved,cleaned,"messageId")
+      ON chat_room_attachment TO ${role}`);
+    const read=()=>readQueue(url.href,monitorSettings(),AbortSignal.timeout(5000));
+    assert.equal((await read()).outstanding,0);
+    await assert.rejects(restricted.query("UPDATE chat_room_attachment SET due=now()"),{code:"42501"});
+    await assert.rejects(restricted.query("SELECT id FROM chat_room_attachment"),{code:"42501"});
+    const {id}=await f.files().initiate(f.meta());
+    assert.equal((await read()).reserved,1);
+    await f.files().begin(id);
+    assert.equal((await read()).uploading,1);
+    await f.files().complete(id,digest(f.bytes));
+    const before=await f.pool.query("SELECT * FROM chat_room_attachment ORDER BY id");
+    const locker=await f.pool.connect();
+    try{
+      await locker.query("BEGIN");
+      await locker.query("SELECT id FROM chat_room_attachment WHERE id=$1 FOR UPDATE",[id]);
+      const q=await read();
+      assert.equal(q.eligible,1);
+      assert.equal(q.queued,1);
+    }finally{await locker.query("ROLLBACK");locker.release();}
+    assert.deepEqual((await f.pool.query("SELECT * FROM chat_room_attachment ORDER BY id")).rows,before.rows);
+    let during:Queue|undefined;
+    assert.equal(await workOnce(f.pool,async()=>{
+      during=await read();
+      throw Error("Synthetic failure");
+    }),"processing_failure");
+    assert.equal(during?.scanning,1);
+    assert.equal(during?.oldestSeconds,null);
+    const delayed=await read();
+    assert.equal(delayed.retrying,1);
+    assert.equal(delayed.eligible,0);
+    assert.equal(delayed.reclaimable,0);
+    const old=await f.pool.query(`INSERT INTO chat_room_attachment
+      ("roomId","ownerId",admission,"sessionHash","requestId",name,kind,bytes,created,expires,due)
+      SELECT "roomId","ownerId",admission,"sessionHash",gen_random_uuid(),name,kind,bytes,
+        now()-interval '1 hour',now()-interval '1 minute',now()-interval '2 minutes'
+      FROM chat_room_attachment WHERE id=$1 RETURNING id`,[id]);
+    const stale=[old.rows[0].id];
+    await f.pool.query("UPDATE chat_room_attachment SET status='uploading' WHERE id=$1",stale);
+    await f.pool.query("UPDATE chat_room_attachment SET status='queued',checksum=repeat('a',64) WHERE id=$1",stale);
+    await f.pool.query("UPDATE chat_room_attachment SET status='scanning',attempts=3 WHERE id=$1",stale);
+    assert.equal((await read()).overdue,1);
+    let retired;
+    await cleanup(f.pool,f.store,false,counts=>{retired=counts;});
+    assert.deepEqual(retired,{overdue:1,exhausted:1});
+    assert.equal((await read()).expiredUnapproved,1);
+  }finally{
+    await restricted.end();
+    await f.pool.query(`DROP OWNED BY ${role}; DROP ROLE ${role}`);
+  }
+});
+
+test("statement-time queue boundaries and plan with a large retained history",async t=>{
+  const f=await chatFixture(t,{statementTimeoutMs:30000});
+  const client=await f.pool.connect();
+  try{
+    // Clone the real indexes without triggers or foreign keys for synthetic
+    // history. Pin the clock for exact boundaries, explain the production SQL.
+    await client.query(`CREATE TEMP TABLE chat_room_attachment
+      (LIKE "${f.schema}".chat_room_attachment INCLUDING DEFAULTS INCLUDING INDEXES)`);
+    const insert=`INSERT INTO chat_room_attachment ("roomId","ownerId",admission,"sessionHash",
+      "requestId",name,kind,bytes,created,received,expires,status,due,attempts,reason,"messageId")
+      SELECT gen_random_uuid(),gen_random_uuid(),now(),repeat('a',64),gen_random_uuid(),'Test.txt','txt',1,
+      now()-interval '1 hour',now()-age*interval '1 second',now()+ttl*interval '1 second',
+      state,now()+delay*interval '1 second',tries,why,msg FROM `;
+    await client.query(insert+`(SELECT 3600, -600, CASE WHEN i%2=0 THEN 'attached' ELSE 'withdrawn' END,
+      -600,1,NULL::text,gen_random_uuid() FROM generate_series(1,20000) i)
+      AS history(age,ttl,state,delay,tries,why,msg)`);
+    await client.query("BEGIN");
+    await client.query(insert+`(VALUES
+      (120,1000,'queued',0,0,NULL,NULL::uuid),
+      (300,1000,'queued',0,0,NULL,NULL),
+      (80,20,'queued',0,0,NULL,NULL),
+      (400,800,'scanning',1,1,NULL,NULL),
+      (410,800,'queued',1,2,'service',NULL),
+      (60,800,'scanning',-30,1,NULL,NULL),
+      (360,0,'scanning',-100,3,NULL,NULL),
+      (450,0,'queued',-1,0,NULL,NULL),
+      (450,-301,'expired',-301,0,NULL,NULL),
+      (450,-300,'rejected',-300,3,'service',NULL)
+      ) AS active(age,ttl,state,delay,tries,why,msg)`);
+    await client.query("ANALYZE chat_room_attachment");
+    const params=queueParams(monitorSettings());
+    const q=(await client.query<Queue>(queueSql.replaceAll("statement_timestamp()","now()"),params)).rows[0];
+    assert.deepEqual(q,{outstanding:10,reserved:0,uploading:0,ready:0,queued:4,eligible:4,scanning:1,
+      oldestSeconds:300,warning:3,critical:1,retrying:1,repeated:1,exhausted:2,expiredLeases:2,staleLeases:2,
+      approachingExpiry:1,overdue:2,expiredUnapproved:1,expired:4,reclaimable:4,cleanupDue:1,cleanupLate:0});
+    const plan=(await client.query("EXPLAIN (ANALYZE,BUFFERS,FORMAT JSON) "+queueSql,params)).rows[0]["QUERY PLAN"][0];
+    assert.match(JSON.stringify(plan),/Index (Only )?Scan/);
+    t.diagnostic(`20000 retained, 10 live, ${plan.Plan.Plans[0]["Node Type"]}, ${plan.Plan.Plans[0]["Actual Rows"]} rows, ${plan["Execution Time"]} ms, ${plan.Plan["Local Hit Blocks"]} local hits`);
+  }finally{
+    await client.query("ROLLBACK");
+    await client.query("DROP TABLE IF EXISTS pg_temp.chat_room_attachment");
+    client.release();
   }
 });

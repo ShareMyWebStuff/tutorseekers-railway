@@ -377,6 +377,12 @@ automatic participant evidence deletion. Back up the database and both
 buckets consistently. Unknown objects are reported only. Monitor private
 scratch space and recycle crash leftovers outside live requests.
 
+For TS-CHAT-029 see the [operational guide](chat-attachment-operations.md)
+for the monitor role, worker transition logs, CLI, thresholds and recovery.
+Use `npm run --silent chat:attachments:status` with private service variables.
+This samples the current queue. The inventory and byte report remain separate.
+Operators must arrange independent scheduling and external alert delivery.
+
 Alert on scanner freshness, failed health, backlog age approaching reservation
 expiry, repeated processing failures, rising rejection and 429 rates, sustained
 worker restarts, cleanup failures and orphan counts. Track pending and

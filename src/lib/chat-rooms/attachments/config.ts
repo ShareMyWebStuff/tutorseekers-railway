@@ -19,6 +19,21 @@ export const limits=()=>({
 });
 export const quota=()=>({...limits(),daily:number("DAILY_BYTES",104857600,1,1073741824),
   rate:number("UPLOADS_PER_MINUTE",10,1,60),ttl:number("PENDING_TTL_MINUTES",30,5,120)});
+export const maxSignatureHours=72;
+export function monitorSettings(){
+  const warning=number("QUEUE_WARN_SECONDS",120,1,7200);
+  const critical=number("QUEUE_CRITICAL_SECONDS",300,2,7200);
+  const timeout=number("PROBE_TIMEOUT_MS",3000,100,10000);
+  const deadline=number("STATUS_TIMEOUT_MS",10000,200,30000);
+  if(warning>=critical||timeout>deadline)invalid();
+  return {warning,critical,timeout,deadline,
+    signatureHours:number("SIGNATURE_WARN_HOURS",48,1,maxSignatureHours-1),
+    expiryPercent:number("EXPIRY_WARN_PERCENT",80,1,99),
+    grace:number("LEASE_GRACE_SECONDS",30,1,240),
+    cleanup:number("CLEANUP_WARN_COUNT",10,1,10000),
+    interval:number("MONITOR_INTERVAL_SECONDS",60,15,3600),
+  };
+}
 export function scannerSettings(){
   const host=process.env.CHAT_ATTACHMENT_SCANNER_HOST??"";
   if(!/^[a-zA-Z0-9][a-zA-Z0-9.-]{0,252}$/.test(host))invalid();
