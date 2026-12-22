@@ -249,14 +249,15 @@ test("device clock changes do not grant edits after server expiry",{timeout:1500
   assert.equal(await item.count(),0);assert.equal(posts,1);
 });
 
-for(const scenario of ["limited","unavailable","expired","withdrawn","cancel"] as const)
+for(const scenario of ["limited","unavailable","expired","withdrawn","cancel",401,403,429] as const)
 test("concealed saved edit recovery "+scenario,{timeout:180000},async t=>{
   replyEnvironment(t,{CHAT_MESSAGE_EDITING_ENABLED:"true",CHAT_MESSAGE_EDIT_WINDOW_MINUTES:"15",
     CHAT_MESSAGE_EDIT_MAX_REVISIONS:"5",CHAT_MESSAGE_EDIT_LIMIT_PER_MINUTE:"20",CHAT_MESSAGE_BOOKMARKS_ENABLED:"true"});
   const f=await moderationBrowserFixture(t),roomId=f.moderationRooms.ordinary.id,other=f.moderationRooms.safeguarding.id;
   const unrelated=(await f.sendModerationMessage(other,"Another lesson","guardian")).message.id;
   const original=(await f.sendModerationMessage(roomId,"My earlier message","guardian")).message.id;
-  const combined=scenario==="expired";
+  const authorityStatus=typeof scenario==="number"?scenario:null;
+  const combined=scenario==="expired"||authorityStatus!==null;
   if(combined)await f.pool.query(`INSERT INTO chat_room_message("roomId","senderIdentityId","senderMembershipGeneration",body)
     SELECT $1,$2,0,'Course topic '||n FROM generate_series(1,30)n`,[roomId,f.members.student.identityId]);
   const target=combined?(await f.sendModerationMessage(roomId,"My saved lesson","guardian")).message.id:original;
@@ -287,7 +288,15 @@ test("concealed saved edit recovery "+scenario,{timeout:180000},async t=>{
   const progress=async()=>(await f.pool.query('SELECT "lastReadSequence" FROM chat_room_member WHERE "identityId"=$1 AND "roomId"=$2',
     [f.members.guardian.identityId,roomId])).rows[0].lastReadSequence;
   const before=await progress();
-  let mutations=0,verifiedExpiry=false;
+  let mutations=0,verifiedExpiry=false,authorityReads=0;
+  if(authorityStatus)await page.route("**/messages/authority",async route=>{
+    const body=route.request().postDataJSON();
+    if(body.replyTargetId===original&&body.ids.length===1&&body.ids[0]===original&&++authorityReads===1){
+      await route.fulfill({status:authorityStatus,headers:authorityStatus===429?{"Retry-After":"2"}:{},body:""});
+      return;
+    }
+    await route.continue();
+  });
   const requests:{messageId:string;saved:boolean;cursor?:string}[]=[];
   page.on("request",r=>{if(r.url().endsWith("/edit"))mutations++;});
   await page.route("**/messages/search-context",async route=>{
@@ -301,7 +310,7 @@ test("concealed saved edit recovery "+scenario,{timeout:180000},async t=>{
       verifiedExpiry=true;
       await route.fulfill({response});return;
     }
-    if(requests.length===(combined?2:1)){
+    if(!authorityStatus&&requests.length===(combined?2:1)){
       const limited=scenario==="limited";
       await route.fulfill({status:limited?429:503,headers:limited?{"Retry-After":"2"}:{},
         json:{ok:false,error:{code:limited?"RATE_LIMITED":"UNAVAILABLE"}}});return;
@@ -310,10 +319,27 @@ test("concealed saved edit recovery "+scenario,{timeout:180000},async t=>{
   });
   await f.reportMessage(peer.page,other,unrelated,"child_safeguarding");
   const retry=page.getByRole("button",{name:"Check editing access"});
+  if(authorityStatus===401||authorityStatus===403){
+    await page.getByRole("heading",{name:"Room chat unavailable"}).waitFor();
+    assert(verifiedExpiry);
+    assert.equal(authorityReads,1);assert.equal(requests.length,2);
+    assert.deepEqual(requests[1],{messageId:target,saved:true});
+    assert.equal(await retry.count(),0);assert.equal(await input.count(),0);
+    assert.equal(await page.getByRole("button",{name:"Check message access"}).count(),0);
+    assert.equal(await row(original).count(),0);assert.equal(await row(target).count(),0);
+    assert(!(await page.locator("body").textContent())?.includes("Unsent Δ"));
+    assert(!(await page.locator("body").ariaSnapshot()).includes("Unsent Δ"));
+    assert.equal(mutations,0);assert.equal(await progress(),before);
+    return;
+  }
   await retry.waitFor();
-  if(scenario==="limited"){
+  if(scenario==="limited"||authorityStatus===429){
     assert(await retry.isDisabled());await page.getByText(/Please wait before checking editing access/).waitFor();
+    assert.equal(await input.count(),0);
+    assert(!(await page.locator("body").textContent())?.includes("Unsent Δ"));
+    assert(!(await page.locator("body").ariaSnapshot()).includes("Unsent Δ"));
     await untilTutor(async()=>await retry.isEnabled(),"Editing access cooldown failed to release");
+    if(authorityStatus===429)assert.equal(authorityReads,1);
   }
   await page.getByText(/Your draft has been kept temporarily/).waitFor();
   assert.equal(await input.count(),0);
@@ -331,7 +357,7 @@ test("concealed saved edit recovery "+scenario,{timeout:180000},async t=>{
   }
   if(scenario==="withdrawn")await f.reportMessage(peer.page,roomId,original,"child_safeguarding");
   if(scenario==="cancel")await page.getByRole("button",{name:"Cancel edit"}).click();
-  await page.getByRole("button",{name:combined||scenario==="cancel"?"Check message access":"Check editing access"}).press("Enter");
+  await page.getByRole("button",{name:scenario==="expired"||scenario==="cancel"?"Check message access":"Check editing access"}).press("Enter");
   if(scenario==="cancel"){
     await row(original).waitFor();
     assert.equal(await input.count(),0);
@@ -354,6 +380,7 @@ test("concealed saved edit recovery "+scenario,{timeout:180000},async t=>{
   }
   assert.equal(await composer.inputValue(),"Unsent composer question");
   assert.equal(await progress(),before);
+  if(authorityStatus===429)assert.equal(authorityReads,2);
   assert.equal(mutations,0);assert.equal(requests.length,combined?3:2);
   for(const request of requests.slice(combined?1:0))assert.deepEqual(request,{messageId:target,saved:true});
 });

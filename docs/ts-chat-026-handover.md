@@ -457,6 +457,49 @@ serially. The cleanup audit found no fixture schemas, temporary roles or
 client sessions across the three test databases. The disposable container,
 anonymous volume and private fixture credentials were removed.
 
+## TS-CHAT-026C · Authority status and cooldowns (CHAT-R65)
+
+At `5bf0a9a`, the shared transport decoded JSON first. A blank or
+unexpected body turned a denied or rate-limited authority read into a
+temporary failure. The new tests reproduced all 21 nonstandard combinations
+of HTTP 401, 403 and 429 on the reviewed version.
+
+Only the read-only `/messages/authority` path classifies those statuses
+before decoding. A 401 or 403 retires the editor and navigation position
+and invokes the existing room denial handler. A 429 keeps the draft hidden
+and uses `roomRetryAfterMs` (1–300 seconds, 5-second fallback). An allowed
+ID with a missing message projection cannot authorise editing. The user
+can retry that incomplete read. No proxy text is shown.
+
+Both authority and send use POST. Sends still require a trusted error
+envelope to establish rejection, including posting restrictions. Ambiguous
+responses preserve the text and original `clientMessageId` for explicit
+retry. Seven send regressions covered malformed responses, interruption
+and cancellation. No server contract or deployment change is required.
+
+The 24 status/body combinations passed with real Response objects. Counts
+below start after the failed independent read and exclude unrelated session
+and realtime traffic. All cases produced zero automatic edit submissions.
+
+| Independent read | Additional requests |
+| --- | --- |
+| 401 or 403 | 0, including after re-enabling the retired controller |
+| 429 with a 30-second delay | 0 at 0 and 29,999 ms, through 100 resets, content hints and retry attempts, and on timer expiry |
+| Manual recovery at 30,000 ms or after a 503 | 1 cursor-free context with `saved: true` and 1 check for the edited message |
+
+Authenticated Chromium tests sent a real expired cursor to the API and
+injected errors on the independent read for the edited ID. Empty 401 and 403 responses
+removed the editor and history. An empty 429 disabled retry for the
+two-second test cooldown. The draft stayed out of DOM text and the
+accessibility snapshot. Manual recovery restored the exact draft and
+required review of a concurrent revision. These simulated HTTP failures
+do not test an external proxy configuration.
+
+Local validation passed with 3,552 unit tests, 20 editing database tests
+and 55 browser checks across editing, messages, live, reliability, search
+and bookmarks. Lint, six typechecks, both builds and the disposable
+database cleanup audit passed.
+
 ## Manual acceptance
 
 - With editing off, check there are no participant actions or editing requests.

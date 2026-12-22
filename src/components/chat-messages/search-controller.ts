@@ -59,7 +59,7 @@ export function createRoomSearchController(transport:SearchTransport,denied:()=>
       ...(state.status==="searching"?{status:settledStatus()}:{}),notice:""});};
   const failure=(error:unknown)=>{
     if(error instanceof RoomChatRequestError) {
-      if(error.status===401 || error.status===403 || error.status===404 && error.code!=="MESSAGE_UNAVAILABLE") { cancel();clearTimer();ready=false;update({...initial});denyAccess();return; }
+      if(error.status===401 || error.status===403 || error.status===404 && error.code!=="MESSAGE_UNAVAILABLE") { controller.deny();denyAccess();return; }
       if(error.status===429) {update({status:"limited",notice:"Please wait before searching again. Choose Search when you are ready; nothing retries automatically.",limited:true,cooldownUntil:Math.max(state.cooldownUntil,clock.now()+Math.max(1000,Math.min(300000,Number.isFinite(error.retryAfterMs)?error.retryAfterMs:5000)))});scheduleCooldown();return;}
       if(error.status===400){update({items:[],cursor:null,status:"error",notice:error.code==="NO_SEARCH_TERMS"?"Enter words or numbers to search for.":"Use 2–100 characters, at most 10 searchable terms and valid UTC dates in order."});return;}
       if(error.status===409) {update({items:[],cursor:null,window:null,selectedId:null,status:"stale",notice:"Search access changed. Submit your search again to check current messages."});return;}
@@ -211,7 +211,9 @@ export function createRoomSearchController(transport:SearchTransport,denied:()=>
           // saved target cannot confer authority for that separate message.
           if(!transport.revalidate)throw new RoomChatRequestError(503);
           const check=await transport.revalidate([id],id,signal);
-          if(!check.updatedMessages)throw new RoomChatRequestError(503);
+          // An allowed ID without its projection is an incomplete read.
+          if(!check.updatedMessages||check.allowedIds.includes(id)&&!check.updatedMessages.some(m=>m.id===id))
+            throw new RoomChatRequestError(503);
           if(editorId===id&&check.room.canSend&&check.allowedIds.includes(id))
             detachedEdit=check.updatedMessages.find(m=>m.id===id&&!m.removed)??null;
         }

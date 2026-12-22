@@ -9,6 +9,7 @@ import { createRoomLiveRefresh, type RoomLiveRefreshClock } from "../src/compone
 import { useRealtimeRoomMessages } from "../src/components/chat-messages/use-realtime-room-messages";
 import { RealtimeControllerProvider, type RealtimeReactController } from "../src/components/realtime/realtime-bindings";
 import { connectionState } from "../src/lib/realtime/connection-state";
+import { createRoomChatTransport } from "../src/components/chat-messages/transport";
 import { createRoomChatController } from "../src/components/chat-messages/controller";
 import type { RoomChatRoom, RoomMessagePage } from "../src/lib/chat-rooms/message-types";
 import { clientFixture, deferred, flushWork } from "./realtime-client-helpers";
@@ -283,4 +284,59 @@ test("R45 StrictMode retires only established sources and ignores callbacks from
   await tick(60000);
   assert.equal(view.reads.length,2); assert.equal(view.realtime.eventCount,0);
   assert.deepEqual(snapshot().messages.at(-1)?.replyTo,{status:"unavailable"});
+});
+
+for (const fault of [401, 403, 429, 200, 502, "network", "cancel"] as const)
+test("an uncertain message send retains its operation after " + fault, async t => {
+  const body = "Unconfirmed question", sent = { ...page(2).items[0], body, isOwnMessage: true };
+  const attempts: unknown[] = [];
+  const delayed = deferred<Response>();
+  let generated = 0;
+  t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
+    if (url.endsWith("/reconcile")) {
+      const items = attempts.length >= 2 ? [sent] : [];
+      return Response.json({ ok: true, result: {
+        allowedIds: [], reset: false, page: { ...page(2), direction: "initial", items },
+      } });
+    }
+    assert(url.endsWith("/messages"));
+    attempts.push(JSON.parse(String(init.body)));
+    if (attempts.length === 1) {
+      if (fault === "cancel") return delayed.promise;
+      if (fault === "network") throw new TypeError("offline");
+      return new Response(fault === 200 ? "{" : fault === 502 ? "<html>Bad gateway</html>" : null,
+        { status: fault, headers: { "Retry-After": "30" } });
+    }
+    return Response.json({ ok: true, result: { message: sent, idempotent: true } });
+  });
+  const c = createRoomChatController({ context: "context", departure: null },
+    createRoomChatTransport(roomId, "context"), () => "request-" + ++generated);
+  t.after(() => c.stop());
+  await c.verify();
+  c.setDraft(body);
+  const sending = c.send();
+  if (fault === "cancel") {
+    c.conceal();
+    delayed.resolve(Response.json({ ok: true, result: { message: sent, idempotent: false } }));
+  }
+  await sending;
+  if (fault === "cancel") await c.verify();
+  await flushWork();
+  const state = c.getSnapshot();
+  assert.equal(state.access, "ready");
+  assert.equal(state.draft, body);
+  assert.deepEqual(state.failed, [{ id: "request-1", body }]);
+  assert.equal(state.sendCooldownUntil, null);
+  assert.equal(state.rejected.length, 0);
+  assert.equal(state.ownMessages.length, 0);
+  const command = { clientMessageId: "request-1", body };
+  assert.deepEqual(attempts, [command]);
+  // The first send may already be durable. Confirm it once with the same ID.
+  const retry = c.retry("request-1");
+  await c.retry("request-1");
+  await retry;
+  assert.deepEqual(attempts, [command, command]);
+  assert.equal(generated, 1);
+  assert.equal(c.getSnapshot().failed.length, 0);
+  assert.deepEqual([...c.getSnapshot().messages, ...c.getSnapshot().ownMessages].map(m => m.id), [sent.id]);
 });
