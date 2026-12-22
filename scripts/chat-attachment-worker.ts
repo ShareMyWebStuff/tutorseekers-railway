@@ -49,7 +49,7 @@ async function main(){
           try{
             const result=await cleanup(db,store,false,counts=>{
               if(!continuous)return;
-              const reason=counts.exhausted?"retry_exhausted":counts.overdue?"deadline_exceeded":"clear";
+              const reason=counts.exhausted?"final_lease_expired":counts.overdue?"processing_deadline_exceeded":"clear";
               log.event("retirement",reason==="clear"?"healthy":"unhealthy",reason,counts);
             });
             if(continuous&&!Array.isArray(result))log.event("cleanup","healthy","completed",{removed:result.removed});

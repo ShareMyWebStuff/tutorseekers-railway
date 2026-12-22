@@ -7,6 +7,8 @@ export type Queue={
   queued:number; eligible:number; scanning:number; oldestSeconds:number|null;
   retrying:number; repeated:number; exhausted:number; expiredLeases:number; staleLeases:number;
   approachingExpiry:number; overdue:number; expiredUnapproved:number; expired:number;
+  recentProcessingFailures:number; recentRetryExhaustions:number; recentFinalLeaseExpiries:number;
+  recentProcessingDeadlineFailures:number; lastProcessingFailureAt:Date|null; failureWindowSeconds:number;
   reclaimable:number; cleanupDue:number; cleanupLate:number; warning:number; critical:number;
 };
 
@@ -14,7 +16,7 @@ export type Queue={
 // statement clock, even if a worker commits a claim during the aggregate.
 export const queueSql=`
 WITH live AS (
-  SELECT status, attempts, due, expires, received, reason, approved, statement_timestamp() AS at,
+  SELECT status, attempts, due, expires, received, reason, approved, "failureRecordedAt", statement_timestamp() AS at,
          extract(epoch FROM statement_timestamp()-received) AS age,
          extract(epoch FROM expires-received) AS lifetime
   FROM chat_room_attachment WHERE "messageId" IS NULL AND cleaned IS NULL
@@ -24,7 +26,7 @@ WITH live AS (
     status='scanning' AND due<=at AS abandoned,
     status IN ('expired','rejected') AS terminal
   FROM live
-)
+), current_queue AS (
 SELECT count(*)::int AS outstanding,
   count(*) FILTER(WHERE status='reserved' AND expires>at)::int AS reserved,
   count(*) FILTER(WHERE status='uploading' AND expires>at)::int AS uploading,
@@ -37,7 +39,8 @@ SELECT count(*)::int AS outstanding,
   count(*) FILTER(WHERE eligible AND age>=least($2::numeric,lifetime*0.9))::int AS critical,
   count(*) FILTER(WHERE status='queued' AND attempts>0 AND due>at AND expires>at)::int AS retrying,
   count(*) FILTER(WHERE processing AND reason='service' AND attempts>=2 AND expires>at)::int AS repeated,
-  count(*) FILTER(WHERE attempts=3 AND ((status='rejected' AND reason='service') OR abandoned))::int AS exhausted,
+  count(*) FILTER(WHERE attempts=3 AND (abandoned OR (status='rejected' AND reason='service'
+    AND ("failureRecordedAt" IS NULL OR "failureRecordedAt">at-$5::int*interval '1 second'))))::int AS exhausted,
   count(*) FILTER(WHERE abandoned)::int AS "expiredLeases",
   count(*) FILTER(WHERE abandoned AND due<=at-$3::int*interval '1 second')::int AS "staleLeases",
   count(*) FILTER(WHERE processing AND expires>at AND age*100>=lifetime*$4::numeric)::int AS "approachingExpiry",
@@ -49,9 +52,19 @@ SELECT count(*)::int AS outstanding,
   count(*) FILTER(WHERE status='expired' OR expires<=at)::int AS expired,
   count(*) FILTER(WHERE terminal OR expires<=at OR (abandoned AND attempts=3))::int AS reclaimable,
   count(*) FILTER(WHERE terminal AND greatest(expires,due)<at-interval '5 minutes')::int AS "cleanupDue"
-FROM jobs`;
+FROM jobs
+), recent AS (
+  SELECT count(*)::int AS "recentProcessingFailures",
+    count(*) FILTER(WHERE "processingFailure"='retry_exhausted')::int AS "recentRetryExhaustions",
+    count(*) FILTER(WHERE "processingFailure"='final_lease_expired')::int AS "recentFinalLeaseExpiries",
+    count(*) FILTER(WHERE "processingFailure"='processing_deadline_exceeded')::int AS "recentProcessingDeadlineFailures",
+    max("failureOccurredAt") AS "lastProcessingFailureAt", $5::int AS "failureWindowSeconds"
+  FROM chat_room_attachment
+  WHERE "failureRecordedAt">statement_timestamp()-$5::int*interval '1 second'
+)
+SELECT * FROM current_queue CROSS JOIN recent`;
 
-export const queueParams=(s:Settings)=>[s.warning,s.critical,s.grace,s.expiryPercent];
+export const queueParams=(s:Settings)=>[s.warning,s.critical,s.grace,s.expiryPercent,s.failureWindow];
 
 export async function readQueue(url:string,s:Settings,signal:AbortSignal){
   const connection=new URL(url);

@@ -34,7 +34,7 @@ test("clean migration creates separate bounded chat structures without seed room
   assert(columns.some(row => row.table_name === "chat_room_member" && row.column_name === "historyStartSequence"));
   assert(!columns.some(row => row.column_name === "ownerUserId"));
   const indexes = (await f.pool.query<{ indexname: string }>("SELECT indexname FROM pg_indexes WHERE schemaname=$1 AND tablename=ANY($2::text[])", [f.schema, tables])).rows;
-  for (const index of ["chat_attachment_expiry", "chat_attachment_queue", "chat_room_discovery_idx", "chat_room_owner_idx", "chat_room_member_identity_idx", "chat_room_member_active_idx", "chat_room_message_sender_client_idx", "chat_room_audit_history_idx", "chat_room_restriction_active_idx"]) assert(indexes.some(row => row.indexname === index));
+  for (const index of ["chat_attachment_recent_failure", "chat_attachment_expiry", "chat_attachment_queue", "chat_room_discovery_idx", "chat_room_owner_idx", "chat_room_member_identity_idx", "chat_room_member_active_idx", "chat_room_message_sender_client_idx", "chat_room_audit_history_idx", "chat_room_restriction_active_idx"]) assert(indexes.some(row => row.indexname === index));
 });
 
 test("populated016 upgrade preserves accounts, private history/unread, receipt/privacy and notification records", { timeout: 45_000 }, async t => {

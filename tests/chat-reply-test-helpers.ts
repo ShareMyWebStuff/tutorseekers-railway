@@ -20,8 +20,8 @@ export function replyEnvironment(t:Pick<TestContext,"after">,settings:Record<str
  const values={CHAT_MESSAGE_REPLIES_ENABLED:"true",CHAT_ROOM_MODERATION_ENABLED:"true",CHAT_CONTENT_CONTROLS_ENABLED:"false",CHAT_SPAM_CONTROLS_ENABLED:"false",...settings};
  const prior=Object.fromEntries(Object.keys(values).map(k=>[k,process.env[k]]));Object.assign(process.env,values);t.after(()=>{for(const[k,v]of Object.entries(prior)){if(v===undefined)delete process.env[k];else process.env[k]=v;}});
 }
-export async function replyFixture(t:TestContext){
- replyEnvironment(t);const f=await chatFixture(t),core=createChatRoomRepository(f.pool),web=createRoomMessageRepository(f.pool,{secret:replySecret}),moderation=createRoomModerationRepository(f.pool,{secret:replySecret,enabled:true});
+export async function replyFixture(t:TestContext,throughMigration?:string){
+ replyEnvironment(t);const f=await chatFixture(t,{throughMigration}),core=createChatRoomRepository(f.pool),web=createRoomMessageRepository(f.pool,{secret:replySecret}),moderation=createRoomModerationRepository(f.pool,{secret:replySecret,enabled:true});
  const owner=await seedChatMember(f.pool,{role:"tutor",tutorVerificationStatus:"verified"}),viewer=await seedChatMember(f.pool),peer=await seedChatMember(f.pool),admin=await seedChatMember(f.pool,{role:"admin",noProfile:true}),outside=await seedChatMember(f.pool);
  const o=await chatActorFor(owner),v=await chatActorFor(viewer),p=await chatActorFor(peer),a=await chatActorFor(admin),x=await chatActorFor(outside);
  let next=0;const make=async()=>{const room=await core.createTutorRoom(o,{name:`Fictional reply room ${++next}`,status:"active",visibility:"public"});for(const actor of[v,p])await core.joinRoom(actor,{roomId:room.id});return room;};

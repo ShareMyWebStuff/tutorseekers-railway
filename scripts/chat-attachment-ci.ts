@@ -188,9 +188,9 @@ async function main() {
         throw Error("Browser did not reach the final evidence checks");
       console.log(`${kind} passed ${count} tests with no skips`);
     };
-    if (args[0] === "--with-db") await suite("db", 15);
+    if (args[0] === "--with-db") await suite("db", 19);
     await suite("storage", 4);
-    await suite("monitor", 1);
+    await suite("monitor", 2);
     await script("build", env, 300);
     await script("realtime:build", env, 120);
     await suite("browser", 1);

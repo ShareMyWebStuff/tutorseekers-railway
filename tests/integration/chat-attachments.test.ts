@@ -9,7 +9,7 @@ import {chatFixture,waitForChatCondition} from "../chat-test-helpers";
 import {memoryStore,clean} from "../chat-attachment-helpers";
 import {attachmentRepository,FileLimit} from "../../src/lib/chat-rooms/attachments/repository";
 import {workOnce,processFile,cleanup} from "../../src/lib/chat-rooms/attachments/worker";
-import {digest} from "../../src/lib/chat-rooms/attachments/storage";
+import {digest,InvalidFile} from "../../src/lib/chat-rooms/attachments/storage";
 import {deliver,upload} from "../../src/lib/chat-rooms/attachments/http";
 import {savedScope} from "../../src/lib/chat-rooms/bookmarks";
 import {createRoomSearchRepository} from "../../src/lib/chat-rooms/search-repository";
@@ -19,8 +19,8 @@ import type {Scanner} from "../../src/lib/chat-rooms/attachments/scanner";
 import {monitorSettings} from "../../src/lib/chat-rooms/attachments/config";
 import {queueParams,queueSql,readQueue,type Queue} from "../../src/lib/chat-rooms/attachments/queue";
 
-async function setup(t:TestContext){
-  const f=await replyFixture(t);
+async function setup(t:TestContext,throughMigration?:string){
+  const f=await replyFixture(t,throughMigration);
   replyEnvironment(t,{CHAT_ATTACHMENTS_ENABLED:"true",CHAT_ATTACHMENT_DELIVERY_ENABLED:"true",
     CHAT_MESSAGE_EDITING_ENABLED:"true",CHAT_MESSAGE_EDIT_WINDOW_MINUTES:"15",CHAT_MESSAGE_EDIT_MAX_REVISIONS:"5",
     CHAT_MESSAGE_EDIT_LIMIT_PER_MINUTE:"20",CHAT_ROOM_PINS_ENABLED:"true",CHAT_MESSAGE_BOOKMARKS_ENABLED:"true",
@@ -47,6 +47,7 @@ test("upgrade 045 and reject empty or unapproved message writes",async t=>{
   const old=await chatFixture(t,{throughMigration:"045_chat_room_message_edits.sql"});
   await old.applyMigration("046_chat_room_message_attachments.sql");
   await old.applyMigration("047_chat_room_attachment_withdrawal.sql");
+  await old.applyMigration("048_chat_room_attachment_processing_failure.sql");
   assert.equal((await old.pool.query("SELECT count(*) FROM chat_room_attachment")).rows[0].count,"0");
   const f=await setup(t);
   const file=await f.files().initiate(f.meta());
@@ -179,6 +180,7 @@ test("abandoned and interrupted jobs never become attachable, cleanup retries de
   assert.deepEqual(await cleanup(f.pool,f.store),{removed:1});
   assert.deepEqual(await cleanup(f.pool,f.store),{removed:0});
   assert(!f.objects.has(id+"source"));
+  assert.equal((await snapshot(f)).recentProcessingFailures,0);
 });
 
 test("status, publishing and bytes are fenced against other members, re-admission and revoked sessions",async t=>{
@@ -246,7 +248,7 @@ test("restricted database roles separate inspection, publication and cleanup rig
         chat_room_publish_live_change(text,uuid,uuid,text) TO ${webRole};
       GRANT SELECT(id,kind,bytes,checksum,status,due,expires,attempts,lease,cleaned,"messageId")
       ON chat_room_attachment TO ${workerRole};
-      GRANT UPDATE(status,due,attempts,lease,approved,artifacts,reason,cleaned)
+      GRANT UPDATE(status,due,attempts,lease,approved,artifacts,reason,cleaned,"processingFailure")
       ON chat_room_attachment TO ${workerRole}`);
     const columns=(names:readonly string[])=>names.map(n=>'"'+n+'"').join(",");
     const tables=await f.pool.query("SELECT tablename FROM pg_tables WHERE schemaname=$1",[f.schema]);
@@ -270,11 +272,19 @@ test("restricted database roles separate inspection, publication and cleanup rig
     await files.complete(id,digest(f.bytes));
     await assert.rejects(app.query("UPDATE chat_room_attachment SET approved=now()"),{code:"42501"});
     await assert.rejects(worker.query("SELECT name FROM chat_room_attachment"),{code:"42501"});
+    await assert.rejects(worker.query('UPDATE chat_room_attachment SET "failureRecordedAt"=now()'),{code:"42501"});
+    await assert.rejects(app.query('UPDATE chat_room_attachment SET "processingFailure"=NULL'),{code:"42501"});
     assert.equal(await workOnce(worker,job=>processFile(job,f.store,clean,AbortSignal.timeout(5000))),"approved");
     const web=createRoomMessageRepository(app,{secret:replySecret});
     const result=await web.send(f.v,{...f.own,body:"",clientMessageId:randomUUID(),attachmentIds:[id]});
     assert.equal(result.message.attachments?.[0].id,id);
     assert.equal((await files.resolve(id,false)).id,id);
+    const retry=await files.initiate(f.meta());
+    await files.begin(retry.id);
+    await files.complete(retry.id,digest(f.bytes));
+    await worker.query("UPDATE chat_room_attachment SET status='scanning',attempts=2,due=now() WHERE id=$1",[retry.id]);
+    assert.equal(await workOnce(worker,async()=>{throw Error("service");}),"processing_failure");
+    assert.equal((await snapshot(f)).recentRetryExhaustions,1);
     assert.deepEqual(await cleanup(worker,f.store),{removed:0});
     await assert.rejects(worker.query("DELETE FROM chat_room_attachment"),{code:"42501"});
   }finally{
@@ -341,10 +351,28 @@ test("scanner faults back off, exhaust three leases and never grant delivery or 
       "SELECT status,reason,approved,artifacts,attempts,due>clock_timestamp() AS delayed FROM chat_room_attachment WHERE id=$1", [id]);
     assert.deepEqual(row, { status: index === 2 ? "rejected" : "queued", reason: "service",
       approved: null, artifacts: null, attempts: index + 1, delayed: true });
+    const snapshot=await readQueue(f.connectionString,monitorSettings(),AbortSignal.timeout(5000));
+    assert.equal(snapshot.recentRetryExhaustions,index===2?1:0);
+    assert.equal(snapshot.recentProcessingFailures,index===2?1:0);
     assert.equal(await f.work(), "idle");
     await assert.rejects(f.publish([id]));
     await assert.rejects(f.files(f.p, f.peer).resolve(id, false));
     assert(!f.objects.has(id + "download"));
+  }
+  const first=(await snapshot(f)).lastProcessingFailureAt;
+  await f.stage();
+  await cleanup(f.pool,f.store);
+  const after=await snapshot(f);
+  assert.equal(after.recentRetryExhaustions,1);
+  assert.deepEqual(after.lastProcessingFailureAt,first);
+  // The rejected row is still awaiting its original reservation deadline.
+  // Freeze only the SELECT clock, using database precision at the boundary.
+  const recorded=(await f.pool.query('SELECT "failureRecordedAt"::text AS stamp FROM chat_room_attachment WHERE id=$1',[id])).rows[0].stamp;
+  for(const seconds of [899,900,901]){
+    const sql=queueSql.replaceAll("statement_timestamp()","($6::timestamptz+$7::int*interval '1 second')");
+    const later=(await f.pool.query<Queue>(sql,[...queueParams(monitorSettings()),recorded,seconds])).rows[0];
+    assert.equal(later.recentProcessingFailures,seconds<900?1:0);
+    assert.equal(later.exhausted,seconds<900?1:0);
   }
 });
 
@@ -359,7 +387,8 @@ test("restricted queue snapshot observes claims without blocking or touching ret
   await f.pool.query("CREATE ROLE "+role+" NOLOGIN");
   try{
     await f.pool.query(`GRANT USAGE ON SCHEMA "${f.schema}" TO ${role};
-      GRANT SELECT(status,due,expires,received,attempts,reason,approved,cleaned,"messageId")
+      GRANT SELECT(status,due,expires,received,attempts,reason,approved,cleaned,"messageId",
+        "processingFailure","failureOccurredAt","failureRecordedAt")
       ON chat_room_attachment TO ${role}`);
     const read=()=>readQueue(url.href,monitorSettings(),AbortSignal.timeout(5000));
     assert.equal((await read()).outstanding,0);
@@ -404,7 +433,13 @@ test("restricted queue snapshot observes claims without blocking or touching ret
     let retired;
     await cleanup(f.pool,f.store,false,counts=>{retired=counts;});
     assert.deepEqual(retired,{overdue:1,exhausted:1});
-    assert.equal((await read()).expiredUnapproved,1);
+    const final=await read();
+    assert.equal(final.expiredUnapproved,1);
+    assert.equal(final.recentProcessingFailures,1);
+    assert.equal(final.recentFinalLeaseExpiries,1);
+    assert.equal(final.recentProcessingDeadlineFailures,0);
+    await assert.rejects(restricted.query('UPDATE chat_room_attachment SET "processingFailure"=NULL'),{code:"42501"});
+    await assert.rejects(f.pool.query('UPDATE chat_room_attachment SET "failureRecordedAt"=now() WHERE id=$1',stale),{code:"23514"});
   }finally{
     await restricted.end();
     await f.pool.query(`DROP OWNED BY ${role}; DROP ROLE ${role}`);
@@ -440,18 +475,174 @@ test("statement-time queue boundaries and plan with a large retained history",as
       (450,-301,'expired',-301,0,NULL,NULL),
       (450,-300,'rejected',-300,3,'service',NULL)
       ) AS active(age,ttl,state,delay,tries,why,msg)`);
+    await client.query(`INSERT INTO chat_room_attachment ("roomId","ownerId",admission,"sessionHash",
+      "requestId",name,kind,bytes,expires,status,cleaned,"processingFailure","failureOccurredAt","failureRecordedAt")
+      SELECT gen_random_uuid(),gen_random_uuid(),now(),repeat('a',64),gen_random_uuid(),'Test.txt','txt',1,
+        now()-interval '1 day','expired',now(), 'final_lease_expired',now()-interval '1 day',
+        now()-age*interval '1 second' FROM (
+          SELECT 2000+i AS age FROM generate_series(1,10000) i
+          UNION ALL SELECT unnest(ARRAY[0,899,900,901])
+        ) times`);
     await client.query("ANALYZE chat_room_attachment");
     const params=queueParams(monitorSettings());
     const q=(await client.query<Queue>(queueSql.replaceAll("statement_timestamp()","now()"),params)).rows[0];
-    assert.deepEqual(q,{outstanding:10,reserved:0,uploading:0,ready:0,queued:4,eligible:4,scanning:1,
+    const occurred=(await client.query("SELECT now()-interval '1 day' AS stamp")).rows[0].stamp;
+    assert.deepEqual(q,{recentProcessingFailures:2,recentFinalLeaseExpiries:2,recentRetryExhaustions:0,
+      recentProcessingDeadlineFailures:0,lastProcessingFailureAt:occurred,failureWindowSeconds:900,outstanding:10,reserved:0,uploading:0,ready:0,queued:4,eligible:4,scanning:1,
       oldestSeconds:300,warning:3,critical:1,retrying:1,repeated:1,exhausted:2,expiredLeases:2,staleLeases:2,
       approachingExpiry:1,overdue:2,expiredUnapproved:1,expired:4,reclaimable:4,cleanupDue:1,cleanupLate:0});
+    for(const [window,expected] of [[300,1],[899,1],[900,2],[901,3],[902,4],[86400,10004]]){
+      const result=await client.query<Queue>(queueSql.replaceAll("statement_timestamp()","now()"),
+        queueParams({...monitorSettings(),failureWindow:window}));
+      assert.equal(result.rows[0].recentProcessingFailures,expected);
+    }
     const plan=(await client.query("EXPLAIN (ANALYZE,BUFFERS,FORMAT JSON) "+queueSql,params)).rows[0]["QUERY PLAN"][0];
     assert.match(JSON.stringify(plan),/Index (Only )?Scan/);
-    t.diagnostic(`20000 retained, 10 live, ${plan.Plan.Plans[0]["Node Type"]}, ${plan.Plan.Plans[0]["Actual Rows"]} rows, ${plan["Execution Time"]} ms, ${plan.Plan["Local Hit Blocks"]} local hits`);
+    type Step={"Node Type":string;"Index Name"?:string;"Actual Rows":number;Plans?:Step[]};
+    const steps=(step:Step):Step[]=>[step,...(step.Plans??[]).flatMap(steps)];
+    const nodes=steps(plan.Plan);
+    assert(!nodes.some(node=>node["Node Type"]==="Seq Scan"));
+    for(const key of ["expires","failureRecordedAt"]){
+      const scan=nodes.find(node=>node["Index Name"]?.includes(key));
+      assert(scan);
+      t.diagnostic(`${key} index scanned ${scan["Actual Rows"]} rows`);
+    }
+    t.diagnostic(`20000 retained, 10004 cleaned, 10 live, ${plan["Execution Time"]} ms, ${plan.Plan["Local Hit Blocks"]} local hits`);
+    const later=queueSql.replaceAll("statement_timestamp()","(now()+interval '901 seconds')");
+    assert.equal((await client.query<Queue>(later,params)).rows[0].recentProcessingFailures,0);
+    await client.query(`INSERT INTO chat_room_attachment ("roomId","ownerId",admission,"sessionHash",
+      "requestId",name,kind,bytes,expires,status,cleaned,"processingFailure","failureOccurredAt","failureRecordedAt")
+      SELECT gen_random_uuid(),gen_random_uuid(),now(),repeat('a',64),gen_random_uuid(),'Test.txt','txt',1,
+        now(),'rejected',now()+interval '901 seconds','retry_exhausted',now(),now()+interval '901 seconds'`);
+    const fresh=(await client.query<Queue>(later,params)).rows[0];
+    assert.equal(fresh.recentProcessingFailures,1);
+    assert.equal(fresh.recentRetryExhaustions,1);
+    assert.equal(fresh.recentFinalLeaseExpiries,0);
   }finally{
     await client.query("ROLLBACK");
     await client.query("DROP TABLE IF EXISTS pg_temp.chat_room_attachment");
     client.release();
+  }
+});
+
+const snapshot=(f:{connectionString:string})=>readQueue(f.connectionString,monitorSettings(),AbortSignal.timeout(5000));
+
+test("CHAT-R69 upgrade preserves published and withdrawn evidence, cancellation, reservations and active leases",async t=>{
+  const f=await setup(t,"047_chat_room_attachment_withdrawal.sql");
+  const first=await f.stage(),second=await f.stage();
+  await f.publish([first,second]);
+  await f.pool.query("UPDATE chat_room_attachment SET status='withdrawn' WHERE id=$1",[first]);
+  const cancelled=await f.files().initiate(f.meta());
+  await f.put(cancelled.id);
+  await f.files().cancel(cancelled.id);
+  await f.files().initiate(f.meta());
+  const active=await f.files().initiate(f.meta());
+  await f.put(active.id);
+  await f.pool.query(`UPDATE chat_room_attachment SET status='scanning',attempts=1,
+    due=now()+interval '3 minutes',lease=gen_random_uuid() WHERE id=$1`,[active.id]);
+  const before=(await f.pool.query("SELECT * FROM chat_room_attachment ORDER BY id")).rows;
+  assert.equal(before.length,5);
+  await f.applyMigration("048_chat_room_attachment_processing_failure.sql");
+  const after=(await f.pool.query("SELECT * FROM chat_room_attachment ORDER BY id")).rows;
+  assert.deepEqual(after,before.map(row=>({...row,processingFailure:null,failureOccurredAt:null,failureRecordedAt:null})));
+  const q=await snapshot(f);
+  assert.equal(q.recentProcessingFailures,0);
+  assert.equal(q.scanning,1);
+  assert.equal(q.reserved,1);
+  assert.equal(q.outstanding,3);
+});
+
+test("CHAT-R69 transactional retirement, competing workers and physical cleanup preserve one outcome",async t=>{
+  const f=await setup(t);
+  const {id}=await f.files().initiate(f.meta());
+  await f.put(id);
+  await f.pool.query(`UPDATE chat_room_attachment SET status='scanning',attempts=3,lease=gen_random_uuid(),
+    due=now()-interval '1 hour' WHERE id=$1`,[id]);
+  const active=await snapshot(f);
+  assert.equal(active.exhausted,1);
+  assert.equal(active.recentProcessingFailures,0);
+  const first=await f.pool.connect();
+  try{
+    await first.query("BEGIN");
+    await cleanup(first,f.store);
+    assert.equal((await first.query(queueSql,queueParams(monitorSettings()))).rows[0].recentFinalLeaseExpiries,1);
+    await cleanup(f.pool,f.store); // SKIP LOCKED
+    assert.equal((await snapshot(f)).exhausted,1);
+    await first.query("ROLLBACK");
+    assert.equal((await snapshot(f)).recentProcessingFailures,0);
+  }finally{first.release();}
+  await Promise.all([cleanup(f.pool,f.store),cleanup(f.pool,f.store)]);
+  const row=async()=>(await f.pool.query(`SELECT status, "processingFailure", "failureRecordedAt"::text AS stamp,
+    "failureOccurredAt"=due AS original,cleaned FROM chat_room_attachment WHERE id=$1`,[id])).rows[0];
+  const event=await row();
+  assert.equal(event.status,"expired");
+  assert.equal(event.processingFailure,"final_lease_expired");
+  assert(event.original);
+  await cleanup(f.pool,f.store);
+  assert.deepEqual(await row(),event);
+  const q=await snapshot(f);
+  assert.equal(q.recentProcessingFailures,1);
+  assert.equal(q.recentFinalLeaseExpiries,1);
+  assert.equal(q.exhausted,0);
+  assert.equal(q.failureWindowSeconds,900);
+  // This row's deadline is still in the future. Use a second receipt
+  // already beyond the deletion grace to exercise removal without sleeping.
+  const old=(await f.pool.query(`INSERT INTO chat_room_attachment
+    ("roomId","ownerId",admission,"sessionHash","requestId",name,kind,bytes,created,expires,due)
+    SELECT "roomId","ownerId",admission,"sessionHash",gen_random_uuid(),name,kind,bytes,
+    now()-interval '2 hours',now()-interval '1 hour',now()-interval '1 hour'
+    FROM chat_room_attachment WHERE id=$1 RETURNING id`,[id])).rows[0].id;
+  await f.pool.query("UPDATE chat_room_attachment SET status='uploading' WHERE id=$1",[old]);
+  await f.pool.query("UPDATE chat_room_attachment SET status='queued',checksum=repeat('a',64) WHERE id=$1",[old]);
+  f.objects.set(old+"source",f.bytes);
+  let during:Queue|undefined;
+  const removed=await cleanup(f.pool,{...f.store,async remove(...args){
+    if(!during)during=await snapshot(f);
+    await f.store.remove(...args);
+  }});
+  assert.equal(during?.recentProcessingDeadlineFailures,1);
+  assert.deepEqual(removed,{removed:1});
+  assert(!f.objects.has(old+"source"));
+  const after=await snapshot(f);
+  assert.equal(after.recentProcessingDeadlineFailures,1);
+  assert.equal(after.recentProcessingFailures,2);
+  assert.equal(after.outstanding,1);
+  assert.deepEqual(await cleanup(f.pool,f.store),{removed:0});
+  assert.equal((await snapshot(f)).recentProcessingFailures,2);
+});
+
+test("CHAT-R69 stale service callback cannot fail a replacement success or renew a cancelled job",async t=>{
+  const f=await setup(t);
+  const {id}=await f.files().initiate(f.meta());
+  await f.put(id);
+  assert.equal(await f.work({async ready(){throw Error();},async scan(){}}),"processing_failure");
+  await f.pool.query("UPDATE chat_room_attachment SET status='scanning',due=now() WHERE id=$1",[id]);
+  let result,exhausted=0;
+  await workOnce(f.pool,async()=>{
+    await f.pool.query("UPDATE chat_room_attachment SET due=now() WHERE id=$1",[id]);
+    result=await f.work();
+    throw Error("late callback");
+  },()=>{exhausted++;});
+  assert.equal(result,"approved");
+  assert.equal(exhausted,0);
+  await f.publish([id]);
+  const cancel=await f.files().initiate(f.meta());
+  await f.put(cancel.id);
+  await f.pool.query("UPDATE chat_room_attachment SET status='scanning',attempts=3,due=now() WHERE id=$1",[cancel.id]);
+  await f.files().cancel(cancel.id);
+  await cleanup(f.pool,f.store);
+  assert.equal((await snapshot(f)).recentProcessingFailures,0);
+});
+
+test("CHAT-R69 antivirus and invalid document verdicts never count as service exhaustion",async t=>{
+  for(const antivirus of [true,false]){
+    const f=await setup(t);
+    const {id}=await f.files().initiate(antivirus?f.meta():{...f.meta(),name:"Broken.pdf",type:"application/pdf"});
+    await f.put(id);
+    await f.pool.query("UPDATE chat_room_attachment SET status='scanning',attempts=2,due=now() WHERE id=$1",[id]);
+    const result=antivirus?await f.work({async ready(){},async scan(){throw new InvalidFile();}}):await f.work();
+    assert.equal(result,"rejected");
+    assert.equal((await snapshot(f)).recentProcessingFailures,0);
+    assert.equal((await f.pool.query("SELECT reason FROM chat_room_attachment WHERE id=$1",[id])).rows[0].reason,"invalid");
   }
 });

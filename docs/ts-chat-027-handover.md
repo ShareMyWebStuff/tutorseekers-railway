@@ -380,7 +380,10 @@ scratch space and recycle crash leftovers outside live requests.
 For TS-CHAT-029 see the [operational guide](chat-attachment-operations.md)
 for the monitor role, worker transition logs, CLI, thresholds and recovery.
 Use `npm run --silent chat:attachments:status` with private service variables.
-This samples the current queue. The inventory and byte report remain separate.
+After migration 048, TS-CHAT-029A also reports recent terminal processing
+failures for 15 minutes by default, even after physical cleanup or a rollback
+of feature flags. Apply the updated worker and monitor grants before rollout.
+The inventory and byte report remain separate.
 Operators must arrange independent scheduling and external alert delivery.
 
 Alert on scanner freshness, failed health, backlog age approaching reservation

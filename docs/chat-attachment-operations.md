@@ -27,8 +27,8 @@ A running worker samples status between work iterations with one check in
 flight, independent of the claim pool. Long scans or cleanup may delay the next
 sample. It sends structured transition events on stderr, including startup,
 shutdown, cleanup errors, exhausted retries, dependency and queue state and
-recovery. Retirement events capture deadlines and abandoned final scans before
-cleanup loses that distinction. Repeated identical states are suppressed per component. A status
+recovery. The worker persists terminal failures with the lifecycle change.
+Repeated identical states are suppressed per component. A status
 sample or a log line does not send a page. No external alerts are configured.
 
 On Railway, run the CLI separately on the private network with the same
@@ -42,24 +42,25 @@ client variables, CI output and incident tickets.
 ## Private configuration
 
 Use the existing [deployment steps](chat-production-deployment.md#group-file-release-ts-chat-027)
-through migration 047. No new migration, tables, public routes or persistent
-monitoring service are required. Prefer a dedicated login with database
+through migration 048. The migration adds three nullable columns, a constraint,
+a trigger and an index to the existing table. Prefer a dedicated login with database
 CONNECT, an application schema search path and only these grants. Replace
 schema and role names for your installation.
 
 ```sql
 GRANT USAGE ON SCHEMA public TO chat_attachment_monitor;
-GRANT SELECT (status,due,expires,received,attempts,reason,approved,cleaned,"messageId")
+GRANT SELECT (status,due,expires,received,attempts,reason,approved,cleaned,"messageId",
+              "processingFailure","failureOccurredAt","failureRecordedAt")
   ON chat_room_attachment TO chat_attachment_monitor;
 ```
 
 Set `CHAT_ATTACHMENT_MONITOR_DATABASE_URL` on the worker and independent
 monitor. The fallback is `CHAT_ATTACHMENT_WORKER_DATABASE_URL` only. The
-original restricted worker grants omit SELECT on received, reason and approved.
-Either supply the monitor URL or explicitly grant those three additional read
-columns to the worker before using the fallback. Missing grants produce a
-failed database check. The existing worker claim and update rights are
-unchanged. Never grant a monitor write access or reuse web credentials.
+restricted worker needs UPDATE on "processingFailure" for retirement and
+rejection. Only the trigger assigns the timestamps. For the fallback grant
+the worker SELECT on received, reason, approved and all three failure fields
+in addition to the normal worker grants. Missing grants fail the database
+check. Never grant the monitor write access or reuse web credentials.
 
 Use the existing private `CHAT_STORAGE_` settings for PROVIDER, ENDPOINT,
 REGION, ACCESS_KEY_ID, SECRET_ACCESS_KEY, FORCE_PATH_STYLE, QUARANTINE_BUCKET
@@ -77,6 +78,7 @@ continues processing with its existing safety checks.
 
 | Suffix | Default | Inclusive range and effect |
 | --- | ---: | --- |
+| FAILURE_WINDOW_SECONDS | 900 | 300–86400, measured from first recording |
 | QUEUE_WARN_SECONDS | 120 | 1–7200, strictly below critical |
 | QUEUE_CRITICAL_SECONDS | 300 | 2–7200 |
 | SIGNATURE_WARN_HOURS | 48 | 1–71, warning at the boundary |
@@ -125,6 +127,8 @@ emits a single JSON line. Times are UTC and numeric ages are whole seconds.
   "queue":{"status":"healthy","reasons":[],"counts":{
     "outstanding":0,"reserved":0,"uploading":0,"ready":0,"queued":0,"eligible":0,
     "scanning":0,"oldestSeconds":null,"warning":0,"critical":0,"retrying":0,
+    "recentProcessingFailures":0,"recentRetryExhaustions":0,"recentFinalLeaseExpiries":0,
+    "recentProcessingDeadlineFailures":0,"lastProcessingFailureAt":null,"failureWindowSeconds":900,
     "repeated":0,"exhausted":0,"expiredLeases":0,"staleLeases":0,"approachingExpiry":0,
     "overdue":0,"expiredUnapproved":0,"expired":0,"reclaimable":0,"cleanupDue":0,"cleanupLate":0
   }},
@@ -160,10 +164,16 @@ cannot measure throughput or give a last successful heartbeat.
 | oldestSeconds | Age from receipt of the oldest eligible job, null when none |
 | warning, critical | Eligible counts crossing the respective age threshold, critical also counted in warning |
 | retrying, repeated | Queued backoff after a claim, and live work with a service failure and at least two claims |
-| exhausted | Terminal service rejections after three attempts or abandoned final scans |
+| exhausted | Abandoned final scans or uncleaned final service rejections in the window, including legacy rejections without a timestamp |
+| recentProcessingFailures | Total terminal outcomes first recorded inside the window, including cleaned rows |
+| recentRetryExhaustions | Final service errors committed by the current lease holder |
+| recentFinalLeaseExpiries | Abandoned third scan leases retired by cleanup |
+| recentProcessingDeadlineFailures | Other queued or scanning jobs retired past expiry |
+| lastProcessingFailureAt | Latest actual occurrence among recent outcomes, UTC, null when none |
+| failureWindowSeconds | Effective observation interval |
 | expiredLeases, staleLeases | Scanning past due, and the subset beyond recovery grace, including overdue jobs |
 | approachingExpiry, overdue | Processing inside the expiry warning window, and queued or scanning at or past deadline |
-| expiredUnapproved | Retired expired receipts past deadline without approval. Includes possible cancellations, so cause is uncertain |
+| expiredUnapproved | Retired, unapproved receipts past deadline, including cancellations. This count alone does not trigger an alarm |
 | expired | Explicitly expired or past deadline, including terminal rows awaiting cleanup |
 | reclaimable | Terminal, past deadline or abandoned final scan, including the deletion grace period |
 | cleanupDue | Expired or rejected with both expiry and due over five minutes ago |
@@ -173,9 +183,61 @@ The queue excludes all published and withdrawn evidence and cleaned rows via
 the existing chat_attachment_expiry partial index. Statement time is consistent
 and no row locks are requested. The integration fixture clones the indexes and
 uses EXPLAIN ANALYZE with buffers. With 20,000 retained rows and 10 live rows
-the final local plan used an index scan on 10 rows in 0.129 ms with two local
-buffer hits. Production latency depends on load and cache state. Work scales
-with outstanding rows and can rise if cleanup stops.
+plus 10,004 cleaned failures, the local plan scanned 10 live entries and two
+recent failures using separate indexes in 0.137–0.139 ms with five local buffer hits.
+Production latency depends on load, window volume, cleanup and cache state.
+
+## Processing failures after retirement (TS-CHAT-029A)
+
+Status schema 1 adds fields to `queue.counts`. Readers should ignore additional
+keys and use `recentProcessingFailures` as the total. Never add it to the
+live counters. The three recent categories are mutually exclusive.
+
+* `queue.retry_exhausted` identifies a third service failure. A recovered
+  retry, user cancellation, invalid document or antivirus rejection adds none.
+* `queue.final_lease_expired` identifies a retired third lease. It takes
+  precedence if both the lease and processing deadline have elapsed. Before
+  retirement the abandoned lease raises `queue.retry_exhausted`.
+* `queue.processing_deadline_exceeded` identifies any other processing job
+  retired after its deadline. The live alert is `queue.deadline_exceeded`.
+  Expired unused reservations and unsent approvals do not count.
+
+The worker sets one code in its existing lease-checked or row-locked update.
+The trigger saves the original lease deadline, processing deadline or final
+service rejection time as `failureOccurredAt`, and database time at first
+recording as `failureRecordedAt`. Rollback discards both. Lease changes,
+restarts, successful jobs, repeated cleanup and object deletion cannot extend
+or erase that record. The quota reason remains separate. No staged bytes or
+additional identity data are retained. Three fields live with the existing
+record, with one partial index entry per failed row. No event table or pruning
+job is needed. Migration 048 leaves old records unclassified. Confirmed
+uncleaned service rejections retain the old live signal. Previously retired
+rows cannot be reconstructed reliably.
+
+Schedule every minute, preferably at least three checks per window. Capture
+missed runs independently. A failure stays recent while `failureRecordedAt`
+is strictly later than statement time minus `CHAT_ATTACHMENT_FAILURE_WINDOW_SECONDS`.
+The default is 900 seconds (15 minutes). Late discovery still gets the full
+window. Changing the interval re-evaluates the window against the original
+timestamps. Every new failure has its own window. Any recent failure means
+unhealthy and exit 1 even with both flags off. History alone does not require
+storage or scanner probes. At equality that failure stops contributing.
+Normal checks resume automatically, without acknowledgement.
+
+Sanitised example with both capabilities off, assuming no other alerts.
+These are selected fields from successive CLI snapshots.
+
+| UTC | Event | Snapshot | Exit |
+| --- | --- | --- | ---: |
+| 12:00:00 | Third lease expires | `{"status":"unhealthy","reasons":["queue.retry_exhausted","queue.processing_paused"]}` | 1 |
+| 12:00:20 | Cleanup retires the lease | `{"recentFinalLeaseExpiries":1,"lastProcessingFailureAt":"2026-12-22T12:00:00.000Z"}` | 1 |
+| 12:07:00 | Objects removed, independent check | `{"status":"unhealthy","reasons":["queue.final_lease_expired"]}` | 1 |
+| 12:15:20 | Recording reaches 900 seconds | `{"status":"disabled","reasons":[]}` | 0 |
+
+For a recent failure with no queue, check worker restarts, scanner and storage
+transitions around the occurrence. Compare repeated CLI results and investigate
+new failures or continuing live alarms. Do not clear records or disable safety
+checks. A quiet queue can recover before the alert window ends.
 
 ## Recovery procedures
 

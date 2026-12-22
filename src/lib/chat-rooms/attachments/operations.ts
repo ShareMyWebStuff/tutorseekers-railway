@@ -2,7 +2,7 @@ import type {Report} from "./monitor";
 
 type Component="worker"|"monitor"|"retirement"|"cleanup"|"processing"|"database"|"queue"|"quarantine"|"published"|"scanner";
 type Status=Report["status"];
-type Counts=Partial<Record<"eligible"|"scanning"|"overdue"|"reclaimable"|"exhausted"|"removed",number>>;
+type Counts=Partial<Record<"eligible"|"scanning"|"overdue"|"reclaimable"|"exhausted"|"recentProcessingFailures"|"removed",number>>;
 
 // Fixed component keys and internally generated codes only. Never serialize
 // driver exceptions, SDK metadata, scanner responses or job objects.
@@ -23,7 +23,7 @@ export function operations(write:(line:string)=>void=line=>process.stderr.write(
       const {status,reasons}=value[name];
       const q=name==="queue"?value.queue.counts:null;
       const counts=q?{eligible:q.eligible,scanning:q.scanning,overdue:q.overdue,
-        reclaimable:q.reclaimable,exhausted:q.exhausted}:{};
+        reclaimable:q.reclaimable,exhausted:q.exhausted,recentProcessingFailures:q.recentProcessingFailures}:{};
       event(name,status,reasons.join("_")||"ready",counts,durationMs);
     }
   }

@@ -27,6 +27,7 @@ export function monitorSettings(){
   const deadline=number("STATUS_TIMEOUT_MS",10000,200,30000);
   if(warning>=critical||timeout>deadline)invalid();
   return {warning,critical,timeout,deadline,
+    failureWindow:number("FAILURE_WINDOW_SECONDS",900,300,86400),
     signatureHours:number("SIGNATURE_WARN_HOURS",48,1,maxSignatureHours-1),
     expiryPercent:number("EXPIRY_WARN_PERCENT",80,1,99),
     grace:number("LEASE_GRACE_SECONDS",30,1,240),

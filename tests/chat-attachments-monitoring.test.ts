@@ -6,7 +6,8 @@ import {signatures} from "../src/lib/chat-rooms/attachments/scanner";
 import type {Queue} from "../src/lib/chat-rooms/attachments/queue";
 import {operations} from "../src/lib/chat-rooms/attachments/operations";
 
-const empty:Queue={outstanding:0,reserved:0,uploading:0,ready:0,queued:0,eligible:0,scanning:0,
+const empty:Queue={recentProcessingFailures:0,recentRetryExhaustions:0,recentFinalLeaseExpiries:0,
+  recentProcessingDeadlineFailures:0,lastProcessingFailureAt:null,failureWindowSeconds:900,outstanding:0,reserved:0,uploading:0,ready:0,queued:0,eligible:0,scanning:0,
   oldestSeconds:null,warning:0,critical:0,retrying:0,repeated:0,exhausted:0,expiredLeases:0,staleLeases:0,
   approachingExpiry:0,overdue:0,expiredUnapproved:0,expired:0,reclaimable:0,cleanupDue:0,cleanupLate:0};
 const deps={
@@ -79,6 +80,46 @@ test("invalid thresholds and flags fail closed before probing",async t=>{
       assert.deepEqual(r.reasons,["invalid_configuration"]);
     }finally{if(old===undefined)delete process.env[variable];else process.env[variable]=old;}
   }
+});
+
+test("CHAT-R69 validates the observation window including both endpoints",async t=>{
+  configure(t,{CHAT_ATTACHMENT_FAILURE_WINDOW_SECONDS:"900"});
+  for(const value of ["299","86401","0","-1","300.5","1e3",""]) {
+    process.env.CHAT_ATTACHMENT_FAILURE_WINDOW_SECONDS=value;
+    const report=await attachmentStatus(deps);
+    assert.equal(report.status,"unknown");
+    assert.equal(exitCode(report.status),1);
+  }
+  for(const value of ["300","900","86400"]){
+    process.env.CHAT_ATTACHMENT_FAILURE_WINDOW_SECONDS=value;
+    assert.equal(monitorSettings().failureWindow,Number(value));
+  }
+  delete process.env.CHAT_ATTACHMENT_FAILURE_WINDOW_SECONDS;
+  assert.equal(monitorSettings().failureWindow,900);
+});
+
+test("CHAT-R69 terminal failures survive every flag change and recovery is logged once",async t=>{
+  configure(t);
+  const lines:string[]=[];
+  const log=operations(line=>lines.push(line));
+  for(const [metric,code] of [["recentRetryExhaustions","retry_exhausted"],
+    ["recentFinalLeaseExpiries","final_lease_expired"],["recentProcessingDeadlineFailures","processing_deadline_exceeded"]] as const){
+    for(const [upload,delivery] of [[true,true],[false,true],[false,false],[true,false],[true,true]]){
+      process.env.CHAT_ATTACHMENTS_ENABLED=String(upload);
+      process.env.CHAT_ATTACHMENT_DELIVERY_ENABLED=String(delivery);
+      const recent=await attachmentStatus({...deps,database:async()=>({...empty,recentProcessingFailures:1,[metric]:1})});
+      assert.equal(recent.status,"unhealthy");
+      assert.equal(exitCode(recent.status),1);
+      assert.deepEqual(recent.reasons,["queue."+code]);
+      if(!delivery)for(const check of [recent.quarantine,recent.published,recent.scanner])assert.equal(check.status,"disabled");
+      log.report(recent,1);
+    }
+  }
+  log.report(await attachmentStatus(deps),2);
+  log.report(await attachmentStatus(deps),3);
+  const transitions=lines.map(line=>JSON.parse(line)).filter(e=>e.component==="queue");
+  assert.deepEqual(transitions.map(e=>e.reason),["retry_exhausted","final_lease_expired","processing_deadline_exceeded","ready"]);
+  assert.equal(transitions[3].recentProcessingFailures,0);
 });
 
 test("worker and status share exact signature boundaries and reject malformed replies",async t=>{

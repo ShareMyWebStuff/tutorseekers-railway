@@ -14,7 +14,9 @@ export function queueHealth(q:Queue,s:Settings,uploads:boolean){
   if(q.critical)errors.push("queue_critical");
   else if(q.warning)warnings.push("queue_warning");
   if(q.overdue)errors.push("deadline_exceeded");
-  if(q.exhausted)errors.push("retry_exhausted");
+  if(q.exhausted||q.recentRetryExhaustions)errors.push("retry_exhausted");
+  if(q.recentFinalLeaseExpiries)errors.push("final_lease_expired");
+  if(q.recentProcessingDeadlineFailures)errors.push("processing_deadline_exceeded");
   if(q.repeated)warnings.push("repeated_retries");
   if(q.staleLeases)warnings.push("stale_lease");
   if(q.approachingExpiry)warnings.push("approaching_expiry");
