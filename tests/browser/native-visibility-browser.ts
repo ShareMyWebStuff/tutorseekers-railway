@@ -45,7 +45,10 @@ export async function launchNativeVisibilityBrowser(executablePath: string): Pro
   close(): Promise<void>;
   getDiagnostics(): Readonly<{ focusCommandsRewritten: number; headless: true; nativeVisibility: true }>;
 }> {
-  const ownedRoot = resolve(__dirname, "../../dist/ts-rt-009/native-visibility-profiles");
+  const project = process.env.CHAT_ATTACHMENT_TEST_PROJECT;
+  const ownedRoot = project && /^chat-security-[a-f0-9]{24}$/.test(project)
+    ? resolve(__dirname, "../../dist", project, "native-visibility-profiles")
+    : resolve(__dirname, "../../dist/ts-rt-009/native-visibility-profiles");
   await mkdir(ownedRoot, { recursive: true });
   const profile = await mkdtemp(join(ownedRoot, "browser-"));
   const verifyProfile = () => {
