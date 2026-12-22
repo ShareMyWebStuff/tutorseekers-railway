@@ -82,6 +82,14 @@ jobs:
       - run: node --import tsx --test --test-concurrency=1 tests/integration/messaging-*.test.ts
       - run: npm run realtime:test:db
       - run: node --import tsx --test --test-concurrency=1 tests/integration/chat-content-controls.test.ts tests/integration/chat-content-corrections.test.ts
+      - name: Cross-feature safeguarding journeys
+        run: |
+          set -o pipefail
+          npm run chat:test:assurance:db | node --import tsx -e '
+            const tap = require("node:fs").readFileSync(0, "utf8")
+            const count = require("./scripts/chat-attachment-checks.ts").requiredTests(tap, 4)
+            console.log("Safeguarding journeys passed without skips", count)
+          '
       - run: npm run chat:test:mentions:db
       - run: npm run chat:test:pins:db
       - run: npm run chat:test:reactions:db

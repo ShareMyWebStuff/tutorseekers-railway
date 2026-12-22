@@ -28,6 +28,26 @@ const owner = () => context({ actor: account("tutor", "owner"), membership: memb
 const admin = () => context({ actor: account("admin", "admin", { ageCategory: null, messagingStatus: null, tutorVerificationStatus: null }), membership: null });
 const moderator = () => context({ membership: member({ membershipRole: "moderator" }) });
 
+for (const role of ["student", "parent_guardian", "tutor"] as const) {
+  test(`${role} moderator keeps only current room powers across a posting mute and admission change`, () => {
+    const current = { ...moderator(), actor: account(role), room: room({ postingMode: "moderators_only" }) };
+    assert(canSendRoomMessage(current).allowed);
+    const muted = { ...current, postingMute: { muted: true, expiresAt: null, serverNow: new Date(now).toISOString() } };
+    assert(canReadRoomMessages(muted).allowed);
+    assert(canModerateRoom(muted).allowed);
+    assert(canInviteMember(muted).allowed);
+    assert(!canSendRoomMessage(muted).allowed);
+    assert(!canManageRoom(muted).allowed);
+    assert(!canManagePins(muted));
+    assert(!canManageEvidencePin(muted));
+    for (const denied of [{ ...current, expectedGeneration: "1" }, { ...current, blockConflict: true },
+      { ...current, actor: account(role, "viewer", { activeBan: true }) }]) {
+      for (const check of [canReadRoomMessages, canSendRoomMessage, canModerateRoom, canInviteMember])
+        assert(!check(denied).allowed);
+    }
+  });
+}
+
 test("pin controls require current room management and posting or a separate audited admin inspection",()=>{
   assert(canManagePins(owner()));
   assert(canManageEvidencePin(admin()));

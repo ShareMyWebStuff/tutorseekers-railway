@@ -113,6 +113,8 @@
     "chat:attachments:buckets": "node --import tsx scripts/chat-attachment-buckets.ts",
     "chat:test:attachments": "node --import tsx --test tests/chat-attachments*.test.ts",
     "chat:test:attachments:db": "node --import tsx --test --test-reporter=tap --test-concurrency=1 tests/integration/chat-attachments.test.ts",
+    "chat:test:assurance": "npm run chat:test:attachments:ci -- --assurance",
+    "chat:test:assurance:db": "node --import tsx --test --test-reporter=tap tests/integration/chat-assurance.test.ts",
     "chat:test:attachments:ci": "node --import tsx scripts/chat-attachment-ci.ts",
     "chat:test:attachments:monitor": "node --import tsx --test --test-reporter=tap tests/integration/attachment-operations.test.ts",
     "chat:test:attachments:storage": "node --import tsx --test --test-reporter=tap tests/integration/attachment-storage.test.ts",

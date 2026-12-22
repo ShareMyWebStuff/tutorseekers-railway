@@ -7,6 +7,9 @@ import {once} from "node:events";
 import {isolatedServices} from "../attachment-services";
 import {replyFixture,replySecret} from "../chat-reply-test-helpers";
 import {attachmentRepository} from "../../src/lib/chat-rooms/attachments/repository";
+import {clamScanner} from "../../src/lib/chat-rooms/attachments/scanner";
+import {digest} from "../../src/lib/chat-rooms/attachments/storage";
+import {processFile,workOnce} from "../../src/lib/chat-rooms/attachments/worker";
 import type {Report} from "../../src/lib/chat-rooms/attachments/monitor";
 
 function statusCommand(connectionString:string,privateValues:string[]=[]){
@@ -28,7 +31,7 @@ function statusCommand(connectionString:string,privateValues:string[]=[]){
 }
 
 test("silent operational CLI checks isolated PostgreSQL, private buckets, scanner, rollback and timeout",async t=>{
-  isolatedServices().store.close();
+  const {store,scanner}=isolatedServices();
   const f=await replyFixture(t);
   const status=statusCommand(f.connectionString);
   const healthy=await status(0);
@@ -43,8 +46,15 @@ test("silent operational CLI checks isolated PostgreSQL, private buckets, scanne
   const {context}=await f.web.openShell(f.v,{roomId});
   const files=attachmentRepository(f.pool,f.v,roomId,context,replySecret);
   const {id}=await files.initiate({requestId:randomUUID(),name:"Test.txt",type:"text/plain",bytes:1});
+  t.after(async()=>{
+    try{
+      for(const part of ["source","download"] as const)await store.remove(id,part,AbortSignal.timeout(5000));
+    }finally{store.close();}
+  });
+  const sample=Buffer.from("a");
   await files.begin(id);
-  await files.complete(id,"a".repeat(64));
+  await store.put(id,"source",sample,sample.length,AbortSignal.timeout(5000));
+  await files.complete(id,digest(sample));
   const paused=await status(2,{CHAT_ATTACHMENTS_ENABLED:"false",CHAT_ATTACHMENT_DELIVERY_ENABLED:"false"});
   assert.equal(paused.status,"degraded");
   assert.equal(paused.queue.counts?.eligible,1);
@@ -52,6 +62,14 @@ test("silent operational CLI checks isolated PostgreSQL, private buckets, scanne
   assert.equal(paused.quarantine.status,"healthy");
   assert(paused.reasons.includes("queue.processing_paused"));
 
+  const peer=await f.web.openShell(f.p,{roomId});
+  const confirmText=async(body:string)=>{
+    const {message}=await f.send(f.v,roomId,body);
+    const page=await f.web.read(f.p,{roomId,context:peer.context});
+    assert.equal(page.items.find(item=>item.id===message.id)?.body,body);
+    assert(!JSON.stringify(page).includes("Test.txt"));
+  };
+  await confirmText("Fictional lesson introduction");
   const silent=createServer(socket=>socket.resume());
   silent.listen(0,"127.0.0.1");
   await once(silent,"listening");
@@ -63,6 +81,29 @@ test("silent operational CLI checks isolated PostgreSQL, private buckets, scanne
   assert(outage.reasons.includes("scanner.timeout"));
   assert.equal(outage.queue.counts?.eligible,1);
   assert.equal(outage.published.status,"healthy");
+  // Set the first retry deadline during the real scanning -> queued
+  // transition. A second queued -> queued write is deliberately forbidden.
+  await f.pool.query(`CREATE FUNCTION fixture_retry_due() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN NEW.due=clock_timestamp(); RETURN NEW; END $$;
+    CREATE TRIGGER fixture_retry_due BEFORE UPDATE ON chat_room_attachment FOR EACH ROW
+      WHEN (OLD.status='scanning' AND NEW.status='queued' AND OLD.attempts=1)
+      EXECUTE FUNCTION fixture_retry_due()`);
+  const stalled=clamScanner({host:"127.0.0.1",port:address.port,timeout:1000});
+  assert.equal(await workOnce(f.pool,job=>processFile(job,store,stalled,AbortSignal.timeout(5000))),"processing_failure");
+  assert.equal(await store.size(id,"download",AbortSignal.timeout(5000)),null);
+  await confirmText("Fictional text while the scanner is unavailable");
+  assert.equal((await files.status([id]))[0].status,"queued");
+  await assert.rejects(files.resolve(id,false));
+  const restored=await status(0);
+  assert.equal(restored.status,"healthy");
+  assert(restored.scanner.ready);
+  // A healthy probe is not a clean scan of the queued object.
+  assert.equal((await files.status([id]))[0].status,"queued");
+  await assert.rejects(files.resolve(id,false));
+  assert.equal(await workOnce(f.pool,job=>processFile(job,store,scanner,AbortSignal.timeout(30000))),"approved");
+  assert.equal((await files.status([id]))[0].status,"ready");
+  await assert.rejects(files.resolve(id,false));
+  await confirmText("Fictional lesson after service recovery");
 });
 
 test("CHAT-R69 independent CLI survives worker restart and real deletion, then recovers",async t=>{
