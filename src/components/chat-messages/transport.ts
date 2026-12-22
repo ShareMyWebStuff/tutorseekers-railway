@@ -1,3 +1,4 @@
+import {validCards} from "../../../shared/chat-attachments";
 import {createEditProjection} from "./edit-projection";
 import {validReactionLimit} from "../../../shared/chat-room-reactions";
 import {validMentions,validRecipientLimit} from "../../../shared/chat-room-mentions";
@@ -18,6 +19,7 @@ export function isRoomChatMessage(value: unknown): value is RoomChatMessage {
   return record(value) && typeof value.id === "string" && typeof value.body === "string" && [...value.body].length <= 10000
     && typeof value.displayName === "string" && value.displayName.length <= 500 && typeof value.isOwnMessage === "boolean"
     && typeof value.createdAt === "string" && Number.isFinite(Date.parse(value.createdAt))
+    && (value.attachments===undefined||!value.removed&&validCards(value.attachments))
     && (value.removed === undefined || typeof value.removed === "boolean")
     && (value.editRevision===undefined || value.removed!==true && typeof value.editRevision==="number" && Number.isInteger(value.editRevision) && value.editRevision>=1 && value.editRevision<=20)
     && (value.editToken===undefined || value.isOwnMessage && !value.removed && typeof value.editToken==="string" && /^[A-Za-z0-9_-]{43}$/.test(value.editToken) && typeof value.editUntil==="string" && Number.isFinite(Date.parse(value.editUntil)))
@@ -29,9 +31,14 @@ export function isRoomChatMessage(value: unknown): value is RoomChatMessage {
 }
 const message = isRoomChatMessage;
 const selection=(value:unknown,id:string|undefined)=>id===undefined?value===undefined:isRoomReplyQuote(value)&&(value.status==="unavailable"||value.id===id);
+function validAttachmentLimits(value: unknown) {
+  const within = (n: unknown, maximum: number) => typeof n === "number" && Number.isInteger(n) && n > 0 && n <= maximum;
+  return record(value) && within(value.maxBytes, 10485760) && within(value.total, 26214400) && within(value.maxFiles, 3);
+}
 function room(value: unknown): value is RoomChatRoom {
   return record(value) && typeof value.id === "string" && typeof value.name === "string"
     && typeof value.canSend === "boolean" && typeof value.canLeave === "boolean" && typeof value.canManage === "boolean"
+    && (value.attachmentLimits === undefined || validAttachmentLimits(value.attachmentLimits))
     && (value.canModerateMessages === undefined || typeof value.canModerateMessages === "boolean")
     && (value.canManageMembers === undefined || typeof value.canManageMembers === "boolean")
     && (value.mentionRecipientLimit===undefined||validRecipientLimit(value.mentionRecipientLimit))
@@ -113,7 +120,7 @@ export function createRoomChatTransport(roomId: string, context: string, edits=c
       return result as RoomMessageVisibility;
     },
     async send(attempt, signal): Promise<RoomMessageSendResult> {
-      const {value,observe} = await request("", signal, { body: attempt.body, clientMessageId: attempt.id,...(attempt.mentions?{mentions:attempt.mentions}:{}),...(attempt.replyToMessageId===undefined?{}:{replyToMessageId:attempt.replyToMessageId}) });
+      const {value,observe} = await request("", signal, { body: attempt.body, clientMessageId: attempt.id,...(attempt.attachmentIds?{attachmentIds:attempt.attachmentIds}:{}),...(attempt.mentions?{mentions:attempt.mentions}:{}),...(attempt.replyToMessageId===undefined?{}:{replyToMessageId:attempt.replyToMessageId}) });
       const result = value.result;
       if (!record(result) || !message(result.message) || typeof result.idempotent !== "boolean") throw new RoomChatRequestError(503);
       observe(result.message);

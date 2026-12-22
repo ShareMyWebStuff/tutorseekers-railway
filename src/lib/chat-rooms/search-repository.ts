@@ -9,7 +9,8 @@ import { ChatRoomError, type ChatRoomMessage } from "./types";
 import { validateRoomFields, validateRoomUuid, validateRoomSequence } from "./validation";
 import { RoomSearchContextExpiredError, RoomSearchInputError, RoomSearchTargetError, type RoomSearchPage, type RoomSearchResult, type RoomSearchWindow } from "./search-types";
 import { searchEndExclusive, validateRoomSearch } from "./search-validation";
-import { roomSearchSql, roomSearchWindowSql } from "../../../shared/server/room-message-search-sql";
+import {delivery} from "./attachments/config";
+import { attachmentSearchSql,roomSearchSql, roomSearchWindowSql } from "../../../shared/server/room-message-search-sql";
 
 const conflict = (): never => { throw new ChatRoomError("CONFLICT"); };
 function setting(name: string, fallback: number, min: number, max: number) {
@@ -59,7 +60,7 @@ export function createRoomSearchRepository(pool: Pick<Pool,"connect">, options: 
         const upper = cursor ? validateRoomSequence(cursor.upper,true) : String(BigInt(tx.context.room!.nextMessageSequence)-BigInt(1));
         const before = cursor ? validateRoomSequence(cursor.position) : null;
         if (before && (BigInt(before)>BigInt(upper) || BigInt(before)<BigInt(tx.context.membership!.historyStartSequence))) conflict();
-        const rows = (await tx.client.query<RoomSearchResult & { messageSequence:string }>(roomSearchSql,[roomId,tx.actor.identityId,tx.context.membership!.historyStartSequence,upper,before,criteria.query,criteria.fromDate?criteria.fromDate+"T00:00:00Z":null,criteria.toDate?searchEndExclusive(criteria.toDate):null,criteria.mineOnly,criteria.limit+1])).rows;
+        const rows = (await tx.client.query<RoomSearchResult & { messageSequence:string }>(delivery()?attachmentSearchSql:roomSearchSql,[roomId,tx.actor.identityId,tx.context.membership!.historyStartSequence,upper,before,criteria.query,criteria.fromDate?criteria.fromDate+"T00:00:00Z":null,criteria.toDate?searchEndExclusive(criteria.toDate):null,criteria.mineOnly,criteria.limit+1])).rows;
         const more = rows.length>criteria.limit, items = rows.slice(0,criteria.limit);
         return { items:items.map(({id,preview,displayName,createdAt,isOwnMessage})=>({id,preview,displayName,createdAt,isOwnMessage})),
           cursor: more ? codec().encode(actor,roomId,"message-search-v1",{...current,criteria:binding,upper,position:items.at(-1)!.messageSequence,expires:cursor?.expires??String(Date.now()+600000)}) : null };

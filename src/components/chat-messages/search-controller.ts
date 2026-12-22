@@ -1,4 +1,5 @@
 import type { RoomSearchCriteria, RoomSearchPage, RoomSearchResult, RoomSearchWindow } from "../../lib/chat-rooms/search-types";
+import { withoutAttachments } from "./edit-projection";
 import {expiredContextCode} from "../../lib/chat-rooms/search-types";
 import { validateRoomSearch } from "../../lib/chat-rooms/search-validation";
 import { RoomChatRequestError, type RoomChatClock } from "./controller";
@@ -23,6 +24,10 @@ export function createRoomSearchController(transport:SearchTransport,denied:()=>
   type Operation={kind:"search"|"context"|"refresh"|"repeat";epoch:number;abort:AbortController};
   let state:SearchState=initial, ready=false, epoch=0, intent=0, active:Operation|null=null, stopped=false;
   let timer:ReturnType<typeof setTimeout>|null=null,timerEpoch=0;
+  let withdrawalEpoch = 0;
+  const concealFiles = (window: RoomSearchWindow) => ({
+    ...window, items: window.items.map(withoutAttachments),
+  });
   let refreshPending=false, searchPending=false, savedPending=false;
   type Position={id:string;cursor?:string;saved:boolean;quoted:boolean;expired:boolean};
   let position:Position|null=null,editorId:string|null=null;
@@ -122,8 +127,19 @@ export function createRoomSearchController(transport:SearchTransport,denied:()=>
         controller.invalidate();
       }
     },
-    contentChanged(){
+    contentChanged(reset = false) {
       if(!ready||stopped)return;
+      if (reset) {
+        withdrawalEpoch++;
+        // Search snippets may contain filenames. Retire their pending response
+        // even if the dialog closes or navigation changes during the reset.
+        if (active?.kind === "search" || active?.kind === "repeat") cancel(false);
+        update({
+          items: [], cursor: null,
+          window: state.window && concealFiles(state.window),
+          detachedEdit: state.detachedEdit && withoutAttachments(state.detachedEdit),
+        });
+      }
       if(state.submitted){
         searchPending=state.open&&active?.kind!=="context"&&!cooling();
         update({items:[],cursor:null,...(state.limited?{}:{status:"stale" as const,notice:"Message content changed. Check the latest results."})});
@@ -187,6 +203,7 @@ export function createRoomSearchController(transport:SearchTransport,denied:()=>
       if(!recovery)editorId=null;
       const owner:Position={id:messageId,cursor,quoted,saved,expired:recovery&&!!position?.expired};
       position=owner;
+      const started = withdrawalEpoch;
       const read=async(signal:AbortSignal)=>{
         let window:RoomSearchWindow;
         try{
@@ -221,6 +238,12 @@ export function createRoomSearchController(transport:SearchTransport,denied:()=>
       };
       return request("context",{contextBusy:true,contextAccess:"checking",contextRefreshed:false,readPaused:true,
         unavailableId:null,notice:"Checking message access…"},read,({window,detachedEdit})=>{
+        // Preserve navigation intent, but require fresh authority for files.
+        if (started !== withdrawalEpoch) {
+          window = concealFiles(window);
+          if (detachedEdit) detachedEdit = withoutAttachments(detachedEdit);
+          refreshPending = true;
+        }
         const refreshed=owner.expired;
         owner.expired=false;
         update({window,historical:true,selectedId:messageId,contextAccess:"verified",contextRefreshed:refreshed,

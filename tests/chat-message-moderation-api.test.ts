@@ -23,6 +23,7 @@ async function fixture(safeguarding = false) {
   const detail = { case: { ...row, ...hidden }, removed: false, moderationRevision: "0", capabilities: { inspect: true, reporterDetails: true, actions: ["remove" as const] },
     actions: [{ id: randomUUID(), kind: "report_submitted", actorName: "SECRETreporterName", authority: "room_owner" as const, reason: "SECRETnote", createdAt: date }], ...hidden };
   const repository = {
+    async attachmentEvidence(){throw Error("Unexpected evidence download");},
     async safeguardingSummary() { record("safeguardingSummary"); return { outstanding: "1", urgent: "0", unassigned: "1", urgentUnassigned: "0", highUnassigned: "0", longRunning: "0", attention: "0", reminderStatus: "disabled", nextReminderAt: null, asOf: date, change: "a".repeat(32) }; },
     async rateLimit(_actor: unknown, write: unknown) { record("rate", write); return { allowed, retryAfter: 9 }; },
     async report(_actor: unknown, input: unknown) { record("report", input); return { id: randomUUID(), createdAt: date, idempotent: false, ...hidden }; },

@@ -1,0 +1,35 @@
+# Optional companion stack. Use a distinct project and env file for tests.
+services:
+  minio:
+    build: ./docker/chat-minio
+    command: server /data
+    environment:
+      MINIO_ROOT_USER: ${CHAT_STORAGE_ACCESS_KEY_ID:?local credentials required}
+      MINIO_ROOT_PASSWORD: ${CHAT_STORAGE_SECRET_ACCESS_KEY:?local credentials required}
+    ports: ["127.0.0.1:${CHAT_MINIO_PORT:-9000}:9000"]
+    volumes: [objects:/data]
+    healthcheck:
+      test: ["CMD","curl","-f","http://localhost:9000/minio/health/ready"]
+      interval: 5s
+      timeout: 3s
+      retries: 24
+  scanner:
+    image: clamav/clamav:stable
+    ports: ["127.0.0.1:${CHAT_ATTACHMENT_SCANNER_PORT:-3310}:3310"]
+    environment:
+      CLAMD_CONF_ConcurrentDatabaseReload: "no"
+      CLAMD_CONF_AlertExceedsMax: "yes"
+      CLAMD_CONF_AlertEncrypted: "yes"
+      CLAMD_CONF_StreamMaxLength: "16M"
+      CLAMD_CONF_MaxFileSize: "32M"
+      CLAMD_CONF_MaxScanSize: "128M"
+    volumes: [signatures:/var/lib/clamav]
+    healthcheck:
+      test: ["CMD-SHELL","clamdscan --ping=1"]
+      interval: 10s
+      timeout: 6s
+      retries: 48
+      start_period: 30s
+volumes:
+  objects:
+  signatures:

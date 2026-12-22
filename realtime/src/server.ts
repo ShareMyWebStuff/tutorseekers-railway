@@ -279,6 +279,10 @@ export function createRealtimeServer<Events extends EventContract<Events> = Serv
         }
         // Capture every target before dispatcher coalescing. Never enter the
         // created-message, notification, mention or unread delivery paths.
+        if (event.type === "chat.room.attachment_withdrawn") {
+          protectedContent.message(event.messageId);
+          return;
+        }
         if(event.type==="chat.room.message_edited"){edits.message(event.messageId);return;}
         if(event.type==="chat.room.reaction_eligibility_changed")protectedContent.message(event.messageId);
         if(bookmarks && event.type==="chat.room.message_moderated")

@@ -1,6 +1,13 @@
 import type {ContextAccess} from "./search-controller";
 import type {RoomChatMessage} from "../../lib/chat-rooms/message-types";
 
+export function withoutAttachments(message: RoomChatMessage): RoomChatMessage {
+  if (!message.attachments) return message;
+  const safe = { ...message };
+  delete safe.attachments;
+  return safe;
+}
+
 // Local stamps survive object spreads but cannot be supplied in JSON.
 // An authority generation belongs to one workspace and its admission.
 const stamp=Symbol("edit projection");
@@ -12,7 +19,7 @@ export function createEditProjection(now=()=>performance.now()){
     begin(){
       const owner=generation,started=now();
       return (message:Stamped)=>{
-        if(!message.editToken&&!message.canViewEdits)return;
+        if(!message.editToken&&!message.canViewEdits&&!message.attachments?.length)return;
         const until=Date.parse(message.editUntil??"");
         const server=typeof message.editServerNow==="string"?Date.parse(message.editServerNow):NaN;
         const lifetime=until-Date.parse(message.createdAt);

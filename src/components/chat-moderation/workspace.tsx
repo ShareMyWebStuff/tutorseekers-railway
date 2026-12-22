@@ -96,6 +96,8 @@ function CaseDetail({ controller, ready }: { controller: ModerationController; r
     <div className="space-y-2 rounded-xl border border-border bg-card p-4"><h2 className="break-words text-xl font-semibold [overflow-wrap:anywhere]">{row.roomName}</h2><p className="text-xs text-muted-foreground">Reference {row.id}</p><p className="text-sm">{statusLabels[row.status]} · <span className="capitalize">{row.priority}</span> · {roomReportCategoryLabels[row.category]}</p><p className="text-xs text-muted-foreground">Submitted {localDate(row.createdAt)} · {row.reportCount} reports · {moderationAssigneeLabel(row.assigneeIdentityId, row.assigneeName)}</p>{row.protected && <p className="text-sm font-medium">Protected platform investigation</p>}</div>
     {detail.capabilities.inspect && <form className="space-y-3 rounded-xl border border-border p-4" onSubmit={event => { event.preventDefault(); if (!validText(inspectionReason)) setValidation("Enter an inspection reason of up to 2,000 characters."); else { setValidation(""); void controller.inspect(inspectionReason.trim()); } }}><p className="text-sm text-muted-foreground">Inspect only this reported message and any authorised versions. Access is recorded; surrounding conversation history is not provided.</p><label className="block space-y-1 text-sm font-medium"><span>Inspection reason</span><input className={field} value={inspectionReason} onChange={event => setInspectionReason(event.target.value)} maxLength={2000} disabled={busy} /></label><Button type="submit" className="min-h-11" disabled={busy}>Inspect reported message</Button></form>}
     {state.evidence && <section aria-label="Protected message evidence" className="space-y-3 rounded-xl border-2 border-border bg-card p-4"><h2 className="text-lg font-semibold">{state.evidence.versions?"Original message evidence":"Message evidence"}</h2><p className="text-xs text-muted-foreground">{state.evidence.message.authorLabel ?? "Protected author"} · {localDate(state.evidence.message.createdAt)}</p><p className="break-words text-sm whitespace-pre-wrap [overflow-wrap:anywhere]">{state.evidence.message.body}</p>
+      {state.evidence.attachments?.map(file=><EvidenceDownload key={file.id} file={file} room={detail.case.roomId}
+        caseId={detail.case.id} revision={state.evidence!.revision} reason={inspectionReason.trim()}/>)}
       {state.evidence.versions?.map((version,i,all)=><article key={version.revision} className="space-y-2 border-t pt-2 text-sm">
         <h3 className="font-semibold">{i===0?"Original":"Revision "+i}{version.reported?" · Reported":""}{i===all.length-1?" · Current":""}</h3>
         <time dateTime={version.acceptedAt}>{localDate(version.acceptedAt)}</time>
@@ -116,4 +118,30 @@ function CaseDetail({ controller, ready }: { controller: ModerationController; r
       <div className="flex flex-wrap justify-end gap-2"><Button type="button" variant="outline" className="min-h-11" disabled={busy} onClick={() => setDecision(null)}>Cancel decision</Button><Button type="button" className="min-h-11" disabled={busy || !decision || decision.revision !== row.revision} onClick={() => void act()}>{decision ? confirmationLabels[decision.action] ?? `Confirm ${actionLabels[decision.action].toLowerCase()}` : "Confirm decision"}</Button></div>
     </Dialog.Content></Dialog.Portal></Dialog.Root>
   </div>;
+}
+
+function EvidenceDownload({file,caseId,revision,reason,room}:{file:{id:string;name:string};caseId:string;revision:string;reason:string;room:string}){
+  const active=useRef<AbortController|null>(null);
+  const [failed,setFailed]=useState(false);
+  useLayoutEffect(()=>()=>active.current?.abort(),[caseId,revision,room]);
+  async function inspect(){
+    active.current?.abort();
+    const owner=new AbortController();
+    active.current=owner;
+    setFailed(false);
+    try{
+      const result=await fetch("/api/chat-rooms/"+room+"/attachments/"+file.id+"/evidence",{
+        method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({caseId,revision,reason}),
+        cache:"no-store",signal:owner.signal});
+      if(!result.ok)throw Error();
+      const bytes=await result.blob();
+      if(owner.signal.aborted)return;
+      const link=document.createElement("a");
+      link.href=URL.createObjectURL(bytes);link.download=file.name;link.click();
+      setTimeout(()=>URL.revokeObjectURL(link.href),1000);
+    }catch{if(!owner.signal.aborted)setFailed(true);}
+  }
+  return <div><p className="break-all">{file.name}</p>
+    <Button disabled={!validText(reason)} onClick={()=>void inspect()} type="button">Download evidence and record access</Button>
+    {failed&&<p role="alert">Evidence unavailable. Check your access and inspection reason.</p>}</div>;
 }

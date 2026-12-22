@@ -33,7 +33,7 @@ export function roomMessageDate(value: string, clock: ChatClock): string {
   return new Intl.DateTimeFormat("en-GB", { day: "numeric", month: "long", year: "numeric", timeZone: zone }).format(new Date(value));
 }
 
-export function RoomMessageHistory({ messages, clock, provisional = false,provisionalIds, firstUnreadId, actions,ownActions,viewOriginal,pinnedIds,savedIds,reactions }: { savedIds?:ReadonlySet<string>; reactions?(message:RoomChatMessage):ReactNode; pinnedIds?:ReadonlySet<string>; messages: readonly RoomChatMessage[]; clock: ChatClock; provisional?: boolean;provisionalIds?:ReadonlySet<string>; firstUnreadId?: string | null; actions?(message: RoomChatMessage): ReactNode;ownActions?(message:RoomChatMessage):ReactNode;viewOriginal?(id:string):void }) {
+export function RoomMessageHistory({ messages, clock, provisional = false,provisionalIds, firstUnreadId, actions,ownActions,viewOriginal,pinnedIds,savedIds,reactions,files }: { files?(message:RoomChatMessage):ReactNode; savedIds?:ReadonlySet<string>; reactions?(message:RoomChatMessage):ReactNode; pinnedIds?:ReadonlySet<string>; messages: readonly RoomChatMessage[]; clock: ChatClock; provisional?: boolean;provisionalIds?:ReadonlySet<string>; firstUnreadId?: string | null; actions?(message: RoomChatMessage): ReactNode;ownActions?(message:RoomChatMessage):ReactNode;viewOriginal?(id:string):void }) {
   const zone = clock?.timeZone ?? "UTC";
   return <>{messages.map((message, index) => {
     const pending=provisional||provisionalIds?.has(message.id)===true;
@@ -54,6 +54,7 @@ export function RoomMessageHistory({ messages, clock, provisional = false,provis
             {message.replyTo.status==="available"?<button type="button" className="min-h-11 w-full min-w-0 rounded-lg p-2 text-left focus-visible:outline-2 focus-visible:outline-offset-2" aria-label={`View original message from ${message.replyTo.displayName}`} disabled={!viewOriginal} onPointerDown={e=>e.stopPropagation()} onKeyDown={e=>e.stopPropagation()} onClick={()=>{if(message.replyTo?.status==="available")viewOriginal?.(message.replyTo.id);}}><span className="block break-words text-xs font-semibold [overflow-wrap:anywhere]">Reply to {message.replyTo.displayName}</span><span className="block break-words text-xs [overflow-wrap:anywhere]">{message.replyTo.preview}</span></button>:<p className="p-2 text-xs">Original message unavailable</p>}
           </div>}
           <p className="break-words text-sm leading-relaxed whitespace-pre-wrap [overflow-wrap:anywhere]">{message.removed ? "This message has been removed by a moderator." : <MessageBody message={message}/>}</p>
+          {!message.removed&&files?.(message)}
           {!pending&&!message.removed&&reactions?.(message)}
           <p className="text-right text-[11px] text-ink-navy/75">{!!message.editRevision&&!message.removed&&<span>Edited · </span>}<time dateTime={message.createdAt} title={fullTime} aria-label={fullTime}>{shortTime}{clock ? "" : " UTC"}</time>{pending ? " · Sent; checking history" : ""}</p>
         </div>

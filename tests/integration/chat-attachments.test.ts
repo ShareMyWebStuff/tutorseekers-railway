@@ -1,0 +1,315 @@
+import {test,type TestContext} from "node:test";
+import assert from "node:assert/strict";
+import {randomUUID} from "node:crypto";
+import {replyEnvironment,replyFixture,replySecret} from "../chat-reply-test-helpers";
+import {Pool} from "pg";
+import {webReadColumns,webWrites} from "../../shared/server/deployment-permissions";
+import {createRoomMessageRepository} from "../../src/lib/chat-rooms/message-repository";
+import {chatFixture,waitForChatCondition} from "../chat-test-helpers";
+import {memoryStore,clean} from "../chat-attachment-helpers";
+import {attachmentRepository,FileLimit} from "../../src/lib/chat-rooms/attachments/repository";
+import {workOnce,processFile,cleanup} from "../../src/lib/chat-rooms/attachments/worker";
+import {digest} from "../../src/lib/chat-rooms/attachments/storage";
+import {deliver,upload} from "../../src/lib/chat-rooms/attachments/http";
+import {savedScope} from "../../src/lib/chat-rooms/bookmarks";
+import {createRoomSearchRepository} from "../../src/lib/chat-rooms/search-repository";
+import {createMessagingRepository} from "../../src/lib/messaging/repository";
+import type {Scanner} from "../../src/lib/chat-rooms/attachments/scanner";
+
+async function setup(t:TestContext){
+  const f=await replyFixture(t);
+  replyEnvironment(t,{CHAT_ATTACHMENTS_ENABLED:"true",CHAT_ATTACHMENT_DELIVERY_ENABLED:"true",
+    CHAT_MESSAGE_EDITING_ENABLED:"true",CHAT_MESSAGE_EDIT_WINDOW_MINUTES:"15",CHAT_MESSAGE_EDIT_MAX_REVISIONS:"5",
+    CHAT_MESSAGE_EDIT_LIMIT_PER_MINUTE:"20",CHAT_ROOM_PINS_ENABLED:"true",CHAT_MESSAGE_BOOKMARKS_ENABLED:"true",
+    CHAT_MESSAGE_REACTIONS_ENABLED:"true"});
+  const roomId=(await f.make()).id;
+  const scope=async(actor=f.v,id=roomId)=>({roomId:id,context:(await f.web.openShell(actor,{roomId:id})).context});
+  const own=await scope(),peer=await scope(f.p),owner=await scope(f.o);
+  const files=(actor=f.v,room=own)=>attachmentRepository(f.pool,actor,room.roomId,room.context,replySecret);
+  const {objects,store}=memoryStore();
+  const bytes=Buffer.from("Private geometry exercise");
+  const meta=()=>({requestId:randomUUID(),name:"Worksheet.txt",type:"text/plain",bytes:bytes.length});
+  const put=(id:string,content=bytes)=>upload(files(),store,id,new Request("http://localhost/content",{method:"PUT",body:new Uint8Array(content)}));
+  const work=(scanner:Scanner=clean)=>workOnce(f.pool,job=>processFile(job,store,scanner,new AbortController().signal));
+  const stage=async()=>{
+    const {id}=await files().initiate(meta());
+    await put(id);assert.equal(await work(),"approved");return id;
+  };
+  const send=(ids:string[],body="",clientMessageId=randomUUID())=>f.web.send(f.v,{...own,body,clientMessageId,attachmentIds:ids});
+  return {...f,peerAccount:f.peer,roomId,scope,own,peer,owner,files,objects,store,bytes,meta,put,work,stage,publish:send};
+}
+
+test("upgrade 045 and reject empty or unapproved message writes",async t=>{
+  const old=await chatFixture(t,{throughMigration:"045_chat_room_message_edits.sql"});
+  await old.applyMigration("046_chat_room_message_attachments.sql");
+  await old.applyMigration("047_chat_room_attachment_withdrawal.sql");
+  assert.equal((await old.pool.query("SELECT count(*) FROM chat_room_attachment")).rows[0].count,"0");
+  const f=await setup(t);
+  const file=await f.files().initiate(f.meta());
+  for(const ids of [[],[file.id],[randomUUID()]]){
+    await assert.rejects(f.pool.query(`INSERT INTO chat_room_message ("roomId","senderIdentityId","senderMembershipGeneration",body,"attachmentIds")
+      VALUES ($1,$2,0,'',$3)`,[f.roomId,f.viewer.identityId,ids]),{code:"23514"});
+  }
+  await assert.rejects(f.pool.query("UPDATE chat_room_attachment SET status='ready' WHERE id=$1",[file.id]));
+  assert.equal((await f.pool.query("SELECT count(*) FROM chat_room_message")).rows[0].count,"0");
+});
+
+test("one publication, ordered immutable files, same original retry after editing and no double upload",async t=>{
+  const f=await setup(t),request=f.meta(),key=randomUUID();
+  const [a,b]=await Promise.all([f.files().initiate(request),f.files().initiate(request)]);
+  assert.equal(a.id,b.id);await f.put(a.id);await f.put(a.id);
+  await assert.rejects(f.publish([a.id]));
+  assert.equal(await f.work(),"approved");
+  const ids=[a.id,await f.stage()];
+  await assert.rejects(f.publish([a.id,randomUUID()],"atomic"));
+  await assert.rejects(f.web.send(f.p,{...f.peer,body:"other",attachmentIds:ids,clientMessageId:key}));
+  const other=await f.scope(f.v,(await f.make()).id);
+  await assert.rejects(f.web.send(f.v,{...other,body:"other",attachmentIds:ids,clientMessageId:key}));
+  const results=await Promise.all([f.publish(ids,"",key),f.publish(ids,"",key)]);
+  assert.equal(results.filter(r=>!r.idempotent).length,1);
+  const {message}=results[0],messageId=message.id;
+  assert.deepEqual(message.attachments?.map(a=>a.id),ids);assert.equal(message.body,"");
+  await assert.rejects(f.publish([...ids].reverse(),"",key));
+  await assert.rejects(f.publish([],"changed",key));
+  await assert.rejects(f.publish(ids));
+  await f.web.edit(f.v,{...f.own,messageId,body:"Updated text",revision:message.editToken!,clientEditId:randomUUID()});
+  const replay=await f.publish(ids,"",key);
+  assert.equal(replay.message.body,"Updated text");assert(replay.idempotent);
+  assert.deepEqual(replay.message.attachments,message.attachments);
+  const page=await f.web.read(f.p,f.peer);
+  assert.equal(page.items.length,1);assert.deepEqual(page.items[0].attachments,message.attachments);
+  assert(!JSON.stringify(page).includes("checksum"));
+  assert.equal(f.objects.size,4);
+  await assert.rejects(f.pool.query('DELETE FROM chat_room_attachment WHERE id=$1',[a.id]));
+  await assert.rejects(f.pool.query('UPDATE chat_room_attachment SET ordinal=2 WHERE id=$1',[a.id]));
+});
+
+test("search, pin, reply, saved card, report evidence, disabled writes and emergency delivery",async t=>{
+  const f=await setup(t),file=await f.stage(),{message}=await f.publish([file],"Practice");
+  const messageId=message.id,peer=f.files(f.p,f.peer);
+  const download=()=>deliver(new Request("http://localhost/file"),f.store,"download",charge=>peer.resolve(file,false,charge));
+  assert.equal(await (await download()).text(),f.bytes.toString());
+  const search=()=>createRoomSearchRepository(f.pool,{secret:replySecret}).search(f.p,
+    {...f.peer,criteria:{query:"Worksheet",mineOnly:false}});
+  assert.equal((await search()).items[0].id,messageId);
+  const bookmark=(await f.web.bookmarks(f.p,{...f.peer,ids:[messageId]})).items[0];
+  await f.web.setBookmark(f.p,{...f.peer,messageId,revision:bookmark.revision,saved:true});
+  const saved=()=>f.web.saved(f.p,savedScope(f.p),{query:"Worksheet"});
+  assert.match((await saved()).items[0].preview,/Attachment/);
+  const pin=await f.web.pins(f.o,f.owner);
+  await f.web.setPin(f.o,{...f.owner,messageId,revision:pin.revision!,pinned:true});
+  assert.match((await f.web.pins(f.p,f.peer)).items[0].preview,/Attachment/);
+  const reaction=(await f.web.reactions(f.p,{...f.peer,ids:[messageId]})).items[0];
+  await f.web.setReaction(f.p,{...f.peer,messageId,revision:reaction.revision!,code:"love",selected:true});
+  const reply=await f.send(f.p,f.roomId,"Question",messageId);
+  assert.match(JSON.stringify(reply.message.replyTo),/Attachment/);
+  process.env.CHAT_ATTACHMENTS_ENABLED="false";
+  await assert.rejects(f.files().initiate(f.meta()));await download();
+  const disabled = await f.web.read(f.v, f.own);
+  assert.equal(disabled.room.canSend, true);
+  assert.equal(disabled.room.attachmentLimits, undefined);
+  assert.equal((await f.publish([], "Text during rollback")).message.body, "Text during rollback");
+  process.env.CHAT_ATTACHMENT_DELIVERY_ENABLED="false";
+  await assert.rejects(download());assert(!(await f.web.read(f.p,f.peer)).items.some(m=>m.attachments));
+  process.env.CHAT_ATTACHMENT_DELIVERY_ENABLED="true";
+  await f.moderation.report(f.p,{...f.peer,messageId,report:{messageRevision:0,category:"child_safeguarding",information:"Fictional evidence",clientReportId:randomUUID()}});
+  await assert.rejects(download());assert.equal((await saved()).items.length,0);assert.equal((await search()).items.length,0);
+  const caseId=(await f.pool.query('SELECT id FROM chat_room_moderation_case WHERE "messageId"=$1',[messageId])).rows[0].id;
+  const detail=await f.moderation.getCase(f.a,{caseId});
+  const inquiry={caseId,roomId:f.roomId,revision:detail.case.revision,id:file,reason:"Fictional case inspection"};
+  await assert.rejects(f.moderation.attachmentEvidence(f.o,inquiry,true));
+  assert.equal((await f.moderation.attachmentEvidence(f.a,inquiry,true)).id,file);
+  await cleanup(f.pool,f.store);assert.equal(f.objects.size,2);
+  await f.pool.query("UPDATE chat_room_attachment SET status='withdrawn' WHERE id=$1",[file]);
+  await assert.rejects(f.moderation.attachmentEvidence(f.a,inquiry,true));
+});
+
+test("global quota, cancelled jobs, storage failures, integrity, expired approvals and revoked delivery",async t=>{
+  const f=await setup(t);
+  const other=f.files(f.v,await f.scope(f.v,(await f.make()).id));
+  replyEnvironment(t,{CHAT_ATTACHMENT_DAILY_BYTES:String(f.bytes.length)});
+  const outcomes=await Promise.allSettled([f.files().initiate(f.meta()),other.initiate(f.meta())]);
+  assert.equal(outcomes.filter(r=>r.status==="fulfilled").length,1);
+  assert(outcomes.some(r=>r.status==="rejected"&&r.reason instanceof FileLimit));
+  process.env.CHAT_ATTACHMENT_DAILY_BYTES="104857600";
+  const interrupted=await f.files().initiate(f.meta());
+  await assert.rejects(f.put(interrupted.id,Buffer.from("too short")));
+  const {id}=await f.files().initiate(f.meta());await f.put(id);
+  const outcomes2=await Promise.all([f.work({ready:async()=>{throw Error();},scan:async()=>assert.fail()}),f.work({ready:async()=>{throw Error();},scan:async()=>assert.fail()})]);
+  assert.deepEqual(outcomes2.sort(),["idle","processing_failure"]);
+  await assert.rejects(f.publish([id]));
+  await f.files().cancel(id);
+  const file=await f.stage();await f.publish([file]);
+  const peer=f.files(f.p,f.peer);
+  f.objects.set(file+"download",Buffer.from("tampered"));
+  await assert.rejects(deliver(new Request("http://localhost/download"),f.store,"download",charge=>peer.resolve(file,false,charge)));
+  await createMessagingRepository(f.pool).blockUser(f.p,f.viewer.userId);
+  await assert.rejects(peer.resolve(file,false));
+});
+
+test("abandoned and interrupted jobs never become attachable, cleanup retries deletion and respects published evidence",async t=>{
+  const f=await setup(t),pending=await f.files().initiate(f.meta());
+  await f.put(pending.id);
+  assert.equal(await workOnce(f.pool,async job=>{
+    const proof=await processFile(job,f.store,clean,AbortSignal.timeout(5000));
+    await f.files().cancel(job.id);
+    return proof;
+  }),"retired");
+  await assert.rejects(f.publish([pending.id]));
+  const old=await f.pool.query(`INSERT INTO chat_room_attachment
+    ("roomId","ownerId",admission,"sessionHash","requestId",name,kind,bytes,created,expires,due)
+    SELECT "roomId","ownerId",admission,"sessionHash",gen_random_uuid(),name,kind,bytes,
+      now()-interval '1 hour',now()-interval '30 minutes',now()-interval '1 hour'
+    FROM chat_room_attachment WHERE id=$1 RETURNING id,"requestId"`,[pending.id]);
+  const {id, requestId}=old.rows[0];
+  const recovery = await f.files().initiate({ ...f.meta(), requestId });
+  assert.equal(recovery.id, id);
+  assert.equal(recovery.status, "expired");
+  f.objects.set(id+"source",f.bytes);
+  await cleanup(f.pool,f.store,true);
+  assert(f.objects.has(id+"source"));
+  await assert.rejects(cleanup(f.pool,{...f.store,remove:async()=>{throw Error("Test outage");}}));
+  assert(f.objects.has(id+"source"));
+  // Simulate elapsed retry lease on the terminal row of the isolated fixture.
+  await f.pool.query("UPDATE chat_room_attachment SET due=now()-interval '10 minutes' WHERE id=$1",[id]);
+  assert.deepEqual(await cleanup(f.pool,f.store),{removed:1});
+  assert.deepEqual(await cleanup(f.pool,f.store),{removed:0});
+  assert(!f.objects.has(id+"source"));
+});
+
+test("status, publishing and bytes are fenced against other members, re-admission and revoked sessions",async t=>{
+  const f=await setup(t),pending=await f.stage(),published=await f.stage();
+  await f.publish([published],"First admission");
+  const outsider=f.files(f.x,f.own);
+  await assert.rejects(outsider.resolve(published,false));
+  const peer=f.files(f.p,f.peer);
+  assert.deepEqual(await peer.status([pending]),[]);
+  await assert.rejects(peer.begin(pending));
+  const member=(await f.pool.query('SELECT "membershipGeneration",version FROM chat_room_member WHERE "roomId"=$1 AND "identityId"=$2',[f.roomId,f.viewer.identityId])).rows[0];
+  const left=await f.core.leaveRoom(f.v,{roomId:f.roomId,expectedGeneration:member.membershipGeneration,expectedVersion:member.version});
+  await assert.rejects(f.files().resolve(published,false));
+  await f.core.joinRoom(f.v,{roomId:f.roomId,expectedGeneration:left.membershipGeneration});
+  const scope=await f.scope(),fresh=f.files(f.v,scope);
+  await assert.rejects(fresh.resolve(published,false));
+  await assert.rejects(f.web.send(f.v,{...scope,body:"",attachmentIds:[pending],clientMessageId:randomUUID()}));
+  const response=()=>deliver(new Request("http://localhost/image"),f.store,"download",async charge=>{
+    if(!charge)await f.pool.query('DELETE FROM session WHERE id=$1',[f.peerAccount.sessionId]);
+    return peer.resolve(published,false,charge);
+  });
+  await assert.rejects(response());
+  await assert.rejects(peer.resolve(published,false));
+});
+
+test("count, combined byte ceiling, cooldown and idempotent reservations across tabs",async t=>{
+  const f=await setup(t);
+  const files=[await f.stage(),await f.stage()];
+  replyEnvironment(t,{CHAT_ATTACHMENT_MAX_TOTAL_BYTES:String(f.bytes.length)});
+  await assert.rejects(f.publish(files));
+  process.env.CHAT_ATTACHMENT_MAX_TOTAL_BYTES="26214400";
+  assert.throws(()=>f.publish([...files,randomUUID(),randomUUID()]),{code:"INVALID_INPUT"});
+  await f.publish(files);
+  replyEnvironment(t,{CHAT_ATTACHMENT_UPLOADS_PER_MINUTE:"3"});
+  const request=f.meta(),first=await f.files().initiate(request);
+  assert.equal((await f.files().initiate(request)).id,first.id);
+  await f.files().cancel(first.id);
+  assert.equal((await f.files().initiate(request)).status, "expired");
+  await assert.rejects(f.files().initiate(f.meta()),(error:unknown)=>error instanceof FileLimit&&error.seconds>=1);
+  assert.equal((await f.send(f.v,f.roomId,"Text unaffected")).message.body,"Text unaffected");
+});
+
+for(const status of ["locked","archived","suspended"]){
+  test("no uploads or new publication after room becomes "+status,async t=>{
+    const f=await setup(t),pending=await f.stage();
+    await f.pool.query("UPDATE chat_room SET status=$1 WHERE id=$2",[status,f.roomId]);
+    await assert.rejects(f.files().initiate(f.meta()));
+    await assert.rejects(f.publish([pending]));
+  });
+}
+
+test("restricted database roles separate inspection, publication and cleanup rights",async t=>{
+  const f=await setup(t),suffix=f.schema.slice(-32);
+  const webRole="files_web_"+suffix,workerRole="files_worker_"+suffix;
+  const rolePool=(role:string)=>{
+    const url=new URL(f.connectionString);
+    url.searchParams.set("options","-c search_path="+f.schema+" -c role="+role);
+    return new Pool({connectionString:url.toString(),max:2});
+  };
+  const app=rolePool(webRole),worker=rolePool(workerRole);
+  await f.pool.query(`CREATE ROLE ${webRole} NOLOGIN; CREATE ROLE ${workerRole} NOLOGIN`);
+  try{
+    await f.pool.query(`GRANT USAGE ON SCHEMA "${f.schema}" TO ${webRole},${workerRole};
+      GRANT EXECUTE ON FUNCTION chat_room_plain_text(text),messaging_trim(text),
+        chat_room_publish_live_change(text,uuid,uuid,text) TO ${webRole};
+      GRANT SELECT(id,kind,bytes,checksum,status,due,expires,attempts,lease,cleaned,"messageId")
+      ON chat_room_attachment TO ${workerRole};
+      GRANT UPDATE(status,due,attempts,lease,approved,artifacts,reason,cleaned)
+      ON chat_room_attachment TO ${workerRole}`);
+    const columns=(names:readonly string[])=>names.map(n=>'"'+n+'"').join(",");
+    const tables=await f.pool.query("SELECT tablename FROM pg_tables WHERE schemaname=$1",[f.schema]);
+    for(const {tablename} of tables.rows){
+      if(!/^[a-z_]+$/.test(tablename))continue;
+      // Canonical identity/session SHARE locks require an existing foundation
+      // update privilege. This fixture restricts all chat tables by column.
+      if(!tablename.startsWith("chat_")&&tablename!=="account_group_notification_preference")
+        await f.pool.query(`GRANT UPDATE ON "${tablename}" TO ${webRole}`);
+      const read=webReadColumns[tablename];
+      await f.pool.query(`GRANT SELECT${read?"("+columns(read)+")":""} ON "${tablename}" TO ${webRole}`);
+    }
+    for(const [table,writes] of Object.entries(webWrites)){
+      for(const [op,names] of [["INSERT",writes.insert],["UPDATE",writes.update]] as const){
+        if(names?.length)await f.pool.query(`GRANT ${op}(${columns(names)}) ON "${table}" TO ${webRole}`);
+      }
+    }
+    const files=attachmentRepository(app,f.v,f.roomId,f.own.context,replySecret);
+    const {id}=await files.initiate(f.meta());
+    await files.begin(id);await f.store.put(id,"source",f.bytes,f.bytes.length,AbortSignal.timeout(5000));
+    await files.complete(id,digest(f.bytes));
+    await assert.rejects(app.query("UPDATE chat_room_attachment SET approved=now()"),{code:"42501"});
+    await assert.rejects(worker.query("SELECT name FROM chat_room_attachment"),{code:"42501"});
+    assert.equal(await workOnce(worker,job=>processFile(job,f.store,clean,AbortSignal.timeout(5000))),"approved");
+    const web=createRoomMessageRepository(app,{secret:replySecret});
+    const result=await web.send(f.v,{...f.own,body:"",clientMessageId:randomUUID(),attachmentIds:[id]});
+    assert.equal(result.message.attachments?.[0].id,id);
+    assert.equal((await files.resolve(id,false)).id,id);
+    assert.deepEqual(await cleanup(worker,f.store),{removed:0});
+    await assert.rejects(worker.query("DELETE FROM chat_room_attachment"),{code:"42501"});
+  }finally{
+    await app.end();await worker.end();
+    await f.pool.query(`DROP OWNED BY ${webRole},${workerRole}; DROP ROLE ${webRole},${workerRole}`);
+  }
+});
+
+test("independent withdrawal publishes one private reset target and denies delivery without changing message history", async t => {
+  const f = await setup(t);
+  const first = await f.stage(), second = await f.stage();
+  const {message} = await f.publish([first, second], "Two documents");
+  const peer = f.files(f.p, f.peer);
+  const listener = await f.pool.connect(), events: string[] = [], barrier = randomUUID();
+  const withdraw = "UPDATE chat_room_attachment SET status='withdrawn' WHERE id=$1";
+  try {
+    listener.on("notification", event => events.push(event.payload!));
+    await listener.query("LISTEN tutorseekers_realtime");
+    await listener.query("BEGIN");
+    await listener.query(withdraw, [first]);
+    await listener.query("ROLLBACK");
+    await assert.rejects(deliver(new Request("http://localhost/file"), f.store, "download", async charge => {
+      if (!charge) await f.pool.query(withdraw, [first]);
+      return peer.resolve(first, false, charge);
+    }));
+    await assert.rejects(peer.resolve(first, false));
+    await assert.rejects(peer.resolve(first, true));
+    assert.equal((await peer.resolve(second, false)).id, second);
+    const page = await f.web.read(f.p, f.peer);
+    assert.equal(page.items.length, 1);
+    assert.deepEqual(page.items[0].attachments?.map(card => card.id), [second]);
+    await f.pool.query("SELECT pg_notify('tutorseekers_realtime',$1)", [barrier]);
+    await waitForChatCondition(() => events.includes(barrier), "Missing withdrawal barrier");
+    const actual = events.filter(payload => payload !== barrier).map(payload => JSON.parse(payload));
+    assert.deepEqual(actual.map(event => event.type), ["chat.room.attachment_withdrawn"]);
+    assert.deepEqual(Object.keys(actual[0]).sort(), ["eventId","messageId","occurredAt","roomId","type","version"]);
+    assert.equal(actual[0].messageId, message.id);
+    assert.equal(actual[0].roomId, f.roomId);
+  } finally {
+    listener.release(true);
+  }
+});

@@ -1,5 +1,5 @@
 {
-  "migrationDigest": "0d8a1d03af804460f99da46f3cb3e293ea231bf6c849dbd9e1d4d0aa8b5734cb",
+  "migrationDigest": "044e24f7bca36cce4225202cdbe4310575fd6c9052d409d77a0f8829c18b0f1e",
   "catalog": {
     "column:account_group_notification_preference.content": {
       "type": "text",
@@ -27,6 +27,22 @@
     },
     "column:account_group_notification_preference.userId": {
       "type": "text",
+      "required": true
+    },
+    "column:chat_attachment_rate_limit.action": {
+      "type": "text",
+      "required": true
+    },
+    "column:chat_attachment_rate_limit.ownerId": {
+      "type": "uuid",
+      "required": true
+    },
+    "column:chat_attachment_rate_limit.requests": {
+      "type": "integer",
+      "required": true
+    },
+    "column:chat_attachment_rate_limit.until_at": {
+      "type": "timestamp with time zone",
       "required": true
     },
     "column:chat_room_admin_create_request.actorIdentityId": {
@@ -63,6 +79,102 @@
     },
     "column:chat_room_admin_rate_limit.windowExpiresAt": {
       "type": "timestamp with time zone",
+      "required": true
+    },
+    "column:chat_room_attachment.admission": {
+      "type": "timestamp with time zone",
+      "required": true
+    },
+    "column:chat_room_attachment.approved": {
+      "type": "timestamp with time zone",
+      "required": false
+    },
+    "column:chat_room_attachment.artifacts": {
+      "type": "jsonb",
+      "required": false
+    },
+    "column:chat_room_attachment.attempts": {
+      "type": "integer",
+      "required": true
+    },
+    "column:chat_room_attachment.bytes": {
+      "type": "integer",
+      "required": true
+    },
+    "column:chat_room_attachment.checksum": {
+      "type": "text",
+      "required": false
+    },
+    "column:chat_room_attachment.cleaned": {
+      "type": "timestamp with time zone",
+      "required": false
+    },
+    "column:chat_room_attachment.created": {
+      "type": "timestamp with time zone",
+      "required": true
+    },
+    "column:chat_room_attachment.due": {
+      "type": "timestamp with time zone",
+      "required": true
+    },
+    "column:chat_room_attachment.expires": {
+      "type": "timestamp with time zone",
+      "required": true
+    },
+    "column:chat_room_attachment.id": {
+      "type": "uuid",
+      "required": true
+    },
+    "column:chat_room_attachment.kind": {
+      "type": "text",
+      "required": true
+    },
+    "column:chat_room_attachment.lease": {
+      "type": "uuid",
+      "required": false
+    },
+    "column:chat_room_attachment.messageId": {
+      "type": "uuid",
+      "required": false
+    },
+    "column:chat_room_attachment.name": {
+      "type": "text",
+      "required": true
+    },
+    "column:chat_room_attachment.ordinal": {
+      "type": "smallint",
+      "required": false
+    },
+    "column:chat_room_attachment.ownerId": {
+      "type": "uuid",
+      "required": true
+    },
+    "column:chat_room_attachment.published": {
+      "type": "timestamp with time zone",
+      "required": false
+    },
+    "column:chat_room_attachment.reason": {
+      "type": "text",
+      "required": false
+    },
+    "column:chat_room_attachment.received": {
+      "type": "timestamp with time zone",
+      "required": false
+    },
+    "column:chat_room_attachment.requestId": {
+      "type": "uuid",
+      "required": true
+    },
+    "column:chat_room_attachment.roomId": {
+      "type": "uuid",
+      "required": true
+    },
+    "column:chat_room_attachment.sessionHash": {
+      "type": "text",
+      "required": true
+    },
+    "column:chat_room_attachment.status": {
+      "type": "text",
       "required": true
     },
     "column:chat_room_audit_event.actorIdentityId": {
@@ -641,6 +753,10 @@
       "type": "uuid",
       "required": true
     },
+    "column:chat_room_message.attachmentIds": {
+      "type": "uuid[]",
+      "required": true
+    },
     "column:chat_room_message.body": {
       "type": "text",
       "required": true
@@ -1129,6 +1245,21 @@
       "valid": true,
       "definition": "FOREIGN KEY (\"userId\") REFERENCES \"user\"(id) ON DELETE CASCADE"
     },
+    "constraint:chat_attachment_rate_limit.chat_attachment_rate_limit_ownerId_fkey": {
+      "type": "f",
+      "valid": true,
+      "definition": "FOREIGN KEY (\"ownerId\") REFERENCES messaging_identity(id)"
+    },
+    "constraint:chat_attachment_rate_limit.chat_attachment_rate_limit_pkey": {
+      "type": "p",
+      "valid": true,
+      "definition": "PRIMARY KEY (\"ownerId\", action)"
+    },
+    "constraint:chat_attachment_rate_limit.chat_attachment_rate_limit_requests_check": {
+      "type": "c",
+      "valid": true,
+      "definition": "CHECK ((requests > 0))"
+    },
     "constraint:chat_room_admin_create_request.chat_room_admin_create_request_actorIdentityId_fkey": {
       "type": "f",
       "valid": true,
@@ -1173,6 +1304,96 @@
       "type": "f",
       "valid": true,
       "definition": "FOREIGN KEY (\"userId\") REFERENCES \"user\"(id) ON DELETE CASCADE"
+    },
+    "constraint:chat_room_attachment.chat_room_attachment_attempts_check": {
+      "type": "c",
+      "valid": true,
+      "definition": "CHECK (((attempts >= 0) AND (attempts <= 3)))"
+    },
+    "constraint:chat_room_attachment.chat_room_attachment_bytes_check": {
+      "type": "c",
+      "valid": true,
+      "definition": "CHECK (((bytes >= 1) AND (bytes <= 10485760)))"
+    },
+    "constraint:chat_room_attachment.chat_room_attachment_check": {
+      "type": "c",
+      "valid": true,
+      "definition": "CHECK (((status = ANY (ARRAY['attached'::text, 'withdrawn'::text])) = (\"messageId\" IS NOT NULL)))"
+    },
+    "constraint:chat_room_attachment.chat_room_attachment_check1": {
+      "type": "c",
+      "valid": true,
+      "definition": "CHECK ((((\"messageId\" IS NULL) AND (ordinal IS NULL) AND (published IS NULL)) OR ((\"messageId\" IS NOT NULL) AND (ordinal IS NOT NULL) AND ((ordinal >= 1) AND (ordinal <= 3)) AND (published IS NOT NULL))))"
+    },
+    "constraint:chat_room_attachment.chat_room_attachment_check2": {
+      "type": "c",
+      "valid": true,
+      "definition": "CHECK (((received IS NULL) = (checksum IS NULL)))"
+    },
+    "constraint:chat_room_attachment.chat_room_attachment_check3": {
+      "type": "c",
+      "valid": true,
+      "definition": "CHECK (((status <> ALL (ARRAY['queued'::text, 'scanning'::text, 'ready'::text, 'attached'::text, 'withdrawn'::text])) OR (checksum IS NOT NULL)))"
+    },
+    "constraint:chat_room_attachment.chat_room_attachment_check4": {
+      "type": "c",
+      "valid": true,
+      "definition": "CHECK (((status <> ALL (ARRAY['ready'::text, 'attached'::text, 'withdrawn'::text])) OR ((approved IS NOT NULL) AND (artifacts IS NOT NULL) AND (artifacts ? 'download'::text) AND ((kind <> ALL (ARRAY['jpg'::text, 'png'::text, 'webp'::text])) OR (artifacts ?& ARRAY['preview'::text, 'thumb'::text])))))"
+    },
+    "constraint:chat_room_attachment.chat_room_attachment_check5": {
+      "type": "c",
+      "valid": true,
+      "definition": "CHECK (((cleaned IS NULL) OR (status = ANY (ARRAY['expired'::text, 'rejected'::text]))))"
+    },
+    "constraint:chat_room_attachment.chat_room_attachment_checksum_check": {
+      "type": "c",
+      "valid": true,
+      "definition": "CHECK ((checksum ~ '^[a-f0-9]{64}$'::text))"
+    },
+    "constraint:chat_room_attachment.chat_room_attachment_kind_check": {
+      "type": "c",
+      "valid": true,
+      "definition": "CHECK ((kind = ANY (ARRAY['jpg'::text, 'png'::text, 'webp'::text, 'txt'::text, 'pdf'::text, 'docx'::text, 'xlsx'::text, 'pptx'::text])))"
+    },
+    "constraint:chat_room_attachment.chat_room_attachment_messageId_ordinal_key": {
+      "type": "u",
+      "valid": true,
+      "definition": "UNIQUE (\"messageId\", ordinal)"
+    },
+    "constraint:chat_room_attachment.chat_room_attachment_messageId_roomId_fkey": {
+      "type": "f",
+      "valid": true,
+      "definition": "FOREIGN KEY (\"messageId\", \"roomId\") REFERENCES chat_room_message(id, \"roomId\")"
+    },
+    "constraint:chat_room_attachment.chat_room_attachment_name_check": {
+      "type": "c",
+      "valid": true,
+      "definition": "CHECK (((length(name) >= 1) AND (length(name) <= 120)))"
+    },
+    "constraint:chat_room_attachment.chat_room_attachment_ownerId_requestId_key": {
+      "type": "u",
+      "valid": true,
+      "definition": "UNIQUE (\"ownerId\", \"requestId\")"
+    },
+    "constraint:chat_room_attachment.chat_room_attachment_pkey": {
+      "type": "p",
+      "valid": true,
+      "definition": "PRIMARY KEY (id)"
+    },
+    "constraint:chat_room_attachment.chat_room_attachment_roomId_ownerId_fkey": {
+      "type": "f",
+      "valid": true,
+      "definition": "FOREIGN KEY (\"roomId\", \"ownerId\") REFERENCES chat_room_member(\"roomId\", \"identityId\")"
+    },
+    "constraint:chat_room_attachment.chat_room_attachment_sessionHash_check": {
+      "type": "c",
+      "valid": true,
+      "definition": "CHECK ((length(\"sessionHash\") = 64))"
+    },
+    "constraint:chat_room_attachment.chat_room_attachment_status_check": {
+      "type": "c",
+      "valid": true,
+      "definition": "CHECK ((status = ANY (ARRAY['reserved'::text, 'uploading'::text, 'queued'::text, 'scanning'::text, 'ready'::text, 'attached'::text, 'rejected'::text, 'expired'::text, 'withdrawn'::text])))"
     },
     "constraint:chat_room_audit_event.chat_room_audit_actor_required": {
       "type": "c",
@@ -1809,10 +2030,15 @@
       "valid": true,
       "definition": "CHECK (((revision >= 1) AND (revision <= 20)))"
     },
+    "constraint:chat_room_message.chat_message_attachment_count": {
+      "type": "c",
+      "valid": true,
+      "definition": "CHECK (((cardinality(\"attachmentIds\") >= 0) AND (cardinality(\"attachmentIds\") <= 3)))"
+    },
     "constraint:chat_room_message.chat_room_message_body_check": {
       "type": "c",
       "valid": true,
-      "definition": "CHECK ((((char_length(body) >= 1) AND (char_length(body) <= 10000)) AND (messaging_trim(body) <> ''::text)))"
+      "definition": "CHECK (((((char_length(body) >= 1) AND (char_length(body) <= 10000)) AND (messaging_trim(body) <> ''::text)) OR ((body = ''::text) AND (cardinality(\"attachmentIds\") > 0))))"
     },
     "constraint:chat_room_message.chat_room_message_id_room_unique": {
       "type": "u",
@@ -2380,6 +2606,24 @@
     },
     "function:account_presence_preference_notify()": {
       "body": "\nDECLARE event_payload text;\nBEGIN\n  IF TG_OP='INSERT' AND NEW.\"shareOnlinePresence\" IS FALSE AND NEW.\"shareRoomPresence\" IS FALSE AND NEW.\"shareRoomTyping\" IS FALSE THEN RETURN NEW; END IF;\n  IF TG_OP='UPDATE' AND OLD.\"shareOnlinePresence\" IS NOT DISTINCT FROM NEW.\"shareOnlinePresence\" AND OLD.\"shareRoomPresence\" IS NOT DISTINCT FROM NEW.\"shareRoomPresence\" AND OLD.\"shareRoomTyping\" IS NOT DISTINCT FROM NEW.\"shareRoomTyping\" THEN RETURN NEW; END IF;\n  event_payload:=pg_catalog.json_build_object('version',1,'eventId',pg_catalog.gen_random_uuid()::text,'type','presence.preference_changed',\n    'occurredAt',pg_catalog.to_char(pg_catalog.clock_timestamp() AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"'),'userId',NEW.\"userId\")::text;\n  IF pg_catalog.octet_length(event_payload)<=2048 THEN PERFORM pg_catalog.pg_notify('tutorseekers_realtime',event_payload); END IF;\n  RETURN NEW;\nEND;\n",
+      "result": "trigger",
+      "settings": [
+        "search_path=pg_catalog"
+      ],
+      "volatility": "v",
+      "securityDefiner": false
+    },
+    "function:chat_attach_message()": {
+      "body": "\nDECLARE linked integer; total bigint;\nBEGIN\n  EXECUTE format('WITH linked AS (\n    UPDATE %I.chat_room_attachment a SET status=''attached'', \"messageId\"=$1,\n       ordinal=u.n, published=clock_timestamp()\n    FROM unnest($2) WITH ORDINALITY u(id,n), %I.chat_room_member m\n    WHERE a.id=u.id AND a.status=''ready'' AND a.\"roomId\"=$3 AND a.\"ownerId\"=$4\n      AND m.\"roomId\"=$3 AND m.\"identityId\"=$4 AND m.\"joinedAt\"=a.admission\n      AND a.expires>clock_timestamp() RETURNING a.bytes)\n    SELECT count(*),sum(bytes) FROM linked',TG_TABLE_SCHEMA,TG_TABLE_SCHEMA)\n  INTO linked,total USING NEW.id,NEW.\"attachmentIds\",NEW.\"roomId\",NEW.\"senderIdentityId\";\n  IF linked<>cardinality(NEW.\"attachmentIds\") OR total>26214400 THEN\n    RAISE EXCEPTION 'invalid attachment set' USING ERRCODE='23514';\n  END IF;\n  RETURN NEW;\nEND ",
+      "result": "trigger",
+      "settings": [
+        "search_path=pg_catalog"
+      ],
+      "volatility": "v",
+      "securityDefiner": false
+    },
+    "function:chat_guard_attachment()": {
+      "body": "\nBEGIN\n  IF TG_OP='INSERT' THEN\n    IF NEW.status='reserved' AND NEW.checksum IS NULL AND NEW.artifacts IS NULL AND NEW.approved IS NULL\n        AND NEW.expires>NEW.created AND NEW.expires<=NEW.created+interval '2 hours' THEN RETURN NEW; END IF;\n  ELSIF TG_OP='UPDATE' THEN\n    IF (NEW.id,NEW.\"roomId\",NEW.\"ownerId\",NEW.admission,NEW.\"sessionHash\",NEW.\"requestId\",NEW.name,NEW.kind,NEW.bytes,NEW.created,NEW.expires)\n       IS DISTINCT FROM\n       (OLD.id,OLD.\"roomId\",OLD.\"ownerId\",OLD.admission,OLD.\"sessionHash\",OLD.\"requestId\",OLD.name,OLD.kind,OLD.bytes,OLD.created,OLD.expires)\n       OR (NEW.checksum IS DISTINCT FROM OLD.checksum AND NOT (OLD.status='uploading' AND NEW.status='queued'))\n       OR ((NEW.artifacts,NEW.approved) IS DISTINCT FROM (OLD.artifacts,OLD.approved)\n         AND NOT (OLD.status='scanning' AND NEW.status='ready'))\n    THEN RAISE EXCEPTION 'immutable attachment' USING ERRCODE='23514'; END IF;\n    IF NEW.received IS DISTINCT FROM OLD.received THEN RAISE EXCEPTION 'immutable receipt' USING ERRCODE='23514'; END IF;\n    IF OLD.status='uploading' AND NEW.status='queued' THEN NEW.received=clock_timestamp(); END IF;\n    IF OLD.status='attached' AND NEW.status='withdrawn' THEN\n      -- Invalidate the existing authorised content projection without publishing file metadata.\n      PERFORM pg_notify('tutorseekers_realtime',json_build_object('version',1,'eventId',gen_random_uuid(),\n        'occurredAt',to_char(clock_timestamp() AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"'),\n        'type','chat.room.attachment_withdrawn','roomId',OLD.\"roomId\",'messageId',OLD.\"messageId\")::text);\n    END IF;\n    IF (OLD.status='reserved' AND NEW.status='uploading')\n      OR (OLD.status='uploading' AND NEW.status='queued')\n      OR (OLD.status IN ('queued','scanning') AND NEW.status='scanning')\n      OR (OLD.status='scanning' AND NEW.status IN ('ready','queued'))\n      OR (OLD.status='ready' AND NEW.status='attached' AND pg_trigger_depth()=2\n          AND OLD.expires>clock_timestamp())\n      OR (OLD.status='attached' AND NEW.status='withdrawn' AND\n          (OLD.\"messageId\",OLD.ordinal,OLD.published) IS NOT DISTINCT FROM (NEW.\"messageId\",NEW.ordinal,NEW.published))\n      OR (OLD.status NOT IN ('attached','withdrawn','expired','rejected') AND NEW.status IN ('expired','rejected'))\n      OR (OLD.status IN ('expired','rejected') AND NEW.status=OLD.status)\n    THEN RETURN NEW; END IF;\n  END IF;\n  RAISE EXCEPTION 'invalid attachment transition' USING ERRCODE='23514';\nEND ",
       "result": "trigger",
       "settings": [
         "search_path=pg_catalog"
@@ -2995,6 +3239,31 @@
       "valid": true,
       "definition": "CREATE UNIQUE INDEX account_group_notification_preference_pkey ON account_group_notification_preference USING btree (\"userId\")"
     },
+    "index:chat_attachment_expiry": {
+      "ready": true,
+      "valid": true,
+      "definition": "CREATE INDEX chat_attachment_expiry ON chat_room_attachment USING btree (expires) WHERE ((\"messageId\" IS NULL) AND (cleaned IS NULL))"
+    },
+    "index:chat_attachment_filename": {
+      "ready": true,
+      "valid": true,
+      "definition": "CREATE INDEX chat_attachment_filename ON chat_room_attachment USING gin (to_tsvector('simple'::regconfig, ((name || ' '::text) || replace(name, '.'::text, ' '::text)))) WHERE (status = 'attached'::text)"
+    },
+    "index:chat_attachment_owner": {
+      "ready": true,
+      "valid": true,
+      "definition": "CREATE INDEX chat_attachment_owner ON chat_room_attachment USING btree (\"ownerId\", created DESC)"
+    },
+    "index:chat_attachment_queue": {
+      "ready": true,
+      "valid": true,
+      "definition": "CREATE INDEX chat_attachment_queue ON chat_room_attachment USING btree (due, id) WHERE (status = ANY (ARRAY['queued'::text, 'scanning'::text]))"
+    },
+    "index:chat_attachment_rate_limit_pkey": {
+      "ready": true,
+      "valid": true,
+      "definition": "CREATE UNIQUE INDEX chat_attachment_rate_limit_pkey ON chat_attachment_rate_limit USING btree (\"ownerId\", action)"
+    },
     "index:chat_content_burst": {
       "ready": true,
       "valid": true,
@@ -3034,6 +3303,21 @@
       "ready": true,
       "valid": true,
       "definition": "CREATE UNIQUE INDEX chat_room_admin_rate_limit_pkey ON chat_room_admin_rate_limit USING btree (\"userId\", action)"
+    },
+    "index:chat_room_attachment_messageId_ordinal_key": {
+      "ready": true,
+      "valid": true,
+      "definition": "CREATE UNIQUE INDEX \"chat_room_attachment_messageId_ordinal_key\" ON chat_room_attachment USING btree (\"messageId\", ordinal)"
+    },
+    "index:chat_room_attachment_ownerId_requestId_key": {
+      "ready": true,
+      "valid": true,
+      "definition": "CREATE UNIQUE INDEX \"chat_room_attachment_ownerId_requestId_key\" ON chat_room_attachment USING btree (\"ownerId\", \"requestId\")"
+    },
+    "index:chat_room_attachment_pkey": {
+      "ready": true,
+      "valid": true,
+      "definition": "CREATE UNIQUE INDEX chat_room_attachment_pkey ON chat_room_attachment USING btree (id)"
     },
     "index:chat_room_audit_event_pkey": {
       "ready": true,
@@ -3395,6 +3679,11 @@
       "kind": "r",
       "forceRls": false
     },
+    "table:chat_attachment_rate_limit": {
+      "rls": false,
+      "kind": "r",
+      "forceRls": false
+    },
     "table:chat_room": {
       "rls": false,
       "kind": "r",
@@ -3406,6 +3695,11 @@
       "forceRls": false
     },
     "table:chat_room_admin_rate_limit": {
+      "rls": false,
+      "kind": "r",
+      "forceRls": false
+    },
+    "table:chat_room_attachment": {
       "rls": false,
       "kind": "r",
       "forceRls": false
@@ -3598,6 +3892,15 @@
       "attributes": "",
       "localFunction": true
     },
+    "trigger:chat_room_attachment.chat_attachment_guard": {
+      "type": 31,
+      "enabled": "O",
+      "function": "chat_guard_attachment",
+      "arguments": "",
+      "condition": "CREATE TRIGGER chat_attachment_guard BEFORE INSERT OR DELETE OR UPDATE ON __schema__.chat_room_attachment FOR EACH ROW EXECUTE FUNCTION chat_guard_attachment()",
+      "attributes": "",
+      "localFunction": true
+    },
     "trigger:chat_room_audit_event.chat_room_audit_guard": {
       "type": 31,
       "enabled": "O",
@@ -3784,6 +4087,15 @@
       "function": "chat_room_guard_revision",
       "arguments": "",
       "condition": "CREATE TRIGGER chat_room_revision_guard BEFORE INSERT OR DELETE OR UPDATE ON __schema__.chat_room_message_revision FOR EACH ROW EXECUTE FUNCTION chat_room_guard_revision()",
+      "attributes": "",
+      "localFunction": true
+    },
+    "trigger:chat_room_message.chat_message_attachments": {
+      "type": 5,
+      "enabled": "O",
+      "function": "chat_attach_message",
+      "arguments": "",
+      "condition": "CREATE TRIGGER chat_message_attachments AFTER INSERT ON __schema__.chat_room_message FOR EACH ROW WHEN ((cardinality(new.\"attachmentIds\") > 0)) EXECUTE FUNCTION chat_attach_message()",
       "attributes": "",
       "localFunction": true
     },

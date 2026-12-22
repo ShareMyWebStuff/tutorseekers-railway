@@ -1,3 +1,5 @@
+import {cards,type Attachment} from "./attachments/data";
+import {delivery} from "./attachments/config";
 import {versions} from "./edits";
 import {latestRevisionSql} from "../../../shared/server/room-message-visibility-sql";
 import {canManageEvidencePin} from "./permissions";
@@ -286,6 +288,17 @@ export function createRoomModerationRepository(pool: Pick<Pool, "connect">, opti
       validateRoomFields(input, ["caseId", "roomId"]);
       return caseTransaction(actor, input.caseId, false, async (tx, row) => { if (input.roomId !== undefined && validateRoomUuid(input.roomId) !== row.roomId) unavailable(); return detail(tx, row); });
     },
+    attachmentEvidence(actor:TrustedMessagingActor,input:{roomId:string;caseId:string;revision:string;id:string;reason:string},charge:boolean){
+      const request=validateModerationInspection({revision:input.revision,reason:input.reason});
+      return caseTransaction(actor,input.caseId,true,async(tx,row)=>{
+        if(!delivery()||row.authority!=="platform_admin"||row.roomId!==input.roomId||row.revision!==request.revision)unavailable();
+        const file=(await tx.client.query<Attachment>(`SELECT id,kind,name,artifacts FROM chat_room_attachment
+          WHERE id=$1 AND "messageId"=$2 AND "roomId"=$3 AND status='attached'`,[input.id,row.messageId,row.roomId])).rows[0];
+        if(!file)return unavailable();
+        if(charge)await audit(tx,row,{kind:"evidence_inspected",authority:row.authority,reasonCode:"inspection",text:request.reason});
+        return file;
+      });
+    },
     inspect(actor: TrustedMessagingActor, input: RoomModerationInspectionInput & Readonly<{ caseId: string }>): Promise<RoomModerationEvidence> {
       const { caseId, ...raw } = input; const request = validateModerationInspection(raw);
       return caseTransaction(actor, caseId, true, async (tx, row) => {
@@ -302,7 +315,8 @@ export function createRoomModerationRepository(pool: Pick<Pool, "connect">, opti
           canManageEvidencePin(tx.context) ? await pinTarget(tx,row.messageId,"1") : undefined;
         const pin=target ? {pinned:target.active,revision:createRoomMessageTokenCodec(secret()).encode(actor,
           row.roomId+"/"+row.id,"pins",{generation:row.revision,history:"1",revision:row.moderationRevision,position:await nextPinRevision(tx)})}:undefined;
-        return { ...(history && history.length>1?{versions:history}:{}),...(pin?{pin}:{}),caseId: row.id, revision: row.revision, message, actions: page.items, nextCursor: page.nextCursor };
+        const attachments=row.authority==="platform_admin"?(await cards(tx,[row.messageId],true)).get(row.messageId):undefined;
+        return { ...(attachments?{attachments}:{}),...(history && history.length>1?{versions:history}:{}),...(pin?{pin}:{}),caseId: row.id, revision: row.revision, message, actions: page.items, nextCursor: page.nextCursor };
       });
     },
     setEvidencePin(actor:TrustedMessagingActor,input:{caseId:string;revision:string;pinned:boolean}){
