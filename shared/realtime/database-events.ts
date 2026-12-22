@@ -7,6 +7,7 @@ export const databaseEventFields = Object.freeze({
   "chat.moderation.case_changed": ["caseId", "roomId", "protected", "wasProtected"],
   "chat.moderation.investigator_withdrawn": ["userId"],
   "chat.notifications.preference_changed": ["userId", "roomId"],
+  "chat.bookmarks.changed": ["userId"],
   "chat.room.read_changed": ["userId"],
   "chat.room.reaction_eligibility_changed": ["roomId", "messageId"],
   "chat.room.reactions_changed": ["roomId", "messageId", "routeId"],
@@ -74,6 +75,8 @@ export function validateDatabaseRealtimeEvent(value: unknown): DatabaseRealtimeE
       ? Object.freeze({ ...envelope, type: "chat.moderation.investigator_withdrawn", userId: value.userId }) : null;
     case "chat.notifications.preference_changed": return isIdentifier(value.userId) && (value.roomId === null || typeof value.roomId === "string" && uuid.test(value.roomId))
       ? Object.freeze({ ...envelope, type: "chat.notifications.preference_changed", userId: value.userId, roomId: value.roomId }) : null;
+    case "chat.bookmarks.changed": return isIdentifier(value.userId)
+      ? Object.freeze({ ...envelope, type:"chat.bookmarks.changed", userId:value.userId }) : null;
     case "chat.room.read_changed": return isIdentifier(value.userId)
       ? Object.freeze({ ...envelope, type: "chat.room.read_changed", userId: value.userId }) : null;
     case "chat.room.reactions_changed": return typeof value.roomId==="string" && uuid.test(value.roomId)

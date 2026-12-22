@@ -1,3 +1,6 @@
+import { savedMessagesHref } from "../../../shared/chat-bookmarks";
+import { Bookmark } from "lucide-react";
+import { bookmarkSettings } from "@/lib/chat-rooms/bookmarks";
 import { Suspense } from "react";
 import { redirect } from "next/navigation";
 import { ChangedDirectoryResults, DirectoryHeading, DirectoryIneligible, DirectoryPage, DirectoryResults, DirectorySections, InvalidDirectoryQuery } from "@/components/chat-directory/presentation";
@@ -60,6 +63,9 @@ async function Directory({ searchParams }: { searchParams: SearchParams }) {
   const changed = !!page && page.items.some(room => !Object.hasOwn(actions, room.id) || !Object.hasOwn(requestActions, room.id));
   return <DirectorySessionBoundary key={scope} scope={scope}><DirectoryPage>
     <DirectoryHeading access={currentAccess} />
+    {currentAccess.eligible&&bookmarkSettings()&&<a href={savedMessagesHref} className="inline-flex min-h-11 items-center gap-2 rounded-lg px-2 font-medium underline underline-offset-4">
+      <Bookmark className="size-5" aria-hidden="true"/>Saved messages
+    </a>}
     {currentAccess.eligible ? <><DirectorySections tab={query.tab ?? "my-rooms"} query={query} invitationCount={invitationCount} />{changed ? <ChangedDirectoryResults query={query} /> : <>{options && <DirectorySearchControls query={query} options={options} />}{invalid ? <InvalidDirectoryQuery tab={query.tab ?? "my-rooms"} query={query} /> : page && <DirectoryResults page={page} query={query} actions={actions} requestActions={requestActions} />}</>}</> : <DirectoryIneligible />}
   </DirectoryPage></DirectorySessionBoundary>;
 }

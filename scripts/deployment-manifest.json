@@ -1,5 +1,5 @@
 {
-  "migrationDigest": "466e87859ef8364c6b21f93db677456dac97038ca6dde3071b1c8bf8070f2dbe",
+  "migrationDigest": "c125272f91b2526b5e9dbdd99a5a18b415fa1bdeb73b2d02d5df4e2811a5198f",
   "catalog": {
     "column:account_group_notification_preference.content": {
       "type": "text",
@@ -415,6 +415,34 @@
     },
     "column:chat_room_membership_request.version": {
       "type": "bigint",
+      "required": true
+    },
+    "column:chat_room_message_bookmark.active": {
+      "type": "boolean",
+      "required": true
+    },
+    "column:chat_room_message_bookmark.admissionAt": {
+      "type": "timestamp with time zone",
+      "required": true
+    },
+    "column:chat_room_message_bookmark.messageId": {
+      "type": "uuid",
+      "required": true
+    },
+    "column:chat_room_message_bookmark.ownerIdentityId": {
+      "type": "uuid",
+      "required": true
+    },
+    "column:chat_room_message_bookmark.revision": {
+      "type": "bigint",
+      "required": true
+    },
+    "column:chat_room_message_bookmark.roomId": {
+      "type": "uuid",
+      "required": true
+    },
+    "column:chat_room_message_bookmark.savedAt": {
+      "type": "timestamp with time zone",
       "required": true
     },
     "column:chat_room_message_moderation.changeSequence": {
@@ -1511,6 +1539,26 @@
       "valid": true,
       "definition": "CHECK ((version >= 0))"
     },
+    "constraint:chat_room_message_bookmark.chat_room_message_bookmark_messageId_roomId_fkey": {
+      "type": "f",
+      "valid": true,
+      "definition": "FOREIGN KEY (\"messageId\", \"roomId\") REFERENCES chat_room_message(id, \"roomId\")"
+    },
+    "constraint:chat_room_message_bookmark.chat_room_message_bookmark_pkey": {
+      "type": "p",
+      "valid": true,
+      "definition": "PRIMARY KEY (\"ownerIdentityId\", \"messageId\")"
+    },
+    "constraint:chat_room_message_bookmark.chat_room_message_bookmark_revision_check": {
+      "type": "c",
+      "valid": true,
+      "definition": "CHECK ((revision > 0))"
+    },
+    "constraint:chat_room_message_bookmark.chat_room_message_bookmark_roomId_ownerIdentityId_fkey": {
+      "type": "f",
+      "valid": true,
+      "definition": "FOREIGN KEY (\"roomId\", \"ownerIdentityId\") REFERENCES chat_room_member(\"roomId\", \"identityId\")"
+    },
     "constraint:chat_room_message_moderation.chat_room_message_moderation_changeSequence_check": {
       "type": "c",
       "valid": true,
@@ -1594,7 +1642,7 @@
     "constraint:chat_room_message_rate_limit.chat_room_message_rate_limit_action_check": {
       "type": "c",
       "valid": true,
-      "definition": "CHECK ((action = ANY (ARRAY['message-read'::text, 'message-send'::text, 'unread-summary'::text, 'unread-read'::text, 'notification-read'::text, 'notification-write'::text, 'moderation-read'::text, 'moderation-write'::text, 'mention-search'::text, 'reaction-write'::text, 'reaction-read'::text])))"
+      "definition": "CHECK ((action = ANY (ARRAY['message-read'::text, 'message-send'::text, 'unread-summary'::text, 'unread-read'::text, 'notification-read'::text, 'notification-write'::text, 'moderation-read'::text, 'moderation-write'::text, 'mention-search'::text, 'reaction-write'::text, 'reaction-read'::text, 'bookmark-read'::text, 'bookmark-write'::text])))"
     },
     "constraint:chat_room_message_rate_limit.chat_room_message_rate_limit_pkey": {
       "type": "p",
@@ -2326,6 +2374,15 @@
       "volatility": "v",
       "securityDefiner": false
     },
+    "function:chat_room_guard_bookmark()": {
+      "body": "\nDECLARE unavailable boolean;\nBEGIN\n  IF current_setting('transaction_isolation') IN ('repeatable read','serializable') THEN\n    RAISE EXCEPTION USING ERRCODE='25000',MESSAGE='Room writes require a fresh read committed snapshot.';\n  END IF;\n  EXECUTE format('SELECT 1 FROM %I.chat_room WHERE id=$1 FOR SHARE NOWAIT',TG_TABLE_SCHEMA) USING NEW.\"roomId\";\n  EXECUTE format('SELECT EXISTS(SELECT FROM %1$I.chat_room_moderation_case WHERE \"messageId\"=$1 AND protected)\n    OR EXISTS(SELECT FROM %1$I.chat_room_message_moderation WHERE \"messageId\"=$1 AND removed)\n    OR NOT EXISTS(SELECT FROM %1$I.chat_room_member WHERE \"roomId\"=$2 AND \"identityId\"=$3\n      AND \"joinedAt\"=$4 AND \"membershipStatus\"=''active'' AND \"leftAt\" IS NULL)',TG_TABLE_SCHEMA)\n    INTO unavailable USING NEW.\"messageId\",NEW.\"roomId\",NEW.\"ownerIdentityId\",NEW.\"admissionAt\";\n  IF unavailable THEN\n    RAISE EXCEPTION USING ERRCODE='23514',MESSAGE='Message unavailable.';\n  END IF;\n  RETURN NEW;\nEND ",
+      "result": "trigger",
+      "settings": [
+        "search_path=pg_catalog"
+      ],
+      "volatility": "v",
+      "securityDefiner": false
+    },
     "function:chat_room_guard_content_acceptance()": {
       "body": "\nBEGIN\n  RAISE EXCEPTION 'Accepted message metadata cannot be rewritten.' USING ERRCODE='42501';\nEND;\n",
       "result": "trigger",
@@ -2545,6 +2602,15 @@
     "function:chat_room_publish_live_change(kind text, room_id uuid, message_id uuid, user_id text)": {
       "body": "\nDECLARE payload jsonb;\nBEGIN\n  IF kind NOT IN ('chat.room.message_created','chat.room.access_changed','chat.room.account_changed','chat.room.membership_changed') THEN\n    RAISE EXCEPTION 'Unsupported room change';\n  END IF;\n  payload := jsonb_build_object('version',1,'eventId',gen_random_uuid()::text,'type',kind,\n    'occurredAt',to_char(clock_timestamp() AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"'));\n  IF kind='chat.room.account_changed' THEN payload:=payload||jsonb_build_object('userId',user_id);\n  ELSE payload:=payload||jsonb_build_object('roomId',room_id);\n    IF kind='chat.room.message_created' THEN payload:=payload||jsonb_build_object('messageId',message_id); END IF;\n    IF kind='chat.room.membership_changed' THEN\n      IF user_id IS NULL THEN RAISE EXCEPTION 'Membership routing requires its account'; END IF;\n      payload:=payload||jsonb_build_object('userId',user_id);\n    END IF;\n  END IF;\n  IF kind='chat.room.membership_changed' AND octet_length(payload::text)>2048 THEN\n    -- A valid database account can have a large UTF-8 identifier. Precision\n    -- must never turn its old room fence into a silently dropped notification.\n    payload:=(payload-'userId')||jsonb_build_object('type','chat.room.access_changed');\n  END IF;\n  IF octet_length(payload::text)<=2048 THEN PERFORM pg_notify('tutorseekers_realtime',payload::text); END IF;\nEND ",
       "result": "void",
+      "settings": [
+        "search_path=pg_catalog"
+      ],
+      "volatility": "v",
+      "securityDefiner": false
+    },
+    "function:chat_room_retire_bookmarks()": {
+      "body": "\nDECLARE remaining boolean;\nBEGIN\n  IF TG_TABLE_NAME='chat_room_member' THEN\n    EXECUTE format('UPDATE %I.chat_room_message_bookmark SET active=false,revision=revision+1\n      WHERE \"roomId\"=$1 AND \"ownerIdentityId\"=$2 AND \"admissionAt\"=$3 AND active',TG_TABLE_SCHEMA)\n      USING OLD.\"roomId\",OLD.\"identityId\",OLD.\"joinedAt\";\n    RETURN NEW;\n  END IF;\n  EXECUTE format('SELECT 1 FROM %I.chat_room WHERE id=$1 FOR UPDATE NOWAIT',TG_TABLE_SCHEMA) USING NEW.\"roomId\";\n  EXECUTE format('UPDATE %I.chat_room_message_bookmark SET active=false,revision=revision+1\n    WHERE \"roomId\"=$1 AND \"messageId\"=$2 AND active',TG_TABLE_SCHEMA) USING NEW.\"roomId\",NEW.\"messageId\";\n  EXECUTE format('SELECT EXISTS(SELECT FROM %I.chat_room_message_bookmark\n    WHERE \"roomId\"=$1 AND \"messageId\"=$2 AND active)',TG_TABLE_SCHEMA) INTO remaining USING NEW.\"roomId\",NEW.\"messageId\";\n  IF remaining THEN\n    RAISE EXCEPTION USING ERRCODE='23514',MESSAGE='Bookmark retirement failed.';\n  END IF;\n  RETURN NEW;\nEND ",
+      "result": "trigger",
       "settings": [
         "search_path=pg_catalog"
       ],
@@ -2876,6 +2942,21 @@
       "valid": true,
       "definition": "CREATE INDEX chat_room_audit_history_idx ON chat_room_audit_event USING btree (\"roomId\", \"createdAt\" DESC, id DESC)"
     },
+    "index:chat_room_bookmark_owner_idx": {
+      "ready": true,
+      "valid": true,
+      "definition": "CREATE INDEX chat_room_bookmark_owner_idx ON chat_room_message_bookmark USING btree (\"ownerIdentityId\", \"savedAt\" DESC, \"messageId\" DESC) WHERE active"
+    },
+    "index:chat_room_bookmark_retire_idx": {
+      "ready": true,
+      "valid": true,
+      "definition": "CREATE INDEX chat_room_bookmark_retire_idx ON chat_room_message_bookmark USING btree (\"messageId\", \"roomId\") WHERE active"
+    },
+    "index:chat_room_bookmark_room_idx": {
+      "ready": true,
+      "valid": true,
+      "definition": "CREATE INDEX chat_room_bookmark_room_idx ON chat_room_message_bookmark USING btree (\"ownerIdentityId\", \"roomId\", \"savedAt\" DESC, \"messageId\" DESC) WHERE active"
+    },
     "index:chat_room_content_acceptance_pkey": {
       "ready": true,
       "valid": true,
@@ -2955,6 +3036,11 @@
       "ready": true,
       "valid": true,
       "definition": "CREATE INDEX chat_room_mention_budget_idx ON chat_room_message USING btree (\"senderIdentityId\", \"createdAt\" DESC) WHERE (cardinality(\"mentionRecipients\") > 0)"
+    },
+    "index:chat_room_message_bookmark_pkey": {
+      "ready": true,
+      "valid": true,
+      "definition": "CREATE UNIQUE INDEX chat_room_message_bookmark_pkey ON chat_room_message_bookmark USING btree (\"ownerIdentityId\", \"messageId\")"
     },
     "index:chat_room_message_id_room_unique": {
       "ready": true,
@@ -3241,6 +3327,11 @@
       "kind": "r",
       "forceRls": false
     },
+    "table:chat_room_message_bookmark": {
+      "rls": false,
+      "kind": "r",
+      "forceRls": false
+    },
     "table:chat_room_message_moderation": {
       "rls": false,
       "kind": "r",
@@ -3442,6 +3533,15 @@
       "attributes": "",
       "localFunction": true
     },
+    "trigger:chat_room_member.chat_room_retire_departed_bookmarks": {
+      "type": 17,
+      "enabled": "O",
+      "function": "chat_room_retire_bookmarks",
+      "arguments": "",
+      "condition": "CREATE TRIGGER chat_room_retire_departed_bookmarks AFTER UPDATE ON __schema__.chat_room_member FOR EACH ROW WHEN (((new.\"joinedAt\" IS DISTINCT FROM old.\"joinedAt\") OR ((old.\"membershipStatus\" = 'active'::text) AND (new.\"membershipStatus\" <> 'active'::text)))) EXECUTE FUNCTION chat_room_retire_bookmarks()",
+      "attributes": "",
+      "localFunction": true
+    },
     "trigger:chat_room_member.chat_room_retire_departed_reactions": {
       "type": 17,
       "enabled": "O",
@@ -3460,6 +3560,15 @@
       "attributes": "",
       "localFunction": true
     },
+    "trigger:chat_room_message_bookmark.chat_room_guard_active_bookmark": {
+      "type": 23,
+      "enabled": "O",
+      "function": "chat_room_guard_bookmark",
+      "arguments": "",
+      "condition": "CREATE TRIGGER chat_room_guard_active_bookmark BEFORE INSERT OR UPDATE ON __schema__.chat_room_message_bookmark FOR EACH ROW WHEN (new.active) EXECUTE FUNCTION chat_room_guard_bookmark()",
+      "attributes": "",
+      "localFunction": true
+    },
     "trigger:chat_room_message_moderation.chat_room_message_moderation_changed": {
       "type": 21,
       "enabled": "O",
@@ -3475,6 +3584,15 @@
       "function": "chat_room_moderation_guard_state",
       "arguments": "",
       "condition": "CREATE TRIGGER chat_room_message_moderation_guard BEFORE INSERT OR DELETE OR UPDATE ON __schema__.chat_room_message_moderation FOR EACH ROW EXECUTE FUNCTION chat_room_moderation_guard_state()",
+      "attributes": "",
+      "localFunction": true
+    },
+    "trigger:chat_room_message_moderation.chat_room_retire_removed_bookmarks": {
+      "type": 21,
+      "enabled": "O",
+      "function": "chat_room_retire_bookmarks",
+      "arguments": "",
+      "condition": "CREATE TRIGGER chat_room_retire_removed_bookmarks AFTER INSERT OR UPDATE ON __schema__.chat_room_message_moderation FOR EACH ROW WHEN (new.removed) EXECUTE FUNCTION chat_room_retire_bookmarks()",
       "attributes": "",
       "localFunction": true
     },
@@ -3592,6 +3710,15 @@
       "function": "chat_room_moderation_guard_case",
       "arguments": "",
       "condition": "CREATE TRIGGER chat_room_moderation_case_guard BEFORE INSERT OR DELETE OR UPDATE ON __schema__.chat_room_moderation_case FOR EACH ROW EXECUTE FUNCTION chat_room_moderation_guard_case()",
+      "attributes": "",
+      "localFunction": true
+    },
+    "trigger:chat_room_moderation_case.chat_room_retire_protected_bookmarks": {
+      "type": 21,
+      "enabled": "O",
+      "function": "chat_room_retire_bookmarks",
+      "arguments": "",
+      "condition": "CREATE TRIGGER chat_room_retire_protected_bookmarks AFTER INSERT OR UPDATE ON __schema__.chat_room_moderation_case FOR EACH ROW WHEN (new.protected) EXECUTE FUNCTION chat_room_retire_bookmarks()",
       "attributes": "",
       "localFunction": true
     },

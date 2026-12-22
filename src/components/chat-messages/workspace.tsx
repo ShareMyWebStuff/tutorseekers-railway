@@ -3,6 +3,10 @@
 import { Component, useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode, type RefObject } from "react";
 import { flushSync } from "react-dom";
 import { ArrowLeft, ArrowDown, RefreshCw, Send, Users, Search,X } from "lucide-react";
+import {Bookmark} from "lucide-react";
+import {savedMessagesHref} from "../../../shared/chat-bookmarks";
+import {createBookmarkController} from "./bookmark-controller";
+import {useBookmarks} from "./use-bookmarks";
 import {createReactionController} from "./reaction-controller";
 import {useRoomReactions,ReactionStatus,ReactionControls} from "./room-reactions";
 import {createPinController} from "./pin-controller";
@@ -73,10 +77,26 @@ class UnreadDividerViewport extends Component<DividerViewportProps, object, Divi
 export function RoomChatWorkspace({ roomId, shell, scope, query }: { roomId: string; shell: RoomChatShell; scope: string; query: DirectoryQuery }) {
   const [controller] = useState(() => createRoomChatController({...shell, awaitSubscription:true}, createRoomChatTransport(roomId, shell.context)));
   const [unreadController] = useState(() => createRoomUnreadController(createRoomUnreadTransport(roomId, shell.context)));
+  const [bookmarkController]=useState(()=>createBookmarkController(roomId,shell.context,scope));
   const [reactionController]=useState(()=>createReactionController(roomId,shell.context,scope));
   const [pinController]=useState(()=>createPinController(roomId,shell.context,fetch,scope));
   const [searchController]=useState(()=>createRoomSearchController(createRoomSearchTransport(roomId,shell.context)));
   const searchState=useSyncExternalStore(searchController.subscribe,searchController.getSnapshot,searchController.getServerSnapshot);
+  // The fragment is never sent as a request URL or logged as a search term.
+  const savedTarget=useRef<string|null>(null);
+  useLayoutEffect(()=>{
+    const match=/^#saved=([0-9a-f-]{36})$/i.exec(window.location.hash);
+    if(match){
+      savedTarget.current=match[1];
+      searchController.prepareSaved();
+      // Keep the target through session recovery until the user leaves history.
+    }
+  },[searchController]);
+  const clearSavedTarget=()=>{
+    if(savedTarget.current && window.location.hash==="#saved="+savedTarget.current)
+      window.history.replaceState(window.history.state,"",window.location.pathname+window.location.search);
+    savedTarget.current=null;
+  };
   const searchTrigger=useRef<HTMLButtonElement>(null);
   const latestAfterSearch=useRef(false);
   const composerFocusIntent=useRef(0);
@@ -199,7 +219,7 @@ export function RoomChatWorkspace({ roomId, shell, scope, query }: { roomId: str
       searchController.retireMentions();
       return controller.retireMentions();
     }),
-    messageModerated: (id,_revision,removed)=>{flushSync(()=>{reactionController.retire();pinController.retire();searchController.moderated(id);});if(removed===false)void searchController.refreshWindow();},
+    messageModerated: (id,_revision,removed)=>{flushSync(()=>{bookmarkController.retire();reactionController.retire();pinController.retire();searchController.moderated(id);});if(removed===false)void searchController.refreshWindow();},
     canRefresh: () => !suspended.current && document.visibilityState !== "hidden" && controller.getSnapshot().access === "ready",
     beforeUpdate: () => capture("newer", true),
     accessChanged: () => {
@@ -301,15 +321,29 @@ export function RoomChatWorkspace({ roomId, shell, scope, query }: { roomId: str
   const ready = state.access === "ready";
   const searchReady=ready&&occupancySource!==null;
   const displayedMessages=searchState.window?.items??(searchState.historical?[]:[...state.messages,...state.ownMessages]);
+  const navigation=searchState.historical?"history-"+searchState.navigationRevision:"live";
+  const visibleIds=displayedMessages.filter(message=>!message.removed).map(message=>message.id).join(",");
+  const bookmarksEnabled=searchReady&&state.quotesReady&&!!state.room?.bookmarksEnabled;
+  const bookmarks=useBookmarks(bookmarkController,bookmarksEnabled?occupancySource:null,
+    bookmarksEnabled?visibleIds:"",navigation,state.historyAuthority,()=>void verifySession(),()=>{
+      const target=savedTarget.current;
+      if(target){
+        searchController.invalidate();
+        void searchController.view(target,undefined,false,true);
+      }
+    });
   const reactionsEnabled=searchReady&&state.quotesReady&&!!state.room?.reactionLimit;
   const reactionState=useRoomReactions(reactionController,reactionsEnabled?occupancySource:null,
-    reactionsEnabled?displayedMessages.filter(message=>!message.removed).map(message=>message.id).join(","):"",
-    searchState.historical?"history-"+searchState.navigationRevision:"live",
+    reactionsEnabled?visibleIds:"",navigation,
     JSON.stringify([state.historyAuthority,state.room?.canSend,state.room?.reactionLimit]),()=>void verifySession());
   const pinsEnabled=searchReady&&state.quotesReady&&state.room?.pinsEnabled===true;
   const pins=useRoomPins(pinController,pinsEnabled?occupancySource:null,()=>void verifySession());
   const pinnedIds=new Set(pinsEnabled?pins.items.map(item=>item.id):[]);
-  useLayoutEffect(()=>{searchController.setReady(searchReady);},[searchReady,searchController]);
+  useLayoutEffect(()=>{searchController.setReady(searchReady);},[searchReady,searchController,occupancySource]);
+  useEffect(()=>{
+    const target=savedTarget.current;
+    if(bookmarksEnabled && target)void searchController.view(target,undefined,false,true);
+  },[bookmarksEnabled,searchController,state.historyAuthority,occupancySource]);
   // Historical readers retain the existing Jump to latest indicator instead of
   // another toast. This signal never supplies automatic read evidence.
   useActiveNotificationRoom(roomId, ready, !searchState.historical && !jump && !state.hasMoreNewer);
@@ -328,9 +362,19 @@ export function RoomChatWorkspace({ roomId, shell, scope, query }: { roomId: str
     const node=[...(history.current?.querySelectorAll<HTMLElement>("article[data-message-id]")??[])].find(n=>n.dataset.messageId===id);
     if(node){node.tabIndex=-1;node.focus({preventScroll:true});node.scrollIntoView({block:"center",behavior:window.matchMedia?.("(prefers-reduced-motion: reduce)").matches?"instant":"smooth"});}
   },[searchController]);
-  useEffect(()=>{if(searchState.historical)focusSearchTarget();},[searchState.historical,searchState.navigationRevision,focusSearchTarget]);
+  useEffect(()=>{
+    if(!searchState.historical||!searchState.selectedId)return;
+    // Search closes its own dialog and already owns the focus transition.
+    // Only the saved deep link has to wait for the initial document layout.
+    if(!savedTarget.current){focusSearchTarget();return;}
+    const frame=requestAnimationFrame(()=>{
+      if(!searchController.getSnapshot().open)focusSearchTarget();
+    });
+    return ()=>cancelAnimationFrame(frame);
+  },[searchState.historical,searchState.selectedId,searchState.navigationRevision,focusSearchTarget,searchController]);
   const navigateMessage=async(messageId:string,quoted=false)=>{
     if(!canAct())return;
+    clearSavedTarget();
     if(quoted)setQuoteNotice("");
     const navigation=searchController.view(messageId,undefined,quoted),owner=searchController.navigationEpoch();
     const accepted=await navigation;
@@ -339,14 +383,14 @@ export function RoomChatWorkspace({ roomId, shell, scope, query }: { roomId: str
     if(accepted&&latest.window?.targetId===messageId&&!latest.contextBusy) {searchController.close(true);focusSearchTarget();}
     else if(quoted&&canAct()&&!latest.contextBusy&&["stale","error"].includes(latest.status)){
       setQuoteNotice("Original message unavailable. Check current room access or try again.");
-      if(latest.unavailableId===messageId){reactionController.retire();pinController.retire();controller.originalUnavailable(messageId);void controller.reconcileLive(true);void searchController.refreshWindow();}
+      if(latest.unavailableId===messageId){bookmarkController.retire();reactionController.retire();pinController.retire();controller.originalUnavailable(messageId);void controller.reconcileLive(true);void searchController.refreshWindow();}
       else{conceal();void verifySession();}
     }
   };
   const viewSearchResult=(result:RoomSearchResult)=>navigateMessage(result.id);
   const chooseReply=(message:RoomChatMessage)=>{if(!canAct()||!searchReady)return;composerFocusIntent.current++;latestAfterSearch.current=false;capture("verify",true);if(controller.selectReply(message))textarea.current?.focus({preventScroll:true});};
   const cancelReply=()=>{composerFocusIntent.current++;latestAfterSearch.current=false;capture("verify",true);controller.cancelReply();textarea.current?.focus({preventScroll:true});};
-  const returnToLatest=async()=>{if(!canAct())return;const owner=searchController.cancelNavigation(),focusOwner=composerFocusIntent.current;capture("initial");await controller.latest();if(canAct()){latestAfterSearch.current=focusOwner===composerFocusIntent.current;if(!searchController.latest(owner))latestAfterSearch.current=false;}else latestAfterSearch.current=false;};
+  const returnToLatest=async()=>{if(!canAct())return;clearSavedTarget();const owner=searchController.cancelNavigation(),focusOwner=composerFocusIntent.current;capture("initial");await controller.latest();if(canAct()){latestAfterSearch.current=focusOwner===composerFocusIntent.current;if(!searchController.latest(owner))latestAfterSearch.current=false;}else latestAfterSearch.current=false;};
   useLayoutEffect(()=>{if(ready&&!searchState.historical&&latestAfterSearch.current){latestAfterSearch.current=false;const element=history.current;if(element){element.scrollTop=element.scrollHeight;element.focus({preventScroll:true});}}},[ready,searchState.historical,state.revision]);
   const picker=useMentionPicker(controller,state,roomId,shell.context,textarea,ready&&occupancySource!==null);
   const changeDraft = (value: string,nativeEvent?:Event) => {
@@ -360,6 +404,7 @@ export function RoomChatWorkspace({ roomId, shell, scope, query }: { roomId: str
   const run = (kind: ScrollPosition["kind"], action: () => Promise<void>) => { if (!canAct()) return; capture(kind); void action(); };
   const goToUnread = async () => {
     if (!canAct()) return;
+    clearSavedTarget();
     searchController.close(); searchController.latest();
     const unread = await unreadController.load();
     if (!canAct() || !unread) return;
@@ -387,7 +432,14 @@ export function RoomChatWorkspace({ roomId, shell, scope, query }: { roomId: str
   };
   if (state.access === "denied") return <RoomChatUnavailable href={backHref} />;
   const room = state.room;
+  const bookmarkAction=(id:string)=>{
+    const item=bookmarks.byId.get(id);
+    if(!item)return;
+    return {saved:item.saved,busy:bookmarks.busy||bookmarks.sendBlocked,
+      toggle:()=>{if(canAct())void bookmarkController.submit({messageId:id,saved:!item.saved,revision:item.revision});}};
+  };
   const renderMessageActions=(message:RoomChatMessage)=><MessageReportAction roomId={roomId} roomName={room?.name??""} context={shell.context} message={message} ready={ready} reporting={reporting} userId={userId} sessionId={sessionId}
+    bookmark={bookmarkAction(message.id)}
     pin={pinsEnabled&&room?.canSend&&pins.revision?{pinned:pinnedIds.has(message.id),busy:pins.busy||pins.sendBlocked,toggle:()=>{if(canAct())void pinController.toggle(message.id);}}:undefined}
     reply={searchReady&&state.quotesReady&&room?.canSend&&room.repliesEnabled?()=>chooseReply(message):undefined} />;
   const originalNavigation=searchReady&&!searchState.limited?(id:string)=>void navigateMessage(id,true):undefined;
@@ -400,6 +452,10 @@ export function RoomChatWorkspace({ roomId, shell, scope, query }: { roomId: str
           <div className="flex min-w-0 flex-col items-start justify-between gap-3 sm:flex-row"><div className="min-w-0 flex-1"><a href={backHref} className="mb-2 inline-flex min-h-9 items-center gap-2 rounded text-xs font-medium underline-offset-4 hover:underline"><ArrowLeft className="size-4" aria-hidden="true" />Back to Chat Rooms</a><h1 className="break-words text-xl leading-tight font-semibold [overflow-wrap:anywhere] sm:text-2xl">{room.name}</h1><p className="mt-1 break-words text-xs text-muted-foreground [overflow-wrap:anywhere]">{[room.subject, room.educationLevel].filter(Boolean).join(" · ") || "Group discussion"}</p></div><Button type="button" variant="outline" className="min-h-11 shrink-0 self-start" disabled={state.sending || state.historyLoading} onClick={() => run("newer", controller.refresh)}><RefreshCw className="size-4" aria-hidden="true" /><span>Refresh messages</span></Button></div>
           <div className="flex flex-wrap items-center justify-between gap-2"><p className="flex items-center gap-1.5 text-xs text-muted-foreground"><Users className="size-4" aria-hidden="true" />{room.activeMembers} of {room.maxMembers} members<span className="ml-2 rounded-full border px-2 py-0.5 capitalize">{room.status}</span></p><details className="group w-full rounded-lg border border-border bg-secondary/35 p-2.5"><summary className="min-h-7 cursor-pointer text-sm font-semibold focus-visible:outline-2 focus-visible:outline-offset-2">Room information</summary><div className="space-y-3 pt-3 text-sm leading-relaxed"><p className="break-words whitespace-pre-wrap [overflow-wrap:anywhere]">{room.description || "No description provided."}</p><dl className="grid gap-3 sm:grid-cols-2"><div><dt className="text-xs text-muted-foreground">Subject</dt><dd>{room.subject || "General discussion"}</dd></div><div><dt className="text-xs text-muted-foreground">Education level</dt><dd>{room.educationLevel || "All levels"}</dd></div><div><dt className="text-xs text-muted-foreground">Membership capacity</dt><dd>{room.activeMembers} of {room.maxMembers} members</dd></div><div><dt className="text-xs text-muted-foreground">Visibility</dt><dd className="capitalize">{room.visibility.replaceAll("_", " ")}</dd></div><div><dt className="text-xs text-muted-foreground">Posting permissions</dt><dd>{room.postingMode === "all_members" ? "All members" : room.postingMode === "owner_only" ? "Room owner only" : "Tutor and moderators"}</dd></div></dl><div><h2 className="font-semibold">Room rules</h2><p className="mt-1 break-words whitespace-pre-wrap [overflow-wrap:anywhere]">{room.rules || "No additional room rules have been provided."}</p></div><div className="flex flex-wrap gap-3">{room.canManage && <Button asChild variant="outline" className="min-h-11"><a href={`/tutor/chat-rooms/${room.id}`}>Manage room</a></Button>}{room.canLeave && shell.departure && <LeaveRoomButton roomId={roomId} roomName={room.name} token={shell.departure.leaveToken} moderator={shell.departure.moderator} requiresInvitation={room.visibility !== "public"} returnHref={departureHref} />}</div></div></details></div>
           {occupancyEligible && <RoomOnlineButton occupancy={occupancy} open={peopleOpen} onClick={() => changePeopleOpen(!peopleOpen)} trigger={peopleTrigger} />}
+          {room.bookmarksEnabled&&<a href={savedMessagesHref} target="_blank" rel="noopener" data-room-pin-action
+            className="inline-flex min-h-11 items-center gap-2 rounded px-2 text-sm font-medium underline underline-offset-4">
+            <Bookmark aria-hidden="true" className="size-4"/>Saved messages<span className="sr-only"> (opens in a new tab)</span>
+          </a>}
           <RoomNotificationSettings roomId={roomId} enabled={ready} />
           {room.canManageMembers && <a href={`/chat-rooms/${roomId}/members/manage`} className="inline-flex min-h-11 items-center rounded-md text-sm font-medium underline underline-offset-4">Manage members</a>}
           {room.canModerateMessages && <a href={`/chat-rooms/${roomId}/moderation`} className="inline-flex min-h-11 items-center rounded-md text-sm font-medium underline underline-offset-4">Review message reports</a>}
@@ -409,6 +465,11 @@ export function RoomChatWorkspace({ roomId, shell, scope, query }: { roomId: str
             {unreadState.error && <p role="status" className="w-full text-xs text-muted-foreground">{unreadState.error}</p>}
           </div>
         </header>
+        {bookmarksEnabled&&(bookmarks.feedback||bookmarks.failed||bookmarks.readBlocked||bookmarks.sendBlocked)&&
+          <div role="status" data-room-pin-action className="text-sm">
+            {bookmarks.feedback} {(bookmarks.readBlocked||bookmarks.sendBlocked)&&"Please wait before trying bookmarks again."}
+            {bookmarks.failed&&<button type="button" className="min-h-11 underline" disabled={bookmarks.readBlocked} onClick={bookmarkController.retry}>Retry bookmarks</button>}
+          </div>}
         {reactionsEnabled&&<ReactionStatus state={reactionState} controller={reactionController}/>}
         {pinsEnabled&&<div data-room-pin-action className="max-h-[21%] shrink-0 overflow-y-auto overscroll-contain has-[p:only-child:empty]:hidden">
           <RoomPins pins={pins} controller={pinController} view={originalNavigation}/>
@@ -422,16 +483,16 @@ export function RoomChatWorkspace({ roomId, shell, scope, query }: { roomId: str
             {searchState.contextBusy&&!searchState.historical&&<p role="status" className="text-sm">Checking historical message access…</p>}
             {searchState.limited&&!searchState.open&&<p role="status" className="text-sm">Please wait before loading message context. Actions become available after the cooldown; nothing retries automatically.</p>}
             {quoteNotice&&!searchState.open&&<p role="status" className="text-sm">{quoteNotice}</p>}
-            {searchState.window?.olderCursor&&<Button type="button" variant="outline" className="min-h-11" disabled={searchState.contextBusy||searchState.limited} onClick={()=>void searchController.view(searchState.window!.targetId,searchState.window!.olderCursor!)}>Earlier context messages</Button>}
+            {searchState.window?.olderCursor&&<Button type="button" variant="outline" className="min-h-11" disabled={searchState.contextBusy||searchState.limited} onClick={()=>void searchController.view(searchState.window!.targetId,searchState.window!.olderCursor!,false,!!savedTarget.current)}>Earlier context messages</Button>}
             {!searchState.historical&&state.olderCursor && <div className="text-center"><Button type="button" variant="outline" className="min-h-11" disabled={state.sending || state.historyLoading} onClick={() => run("older", controller.older)}>Load older messages</Button></div>}
             {!searchState.historical&&!state.messages.length && !state.ownMessages.length && <p className="py-10 text-center text-sm text-muted-foreground">No messages are available in your current history.</p>}
-            <UnreadDividerViewport reactionItems={reactionsEnabled?reactionState.items:undefined} history={history} boundary={searchState.historical?null:visibleUnreadBoundary} ready={ready} revision={state.revision}><RoomMessageHistory pinnedIds={pinnedIds} messages={displayedMessages}
+            <UnreadDividerViewport reactionItems={reactionsEnabled?reactionState.items:undefined} history={history} boundary={searchState.historical?null:visibleUnreadBoundary} ready={ready} revision={state.revision}><RoomMessageHistory savedIds={new Set([...bookmarks.byId.values()].filter(item=>item.saved).map(item=>item.id))} pinnedIds={pinnedIds} messages={displayedMessages}
               reactions={message=>{
                 const item=reactionState.byId.get(message.id);
                 return item&&<ReactionControls item={item} busy={reactionState.busy||reactionState.sendBlocked}
                   choose={code=>{if(canAct())void reactionController.choose(message.id,code);}}/>;
               }} clock={clock} provisionalIds={searchState.historical?undefined:new Set(state.ownMessages.map(m=>m.id))} firstUnreadId={searchState.historical?null:visibleUnreadBoundary} actions={renderMessageActions} ownActions={renderMessageActions} viewOriginal={originalNavigation} /></UnreadDividerViewport>
-            {searchState.window?.newerCursor&&<Button type="button" variant="outline" className="min-h-11" disabled={searchState.contextBusy||searchState.limited} onClick={()=>void searchController.view(searchState.window!.targetId,searchState.window!.newerCursor!)}>Later context messages</Button>}
+            {searchState.window?.newerCursor&&<Button type="button" variant="outline" className="min-h-11" disabled={searchState.contextBusy||searchState.limited} onClick={()=>void searchController.view(searchState.window!.targetId,searchState.window!.newerCursor!,false,!!savedTarget.current)}>Later context messages</Button>}
             {!searchState.historical&&state.hasMoreNewer && <div className="text-center"><Button type="button" variant="outline" className="min-h-11" disabled={state.sending || state.historyLoading} onClick={() => run("newer", controller.refresh)}>Load newer messages</Button></div>}
           </div>
           {(jump || state.hasMoreNewer || state.livePending) && <Button type="button" variant="secondary" className="absolute right-4 bottom-3 min-h-11 shadow-md" disabled={state.sending || state.historyLoading} onClick={() => { if(searchState.historical || searchState.readPaused)void returnToLatest();else run("initial", controller.latest); }}><ArrowDown className="size-4" aria-hidden="true" />Jump to latest</Button>}

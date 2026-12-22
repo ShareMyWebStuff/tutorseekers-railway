@@ -1,5 +1,6 @@
 import {reactions,reactionBatchSize,type ReactionBatch,type ReactionCommand,type ReactionCode} from "../../../shared/chat-room-reactions";
-import {pinRequests,type RequestWindow} from "./pin-controller";
+import {messageWindow} from "./message-window";
+import {pinRequests} from "./pin-controller";
 
 function record(value:unknown,keys:string[]):value is Record<string,unknown>{
   return !!value && typeof value==="object" && !Array.isArray(value) && Object.keys(value).every(k=>keys.includes(k));
@@ -25,51 +26,23 @@ export function parseReactions(value:unknown,ids:readonly string[]):ReactionBatc
 }
 
 export function createReactionController(roomId:string,context:string,scope:string,request:typeof fetch=fetch){
-  // Room, authenticated context and session scope are fixed by this closure.
-  // The subscription lifecycle owns the request. A removed and reintroduced
-  // ID gets a fresh slot, even when another ID survives both transitions.
-  let window:RequestWindow={ids:[],navigation:"live",slots:new Map()};
-  const retained=(requested:RequestWindow,id:string)=>
-    requested.slots.has(id) && requested.slots.get(id)===window.slots.get(id);
+  const view=messageWindow<ReactionBatch["items"][number],ReactionCommand>(reactionBatchSize,parseReactions);
   const requests=pinRequests<ReactionBatch,ReactionCommand>({
     empty:{items:[]},scope:"chat-reactions:"+scope,reactions:true,
-    window:()=>window,
-    compatible:(requested,command)=>command
-      ? retained(requested,command.messageId)
-      : requested.ids.some(id=>retained(requested,id)),
+    ...view.options,
     send:(signal,command,requested)=>request(`/api/chat-rooms/${roomId}/reactions${command?"/change":""}`,{
       method:"POST",cache:"no-store",credentials:"same-origin",redirect:"error",signal,
       headers:{"Content-Type":"application/json","X-Chat-Context":context},
       body:JSON.stringify(command??{ids:requested!.ids})
     }),
-    parse(data,requested,previous){
-      if(!requested)return;
-      const batch=parseReactions(data,requested.ids);
-      if(!batch || requested===window)return batch;
-      // Replace the full surviving request scope, including omissions. Only
-      // projections outside that scope may carry over from the current view.
-      const fresh=new Map(batch.items.map(item=>[item.id,item]));
-      const existing=new Map(previous.items.map(item=>[item.id,item]));
-      return {items:window.ids.flatMap(id=>{
-        const item=retained(requested,id)?fresh.get(id):existing.get(id);
-        return item?[item]:[];
-      })};
-    },
-    accepts:(list,command)=>window.ids.includes(command.messageId)&&list.items.some(item=>item.id===command.messageId&&
+    accepts:(list,command)=>view.options.window().ids.includes(command.messageId)&&list.items.some(item=>item.id===command.messageId&&
       item.revision===command.revision&&(command.selected?item.canAdd:true)&&
       !!item.reactions.find(r=>r.code===command.code)?.selected!==command.selected),
     success:()=>"",
   });
   return {
     ...requests,
-    setWindow(next:readonly string[],navigation="live"){
-      const ids=Object.freeze(next.slice(0,reactionBatchSize));
-      const navigating=navigation!==window.navigation;
-      if(!navigating && ids.length===window.ids.length && ids.every((id,index)=>id===window.ids[index]))return;
-      const slots=new Map(ids.map(id=>[id,(!navigating && window.slots.get(id)) || Symbol()]));
-      window=Object.freeze({ids,navigation,slots});
-      requests.windowChanged(previous=>({items:previous.items.filter(item=>slots.has(item.id))}),navigating);
-    },
+    setWindow:view.bind(requests.windowChanged),
     choose(messageId:string,code:ReactionCode){
       const item=requests.getSnapshot().items.find(item=>item.id===messageId);
       if(item?.revision)return requests.submit({messageId,code,revision:item.revision,

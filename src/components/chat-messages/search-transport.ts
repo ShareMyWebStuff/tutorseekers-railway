@@ -22,6 +22,6 @@ export function createRoomSearchTransport(roomId:string,context:string):SearchTr
   return {
     revalidate:(ids,targetId,signal)=>createRoomChatTransport(roomId,context).authority(ids,signal,targetId),
     async search(criteria,signal){const v=await request("search",criteria,signal);if(!Array.isArray(v.items)||v.items.length>criteria.limit||!v.items.every(result)||!unique(v.items)||!cursor(v.cursor))throw new RoomChatRequestError(503);return v as RoomSearchPage;},
-    async context(messageId,position,signal){const v=await request("search-context",{messageId,...(position?{cursor:position}:{})},signal);if(v.targetId!==messageId||!Array.isArray(v.items)||v.items.length>51||!v.items.every(isRoomChatMessage)||v.items.some(m=>m.removed)||!unique(v.items)||!cursor(v.olderCursor)||!cursor(v.newerCursor))throw new RoomChatRequestError(503);return v as RoomSearchWindow;},
+    async context(messageId,position,signal,saved){const v=await request("search-context",{messageId,...(saved?{saved:true}:{}),...(position?{cursor:position}:{})},signal);if(v.targetId!==messageId||!Array.isArray(v.items)||v.items.length>51||!v.items.every(isRoomChatMessage)||v.items.some(m=>m.removed)||!unique(v.items)||!cursor(v.olderCursor)||!cursor(v.newerCursor))throw new RoomChatRequestError(503);return v as RoomSearchWindow;},
   };
 }

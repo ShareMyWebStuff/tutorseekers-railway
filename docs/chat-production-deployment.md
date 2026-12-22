@@ -428,3 +428,35 @@ and one with only a blocked reactor in staging. Enable realtime first and
 then web. If rollback is necessary, disable web, refresh sessions and
 disable realtime. Leave 043 and all retirement guards in place. Use a
 forward fix before re-enabling. No new configuration is needed.
+
+## Private saved messages (044)
+
+1. Back up the database and check the reviewed baseline through 043. Keep
+   `CHAT_MESSAGE_BOOKMARKS_ENABLED=false` on both Railway services.
+   Configure the web limit (`CHAT_MESSAGE_BOOKMARK_LIMIT=1000`, range 1–1000)
+   and mutation budget (`CHAT_MESSAGE_BOOKMARK_LIMIT_PER_MINUTE=60`, range
+   1–300). Use decimal integers without signs, spaces or leading zeros.
+2. Drain writers. Complete the database before-migration preflight and apply
+   `044_chat_room_message_bookmarks.sql` with the migration service. The new
+   triggers run with caller permissions even with bookmarks disabled. Before
+   resuming writes grant the web role the following access, substituting the
+   deployed schema and role.
+
+```sql
+GRANT SELECT,
+      INSERT ("roomId","messageId","ownerIdentityId","admissionAt"),
+      UPDATE (active,revision,"admissionAt","savedAt")
+  ON application_schema.chat_room_message_bookmark TO web_writer;
+```
+
+3. Verify database, web and realtime after-migration preflight against the
+   updated manifest. Deny DELETE and direct trigger function execution.
+   Realtime, push and other workers need no bookmark table access. Confirm
+   retirement on moderation and membership withdrawal with the web role.
+4. Deploy the realtime binaries before web. After replacing old instances,
+   verify listener recovery, then enable realtime processing before enabling
+   web. Refresh existing clients and run the [acceptance checklist](ts-chat-025-handover.md#manual-acceptance).
+5. To roll back, disable web, refresh open clients, then disable realtime.
+   Keep migration 044, its privileges, triggers and references. Drain writers
+   before binary rollback and check manifest compatibility. Use a reviewed
+   forward migration for repairs. Never restore retired associations.

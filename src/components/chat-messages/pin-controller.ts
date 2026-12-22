@@ -9,7 +9,7 @@ const idle: Status = { busy: false, feedback: "", failed: false, readBlocked: fa
 // Only deadlines survive remounts. Never persist content, contexts or selections.
 // The scope is a session-specific digest, and admin and participant lanes differ.
 const deadlines = new Map<string, Deadlines>();
-function cooldowns(scope?: string) {
+function cooldowns(scope: string | undefined, clock:()=>number) {
   const local = { read: 0, send: 0 };
   function current() {
     if (!scope) return local;
@@ -18,13 +18,13 @@ function cooldowns(scope?: string) {
       local[lane] = Math.max(local[lane], saved?.[lane] ?? 0);
       try {
         const stored = Number(sessionStorage.getItem(scope + lane));
-        if (Number.isSafeInteger(stored) && stored <= Date.now() + 300_000) local[lane] = Math.max(local[lane], stored);
+        if (Number.isSafeInteger(stored) && stored <= clock() + 300_000) local[lane] = Math.max(local[lane], stored);
       } catch { /* Storage can be disabled. */ }
     }
     return local;
   }
   function defer(lane: Lane, value: string | null) {
-    const now = Date.now();
+    const now = clock();
     local[lane] = Math.max(current()[lane], now + roomRetryAfterMs(value, now));
     if (!scope) return;
     for (const [key, entry] of deadlines) if (Math.max(entry.read, entry.send) <= now) deadlines.delete(key);
@@ -47,12 +47,21 @@ type Options<List, Command> = {
   scope?: string;
   manualReview?: boolean;
   reactions?: boolean;
+  bookmarks?: boolean;
+  // Only the saved collection has expiring pages. Run these hooks after
+  // ownership checks, including the check after asynchronous body decoding.
+  savedPage?: {
+    now():number;
+    recoverCursor(status:number,data:unknown):boolean;
+    observe(list:List):"accept"|"retry"|"expired";
+    cancel():void;
+  };
   window?(): RequestWindow;
   compatible?(requested: RequestWindow, command?: Command): boolean;
   send(signal: AbortSignal, command?: Command, window?:RequestWindow): Promise<Response>;
   parse(data: unknown, window: RequestWindow | undefined, previous: List): List | undefined;
   accepts(list: List, command: Command): boolean;
-  success(command: Command): string;
+  success(command:Command,changed:boolean):string | ((list:List)=>string);
 };
 
 // One owner for both reads and writes. Retiring the owner fences even fetch
@@ -60,9 +69,17 @@ type Options<List, Command> = {
 export function pinRequests<List extends object, Command extends object>(options: Options<List, Command>) {
   const listeners = new Set<() => void>();
   const empty = { ...options.empty, ...idle };
-  const limits = cooldowns(options.scope);
+  // Persist only the usual wall-time deadlines. While a collection is
+  // mounted, advance the clock from one anchor so a system-time change
+  // cannot release Retry-After early or turn it into a day-long lock.
+  const monotonic=options.savedPage?.now;
+  const anchor=monotonic ? Date.now()-monotonic() : 0;
+  const clock=monotonic ? ()=>Math.floor(anchor+monotonic()) : ()=>Date.now();
+  const limits = cooldowns(options.scope,clock);
   let state = empty, enabled = false, dirty = false, disposed = false;
-  let invalidated = false;
+  let invalidated = false, bookmarkRetry = false;
+  let afterRead:((list:List)=>string)|undefined;
+  let recoveringCursor=false;
   let unauthorized: (() => void) | undefined;
   let pending: { owner: AbortController; window?: RequestWindow; command?: Command } | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -79,7 +96,9 @@ export function pinRequests<List extends object, Command extends object>(options
     owner?.abort();
   }
   function stop() {
-    enabled = dirty = invalidated = false;
+    enabled = dirty = invalidated = bookmarkRetry = recoveringCursor = false;
+    afterRead=undefined;
+    options.savedPage?.cancel();
     clearTimeout(timer);
     clearTimeout(wake);
     timer = undefined;
@@ -88,7 +107,7 @@ export function pinRequests<List extends object, Command extends object>(options
   }
   function syncLimits() {
     clearTimeout(wake);
-    const now = Date.now(), { read, send } = limits.current();
+    const now = clock(), { read, send } = limits.current();
     const next = Math.min(read > now ? read : Infinity, send > now ? send : Infinity);
     if (enabled && Number.isFinite(next)) wake = setTimeout(syncLimits, next - now);
     if (state.readBlocked !== (read > now) || state.sendBlocked !== (send > now))
@@ -100,11 +119,13 @@ export function pinRequests<List extends object, Command extends object>(options
     if (!timer) timer = setTimeout(() => {
       timer = undefined;
       void run();
-    }, Math.max(delay, options.reactions && invalidated && !state.busy ? 600 : 0, limits.current().read - Date.now()));
+    }, Math.max(delay, (options.reactions || options.bookmarks) && invalidated && !state.busy ? 600 : 0, limits.current().read - clock()));
   }
   function failure(write: boolean) {
+    options.savedPage?.cancel();
+    afterRead=undefined;
     update({ ...options.empty, busy: false, failed: true,
-      feedback: write && options.reactions ? "Could not confirm the reaction. Check the current selection." : write ? "Could not confirm the change. Check the current pins and try again." : "" });
+      feedback: write && options.bookmarks ? "Could not confirm the bookmark. Check your saved messages." : write && options.reactions ? "Could not confirm the reaction. Check the current selection." : write ? "Could not confirm the change. Check the current pins and try again." : "" });
   }
   async function run(command?: Command) {
     if (!enabled || pending) return;
@@ -112,7 +133,7 @@ export function pinRequests<List extends object, Command extends object>(options
     if (window && !window.ids.length) return;
     const lane = command ? "send" : "read";
     syncLimits();
-    if (limits.current()[lane] > Date.now()) {
+    if (limits.current()[lane] > clock()) {
       if (!command && !options.manualReview) refresh(0);
       return;
     }
@@ -128,7 +149,7 @@ export function pinRequests<List extends object, Command extends object>(options
       if (!current()) return;
       abort();
       failure(!!command);
-      if (dirty || (command && options.reactions)) { dirty = false; refresh(); }
+      if (dirty || (command && (options.reactions || options.bookmarks))) { dirty = false; refresh(); }
     }, 10_000);
     if (command || options.manualReview) update({ busy: true, feedback: "" });
     try {
@@ -136,8 +157,11 @@ export function pinRequests<List extends object, Command extends object>(options
       if (!current()) return;
       const status = response.status;
       if (status === 401 || status === 403 || status === 404) {
+        options.savedPage?.cancel();
+        afterRead=undefined;
+        recoveringCursor=false;
         dirty = !!command && status !== 401 && !options.manualReview;
-        update({ ...options.empty, failed: true, busy: false, feedback: options.reactions ? "Reactions are unavailable." : "Pinned messages are unavailable." });
+        update({ ...options.empty, failed: true, busy: false, feedback: options.bookmarks ? "Saved messages are unavailable." : options.reactions ? "Reactions are unavailable." : "Pinned messages are unavailable." });
         if (status === 401) { stop(); unauthorized?.(); }
         return;
       }
@@ -146,7 +170,9 @@ export function pinRequests<List extends object, Command extends object>(options
         syncLimits();
         // A hint arriving before or during a throttled read may withdraw
         // any card. Queue one reconciliation, never a retry loop.
-        if (!command && (state.busy || refreshingHint || invalidated)) {
+        if (!command && (state.busy || refreshingHint || invalidated || options.bookmarks && !bookmarkRetry)) {
+          options.savedPage?.cancel();
+          if (options.bookmarks) bookmarkRetry = true;
           update(options.empty);
           dirty = true;
           invalidated = false;
@@ -157,26 +183,55 @@ export function pinRequests<List extends object, Command extends object>(options
       const data = await response.json();
       if (!current()) return;
       if (!command) {
+        bookmarkRetry = false;
+        if (options.savedPage?.recoverCursor(status,data)) {
+          options.savedPage.cancel();
+          recoveringCursor=true;
+          afterRead=undefined;
+          update({...options.empty,feedback:"",failed:false,busy:false});
+          dirty=true;
+          return;
+        }
         const list = response.ok && options.parse(data, window, state);
         if (!list) throw new Error("Unavailable");
         // Ordinary reaction bursts may continue indefinitely. Authority
         // invalidation uses retire(), which aborts even a decoding response.
-        if (!dirty || options.reactions) update({ ...list, failed: false, busy: false });
+        if (!dirty || options.reactions || (options.bookmarks && !invalidated)) {
+          const decision=options.savedPage?.observe(list);
+          if(decision==="retry"||decision==="expired"){
+            dirty=decision==="retry";
+            update({...options.empty,failed:!dirty,busy:false,feedback:""});
+            return;
+          }
+          const feedback=recoveringCursor ? "Your saved messages have been refreshed. You are back on the first page."
+            : afterRead?.(list);
+          recoveringCursor=false;
+          afterRead=undefined;
+          update({ ...list, failed:false, busy:false, ...(feedback===undefined?{}:{feedback}) });
+        }
         return;
       }
       const maximum = data?.error?.maximum;
-      if (options.reactions && status===409 && data?.error?.code==="REACTION_LIMIT" && Number.isInteger(maximum) && maximum>=1 && maximum<=6) {
+      if (options.bookmarks && status===409 && data?.error?.code==="BOOKMARK_LIMIT" && Number.isInteger(maximum) && maximum>=1 && maximum<=1000) {
+        update({busy:false,feedback:`You have reached your limit of ${maximum.toLocaleString("en-GB")} saved ${maximum===1?"message":"messages"}. Remove a saved message before saving another.`});
+        dirty=true;
+      } else if (options.reactions && status===409 && data?.error?.code==="REACTION_LIMIT" && Number.isInteger(maximum) && maximum>=1 && maximum<=6) {
         update({busy:false,feedback:`You can choose up to ${maximum} ${maximum===1?"reaction":"reactions"} per message.`});
         dirty=true;
-      } else if (!options.reactions && status === 409 && data?.error?.code === "PIN_LIMIT" && Number.isInteger(maximum) && maximum >= 1 && maximum <= 20) {
+      } else if (!options.reactions && !options.bookmarks && status === 409 && data?.error?.code === "PIN_LIMIT" && Number.isInteger(maximum) && maximum >= 1 && maximum <= 20) {
         update({ busy: false, feedback: `This room already has ${maximum} pinned ${maximum === 1 ? "message" : "messages"}. Unpin a message before pinning another.` });
       } else if (response.ok && data?.ok === true && typeof data.changed === "boolean") {
         dirty = !options.manualReview;
         if (options.manualReview) update(options.empty);
-        update({ busy: dirty, failed: false, feedback: options.success(command) });
+        const feedback=options.success(command,data.changed);
+        afterRead=typeof feedback==="function" ? feedback : undefined;
+        update({busy:dirty,failed:false,feedback:typeof feedback==="string" ? feedback : ""});
       } else {
         failure(true);
-        if (status === 409 && !options.manualReview) dirty = true;
+        if (status === 409 && !options.manualReview) {
+          if(options.bookmarks)update({feedback:"This bookmark has changed. Check its current state."});
+          dirty = true;
+        }
       }
     } catch {
       if (current()) {
@@ -211,6 +266,7 @@ export function pinRequests<List extends object, Command extends object>(options
         // Drop uncertain selections along with their owner. Never replay a write.
         abort();
         dirty = invalidated = false;
+        afterRead=undefined;
         update({ ...(state.busy ? options.empty : retain(state)), busy: false, feedback: "", failed: false });
       } else {
         // Keep pending reads, mutations and their timeouts. refresh() either
@@ -233,14 +289,18 @@ export function pinRequests<List extends object, Command extends object>(options
       // Hints carry neither a message ID nor a reason. During cooldown
       // withdraw the whole projection without bypassing the read deadline.
       invalidated = true;
-      if (limits.current().read > Date.now()) update(options.empty);
+      if (limits.current().read > clock()) {
+        options.savedPage?.cancel();
+        update(options.empty);
+      }
       refresh();
     },
-    retry: () => { if (!pending && (!options.manualReview || limits.current().read <= Date.now())) refresh(0); },
+    retry: () => { if (!pending && (!options.manualReview || limits.current().read <= clock())) refresh(0); },
     submit(command: Command) {
       if (!enabled || state.busy || !options.accepts(state, command)) return;
       syncLimits();
       if (state.sendBlocked) return;
+      afterRead=undefined;
       if (pending) { abort(); dirty = true; }
       return run(command);
     },
