@@ -46,7 +46,7 @@ WHERE a.latest>=m."historyStartSequence" AND ${unblockedRoomIdentitySql("i.id","
  AND ${roomReadAccessSql({room:"r",member:"m",user:"u",profile:"p",owner:"owner",ownerProfile:"op",identity:'m."identityId"'})}
 ORDER BY a.latest DESC`;
 const normalize=(label:string)=>label.normalize("NFKC").toLowerCase().replace(/\s+/gu," ").trim();
-async function candidates(tx:ChatRoomTransaction){
+export async function candidates(tx:ChatRoomTransaction){
   const rows=(await tx.client.query<Candidate>(mentionCandidatesSql,[tx.context.room!.id,tx.context.membership!.historyStartSequence,tx.actor.identityId])).rows;
   for(const row of rows)row.label=roomPresenceDisplayName(row.label);
   const seen=new Set<string>(),duplicates=new Set<string>();

@@ -90,7 +90,7 @@ export function createRoomModerationApi(dependencies: Readonly<{ getService(head
     inspect: (request: Request, caseId: string) => execute(request, "POST", async service => {
       managementSearchParameters(request, []);
       const value = await service.repository.inspect(service.actor, { caseId: target(caseId), ...validateModerationInspection(await readManagementJson(request)) });
-      return json({ ok: true, evidence: { ...(value.pin?{pin:{pinned:value.pin.pinned,revision:value.pin.revision}}:{}),caseId: value.caseId, revision: value.revision, message: { id: value.message.id, body: value.message.body, createdAt: value.message.createdAt, authorLabel: value.message.authorLabel, removed: value.message.removed },
+      return json({ ok: true, evidence: { ...(value.versions?{versions:value.versions.map(({revision,body,acceptedAt,reported})=>({revision,body,acceptedAt,reported}))}:{}),...(value.pin?{pin:{pinned:value.pin.pinned,revision:value.pin.revision}}:{}),caseId: value.caseId, revision: value.revision, message: { id: value.message.id, body: value.message.body, createdAt: value.message.createdAt, authorLabel: value.message.authorLabel, removed: value.message.removed },
         actions: value.actions.map(action => ({ id: action.id, kind: action.kind, actorName: action.kind === "report_submitted" ? null : action.actorName, authority: action.kind === "report_submitted" ? "room_member" : action.authority, reason: action.reason, createdAt: action.createdAt })), nextCursor: value.nextCursor } });
     }),
     setEvidencePin:(request:Request,caseId:string)=>execute(request,"POST",async service=>{
@@ -103,7 +103,7 @@ export function createRoomModerationApi(dependencies: Readonly<{ getService(head
     reporterDetails: (request: Request, caseId: string) => execute(request, "POST", async service => {
       managementSearchParameters(request, []);
       const value = await service.repository.reporterDetails(service.actor, { caseId: target(caseId), ...validateModerationInspection(await readManagementJson(request)) });
-      return json({ ok: true, reporterDetails: { caseId: value.caseId, revision: value.revision, reports: value.reports.map(report => ({ id: report.id, category: report.category, information: report.information, reporterIdentityId: report.reporterIdentityId, reporterLabel: report.reporterLabel, createdAt: report.createdAt })), nextCursor: value.nextCursor } });
+      return json({ ok: true, reporterDetails: { caseId: value.caseId, revision: value.revision, reports: value.reports.map(report => ({ ...(report.messageRevision?{messageRevision:report.messageRevision}:{}),id: report.id, category: report.category, information: report.information, reporterIdentityId: report.reporterIdentityId, reporterLabel: report.reporterLabel, createdAt: report.createdAt })), nextCursor: value.nextCursor } });
     }),
     candidates: (request: Request, caseId: string) => execute(request, "GET", async service => {
       managementSearchParameters(request, []);

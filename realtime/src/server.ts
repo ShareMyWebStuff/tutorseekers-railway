@@ -136,7 +136,7 @@ export function createRealtimeServer<Events extends EventContract<Events> = Serv
   };
   // Policy resets depend on original visibility alone. They cannot indicate
   // whether a bookmark exists and work outside the room subscription.
-  const bookmarkPolicy = createRoomUnreadInvalidator({
+  const projectionPolicy = (emit:(sessionId:string,reset:boolean)=>void)=>createRoomUnreadInvalidator({
     connectedUsers:()=>connectionManager.getConnectedSessionIds(),
     async recipients(batch,sessions){
       const owners=new Map(sessions.map(id=>[id,connectionManager.getConnectedSessionUserId(id)]));
@@ -146,13 +146,24 @@ export function createRealtimeServer<Events extends EventContract<Events> = Serv
       for(let i=0;i<sessions.length;i+=100){
         const verified=await store.validateSessions(sessions.slice(i,i+100));
         for(const [id,s] of verified)if(s.sessionExpiresAt>Date.now()&&viewers.has(s.userId)&&owners.get(id)===s.userId)
-          targets.push({userId:id,reset:true});
+          targets.push({userId:id,reset:false});
       }
       return targets;
     },
-    emit:sessionId=>emitBookmark(sessionId,true),
-    onError:()=>logger.warn("chat_bookmark_policy_failed"),
+    emit,
+    onError:()=>logger.warn("chat_projection_policy_failed"),
   });
+  const bookmarkPolicy=projectionPolicy(sessionId=>emitBookmark(sessionId,true));
+  const emitContent=(sessionId:string,reset:boolean)=>{
+    if(shuttingDown)return;
+    const emit=connectionManager.emitToSession as ConnectionManager<ServerToClientEvents>["emitToSession"];
+    emit(sessionId,"chat:content-changed",{version:1,reset});
+    // Edits change previews, not bookmark authority. Reserve withdrawal
+    // for policy changes so continuous edits cannot starve saved navigation.
+    if(bookmarks)emitBookmark(sessionId,reset);
+  };
+  const edits=projectionPolicy(emitContent);
+  const protectedContent=projectionPolicy(id=>emitContent(id,true));
   const groupNotifications = createRoomNotificationPublisher({
     connectedUsers: () => connectionManager.getConnectedUserIds(),
     sessionUser: sessionId => connectionManager.getConnectedSessionUserId(sessionId),
@@ -266,7 +277,11 @@ export function createRealtimeServer<Events extends EventContract<Events> = Serv
           if(bookmarks)dispatcher.receive(notification.channel,notification.payload);
           return;
         }
-        if(bookmarks && (event.type==="chat.room.message_moderated"||event.type==="chat.room.reaction_eligibility_changed"))
+        // Capture every target before dispatcher coalescing. Never enter the
+        // created-message, notification, mention or unread delivery paths.
+        if(event.type==="chat.room.message_edited"){edits.message(event.messageId);return;}
+        if(event.type==="chat.room.reaction_eligibility_changed")protectedContent.message(event.messageId);
+        if(bookmarks && event.type==="chat.room.message_moderated")
           bookmarkPolicy.message(event.messageId);
         if(event.type==="chat.room.reactions_changed"||event.type==="chat.room.reaction_eligibility_changed"){
           if(process.env.CHAT_MESSAGE_REACTIONS_ENABLED==="true")dispatcher.receive(notification.channel,notification.payload);
@@ -322,7 +337,7 @@ export function createRealtimeServer<Events extends EventContract<Events> = Serv
       const stopped = Promise.allSettled([
         attempt(() => observability.stop()), attempt(() => listener.stop()),
         attempt(() => dispatcher.stop()), attempt(() => monitor.stop()),
-        attempt(() => bookmarkPolicy.stop()), attempt(() => groupUnread.stop()), attempt(() => groupNotifications.stop()), attempt(() => moderation.stop()),
+        attempt(()=>edits.stop()), attempt(()=>protectedContent.stop()), attempt(() => bookmarkPolicy.stop()), attempt(() => groupUnread.stop()), attempt(() => groupNotifications.stop()), attempt(() => moderation.stop()),
         attempt(() => typing.stop()), attempt(() => presence.stop()),
         attempt(() => rooms.stop()), attempt(() => connectionManager.stop()),
         attempt(() => authenticator.stop()), attempt(() => cleanup.stop()),

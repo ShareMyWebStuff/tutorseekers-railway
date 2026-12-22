@@ -136,7 +136,7 @@ export function createRoomChatController(initial: RoomChatSeed, transport: ChatT
     }
     moderation.set(id, { revision, removed });
   };
-  const redact = (message: RoomChatMessage, revision = projectionRevision(message)): RoomChatMessage => {const safe={ ...message, body: removedRoomMessageText, displayName: "Participant", removed: true, moderationRevision: revision.toString() };delete safe.mentions;delete safe.replyTo;return safe;};
+  const redact = (message: RoomChatMessage, revision = projectionRevision(message)): RoomChatMessage => {const safe={ ...message, body: removedRoomMessageText, displayName: "Participant", removed: true, moderationRevision: revision.toString() };delete safe.editToken;delete safe.editUntil;delete safe.editServerNow;delete safe.editRevision;delete safe.canViewEdits;delete safe.mentions;delete safe.replyTo;return safe;};
   const concealReplies = () => {
     blocks = blocks.map(block => ({...block, items:block.items.map(concealQuote)}));
     if (state.replyTarget) replyVersion++;
@@ -160,6 +160,9 @@ export function createRoomChatController(initial: RoomChatSeed, transport: ChatT
     }
     if (revision > BigInt(0) && (!known || revision > known.revision)) rememberModeration(message.id, revision, message.removed === true);
     if(message.removed)return redact(message,revision);
+    const newer=[...state.messages,...state.ownMessages].find(item=>item.id===message.id &&
+      projectionRevision(item)===revision && (item.editRevision??0)>(message.editRevision??0));
+    if(newer)return newer;
     if(!state.quotesReady && message.mentions)return concealQuote(message);
     if(message.replyTo?.status==="available"){
       if (!state.quotesReady) return concealQuote(message);
@@ -487,8 +490,9 @@ export function createRoomChatController(initial: RoomChatSeed, transport: ChatT
     try {
       const result = await transport.send(attempt, controller.signal);
       if (!current(epoch) || controller.signal.aborted) return;
-      const stale = source !== subscriptionEpoch;
-      const message = protect(stale ? concealQuote(result.message) : result.message, projectionEpoch);
+      const stale = source !== subscriptionEpoch || projectionEpoch !== contentEpoch;
+      const confirmed=state.messages.find(item=>item.id===result.message.id);
+      const message = stale && confirmed ? confirmed : protect(stale ? concealQuote(result.message) : result.message, projectionEpoch);
       // A late send can confirm persistence without replacing a newer projection.
       if (!stale) updateRetained([message]);
       // Persisted is a terminal send outcome. History retrieval has its own
@@ -593,6 +597,10 @@ export function createRoomChatController(initial: RoomChatSeed, transport: ChatT
       // Keep ordinary HTTP traffic, read checkpoints and in-flight sends alive.
       // Scrub the backing blocks as well as both rendered collections.
       publish({...concealReplies(), movement:"none", revision:state.revision + 1});
+    },
+    contentChanged(){
+      // Reject in-flight snapshots, including delayed quoted parents.
+      contentEpoch++;
     },
     originalUnavailable(id:string){
       // A current target-specific denial is not a moderation revision. Fence

@@ -221,7 +221,7 @@ test("041 repairs protected pins in revision order without rewriting cases or or
   const owner = await chatActorFor(tutor), core = createChatRoomRepository(f.pool);
   const { id } = await core.createTutorRoom(owner, { name: "Legacy room", status: "active", visibility: "public" });
   for (let index = 1; index <= 3; index++) {
-    const { message } = await core.persistMessage(owner, { roomId: id, expectedGeneration: "0", body: "Legacy " + index, clientMessageId: randomUUID() });
+    const { message } = await core.persistMessage(owner, { roomId: id, expectedGeneration: "0", body: "Legacy " + index });
     await f.pool.query('INSERT INTO chat_room_message_pin ("roomId","messageId","pinnedByIdentityId",revision) VALUES ($1,$2,$3,$4)', [id, message.id, tutor.identityId, index]);
     await f.pool.query(`INSERT INTO chat_room_moderation_case ("roomId","messageId",category) VALUES ($1,$2,$3)`, [id, message.id, index === 3 ? "spam" : "grooming"]);
   }

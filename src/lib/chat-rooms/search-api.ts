@@ -3,7 +3,7 @@ import type { createRoomSearchRepository } from "./search-repository";
 import { mapError,projectMessage } from "./message-api";
 import { assertManagementRequestOrigin, managementResponseHeaders, managementSearchParameters, readManagementJson } from "./management-http";
 import { validateRoomFields, validateRoomUuid } from "./validation";
-import { RoomSearchInputError, RoomSearchTargetError } from "./search-types";
+import { expiredContextCode, RoomSearchContextExpiredError, RoomSearchInputError, RoomSearchTargetError } from "./search-types";
 import { validateRoomSearch } from "./search-validation";
 
 type Service = { actor:TrustedMessagingActor; repository:ReturnType<typeof createRoomSearchRepository> };
@@ -32,6 +32,7 @@ export function createRoomSearchApi(deps: { getService(headers:Headers):Promise<
       return json({ok:true,result:{items:result.items.map(({id,preview,displayName,createdAt,isOwnMessage})=>({id,preview,displayName,createdAt,isOwnMessage})),cursor:result.cursor}});
     } catch(error) {
       if(error instanceof RoomSearchInputError) return json({ok:false,error:{code:error.searchCode,message:error.message}},400);
+      if(window&&error instanceof RoomSearchContextExpiredError)return json({ok:false,error:{code:expiredContextCode,message:error.message}},409);
       if(error instanceof RoomSearchTargetError) return json({ok:false,error:{code:"MESSAGE_UNAVAILABLE",message:error.message}},404);
       const safe=mapError(error,false); return json({ok:false,error:{code:safe.code,message:safe.message}},safe.status);
     }

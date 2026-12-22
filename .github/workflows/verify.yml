@@ -85,6 +85,7 @@ jobs:
       - run: npm run chat:test:mentions:db
       - run: npm run chat:test:pins:db
       - run: npm run chat:test:reactions:db
+      - run: npm run chat:test:edits:db
       - run: npm run chat:test:bookmarks:db
       - run: npm run chat:test:replies:db
       - run: npm run chat:test:search:db

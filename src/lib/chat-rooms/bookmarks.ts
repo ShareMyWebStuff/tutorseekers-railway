@@ -1,3 +1,4 @@
+import {latestRevisionSql} from "../../../shared/server/room-message-visibility-sql";
 import {createHash} from "node:crypto";
 import {savedPageSize,type BookmarkState,type BookmarkCommand,type SavedCard,type SavedPage} from "../../../shared/chat-bookmarks";
 import {blockedRoomIdentitiesSql,roomReadAccessSql,unblockedRoomIdentitySql} from "../../../shared/server/room-read-access-sql";
@@ -117,8 +118,8 @@ const utc=(column:string)=>`to_char(${column} AT TIME ZONE 'UTC','YYYY-MM-DD"T"H
 export const savedPageSql=`${eligible},
  page AS (
    SELECT e.*,m."createdAt",m."senderIdentityId",left(m.body,360) AS preview,m."replyToMessageId" IS NOT NULL AS reply
-   FROM eligible e JOIN LATERAL (SELECT body,"createdAt","senderIdentityId","replyToMessageId"
-     FROM chat_room_message WHERE id=e.id LIMIT 1) m ON true
+   FROM eligible e JOIN LATERAL (SELECT COALESCE(edited.body,original.body) AS body,original."createdAt",original."senderIdentityId",original."replyToMessageId"
+     FROM chat_room_message original ${latestRevisionSql("original")} WHERE original.id=e.id LIMIT 1) m ON true
    WHERE ($2::uuid IS NULL OR e."roomId"=$2)
      AND ($3::text='' OR to_tsvector('simple',m.body) @@ plainto_tsquery('simple',$3))
      AND ($4::timestamptz IS NULL OR (e."savedAt",e.id)<($4,$5::uuid))

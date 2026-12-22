@@ -8,19 +8,30 @@ import { roomReportCategories, roomReportCategoryLabels, type RoomReportCategory
 import { createModerationApi } from "../../lib/chat-rooms/client/moderation-api";
 import { MessagingClientError, isAbort } from "../../lib/messaging/client/errors";
 import { subscribeLocalAuthInvalidation } from "../realtime/auth-invalidation";
+import type {EditControls} from "../chat-messages/edit-dialog";
+import {editDeadline} from "../chat-messages/edit-projection";
+import {useEditExpired} from "../chat-messages/use-edit-expiry";
 import { Button } from "../ui/button";
 
-export function MessageReportAction({ roomId, roomName, context, message, ready, reporting, userId, sessionId,reply,pin,bookmark }: { roomId: string; roomName: string; context: string; message: RoomChatMessage; ready: boolean; userId?: string; sessionId?: string; reporting(messageId: string, active: boolean): void;reply?:()=>void;bookmark?:{saved:boolean;busy:boolean;toggle():void};pin?:{pinned:boolean;busy:boolean;toggle():void} }) {
-  if (!userId || !sessionId || message.isOwnMessage&&!reply&&!pin&&!bookmark || message.removed) return null;
-  return <ReportOwner key={JSON.stringify([roomId, message.id, userId, sessionId])} roomId={roomId} roomName={roomName} context={context} message={message} ready={ready} reporting={reporting} userId={userId} sessionId={sessionId} reply={reply} pin={pin} bookmark={bookmark} />;
+export function MessageReportAction({ roomId, roomName, context, message, ready, reporting, userId, sessionId,reply,pin,bookmark,editing }: { editing?:EditControls;roomId: string; roomName: string; context: string; message: RoomChatMessage; ready: boolean; userId?: string; sessionId?: string; reporting(messageId: string, active: boolean): void;reply?:()=>void;bookmark?:{saved:boolean;busy:boolean;toggle():void};pin?:{pinned:boolean;busy:boolean;toggle():void} }) {
+  if (!userId || !sessionId || message.isOwnMessage&&!reply&&!pin&&!bookmark&&!editing || message.removed) return null;
+  return <ReportOwner editing={editing} key={JSON.stringify([roomId, message.id, userId, sessionId,context])} roomId={roomId} roomName={roomName} context={context} message={message} ready={ready} reporting={reporting} userId={userId} sessionId={sessionId} reply={reply} pin={pin} bookmark={bookmark} />;
 }
-function ReportOwner({ roomId, roomName, context, message, ready, reporting, userId, sessionId,reply,pin,bookmark }: { roomId: string; roomName: string; context: string; message: RoomChatMessage; ready: boolean; reporting(messageId: string, active: boolean): void; userId: string; sessionId: string;reply?:()=>void;bookmark?:{saved:boolean;busy:boolean;toggle():void};pin?:{pinned:boolean;busy:boolean;toggle():void} }) {
+function ReportOwner({ roomId, roomName, context, message, ready, reporting, userId, sessionId,reply,pin,bookmark,editing }: { editing?:EditControls;roomId: string; roomName: string; context: string; message: RoomChatMessage; ready: boolean; reporting(messageId: string, active: boolean): void; userId: string; sessionId: string;reply?:()=>void;bookmark?:{saved:boolean;busy:boolean;toggle():void};pin?:{pinned:boolean;busy:boolean;toggle():void} }) {
   const api = useMemo(() => createModerationApi({ userId, sessionId }), [userId, sessionId]);
   const [menu, setMenu] = useState(false), [open, setOpen] = useState(false), [category, setCategory] = useState<RoomReportCategory>("harassment"), [information, setInformation] = useState("");
   const [pending, setPending] = useState(false), [error, setError] = useState(""), [completed, setCompleted] = useState<"new" | "duplicate" | null>(null), [blocked, setBlocked] = useState(false);
   const request = useRef<AbortController | null>(null), active = useRef(false), enabled = useRef(ready), attempt = useRef<{ payload: string; id: string } | null>(null), trigger = useRef<HTMLButtonElement>(null), menuOpen = useRef(false);
-  const denied = useRef(false);
-  const selectedReply=useRef(false);
+  const denied = useRef(false), displayed=useRef(0);
+  const selectedReply=useRef(false),openingEdit=useRef(false);
+  const deadline=editDeadline(message);
+  const expired=useEditExpired(deadline,menu);
+  const openEdit=(next:"edit"|"history")=>{
+    if(!editing||!enabled.current||(next==="edit"&&deadline<=performance.now()))return;
+    openingEdit.current=true;
+    editing.open(next,trigger);
+  };
+  const editable=editing?.canSend&&message.editToken&&!expired;
   useLayoutEffect(() => { enabled.current = ready && !blocked && !message.removed; if (!enabled.current) request.current?.abort(); }, [ready, blocked, message.removed]);
   useLayoutEffect(() => { reporting(message.id, menu || open); return () => reporting(message.id, false); }, [menu, open, reporting, message.id]);
   useEffect(() => {
@@ -31,13 +42,14 @@ function ReportOwner({ roomId, roomName, context, message, ready, reporting, use
   const changeOpen = (value: boolean) => { if (!pending) { setOpen(value); if (!value) setError(""); } };
   const submit = async () => {
     if (!enabled.current || request.current || completed) return;
+    if(displayed.current!==(message.editRevision??0)){setError("This message changed. Cancel and reopen the report to review the latest version.");return;}
     const info = information.trim();
     if ([...info].length > 2000 || /\u0000|\p{Cs}/u.test(info)) { setError("Additional information must contain at most 2,000 valid characters."); return; }
     if (category === "other" && !info) { setError("Add some information when selecting Other."); return; }
-    const payload = JSON.stringify([category, info]); if (!attempt.current || attempt.current.payload !== payload) attempt.current = { payload, id: crypto.randomUUID() };
+    const payload = JSON.stringify([category, info, displayed.current]); if (!attempt.current || attempt.current.payload !== payload) attempt.current = { payload, id: crypto.randomUUID() };
     const abort = new AbortController(); request.current = abort; setPending(true); setError("");
     try {
-      const result = await api.report(roomId, message.id, context, { category, information: info, clientReportId: attempt.current.id }, abort.signal);
+      const result = await api.report(roomId, message.id, context, { ...(displayed.current?{messageRevision:displayed.current}:{}),category, information: info, clientReportId: attempt.current.id }, abort.signal);
       if (!active.current || !enabled.current || abort.signal.aborted || request.current !== abort) return;
       setCompleted(result.idempotent ? "duplicate" : "new"); setInformation(""); attempt.current = null;
     } catch (failure) {
@@ -47,7 +59,7 @@ function ReportOwner({ roomId, roomName, context, message, ready, reporting, use
         setBlocked(true); setInformation(""); setCategory("harassment"); setError(""); setOpen(false); setMenu(false);
       }
       else setError(failure instanceof MessagingClientError && failure.status === 409
-        ? "Room access or this report has changed. Your details are kept here. Reopen the conversation to check current access before trying again."
+        ? "Room access or this report has changed. Check the current message version. Your details are kept here. Reopen the conversation to check current access before trying again."
         : failure instanceof MessagingClientError && failure.status === 429 ? "You have reached the report limit. Your details are kept. Wait before trying again." : "We couldn’t confirm your report. Your details are kept here. Retry to check the same report safely.");
     } finally { if (request.current === abort) { request.current = null; if (active.current) setPending(false); } }
   };
@@ -56,7 +68,9 @@ function ReportOwner({ roomId, roomName, context, message, ready, reporting, use
   return <>
     <DropdownMenu.Root open={menu && presentation} onOpenChange={value => { menuOpen.current = value; setMenu(value); if (value) reporting(message.id, true); }}>
       <DropdownMenu.Trigger asChild><Button ref={trigger} type="button" variant="ghost" size="icon" aria-label="Message actions" data-room-pin-action={pin||bookmark?true:undefined} data-message-report-action={message.isOwnMessage?undefined:true} className="size-11 shrink-0" disabled={!presentation} onPointerDown={e=>e.stopPropagation()} onKeyDown={e=>e.stopPropagation()} onPointerDownCapture={pauseTrigger} onKeyDownCapture={event => { if (["Enter", " ", "ArrowDown"].includes(event.key)) pauseTrigger(); }}><Ellipsis aria-hidden="true" className="size-4" /></Button></DropdownMenu.Trigger>
-      <DropdownMenu.Portal><DropdownMenu.Content className="z-50 min-w-44 rounded-lg border border-border bg-background p-1 shadow-lg" align="end" onPointerDown={e=>e.stopPropagation()} onKeyDown={e=>e.stopPropagation()} onCloseAutoFocus={e=>{if(selectedReply.current){selectedReply.current=false;e.preventDefault();if(enabled.current)reply?.();}}}>
+      <DropdownMenu.Portal><DropdownMenu.Content className="z-50 min-w-44 rounded-lg border border-border bg-background p-1 shadow-lg" align="end" onPointerDown={e=>e.stopPropagation()} onKeyDown={e=>e.stopPropagation()} onCloseAutoFocus={e=>{if(openingEdit.current){openingEdit.current=false;e.preventDefault();}if(selectedReply.current){selectedReply.current=false;e.preventDefault();if(enabled.current)reply?.();}}}>
+        {editable&&<DropdownMenu.Item className="flex min-h-11 cursor-pointer items-center rounded px-3 text-sm outline-none focus:bg-secondary" onSelect={()=>openEdit("edit")}>Edit message</DropdownMenu.Item>}
+        {editing&&message.canViewEdits&&<DropdownMenu.Item className="flex min-h-11 cursor-pointer items-center rounded px-3 text-sm outline-none focus:bg-secondary" onSelect={()=>openEdit("history")}>View edit history</DropdownMenu.Item>}
         {bookmark&&<DropdownMenu.Item disabled={bookmark.busy} data-room-pin-action
           className="flex min-h-11 cursor-pointer items-center gap-2 rounded px-3 py-2 text-sm outline-none focus:bg-secondary data-[disabled]:opacity-50" onSelect={bookmark.toggle}>
           <Bookmark aria-hidden="true" className={bookmark.saved?"size-4 fill-beacon-gold":"size-4"}/>{bookmark.saved?"Remove from saved":"Save message"}
@@ -65,9 +79,10 @@ function ReportOwner({ roomId, roomName, context, message, ready, reporting, use
           {pin.pinned?<><PinOff aria-hidden="true" className="size-4"/>Unpin message</>:<><Pin aria-hidden="true" className="size-4"/>Pin message</>}
         </DropdownMenu.Item>}
         {reply&&<DropdownMenu.Item className="flex min-h-11 cursor-pointer items-center gap-2 rounded px-3 py-2 text-sm outline-none focus:bg-secondary" onSelect={()=>{selectedReply.current=true;}}><Reply aria-hidden="true" className="size-4" />Reply</DropdownMenu.Item>}
-        {!message.isOwnMessage&&<DropdownMenu.Item className="flex min-h-11 cursor-pointer items-center gap-2 rounded px-3 py-2 text-sm outline-none focus:bg-secondary data-[disabled]:opacity-50" disabled={completed !== null} onSelect={() => { if (enabled.current) { setOpen(true); setError(""); reporting(message.id, true); } }}><Flag aria-hidden="true" className="size-4" />{completed ? "Report received" : "Report message"}</DropdownMenu.Item>}
+        {!message.isOwnMessage&&<DropdownMenu.Item className="flex min-h-11 cursor-pointer items-center gap-2 rounded px-3 py-2 text-sm outline-none focus:bg-secondary data-[disabled]:opacity-50" disabled={completed !== null} onSelect={() => { if (enabled.current) { displayed.current=message.editRevision??0; setOpen(true); setError(""); reporting(message.id, true); } }}><Flag aria-hidden="true" className="size-4" />{completed ? "Report received" : "Report message"}</DropdownMenu.Item>}
       </DropdownMenu.Content></DropdownMenu.Portal>
     </DropdownMenu.Root>
+
     <Dialog.Root open={open && presentation} onOpenChange={changeOpen}>
       <Dialog.Portal><Dialog.Overlay className="fixed inset-0 z-50 bg-ink-navy/45" /><Dialog.Content className="fixed bottom-0 left-0 z-50 max-h-[95dvh] w-full space-y-4 overflow-y-auto rounded-t-2xl border border-border bg-background p-5 outline-none sm:bottom-auto sm:left-1/2 sm:top-1/2 sm:w-[calc(100%-2rem)] sm:max-w-xl sm:-translate-x-1/2 sm:-translate-y-1/2 sm:rounded-xl sm:p-7" onEscapeKeyDown={event => { if (pending) event.preventDefault(); }} onCloseAutoFocus={event => { if (!enabled.current || trigger.current?.closest("[hidden],[inert]")) event.preventDefault(); else { event.preventDefault(); trigger.current?.focus({ preventScroll: true }); } }}>
         <Dialog.Title className="text-xl font-semibold">Report message</Dialog.Title>

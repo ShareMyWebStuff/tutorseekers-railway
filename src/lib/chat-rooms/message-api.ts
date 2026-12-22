@@ -1,3 +1,4 @@
+import {EditError,editSettings} from "./edits";
 import {savedCursorExpired} from "../../../shared/chat-bookmarks";
 import {bookmarkSettings,BookmarkCapacityError,SavedCursorExpiredError,savedCriteria} from "./bookmarks";
 import {isReactionCode,reactionBatchSize} from "../../../shared/chat-room-reactions";
@@ -19,7 +20,7 @@ import { isRoomReplyQuote } from "../../../shared/chat-room-replies";
 export type RoomMessageApiService = Readonly<{
   actor: TrustedMessagingActor;
   searchBudget?():Promise<{allowed:boolean;retryAfter:number}>;
-  repository: Pick<ReturnType<typeof createRoomMessageRepository>, "read" | "send" | "validateVisible" | "reconcile" | "rateLimit"> & Partial<Pick<ReturnType<typeof createRoomMessageRepository>,"bookmarks"|"setBookmark"|"saved"|"removeSaved"|"reactions"|"setReaction"|"suggest"|"pins"|"setPin">>;
+  repository: Pick<ReturnType<typeof createRoomMessageRepository>, "read" | "send" | "validateVisible" | "reconcile" | "rateLimit"> & Partial<Pick<ReturnType<typeof createRoomMessageRepository>,"edit"|"history"|"bookmarks"|"setBookmark"|"saved"|"removeSaved"|"reactions"|"setReaction"|"suggest"|"pins"|"setPin">>;
 }>;
 type Dependencies = Readonly<{ getService(headers: Headers): Promise<RoomMessageApiService>; trustedOrigins(): readonly string[] }>;
 const messages = {
@@ -84,7 +85,10 @@ function projectRoom(room: RoomChatRoom): RoomChatRoom {
 export function projectMessage(message: RoomChatMessage): RoomChatMessage {
   if(message.mentions!==undefined && (message.removed||!validMentions(message.body,message.mentions,true)))throw new MessageHttpError(503,"UNAVAILABLE");
   if(message.replyTo!==undefined&&(!isRoomReplyQuote(message.replyTo)||message.removed))throw new MessageHttpError(503,"UNAVAILABLE");
-  return { id: message.id, body: message.body, ...(message.mentions?{mentions:message.mentions.map(({start,end,label,isCurrentUser})=>({start,end,label,isCurrentUser}))}:{}), createdAt: message.createdAt, displayName: message.displayName, isOwnMessage: message.isOwnMessage,
+  return { ...(message.editRevision && !message.removed?{editRevision:message.editRevision}:{}),
+    ...(message.isOwnMessage && !message.removed && message.editToken?{editToken:message.editToken,editUntil:message.editUntil,editServerNow:message.editServerNow}:{}),
+    ...(message.isOwnMessage && !message.removed && message.canViewEdits?{canViewEdits:true}:{}),
+    id: message.id, body: message.body, ...(message.mentions?{mentions:message.mentions.map(({start,end,label,isCurrentUser})=>({start,end,label,isCurrentUser}))}:{}), createdAt: message.createdAt, displayName: message.displayName, isOwnMessage: message.isOwnMessage,
     ...(message.removed === undefined ? {} : { removed: message.removed }),
     ...(message.moderationRevision === undefined ? {} : { moderationRevision: message.moderationRevision }),...(message.replyTo===undefined?{}:{replyTo:message.replyTo.status==="unavailable"?{status:"unavailable" as const}:{status:"available" as const,id:message.replyTo.id,displayName:message.replyTo.displayName,preview:message.replyTo.preview,moderationRevision:message.replyTo.moderationRevision}}) };
 }
@@ -114,7 +118,7 @@ function projectSend(result: RoomMessageSendResult): RoomMessageSendResult {
  * authenticated encryption binds the account/session/room/original membership.
  * No sender, generation, read cursor or role is accepted from the browser. */
 export function createRoomMessageApi(dependencies: Dependencies) {
-  async function execute(request: Request, method: "GET" | "POST", sending: boolean, operation: (service: RoomMessageApiService, context: string) => Promise<Response>,lane?:"mention-search"|"reaction-write"|"reaction-read"|"bookmark-read"|"bookmark-write") {
+  async function execute(request: Request, method: "GET" | "POST", sending: boolean, operation: (service: RoomMessageApiService, context: string) => Promise<Response>,lane?:"edit-write"|"edit-history"|"mention-search"|"reaction-write"|"reaction-read"|"bookmark-read"|"bookmark-write") {
     try {
       if (request.method !== method) {
         const response = json({ ok: false, error: { code: "FORBIDDEN", message: messages.FORBIDDEN } }, 405);
@@ -122,6 +126,7 @@ export function createRoomMessageApi(dependencies: Dependencies) {
       }
       assertManagementRequestOrigin(request, method, dependencies.trustedOrigins());
       const service = await dependencies.getService(request.headers);
+      if(lane?.startsWith("edit-")&&!editSettings())throw new MessageHttpError(404,"NOT_AVAILABLE");
       if(lane?.startsWith("bookmark-")&&!bookmarkSettings())throw new MessageHttpError(404,"NOT_AVAILABLE");
       const rate = await service.repository.rateLimit(service.actor, { action: lane ?? (sending ? "message-send" : "message-read") });
       if (!rate.allowed) {
@@ -130,6 +135,12 @@ export function createRoomMessageApi(dependencies: Dependencies) {
       }
       return await operation(service, opaque(request.headers.get("X-Chat-Context"), true));
     } catch (error) {
+      if(error instanceof EditError)return json({ok:false,error:{code:error.outcome,message:{
+        EDIT_NOT_AVAILABLE:"This message is no longer available for editing.",
+        EDIT_LIMIT_REACHED:"This message has reached its edit limit.",
+        EDIT_WINDOW_EXPIRED:"The time to edit this message has ended.",
+        EDIT_CONFLICT:"The message changed. Review the current version before saving again."
+      }[error.outcome]}},error.outcome==="EDIT_NOT_AVAILABLE"?404:409);
       if(error instanceof SavedCursorExpiredError)return json({ok:false,error:{code:savedCursorExpired}},409);
       if(error instanceof BookmarkCapacityError)return json({ok:false,error:{code:"BOOKMARK_LIMIT",maximum:error.maximum}},409);
       if(error instanceof ReactionCapacityError)return json({ok:false,error:{code:"REACTION_LIMIT",maximum:error.maximum}},409);
@@ -140,6 +151,21 @@ export function createRoomMessageApi(dependencies: Dependencies) {
     }
   }
   return Object.freeze({
+    edit:(request:Request,id:string,messageId:string)=>execute(request,"POST",true,async(service,context)=>{
+      managementSearchParameters(request,[]);
+      const body=validateRoomFields(await readManagementJson(request),["body","revision","clientEditId"]);
+      if(!service.repository.edit)throw new MessageHttpError(503,"UNAVAILABLE");
+      if(typeof body.revision!=="string")throw new MessageHttpError(400,"INVALID_INPUT");
+      return json({ok:true,...await service.repository.edit(service.actor,{roomId:roomId(id),messageId:validateRoomUuid(messageId),
+        context,body:validateRoomMessageBody(body.body),revision:body.revision,clientEditId:validateRoomUuid(body.clientEditId)})});
+    },"edit-write"),
+    history:(request:Request,id:string,messageId:string)=>execute(request,"POST",false,async(service,context)=>{
+      managementSearchParameters(request,[]);
+      validateRoomFields(await readManagementJson(request),[]);
+      if(!service.repository.history)throw new MessageHttpError(503,"UNAVAILABLE");
+      const items=await service.repository.history(service.actor,{roomId:roomId(id),messageId:validateRoomUuid(messageId),context});
+      return json({ok:true,items:items.map(({revision,body,acceptedAt})=>({revision,body,acceptedAt}))});
+    },"edit-history"),
     reconcile: (request: Request, id: string) => execute(request, "POST", false, async (service, context) => {
       managementSearchParameters(request, []);
       const body = validateRoomFields(await readManagementJson(request), ["ids", "before", "after", "limit", "visibilityKey","replyTargetId"]);

@@ -14,7 +14,7 @@ export type RoomModerationPriority = typeof roomModerationPriorities[number];
 export const roomModerationActions = ["assign", "start_review", "note", "escalate", "remove", "restore", "resolve_no_action", "close_duplicate", "reopen"] as const;
 export type RoomModerationAction = typeof roomModerationActions[number];
 export type RoomInvestigatorAuthority = "room_moderator" | "room_owner" | "platform_admin";
-export type RoomReportInput = Readonly<{ category: RoomReportCategory; information: string; clientReportId: string }>;
+export type RoomReportInput = Readonly<{ messageRevision?:number; category: RoomReportCategory; information: string; clientReportId: string }>;
 export type RoomReportAcknowledgement = Readonly<{ id: string; createdAt: string; idempotent: boolean }>;
 export type RoomModerationCaseSummary = Readonly<{
   id: string; roomId: string; roomName: string; messageId: string; category: RoomReportCategory;
@@ -36,6 +36,7 @@ export type RoomModerationCaseDetail = Readonly<{
   capabilities: Readonly<{ inspect: boolean; reporterDetails: boolean; actions: readonly RoomModerationAction[] }>;
 }>;
 export type RoomModerationEvidence = Readonly<{
+  versions?:readonly import("./chat-room-edits").EditVersion[];
   pin?: import("./chat-room-pins").EvidencePin;
   caseId: string; revision: string;
   message: Readonly<{ id: string; body: string; createdAt: string; authorLabel: string | null; removed: boolean }>;
@@ -44,7 +45,7 @@ export type RoomModerationEvidence = Readonly<{
 }>;
 export type RoomModerationReporterDetails = Readonly<{
   caseId: string; revision: string;
-  reports: readonly Readonly<{ id: string; category: RoomReportCategory; information: string; reporterIdentityId: string; reporterLabel: string | null; createdAt: string }>[];
+  reports: readonly Readonly<{ messageRevision?:number; id: string; category: RoomReportCategory; information: string; reporterIdentityId: string; reporterLabel: string | null; createdAt: string }>[];
   nextCursor: string | null;
 }>;
 export type RoomModerationCandidate = Readonly<{ identityId: string; name: string | null; authority: RoomInvestigatorAuthority }>;

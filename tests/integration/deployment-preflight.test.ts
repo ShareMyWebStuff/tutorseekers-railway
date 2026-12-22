@@ -138,7 +138,7 @@ test("deployment preflight qualifies isolated catalog, roles, read-only executio
         ["message", "body"],
         ["chat_room_restriction", "imposedByIdentityId"], ["chat_room_audit_event", "metadata"],
         ["chat_room_moderation_case", "category"], ["chat_room_moderation_case", "assignedIdentityId"],
-        ["chat_room_message_bookmark","ownerIdentityId"], ["chat_room_message_reaction","reactionCode"], ["chat_room_message_moderation", "removalActionId"], ["chat_room_admin_create_request", "payload"],
+        ["chat_room_message_revision","body"], ["chat_room_message_bookmark","ownerIdentityId"], ["chat_room_message_reaction","reactionCode"], ["chat_room_message_moderation", "removalActionId"], ["chat_room_admin_create_request", "payload"],
         ["session", "token"], ["session", "ipAddress"], ["user", "email"], ["user", "banReason"],
         ["account", "password"], ["account", "accessToken"], ["verification", "value"],
       ]) await roles.test(`R27 protected ${table}.${column}`, async () => {
@@ -234,7 +234,7 @@ test("deployment preflight qualifies isolated catalog, roles, read-only executio
         ["chat_room_member", "UPDATE", "lastReadSequence"], ["chat_room_posting_mute", "INSERT", "reasonCode"],
         ["chat_room_content_acceptance", "UPDATE", "messageId"],
         ["chat_room_search_rate_limit", "UPDATE", "requestCount"],
-        ["chat_room_moderation_case", "UPDATE", "category"], ["chat_room_audit_event","INSERT","pinMessageId"], ["chat_room_message_bookmark","UPDATE","active"], ["chat_room_message_reaction","INSERT","revision"], ["chat_room_message_reaction","UPDATE","active"], ["chat_room_message_pin", "INSERT", "revision"], ["chat_room_message_pin", "UPDATE", "active"], ["chat_room_message", "INSERT", "mentionSpans"], ["chat_room_message", "INSERT", "replyToMessageId"],
+        ["chat_room_moderation_case", "UPDATE", "category"], ["chat_room_audit_event","INSERT","pinMessageId"], ["chat_room_message_revision","INSERT","body"], ["chat_room_message_bookmark","UPDATE","active"], ["chat_room_message_reaction","INSERT","revision"], ["chat_room_message_reaction","UPDATE","active"], ["chat_room_message_pin", "INSERT", "revision"], ["chat_room_message_pin", "UPDATE", "active"], ["chat_room_message", "INSERT", "mentionSpans"], ["chat_room_message", "INSERT", "replyToMessageId"],
       ]) {
         await f.pool.query(`REVOKE ${operation}("${column}") ON "${table}" FROM "${role}"`);
         try {
@@ -252,6 +252,8 @@ test("deployment preflight qualifies isolated catalog, roles, read-only executio
   });
   for (const [name, sql] of [
     ["missing protection retirement", "DROP TRIGGER chat_room_retire_protected_pin ON chat_room_moderation_case"],
+    ["missing revision guard", "DROP TRIGGER chat_room_revision_guard ON chat_room_message_revision"],
+    ["missing report version guard", "DROP TRIGGER chat_room_report_revision_guard ON chat_room_message_report"],
     ["missing bookmark guard", "DROP TRIGGER chat_room_guard_active_bookmark ON chat_room_message_bookmark"],
     ["missing protected bookmark retirement", "DROP TRIGGER chat_room_retire_protected_bookmarks ON chat_room_moderation_case"],
     ["missing reaction guard", "DROP TRIGGER chat_room_guard_active_reaction ON chat_room_message_reaction"],

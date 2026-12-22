@@ -13,6 +13,7 @@ export type DatabaseRealtimeEvent = DatabaseEventEnvelope & (
   | Readonly<{ type: "chat.notifications.preference_changed"; userId: string; roomId: string | null }>
   | Readonly<{ type: "chat.bookmarks.changed"; userId: string }>
   | Readonly<{ type: "chat.room.read_changed"; userId: string }>
+  | Readonly<{ type: "chat.room.message_edited"; roomId:string; messageId:string }>
   | Readonly<{ type: "chat.room.reaction_eligibility_changed"; roomId:string; messageId:string }>
   | Readonly<{ type: "chat.room.reactions_changed"; roomId:string; messageId:string; routeId:string }>
   | Readonly<{ type: "chat.room.pins_changed"; roomId: string; messageId: string }>
@@ -39,6 +40,7 @@ export type DatabaseRealtimeEventInput = Partial<DatabaseEventEnvelope> & (
   | Readonly<{ type: "chat.notifications.preference_changed"; userId: string; roomId: string | null }>
   | Readonly<{ type: "chat.bookmarks.changed"; userId: string }>
   | Readonly<{ type: "chat.room.read_changed"; userId: string }>
+  | Readonly<{ type: "chat.room.message_edited"; roomId:string; messageId:string }>
   | Readonly<{ type: "chat.room.reaction_eligibility_changed"; roomId:string; messageId:string }>
   | Readonly<{ type: "chat.room.reactions_changed"; roomId:string; messageId:string; routeId:string }>
   | Readonly<{ type: "chat.room.pins_changed"; roomId: string; messageId: string }>

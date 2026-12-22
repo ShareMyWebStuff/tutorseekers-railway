@@ -448,6 +448,7 @@ test("audited message reporting, isolated safeguarding cases and historical mode
         GRANT SELECT("blockerIdentityId","blockedIdentityId") ON user_block TO "${role}";
         GRANT SELECT,UPDATE(id) ON chat_room TO "${role}";
         GRANT SELECT ON chat_room_member,chat_room_message TO "${role}";
+        GRANT SELECT ("messageId",revision,body,"mentionSpans","acceptedAt") ON chat_room_message_revision TO "${role}";
         GRANT SELECT,INSERT,UPDATE ON chat_room_moderation_case,chat_room_message_report,chat_room_message_moderation,chat_room_moderation_rate_limit,chat_room_message_rate_limit TO "${role}";
         GRANT SELECT("roomId","messageId",active,revision),UPDATE(active,revision) ON chat_room_message_bookmark TO "${role}";
         GRANT SELECT("roomId","messageId",active,revision),UPDATE(active,revision,"routeId") ON chat_room_message_reaction TO "${role}";
@@ -465,7 +466,7 @@ test("audited message reporting, isolated safeguarding cases and historical mode
       const removed = await scoped.act(o, { caseId: id, input: { action: "remove", revision: detail.case.revision, clientActionId: randomUUID(), reason: "A narrow writer removal" } }); assert(removed.detail?.removed);
       const restored = await scoped.act(o, { caseId: id, input: { action: "restore", revision: removed.detail.case.revision, clientActionId: randomUUID(), reason: "A narrow writer restoration" } }); assert(restored.detail && !restored.detail.removed);
       const deniedSql = (error: unknown) => error !== null && typeof error === "object" && "code" in error && error.code === "42501";
-      for (const sql of ['SELECT email FROM "user"', 'SELECT token FROM session', 'SELECT password FROM account', 'SELECT body FROM message', 'UPDATE chat_room_message SET body=\'Rewrite\'', 'DELETE FROM chat_room_message', 'UPDATE chat_room_moderation_action SET "protectedText"=\'Rewrite\'', 'DELETE FROM chat_room_moderation_action']) await assert.rejects(restricted.query(sql), deniedSql);
+      for (const sql of ['SELECT "clientEditId" FROM chat_room_message_revision','DELETE FROM chat_room_message_revision','SELECT email FROM "user"', 'SELECT token FROM session', 'SELECT password FROM account', 'SELECT body FROM message', 'UPDATE chat_room_message SET body=\'Rewrite\'', 'DELETE FROM chat_room_message', 'UPDATE chat_room_moderation_action SET "protectedText"=\'Rewrite\'', 'DELETE FROM chat_room_moderation_action']) await assert.rejects(restricted.query(sql), deniedSql);
       await f.pool.query(`REVOKE INSERT ON chat_room_moderation_action FROM "${role}"`);
       const current = await scoped.getCase(administrator, { caseId: id });
       await assert.rejects(scoped.inspect(administrator, { caseId: id, revision: current.case.revision, reason: "A principal without audit insert must not disclose evidence" }), denied("UNAVAILABLE"));

@@ -38,6 +38,7 @@ export function createEventDispatcher(options: { handlers: DatabaseEventHandlers
       case "chat.notifications.preference_changed": await options.handlers["chat.notifications.preference_changed"]?.(event); break;
       case "chat.bookmarks.changed": await options.handlers[event.type]?.(event); break;
       case "chat.room.read_changed": await options.handlers["chat.room.read_changed"]?.(event); break;
+      case "chat.room.message_edited": await options.handlers[event.type]?.(event); break;
       case "chat.room.reaction_eligibility_changed": await options.handlers[event.type]?.(event); break;
       case "chat.room.reactions_changed": await options.handlers[event.type]?.(event,Array.from(routes.get(event)??[event.routeId])); break;
       case "chat.room.pins_changed": await options.handlers["chat.room.pins_changed"]?.(event); break;
@@ -102,6 +103,7 @@ export function createEventDispatcher(options: { handlers: DatabaseEventHandlers
     if (!accepting) return false;
     // An ordinary route must never replace a waiting eligibility check.
     const key = event.type==="chat.bookmarks.changed" ? "bookmarks:"+event.userId :
+      event.type==="chat.room.message_edited" ? "edited:"+event.messageId :
       event.type==="chat.room.reaction_eligibility_changed" ? "reaction-access:"+event.messageId :
       event.type==="chat.room.reactions_changed" ? "reaction:"+event.messageId :
       event.type === "chat.room.pins_changed" ? "pin:"+event.messageId : event.type === "chat.room.message_moderated" ? `chat-moderated:${event.messageId}` : event.type === "chat.moderation.case_changed" ? `chat-case:${event.caseId}` : event.type === "chat.moderation.investigator_withdrawn" ? `chat-investigator:${event.userId}` : event.type === "chat.notifications.preference_changed" ? `group-pref:${event.userId}:${event.roomId}` : event.type === "chat.room.read_changed" ? `chat-room-read:${event.userId}` : event.type === "chat.room.message_created" ? `chat-room-message:${event.roomId}` : event.type === "chat.room.access_changed" ? `chat-room-access:${event.roomId}` : event.type === "chat.room.membership_changed" ? `chat-room-member:${event.roomId}:${event.userId}` : event.type === "chat.room.posting_changed" ? ["chat-room-posting",event.roomId,event.userId].join(":") : event.type === "chat.room.account_changed" ? `chat-room-account:${event.userId}` : event.type === "session.revoked" ? `session:${event.sessionId}` : event.type === "user.access_changed" ? `user:${event.userId}` : event.type === "presence.preference_changed" ? `presence-preference:${event.userId}` :
