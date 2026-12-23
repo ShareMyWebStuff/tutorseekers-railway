@@ -49,3 +49,12 @@ test("failed attempts and cross-document session reloads remain in accounting wi
     retries: 1,
   });
 });
+
+test("invalid readiness clocks cannot yield a passing maximum and a late ACK stays visible", () => {
+  for (const ack of [-1, NaN, Infinity]) {
+    assert.equal(navigationStages({ ...target, times: { ...target.times, ack } }).complete, undefined);
+  }
+  const times = { ...target.times, ack: 10_200 };
+  assert.equal(navigationStages({ ...target, times }).complete, 10_200);
+  assert.equal(navigationStages({ ...target, times, failed: true }).complete, undefined);
+});

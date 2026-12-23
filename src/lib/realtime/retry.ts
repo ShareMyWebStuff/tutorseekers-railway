@@ -5,6 +5,11 @@ export function getRetryDelayMs(attempt: number, random: () => number = Math.ran
   return Math.round(nominal * (0.5 + jitter * 0.5));
 }
 
+export function sessionRetryAfterMs(response: Pick<Response, "status" | "headers">): number | undefined {
+  if (response.status !== 429) return undefined;
+  return parseRetryAfterMs(response.headers.get("retry-after") ?? response.headers.get("x-retry-after"), Date.now(), 1000);
+}
+
 export function parseRetryAfterMs(value: string | null, now = Date.now(), fallbackMs = 60_000): number {
   if (value === null) return fallbackMs;
   const trimmed = value.trim();

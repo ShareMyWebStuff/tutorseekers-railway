@@ -23,7 +23,8 @@ export type Trace = Snapshot & {
 export function navigationStages(trace: Trace): Record<string, number> {
   if (trace.failed || !trace.matched) return {};
   const t = trace.times;
-  const complete = Math.max(t.viewport, t.composer, t.ready, t.ack);
+  const required = [t.viewport, t.composer, t.ready, t.ack];
+  const complete = required.every((value) => Number.isFinite(value) && value >= 0) ? Math.max(...required) : NaN;
   return { ...t, driver: trace.driver, ...(Number.isFinite(complete) ? { complete } : {}) };
 }
 export function navigationSummary(traces: Trace[]) {
@@ -55,15 +56,26 @@ export function journeys(f: Fixture, page: Page, record: (k: string, n: number) 
       .locator('a[href^="/chat-rooms/' + room + '/chat"]:visible')
       .filter({ hasText: "Open chat" })
       .first();
+  let previousKey: string | undefined;
   const directories: { driver: number; responses: Trace["responses"]; retries: number; failed: boolean }[] = [];
-  const directory = async (room: string) => {
+  const directory = async (room: string, direction: string) => {
     const before = performance.now();
     const responses: Trace["responses"] = [];
     let failed = true,
       retries = 0;
+    let limited: Response | undefined;
     const observe = (r: Response) => {
       const path = new URL(r.url()).pathname;
-      const kind = path.endsWith("/get-session") ? "session" : path.endsWith("/ticket") ? "ticket" : "other";
+      const kind = path.endsWith("/get-session")
+        ? "session"
+        : path.endsWith("/ticket")
+          ? "ticket"
+          : path === "/chat-rooms"
+            ? r.request().isNavigationRequest()
+              ? "document"
+              : "directory"
+            : "other";
+      if (kind === "session" && r.status() === 429) limited = r;
       if ((kind !== "other" || r.status() >= 400) && responses.length < 96)
         responses.push({
           kind,
@@ -75,16 +87,38 @@ export function journeys(f: Fixture, page: Page, record: (k: string, n: number) 
     page.on("response", observe);
     try {
       for (;;) {
-        const initial = page.waitForResponse((r) => new URL(r.url()).pathname === "/api/auth/get-session");
+        // Client transitions can keep the existing provider. Only an actual
+        // failed session check permits the bounded document retry below.
+        const unavailable = page.getByText("We couldn't check your session just now.", { exact: false });
         if (!retries) await page.getByRole("link", { name: "Back to Chat Rooms", exact: true }).first().click();
         else await page.getByRole("button", { name: "Check access again", exact: true }).click();
-        const response = await initial;
-        if (response.status() !== 429) break;
-        assert(++retries < 4);
-        await honourTutorRetryAfter(response);
+        // Observe the directory each animation frame. Locator retries alone
+        // can miss an interactive link for a full backoff interval. Keep
+        // the same visible-link assertion and real second click below.
+        await page.waitForFunction(
+          (id) =>
+            location.pathname === "/chat-rooms" &&
+            ([...document.querySelectorAll('a[href^="/chat-rooms/' + id + '/chat"]')].some(
+              (el) => el.textContent?.includes("Open chat") && el.getClientRects().length,
+            ) ||
+              [...document.querySelectorAll('[role="status"]')].some(
+                (el) =>
+                  el.textContent?.includes("We couldn't check your session just now.") && el.getClientRects().length,
+              )),
+          room,
+        );
+        await link(room).or(unavailable).first().waitFor();
+        if (await link(room).isVisible()) break;
+        assert(limited && ++retries < 4);
+        await honourTutorRetryAfter(limited);
+        limited = undefined;
       }
       await link(room).waitFor();
-      record("backDirectory", performance.now() - before);
+      const elapsed = performance.now() - before;
+      record("backDirectory", elapsed);
+      record(direction + ".directory", elapsed);
+      const route = responses.find((r) => r.kind === "directory" || r.kind === "document");
+      if (route) record(direction + ".directoryHeaders", route.at);
       failed = false;
       return before;
     } finally {
@@ -93,7 +127,7 @@ export function journeys(f: Fixture, page: Page, record: (k: string, n: number) 
     }
   };
   async function open(room: string, key: string, label: string, user = false) {
-    const fromRoom = user ? await directory(room) : undefined;
+    const fromRoom = user ? await directory(room, label) : undefined;
     await page.evaluate(([id, key, click]) => Reflect.get(window, "navigationProbe").arm(id, key, click), [
       room,
       key,
@@ -156,6 +190,14 @@ export function journeys(f: Fixture, page: Page, record: (k: string, n: number) 
       };
       if (user) {
         await link(room).click();
+        await page.waitForFunction(
+          ([id, message]) =>
+            location.pathname === "/chat-rooms/" + id + "/chat" &&
+            !!document
+              .querySelector('[aria-label="Room message history"] article[data-message-id="' + message + '"]')
+              ?.getClientRects().length,
+          [room, key],
+        );
         await item.waitFor();
       } else await original();
       await page.waitForFunction((cold) => {
@@ -173,6 +215,9 @@ export function journeys(f: Fixture, page: Page, record: (k: string, n: number) 
       if (fromRoom !== undefined) record(label + "ViaDirectory", performance.now() - fromRoom);
       assert.equal(new URL(page.url()).pathname, "/chat-rooms/" + room + "/chat");
       assert.equal(await item.count(), 1);
+      if (previousKey && previousKey !== key)
+        assert.equal(await page.locator('article[data-message-id="' + previousKey + '"]:visible').count(), 0);
+      previousKey = key;
       assert.equal(await page.getByRole("textbox", { name: "Message", exact: true }).inputValue(), "");
       const state = f.service().rooms.getDiagnostics();
       assert.equal(state.subscriptions, 1);
@@ -192,6 +237,7 @@ export function journeys(f: Fixture, page: Page, record: (k: string, n: number) 
       };
       traces.push(trace);
       if (failed) console.log("incomplete", JSON.stringify(trace));
+      if (!failed && label !== "cold") assert(Number.isFinite(navigationStages(trace).complete));
       if (!failed)
         for (const [k, value] of Object.entries(navigationStages(trace)))
           if (Number.isFinite(value) && value >= 0) record(label + "." + k, value);
@@ -238,6 +284,17 @@ export async function navigationSafety(f: Fixture, page: Page, record: (key: str
   await f.navigate(page, "/chat-rooms");
   await link(a).click();
   await current(0);
+  // Check the first (unmounted menu) activation and the subsequent Radix
+  // trigger. A close must return focus to the same row in both cases.
+  const actions = visible(0).getByRole("button", { name: "Message actions", exact: true });
+  for (const input of ["ArrowDown", "click"]) {
+    if (input === "click") await actions.click();
+    else await actions.press(input);
+    await page.getByRole("menuitem", { name: "Report message", exact: true }).waitFor();
+    await page.keyboard.press("Escape");
+    await page.waitForFunction(() => document.activeElement?.getAttribute("aria-label") === "Message actions");
+    assert(await actions.evaluate((el) => el === document.activeElement));
+  }
   await edit.fill("Private draft in A");
   await page.goBack();
   await link(a).waitFor();

@@ -3,6 +3,7 @@ import { mkdir, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { performance } from "node:perf_hooks";
 import test from "node:test";
+import { errors } from "playwright-core";
 import type { APIResponse, BrowserContext, Page, Request as BrowserRequest, Response as BrowserResponse, WebSocket as BrowserSocket } from "playwright-core";
 import type { RoomUnreadState, RoomUnreadSummary } from "../../shared/chat-room-unread.js";
 import { messagingExpectedSessionHeader, messagingExpectedUserHeader } from "../../shared/messaging.js";
@@ -187,8 +188,28 @@ test("TS-CHAT-012 persisted group unread counts, viewport reads and offline/devi
     } finally { page.off("response", received); }
   };
   const open = async (page: Page, roomId = room.id) => {
-    await page.bringToFront(); await navigateAuthenticated(page, `${f.web.origin}/chat-rooms/${roomId}/chat`);
-    await history(page).waitFor(); await page.getByText("Live updates connected", { exact: true }).waitFor(); await contextFor(page, roomId);
+    await page.bringToFront();
+    // Repeated full documents can exhaust the real ticket budget. Allow
+    // exactly one server-directed cooldown in addition to the normal wait.
+    let ticketLimit: BrowserResponse | undefined;
+    const observeTicket = (response: BrowserResponse) => {
+      if (response.status() === 429 && new URL(response.url()).pathname === "/api/realtime/ticket") ticketLimit ??= response;
+    };
+    page.on("response", observeTicket);
+    try {
+      await navigateAuthenticated(page, `${f.web.origin}/chat-rooms/${roomId}/chat`);
+      await history(page).waitFor();
+      const live = page.getByText("Live updates connected", { exact: true });
+      try { await live.waitFor(); }
+      catch (error) {
+        if (!(error instanceof errors.TimeoutError) || !ticketLimit) throw error;
+        const seconds = Number(ticketLimit.headers()["retry-after"]);
+        assert(Number.isInteger(seconds) && seconds > 0 && seconds <= 61, "Expected a bounded ticket retry deadline.");
+        t.diagnostic(`Waiting for live status after HTTP 429 with a ${seconds}s ticket cooldown.`);
+        await live.waitFor({ timeout: seconds * 1000 });
+      }
+    } finally { page.off("response", observeTicket); }
+    await contextFor(page, roomId);
   };
   const dashboard = async (page: Page) => { await page.bringToFront(); await navigateAuthenticated(page, `${f.web.origin}/dashboard`); await page.getByRole("heading", { name: "Dashboard", exact: true }).waitFor(); };
   const scenario = async (name: string, run: () => Promise<void>) => {

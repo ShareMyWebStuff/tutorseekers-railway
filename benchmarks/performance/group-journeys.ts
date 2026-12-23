@@ -4,6 +4,7 @@ import { setTimeout as pause } from "node:timers/promises";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { replyEnvironment } from "../../tests/chat-reply-test-helpers";
+import { untilTutor } from "../../tests/browser/chat-tutor-browser-fixture";
 import { moderationBrowserFixture } from "../../tests/browser/chat-moderation-browser-fixture";
 import { outputPath, writePrivateJson } from "./safety";
 import { journeys, navigationSummary, navigationSafety } from "./group-navigation";
@@ -17,7 +18,7 @@ const rate = profile === "constrained" ? 2 : 1;
 const samples = pilot ? 5 : 100;
 const diagnostic = pilot && process.env.CHAT_PERF_TRACE === "1";
 const nav = pilot ? (diagnostic ? 30 : 1) : rate === 1 ? 50 : 30;
-const userCount = diagnostic ? 2 : nav;
+const userCount = diagnostic ? 2 : pilot && process.env.CHAT_PERF_DIRECTORY_TRACE === "1" ? 12 : nav;
 
 test("production foreground room delivery and navigation", { timeout: 1200000 }, async (t) => {
   assert(["mobile", "desktop", "constrained"].includes(profile));
@@ -33,6 +34,16 @@ test("production foreground room delivery and navigation", { timeout: 1200000 },
         .id,
     );
   const control = (await f.sendModerationMessage(other, "Separate room", "reported")).message.id;
+  // The authentication fixture ends when the dashboard controls appear.
+  // At that instant the dashboard's polling handshake can still be pending.
+  // Record that handoff separately from all navigation and delivery timers.
+  const io = f.service().io;
+  const connections = () => ({
+    transports: io.engine.clientsCount,
+    authenticated: io.sockets.sockets.size,
+    upgraded: [...io.sockets.sockets.values()].filter((s) => s.conn.transport.name === "websocket").length,
+    rooms: f.service().rooms.getDiagnostics().subscriptions,
+  });
   const auth = performance.now();
   const { page, context } = await f.signInPersona("student");
   const authMs = performance.now() - auth;
@@ -64,18 +75,70 @@ test("production foreground room delivery and navigation", { timeout: 1200000 },
     timeouts = 0,
     duplicates = 0;
   const usage: unknown[] = [];
+  // Phase totals include focus recovery and intervals between timed clicks.
+  // Do not retain URLs, cookies, identifiers, query strings or payloads.
+  const traffic: Record<string, number> = {};
+  page.on("response", (response) => {
+    const url = new URL(response.url());
+    const kind =
+      url.pathname === "/api/auth/get-session"
+        ? url.searchParams.has("disableCookieCache")
+          ? "fresh"
+          : "session"
+        : url.pathname === "/api/realtime/ticket"
+          ? "ticket"
+          : "other";
+    if (kind === "other" && response.status() < 400) return;
+    const key = [phase, kind, response.status()].join(".");
+    traffic[key] = (traffic[key] ?? 0) + 1;
+  });
   const { open, users, traces, directories } = journeys(f, page, record);
   let startCounters, finishCounters;
   try {
+    const initial = connections();
+    record("setup.dashboardTransports", initial.transports);
+    record("setup.dashboardSockets", initial.authenticated);
+    record("setup.dashboardUpgrades", initial.upgraded);
+    const setupReady = () =>
+      untilTutor(
+        () => {
+          const state = connections();
+          return state.authenticated === 1 && state.transports === 1 && state.upgraded === 1 && state.rooms === 0;
+        },
+        "The isolated Chromium fixture did not establish exactly one authenticated transport.",
+        10000,
+      );
+    await measure("setup.dashboardHandshake", setupReady);
     await measure("directory", async () => {
       await f.navigate(page, "/chat-rooms");
       await page.getByText(f.moderationRooms.continuity.name, { exact: true }).first().waitFor();
     });
+    record("setup.directoryUpgrades", connections().upgraded);
+    await measure("setup.directoryHandshake", setupReady);
     await open(id, peers.at(-1)!, "cold");
     const mark = page.getByRole("button", { name: "Mark all as read", exact: true });
     const markRead = async () => {
       if (await mark.isEnabled()) {
-        await mark.click();
+        const [response] = await Promise.all([
+          page.waitForResponse(
+            (r) =>
+              new URL(r.url()).pathname === "/api/chat-rooms/" + id + "/unread" &&
+              r.request().method() === "POST" &&
+              !!r.request().postDataJSON()?.markAll,
+          ),
+          mark.click(),
+        ]);
+        assert.equal(response.status(), 200);
+        const { unread } = await response.json();
+        // The final delivered row can precede its unread refresh. The first
+        // token then deliberately leaves the new suffix unread. Only confirm
+        // a second snapshot after observing its actual new boundary.
+        if (unread.count !== "0") {
+          assert.equal(unread.firstUnreadMessageId, peers.at(-1));
+          await page.locator('[data-unread-divider="' + unread.firstUnreadMessageId + '"]').waitFor();
+          await mark.click();
+          record("additionalReadSnapshot", 1);
+        }
         await page.getByRole("separator", { name: "New messages", exact: true }).waitFor({ state: "hidden" });
       }
     };
@@ -164,12 +227,38 @@ test("production foreground room delivery and navigation", { timeout: 1200000 },
           (await history.locator("article[data-message-id]").count()) +
           " rows",
       );
+      await page.evaluate(
+        ([room, key]) => Reflect.get(window, "navigationProbe").older(room, key),
+        [id, peers[index - 1]],
+      );
       await measure("older", async () => {
         await older.click();
         await article(peers[index - 1]).waitFor();
       });
+      const timing: Record<string, number> = await page.evaluate(() => {
+        const probe = Reflect.get(window, "navigationProbe");
+        const data = probe.snapshot();
+        probe.stop();
+        return { ...data.times, historyBytes: data.counts.historyBytes };
+      });
+      for (const key of [
+        "click",
+        "historyStart",
+        "historyHeaders",
+        "historyEnd",
+        "historyBytes",
+        "reconcileStart",
+        "reconcileEnd",
+        "commit",
+        "dom",
+      ])
+        if (Number.isFinite(timing[key])) record("older." + key, timing[key]);
       assert.equal(await article(prior!).count(), 1);
       assert.equal(await article(peers[index - 1]).count(), 1);
+      const ids = await history
+        .locator("article[data-message-id]")
+        .evaluateAll((items) => items.map((el) => el.getAttribute("data-message-id")));
+      assert.deepEqual(ids, peers.slice(-ids.length));
       if (i % 5 === 0) {
         usage.push({ ...(await report()), cycle: i, subscriptions: subscriptions() });
         const tab = await context.newPage();
@@ -230,7 +319,7 @@ test("production foreground room delivery and navigation", { timeout: 1200000 },
     throw error;
   } finally {
     const summary = Object.fromEntries(Object.entries(rows).map(([key, values]) => [key, quantiles(values)]));
-    await writePrivateJson(join(outputPath("qualification/031b-" + profile + "-" + Date.now()), "browser.json"), {
+    await writePrivateJson(join(outputPath("qualification/031c-" + profile + "-" + Date.now()), "browser.json"), {
       digest: manifest.sha256,
       commit: manifest.git.commit,
       build: manifest.buildId,
@@ -249,6 +338,7 @@ test("production foreground room delivery and navigation", { timeout: 1200000 },
       navigation: nav,
       rows,
       directories,
+      traffic,
       traces,
       accounting: navigationSummary(traces),
       summary,

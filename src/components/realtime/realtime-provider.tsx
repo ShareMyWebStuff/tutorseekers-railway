@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { parseRetryAfterMs } from "../../lib/realtime/retry";
+import { sessionRetryAfterMs } from "../../lib/realtime/retry";
 import { authClient } from "../../lib/auth-client";
 import { createRealtimeController, type RealtimeAuthentication } from "../../lib/realtime/connection-controller";
 import { getRealtimeClientConfig } from "../../lib/realtime/config";
@@ -53,9 +53,7 @@ export function RealtimeProvider({ children }: { children: ReactNode }) {
       fetchOptions: {
         signal,
         onResponse({ response }) {
-          if (response.status !== 429) return;
-          const headers = response.headers;
-          retryAfterMs = parseRetryAfterMs(headers.get("retry-after") ?? headers.get("x-retry-after"), Date.now(), 1000);
+          retryAfterMs = sessionRetryAfterMs(response);
         },
       },
     });

@@ -322,7 +322,9 @@ export function createRealtimeController<Events extends RealtimeEventMap<Events>
     if (retryAfterMs !== null && identity) cooldown = { userId: identity.userId, sessionId: identity.sessionId, until: clock.now() + Math.max(0, retryAfterMs) };
     if (code === "FORBIDDEN") { blocked = true; nextRetryAt = null; publish("unavailable", code); return; }
     if (code === "AUTH_INVALID") invalidAttempts++;
-    if (code === "AUTH_REQUIRED" || code === "SESSION_REVOKED" || invalidAttempts >= 3) {
+    // A verification following three invalid sockets may itself be
+    // throttled. Never recursively re-enter it before the server deadline.
+    if (code === "AUTH_REQUIRED" || code === "SESSION_REVOKED" || (code === "AUTH_INVALID" && invalidAttempts >= 3)) {
       needsRevalidation = true;
       void refreshAuthentication();
       return;

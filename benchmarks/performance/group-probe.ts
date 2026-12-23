@@ -34,7 +34,24 @@ export function navigationProbe() {
   if (raw) {
     start(JSON.parse(raw));
     tick("script");
+    const exit = sessionStorage.getItem("ts-navigation-exit");
+    if (exit) Object.assign(times, JSON.parse(exit));
+    sessionStorage.removeItem("ts-navigation-exit");
   }
+  // The outgoing page can occupy Chromium's main thread after the new
+  // document has arrived. Keep only event offsets for that transition.
+  window.addEventListener("pagehide", () => {
+    if (!target || match()) return;
+    const hide = elapsed();
+    sessionStorage.setItem("ts-navigation-exit", JSON.stringify({ hide }));
+    document.addEventListener(
+      "visibilitychange",
+      () => {
+        sessionStorage.setItem("ts-navigation-exit", JSON.stringify({ hide, hidden: elapsed() }));
+      },
+      { once: true },
+    );
+  });
   const arm = (room: string, key: string, click: boolean) => {
     const begin = () => {
       start({ room, key, epoch: performance.timeOrigin + performance.now(), document: performance.timeOrigin });
@@ -171,8 +188,14 @@ export function navigationProbe() {
       if (path.includes("/socket.io/"))
         times.transport = Math.min(times.transport ?? Infinity, offset + item.startTime);
       if (path.endsWith(".js") && times.content === undefined) times.js = Math.max(times.js ?? 0, end);
-      if (path.endsWith("/" + target.room + "/messages")) times.historyEnd ??= end;
-      if (path.endsWith("/" + target.room + "/messages/reconcile")) times.reconcileEnd ??= end;
+      if (path.endsWith("/" + target.room + "/messages")) {
+        times.historyEnd ??= end;
+        counts.historyBytes = (item as PerformanceResourceTiming).decodedBodySize;
+      }
+      if (path.endsWith("/" + target.room + "/messages/reconcile")) {
+        times.reconcileEnd ??= end;
+        counts.historyBytes ??= (item as PerformanceResourceTiming).decodedBodySize;
+      }
       if (path.endsWith("/" + target.room + "/unread")) times.unreadEnd ??= end;
       if (path.endsWith("/get-session")) times.sessionEnd ??= end;
       if (path.endsWith("/realtime/ticket")) times.ticketEnd ??= end;
@@ -180,7 +203,9 @@ export function navigationProbe() {
   }).observe({ entryTypes: ["resource", "longtask"] });
   const article = () =>
     match()
-      ? document.querySelector<HTMLElement>('[aria-label="Room message history"] article[data-message-id="' + target!.key + '"]')
+      ? document.querySelector<HTMLElement>(
+          '[aria-label="Room message history"] article[data-message-id="' + target!.key + '"]',
+        )
       : null;
   const commit = () => {
     if (!target) return;
@@ -255,6 +280,8 @@ export function navigationProbe() {
       times.documentRequest = offset + nav.requestStart;
       times.documentEnd = offset + nav.responseEnd;
       times.domInteractive = offset + nav.domInteractive;
+      times.responseStart = offset + nav.responseStart;
+      if (nav.unloadEventStart) times.unload = offset + nav.unloadEventStart;
     }
     return {
       times,
@@ -267,6 +294,10 @@ export function navigationProbe() {
   }
   Reflect.set(window, "navigationProbe", {
     arm,
+    older(room: string, key: string) {
+      start({ room, key, epoch: performance.timeOrigin + performance.now(), document: performance.timeOrigin });
+      document.addEventListener("click", () => tick("click"), { once: true, capture: true });
+    },
     commit,
     snapshot,
     stop() {

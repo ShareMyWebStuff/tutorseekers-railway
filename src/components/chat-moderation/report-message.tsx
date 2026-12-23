@@ -19,6 +19,7 @@ export function MessageReportAction({ roomId, roomName, context, message, ready,
 }
 function ReportOwner({ roomId, roomName, context, message, ready, reporting, userId, sessionId,reply,pin,bookmark,editing }: { editing?:EditControls;roomId: string; roomName: string; context: string; message: RoomChatMessage; ready: boolean; reporting(messageId: string, active: boolean): void; userId: string; sessionId: string;reply?:()=>void;bookmark?:{saved:boolean;busy:boolean;toggle():void};pin?:{pinned:boolean;busy:boolean;toggle():void} }) {
   const api = useMemo(() => createModerationApi({ userId, sessionId }), [userId, sessionId]);
+  const [activated, setActivated] = useState(false);
   const [menu, setMenu] = useState(false), [open, setOpen] = useState(false), [category, setCategory] = useState<RoomReportCategory>("harassment"), [information, setInformation] = useState("");
   const [pending, setPending] = useState(false), [error, setError] = useState(""), [completed, setCompleted] = useState<"new" | "duplicate" | null>(null), [blocked, setBlocked] = useState(false);
   const request = useRef<AbortController | null>(null), active = useRef(false), enabled = useRef(ready), attempt = useRef<{ payload: string; id: string } | null>(null), trigger = useRef<HTMLButtonElement>(null), menuOpen = useRef(false);
@@ -65,10 +66,12 @@ function ReportOwner({ roomId, roomName, context, message, ready, reporting, use
   };
   const presentation = ready && !blocked && !message.removed;
   const pauseTrigger = () => { reporting(message.id, true); queueMicrotask(() => { if (active.current && !menuOpen.current && !open) reporting(message.id, false); }); };
+  // Keep the exact same trigger for keyboard focus restoration. Defer the
+  // portal subtrees until a row is invoked, including its report dialog.
   return <>
-    <DropdownMenu.Root open={menu && presentation} onOpenChange={value => { menuOpen.current = value; setMenu(value); if (value) reporting(message.id, true); }}>
+    <DropdownMenu.Root open={menu && presentation} onOpenChange={value => { menuOpen.current = value; setMenu(value); if (value) { setActivated(true); reporting(message.id, true); } }}>
       <DropdownMenu.Trigger asChild><Button ref={trigger} type="button" variant="ghost" size="icon" aria-label="Message actions" data-room-pin-action={pin||bookmark?true:undefined} data-message-report-action={message.isOwnMessage?undefined:true} className="size-11 shrink-0" disabled={!presentation} onPointerDown={e=>e.stopPropagation()} onKeyDown={e=>e.stopPropagation()} onPointerDownCapture={pauseTrigger} onKeyDownCapture={event => { if (["Enter", " ", "ArrowDown"].includes(event.key)) pauseTrigger(); }}><Ellipsis aria-hidden="true" className="size-4" /></Button></DropdownMenu.Trigger>
-      <DropdownMenu.Portal><DropdownMenu.Content className="z-50 min-w-44 rounded-lg border border-border bg-background p-1 shadow-lg" align="end" onPointerDown={e=>e.stopPropagation()} onKeyDown={e=>e.stopPropagation()} onCloseAutoFocus={e=>{if(openingEdit.current){openingEdit.current=false;e.preventDefault();}if(selectedReply.current){selectedReply.current=false;e.preventDefault();if(enabled.current)reply?.();}}}>
+      {activated && <DropdownMenu.Portal><DropdownMenu.Content className="z-50 min-w-44 rounded-lg border border-border bg-background p-1 shadow-lg" align="end" onPointerDown={e=>e.stopPropagation()} onKeyDown={e=>e.stopPropagation()} onCloseAutoFocus={e=>{if(openingEdit.current){openingEdit.current=false;e.preventDefault();}if(selectedReply.current){selectedReply.current=false;e.preventDefault();if(enabled.current)reply?.();}}}>
         {editable&&<DropdownMenu.Item className="flex min-h-11 cursor-pointer items-center rounded px-3 text-sm outline-none focus:bg-secondary" onSelect={()=>openEdit("edit")}>Edit message</DropdownMenu.Item>}
         {editing&&message.canViewEdits&&<DropdownMenu.Item className="flex min-h-11 cursor-pointer items-center rounded px-3 text-sm outline-none focus:bg-secondary" onSelect={()=>openEdit("history")}>View edit history</DropdownMenu.Item>}
         {bookmark&&<DropdownMenu.Item disabled={bookmark.busy} data-room-pin-action
@@ -80,10 +83,10 @@ function ReportOwner({ roomId, roomName, context, message, ready, reporting, use
         </DropdownMenu.Item>}
         {reply&&<DropdownMenu.Item className="flex min-h-11 cursor-pointer items-center gap-2 rounded px-3 py-2 text-sm outline-none focus:bg-secondary" onSelect={()=>{selectedReply.current=true;}}><Reply aria-hidden="true" className="size-4" />Reply</DropdownMenu.Item>}
         {!message.isOwnMessage&&<DropdownMenu.Item className="flex min-h-11 cursor-pointer items-center gap-2 rounded px-3 py-2 text-sm outline-none focus:bg-secondary data-[disabled]:opacity-50" disabled={completed !== null} onSelect={() => { if (enabled.current) { displayed.current=message.editRevision??0; setOpen(true); setError(""); reporting(message.id, true); } }}><Flag aria-hidden="true" className="size-4" />{completed ? "Report received" : "Report message"}</DropdownMenu.Item>}
-      </DropdownMenu.Content></DropdownMenu.Portal>
+      </DropdownMenu.Content></DropdownMenu.Portal>}
     </DropdownMenu.Root>
 
-    <Dialog.Root open={open && presentation} onOpenChange={changeOpen}>
+    {activated && <Dialog.Root open={open && presentation} onOpenChange={changeOpen}>
       <Dialog.Portal><Dialog.Overlay className="fixed inset-0 z-50 bg-ink-navy/45" /><Dialog.Content className="fixed bottom-0 left-0 z-50 max-h-[95dvh] w-full space-y-4 overflow-y-auto rounded-t-2xl border border-border bg-background p-5 outline-none sm:bottom-auto sm:left-1/2 sm:top-1/2 sm:w-[calc(100%-2rem)] sm:max-w-xl sm:-translate-x-1/2 sm:-translate-y-1/2 sm:rounded-xl sm:p-7" onEscapeKeyDown={event => { if (pending) event.preventDefault(); }} onCloseAutoFocus={event => { if (!enabled.current || trigger.current?.closest("[hidden],[inert]")) event.preventDefault(); else { event.preventDefault(); trigger.current?.focus({ preventScroll: true }); } }}>
         <Dialog.Title className="text-xl font-semibold">Report message</Dialog.Title>
         <Dialog.Description className="text-sm text-muted-foreground">Reports are private and are not shared with the person reported. Submitting does not block anyone or mark messages as read.</Dialog.Description>
@@ -97,6 +100,6 @@ function ReportOwner({ roomId, roomName, context, message, ready, reporting, use
         </form>}
         <p className="text-xs text-muted-foreground">Reports may not be reviewed immediately. If someone is in immediate danger, contact the emergency services now.</p>
       </Dialog.Content></Dialog.Portal>
-    </Dialog.Root>
+    </Dialog.Root>}
   </>;
 }
