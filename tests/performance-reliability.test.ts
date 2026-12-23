@@ -64,7 +64,7 @@ test("an oversized HTTP response is bounded and never retained in performance di
 test("a real request deadline is an unexpected failure while caller shutdown remains cancellation", { timeout: 2000 }, async () => {
   const observed: { outcome: string }[] = [];
   const client = createPerformanceClient({ ...options(async () => new Promise<Response>(() => undefined)), timeoutMs: 100, observe: value => observed.push(value) });
-  try { await assert.rejects(client.requestJson("/api/messaging/unread-count", {}, object), (error: unknown) => error instanceof PerformanceClientError && error.category === "http"); assert.equal(client.diagnostics().unexpectedFailures, 1); assert.deepEqual(observed.map(value => value.outcome), ["unexpected"]); }
+  try { await assert.rejects(client.requestJson("/api/messaging/unread-count", {}, object), (error: unknown) => error instanceof PerformanceClientError && error.category === "http" && error.timedOut); assert.equal(client.diagnostics().unexpectedFailures, 1); assert.deepEqual(observed.map(value => value.outcome), ["unexpected"]); }
   finally { client.close(); }
 });
 

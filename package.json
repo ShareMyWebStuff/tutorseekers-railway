@@ -73,6 +73,7 @@
     "chat:seed:local": "node --env-file-if-exists=.env --import tsx scripts/seed-local-chat-rooms.ts",
     "chat:benchmark": "node --import tsx benchmarks/chat-rooms.ts",
     "chat:benchmark:contention": "node --import tsx benchmarks/chat-room-contention.ts",
+    "chat:perf:qualification": "node --expose-gc --import tsx benchmarks/performance/group-run.ts",
     "perf:typecheck": "tsc -p tsconfig.performance.json",
     "perf:chat-typing": "node --expose-gc --import tsx benchmarks/chat-room-typing.ts",
     "perf:chat-typing:continuous": "node --expose-gc --import tsx benchmarks/chat-room-typing.ts --continuous",

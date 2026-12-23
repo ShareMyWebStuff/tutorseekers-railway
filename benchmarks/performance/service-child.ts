@@ -111,7 +111,14 @@ export function runOwnedPerformanceChild() {
   });
   const sampler = setInterval(() => {
     const now = performance.now(), cpu = process.cpuUsage(), memory = process.memoryUsage();
-    lifecycle.sendSample({ type: "sample", kind, instance, pid: process.pid, at: Date.now(), cpuCorePercent: Math.max(0, (cpu.user + cpu.system - lastCpu.user - lastCpu.system) / (Math.max(1, now - lastTime) * 10)), rssBytes: memory.rss, heapUsedBytes: memory.heapUsed, eventLoopP95Ms: loop.count ? loop.percentile(95) / 1e6 : 0, eventLoopP99Ms: loop.count ? loop.percentile(99) / 1e6 : 0, ...(service ? { connections: service.io.engine.clientsCount } : {}) });
+    const room = service?.rooms.getDiagnostics();
+    const occupancy = service?.rooms.getOccupancyDiagnostics();
+    const typing = service?.rooms.getTypingDiagnostics();
+    lifecycle.sendSample({ externalBytes: memory.external, timers: process.getActiveResourcesInfo().filter(item => item === "Timeout").length,
+      listeners: process.eventNames().reduce((count, event) => count + process.listenerCount(event), 0),
+      roomPending: room?.pending, roomQueries: room?.queries, roomActive: room?.active, roomSubscriptions: room?.subscriptions,
+      subscriptions: occupancy?.subscriptions, typingSources: typing?.sources, pending: typing && occupancy ? typing.pending + occupancy.pending : undefined,
+      type: "sample", kind, instance, pid: process.pid, at: Date.now(), cpuCorePercent: Math.max(0, (cpu.user + cpu.system - lastCpu.user - lastCpu.system) / (Math.max(1, now - lastTime) * 10)), rssBytes: memory.rss, heapUsedBytes: memory.heapUsed, eventLoopP95Ms: loop.count ? loop.percentile(95) / 1e6 : 0, eventLoopP99Ms: loop.count ? loop.percentile(99) / 1e6 : 0, ...(service ? { connections: service.io.engine.clientsCount } : {}) });
     lastTime = now; lastCpu = cpu; loop.reset();
   }, 1000); sampler.unref();
   try {

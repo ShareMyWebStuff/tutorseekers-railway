@@ -172,6 +172,7 @@ async function main() {
     if (github) console.log("::add-mask::" + env.BETTER_AUTH_SECRET);
     const services = { ...env, NODE_ENV: "test" as const, CHAT_TEST_DATABASE_URL: database, CHAT_ATTACHMENT_WORKER_DATABASE_URL: database,
       CHAT_ATTACHMENT_TEST_PROJECT: project, CHAT_LIVE_BROWSER_WEB_URL: env.BETTER_AUTH_URL, CHAT_LIVE_BROWSER_REALTIME_URL: live,
+      CHAT_GROUP_QUALIFICATION: assurance ? "1" : "0",
       CHAT_LIVE_BROWSER_SCREENSHOTS: resolve(artifacts, "browser"), CHAT_TUTOR_BROWSER_EXECUTABLE: executable,
       CHAT_ATTACHMENTS_ENABLED: "true", CHAT_ATTACHMENT_DELIVERY_ENABLED: "true", CHAT_ATTACHMENT_INTEGRATION: "isolated",
       CHAT_ATTACHMENT_SCANNER_HOST: "127.0.0.1", CHAT_ATTACHMENT_SCANNER_PORT: scanner, CHAT_ATTACHMENT_SCAN_TIMEOUT_SECONDS: "60",
@@ -186,6 +187,8 @@ async function main() {
       const command = kind === "assurance" ? "chat:test:assurance:db" : "chat:test:attachments:" + kind;
       const output = await script(command, services, 300);
       const count = requiredTests(output, minimum);
+      if (assurance) for (const match of output.matchAll(/^# group-perf ([a-zA-Z]{2,32})=(\d+\.\d{2})\r?$/gm))
+        console.log("group-perf", match[1], match[2]);
       if (kind === "browser" && !output.includes("Attachment browser security checks complete"))
         throw Error("Browser did not reach the final evidence checks");
       console.log(`${kind} passed ${count} tests with no skips`);

@@ -23,6 +23,19 @@ test("room typing bulk authority applies current canonical posting, independent 
     const own = await chatActorFor(member), state = await privacy.getV4(own); await privacy.updateV4(own, { ...settings, version: state.version });
   };
 
+  await t.test("session projection preserves ownership, current membership and both directions of an owner block", async () => {
+    const current = () => store.lookup(room.id, student.userId, student.sessionId);
+    assert.deepEqual((await current())?.relatedUserIds, [student.userId, owner.userId]);
+    assert.deepEqual((await store.lookup(room.id, owner.userId, owner.sessionId))?.relatedUserIds, [owner.userId]);
+    assert.equal(await store.lookup(room.id, student.userId, guardian.sessionId), null);
+    assert.equal(await store.lookup(room.id, admin.userId, admin.sessionId), null);
+    for (const pair of [[student.identityId, owner.identityId], [owner.identityId, student.identityId]]) {
+      await f.pool.query('INSERT INTO user_block ("blockerIdentityId","blockedIdentityId") VALUES ($1,$2)', pair);
+      assert.equal(await current(), null);
+      await f.pool.query('DELETE FROM user_block WHERE "blockerIdentityId"=$1 AND "blockedIdentityId"=$2', pair);
+      assert.equal((await current())?.fence, candidates[1].fence);
+    }
+  });
   await t.test("missing preferences and historical presence consent never imply typing opt-in", async () => {
     let state = await lookup(); assert(state); assert(state.members.every(m => !m.shareRoomTyping && !m.shareRoomPresence && m.displayName === null));
     assert(state.grants.every(g => g.canSend === true));
@@ -82,6 +95,7 @@ test("room typing bulk authority applies current canonical posting, independent 
     ];
     assert.deepEqual((await lookup(invalid))!.grants, []);
     await f.pool.query('UPDATE session SET "expiresAt"=clock_timestamp()-interval \'1 second\' WHERE id=$1', [guardian.sessionId]); assert(!(await lookup())!.grants.some(g => g.userId === guardian.userId));
+    assert.equal(await store.lookup(room.id, guardian.userId, guardian.sessionId), null);
     await f.pool.query('UPDATE session SET "expiresAt"=clock_timestamp()+interval \'1 hour\' WHERE id=$1', [guardian.sessionId]);
   });
   await t.test("bilateral blocks remain available only to the internal filtered projection", async () => {

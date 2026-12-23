@@ -174,32 +174,52 @@ export function createRoomNotificationStore(pool: Pick<Pool, "connect">) {
       const client = await pool.connect();
       try {
         await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
-        const session = (await client.query<{ expires: string; now: string }>(`SELECT extract(epoch FROM "expiresAt")::text AS expires,
-          extract(epoch FROM clock_timestamp())::text AS now FROM "session" WHERE id=$1 AND "userId"=$2 AND "expiresAt">clock_timestamp()`, [sessionId, userId])).rows[0];
-        if (!session) { await client.query("COMMIT"); return null; }
-        const room = (await client.query<ChatRoom>(`SELECT r.id,r."ownershipType",r."ownerIdentityId",r."createdByIdentityId",
-          r.visibility,r.audience,r.status,r."postingMode",r."maxMembers",r."nextMessageSequence"::text,r.version::text,
-          ${utc('r."expiresAt"')} AS "expiresAt",'' AS name,NULL::text AS description,NULL::text AS subject,NULL::text AS "educationLevel",NULL::text AS rules,
-          '' AS "createdAt",'' AS "updatedAt",NULL::text AS "archivedAt" FROM chat_room r WHERE r.id=$1`, [roomId])).rows[0];
-        if (!room) { await client.query("COMMIT"); return null; }
-        const accounts = (await client.query<ChatRoomAccount>(`SELECT i.id AS "identityId",u.id AS "userId",u.role,
-          (u.banned IS TRUE AND (u."banExpires" IS NULL OR u."banExpires">clock_timestamp())) AS "activeBan",
-          p."ageCategory",p."tutorVerificationStatus",p."messagingStatus" FROM messaging_identity i
-          JOIN "user" u ON u.id=i."userId" LEFT JOIN messaging_profile p ON p."userId"=u.id
-          WHERE u.id=$1 OR i.id=$2::uuid`, [userId, room.ownerIdentityId])).rows;
-        const actor = accounts.find(account => account.userId === userId) ?? null;
-        const owner = accounts.find(account => account.identityId === room.ownerIdentityId) ?? null;
-        if (!actor || !isAccountRole(actor.role)) { await client.query("COMMIT"); return null; }
-        const member = (await client.query<ChatRoomMember>(`SELECT "roomId","identityId","membershipRole","membershipStatus",
-          ${utc('"leftAt"')} AS "leftAt",${utc('"joinedAt"')} AS "joinedAt","membershipGeneration"::text,"restrictionRevision"::text,"historyStartSequence"::text,
-          '0' AS version,'0' AS "lastReadSequence",NULL::text AS "lastReadAt",'' AS "createdAt",'' AS "updatedAt"
-          FROM chat_room_member WHERE "roomId"=$1 AND "identityId"=$2`, [roomId, actor.identityId])).rows[0] ?? null;
-        const blocks = (await client.query<{ digest: string; conflict: boolean }>(`SELECT
-          md5(COALESCE(string_agg("blockerIdentityId"::text||':'||"blockedIdentityId"::text,',' ORDER BY "blockerIdentityId","blockedIdentityId"),'')) AS digest,
-          CASE WHEN $1::uuid=$2::uuid OR $2::uuid IS NULL THEN false ELSE COALESCE(bool_or("blockerIdentityId"=$2::uuid OR "blockedIdentityId"=$2::uuid),false) END AS conflict
-          FROM user_block WHERE "blockerIdentityId"=$1 OR "blockedIdentityId"=$1`, [actor.identityId, room.ownerIdentityId])).rows[0];
+        // One metadata projection per session. A busy room invalidates many
+        // sessions together, so avoid five serial round trips per subscriber.
+        // Keep the mute and visibility reads in this same repeatable snapshot.
+        const state = (await client.query<{
+          expires: string; now: string; room: ChatRoom; actor: ChatRoomAccount; owner: ChatRoomAccount | null;
+          member: ChatRoomMember; digest: string; conflict: boolean;
+        }>(`WITH target AS MATERIALIZED (
+          SELECT r.id,r."ownershipType",r."ownerIdentityId",r."createdByIdentityId",
+            r.visibility,r.audience,r.status,r."postingMode",r."maxMembers",r."nextMessageSequence"::text,r.version::text,
+            ${utc('r."expiresAt"')} AS "expiresAt",'' AS name,NULL::text AS description,NULL::text AS subject,
+            NULL::text AS "educationLevel",NULL::text AS rules,'' AS "createdAt",'' AS "updatedAt",NULL::text AS "archivedAt"
+          FROM chat_room r WHERE r.id=$1
+        ), accounts AS MATERIALIZED (
+          SELECT i.id AS "identityId",u.id AS "userId",u.role,
+            (u.banned IS TRUE AND (u."banExpires" IS NULL OR u."banExpires">clock_timestamp())) AS "activeBan",
+            p."ageCategory",p."tutorVerificationStatus",p."messagingStatus"
+          FROM messaging_identity i JOIN "user" u ON u.id=i."userId"
+          LEFT JOIN messaging_profile p ON p."userId"=u.id
+          WHERE i.id IN ((SELECT id FROM messaging_identity WHERE "userId"=$2),(SELECT "ownerIdentityId" FROM target))
+        )
+        SELECT extract(epoch FROM s."expiresAt")::text AS expires,extract(epoch FROM clock_timestamp())::text AS now,
+          row_to_json(r) AS room,row_to_json(a) AS actor,row_to_json(o) AS owner,row_to_json(m) AS member,
+          b.digest,b.conflict
+        FROM "session" s
+        JOIN accounts a ON a."userId"=s."userId"
+        CROSS JOIN target r
+        LEFT JOIN accounts o ON o."identityId"=r."ownerIdentityId"
+        CROSS JOIN LATERAL (
+          SELECT "roomId","identityId","membershipRole","membershipStatus",
+            ${utc('"leftAt"')} AS "leftAt",${utc('"joinedAt"')} AS "joinedAt","membershipGeneration"::text,
+            "restrictionRevision"::text,"historyStartSequence"::text,'0' AS version,'0' AS "lastReadSequence",
+            NULL::text AS "lastReadAt",'' AS "createdAt",'' AS "updatedAt"
+          FROM chat_room_member WHERE "roomId"=r.id AND "identityId"=a."identityId"
+        ) m
+        CROSS JOIN LATERAL (
+          SELECT md5(COALESCE(string_agg("blockerIdentityId"::text||':'||"blockedIdentityId"::text,','
+            ORDER BY "blockerIdentityId","blockedIdentityId"),'')) AS digest,
+            CASE WHEN a."identityId"=r."ownerIdentityId" OR r."ownerIdentityId" IS NULL THEN false
+              ELSE COALESCE(bool_or("blockerIdentityId"=r."ownerIdentityId" OR "blockedIdentityId"=r."ownerIdentityId"),false) END AS conflict
+          FROM user_block WHERE "blockerIdentityId"=a."identityId" OR "blockedIdentityId"=a."identityId"
+        ) b
+        WHERE s.id=$3 AND s."userId"=$2 AND s."expiresAt">clock_timestamp()`,[roomId,userId,sessionId])).rows[0];
+        if (!state || !isAccountRole(state.actor.role)) { await client.query("COMMIT"); return null; }
+        const { room, actor, owner, member } = state;
         const postingMute = (await loadPostingMuteStates(client, roomId, [actor.identityId!])).get(actor.identityId!);
-        const context: RoomPolicyContext = { actor, room, owner, membership: member, blockConflict: blocks.conflict, postingMute, now: Number(session.now) * 1000 };
+        const context: RoomPolicyContext = { actor, room, owner, membership: member, blockConflict: state.conflict, postingMute, now: Number(state.now) * 1000 };
         if (!canReadRoomMessages(context).allowed || !member) { await client.query("COMMIT"); return null; }
         const visible = (await client.query<{ sequence: string | null; messageVisible: boolean }>(`SELECT
           (SELECT m."messageSequence"::text FROM chat_room_message m WHERE m."roomId"=$1 AND m."messageSequence">=$2::bigint
@@ -212,12 +232,12 @@ export function createRoomNotificationStore(pool: Pick<Pool, "connect">) {
         await client.query("COMMIT");
         // A session/expiry could elapse during a queued query; never extend it.
         const expiresAt = room.expiresAt === null ? null : Date.parse(room.expiresAt);
-        const sessionExpiresAt = Number(session.expires) * 1000;
+        const sessionExpiresAt = Number(state.expires) * 1000;
         if (sessionExpiresAt <= Date.now() || (expiresAt !== null && expiresAt <= Date.now())) return null;
-        return { role: actor.role, fence: [member.joinedAt, member.historyStartSequence, member.restrictionRevision].join("|"),
+        return { role: state.actor.role, fence: [member.joinedAt, member.historyStartSequence, member.restrictionRevision].join("|"),
           sessionExpiresAt, expiresAt, canSend: canSendRoomMessage(context).allowed, postingMute,
           visibleSequence: visible.sequence ?? (BigInt(member.historyStartSequence) - BigInt(1)).toString(),
-          visibilityKey: createHash("sha256").update(blocks.digest).digest("base64url"),
+          visibilityKey: createHash("sha256").update(state.digest).digest("base64url"),
           ...(messageId === undefined ? {} : { messageVisible: visible.messageVisible }),
           relatedUserIds: [...new Set([userId, ...(owner?.userId ? [owner.userId] : [])])] };
       } catch (error) {
