@@ -92,5 +92,44 @@ test("administrator safeguarding lifecycle, protected denial and desktop/mobile 
   assert.equal(denial.status(), 403); const denied = await denial.json(); assert(!("queue" in denied)); assert(!JSON.stringify(denied).includes(id));
   await f.navigate(student.page, path); assert.equal(await student.page.getByRole("region", { name: "Safeguarding summary" }).count(), 0);
   assert.equal((await f.pool.query("SELECT count(*)::int AS n FROM chat_room_moderation_action WHERE kind IN ('evidence_inspected','reporter_details_accessed')")).rows[0].n, 0);
+  // The participant can still read the reported text but must lose it on
+  // suspension. A fresh admission check after restoration must not recover
+  // the previous draft or any protected investigation details.
+  const page = student.page;
+  const editor = page.getByRole("textbox", { name: "Message", exact: true });
+  const unavailable = page.getByRole("heading", { name: "Room chat unavailable", exact: true });
+  const draft = "Fictional draft before suspension";
+  const visible = page.getByText(sent.message.body, { exact: true });
+  await f.openChat(page, room.id);
+  await visible.waitFor();
+  await editor.fill(draft);
+  const suspended = await f.repository.changeRoomStatus(f.members.admin.actor, {
+    roomId: room.id, expectedVersion: (await f.room(room.id)).version, status: "suspended",
+  });
+  await unavailable.waitFor();
+  assert.equal(await editor.count(), 0);
+  assert.equal(await visible.count(), 0);
+  await f.repository.changeRoomStatus(f.members.admin.actor, {
+    roomId: room.id, expectedVersion: suspended.version, status: "active",
+  });
+  await f.openChat(page, room.id);
+  await visible.waitFor();
+  assert.equal(await editor.inputValue(), "");
+  assert(!(await page.content()).includes("Fictional protected browser report"));
+
+  // End this identity's sessions at the next authoritative HTTP boundary.
+  const check = f.web.origin + "/api/chat-rooms/" + room.id + "/messages/reconcile";
+  await editor.fill("Fictional draft before expiry");
+  await page.route(check, async route => {
+    const expired = await f.pool.query('UPDATE session SET "expiresAt"=clock_timestamp() WHERE "userId"=$1', [f.members.student.userId]);
+    assert(expired.rowCount);
+    await route.continue();
+  }, { times: 1 });
+  const deniedRead = page.waitForResponse(response => response.url() === check);
+  await page.getByRole("button", { name: "Refresh messages", exact: true }).click();
+  assert.equal((await deniedRead).status(), 401);
+  await unavailable.waitFor();
+  assert.equal(await editor.count(), 0);
+  assert.equal(await visible.count(), 0);
   console.log("Safeguarding browser evidence: desktop/mobile, review/resolution/reopen, API/page denial, no automatic evidence inspection.");
 });

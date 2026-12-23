@@ -100,9 +100,10 @@ async function webPorts() {
 async function main() {
   const args = process.argv.slice(2);
   const cleanup = args[0] === "--cleanup";
+  const assurance = args[0] === "--assurance";
   const project = cleanup ? args[1] : "chat-security-" + nonce();
-  if (!/^chat-security-[a-f0-9]{24}$/.test(project) || args.length !== (cleanup ? 2 : args[0] === "--with-db" ? 1 : 0))
-    throw Error("Expected --with-db or --cleanup followed by the generated project ID");
+  if (!/^chat-security-[a-f0-9]{24}$/.test(project) || args.length !== (cleanup ? 2 : assurance || args[0] === "--with-db" ? 1 : 0))
+    throw Error("Expected --assurance, --with-db or --cleanup followed by the generated project ID");
   if (process.versions.node.split(".")[0] !== "24") throw Error("Use Node.js 24");
   if (process.env.NODE_ENV === "production" || Object.keys(process.env).some(k => /^RAILWAY_/.test(k) && process.env[k]))
     throw Error("Refusing to run attachment fixtures in production");
@@ -182,12 +183,14 @@ async function main() {
     await script("chat:attachments:buckets", services, 45);
     await script("chat:attachments:worker", services, 30, "--", "health");
     const suite = async (kind: string, minimum: number) => {
-      const output = await script("chat:test:attachments:" + kind, services, 300);
+      const command = kind === "assurance" ? "chat:test:assurance:db" : "chat:test:attachments:" + kind;
+      const output = await script(command, services, 300);
       const count = requiredTests(output, minimum);
       if (kind === "browser" && !output.includes("Attachment browser security checks complete"))
         throw Error("Browser did not reach the final evidence checks");
       console.log(`${kind} passed ${count} tests with no skips`);
     };
+    if (assurance) await suite("assurance", 4);
     if (args[0] === "--with-db") await suite("db", 19);
     await suite("storage", 4);
     await suite("monitor", 2);

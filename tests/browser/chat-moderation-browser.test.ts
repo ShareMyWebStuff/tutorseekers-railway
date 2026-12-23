@@ -185,7 +185,12 @@ test("TS-CHAT-014 secure reports, audited investigation and live message moderat
     await f.openChat(signed.student.page, room.id);
     const page = signed.student.page, cursor = (await f.moderationMember(room.id, "student")).lastReadSequence;
     await article(page, target.id).waitFor();
-    const initialScroll = await roomHistory(page).evaluate(node => node.scrollTop);
+    // Start with the action fully in view so Playwright does not scroll it
+    // into the reading window as part of the first click.
+    const initialScroll = await roomHistory(page).evaluate(node => {
+      node.scrollTop = node.scrollHeight;
+      return node.scrollTop;
+    });
     await article(page, target.id).getByRole("button", { name: "Message actions", exact: true }).click();
     await page.getByRole("menuitem", { name: "Report message", exact: true }).click();
     const dialog = page.getByRole("dialog", { name: "Report message", exact: true }); await dialog.waitFor();
@@ -206,7 +211,8 @@ test("TS-CHAT-014 secure reports, audited investigation and live message moderat
     await dialog.getByRole("button", { name: "Submit report", exact: true }).click(); assert.equal((await response).status(), 200);
     await untilTutor(async () => await page.getByRole("status").filter({ hasText: "Your report has been received" }).count() > 0, "The reporting UI did not acknowledge the committed report.");
     assert.equal((await f.moderationMember(room.id, "student")).lastReadSequence, cursor);
-    assert(Math.abs((await page.getByRole("region", { name: "Room message history", exact: true, includeHidden: true }).evaluate(node => node.scrollTop)) - initialScroll) < 2);
+    const finalScroll = await page.getByRole("region", { name: "Room message history", exact: true, includeHidden: true }).evaluate(node => node.scrollTop);
+    assert(Math.abs(finalScroll - initialScroll) < 2, `History moved from ${initialScroll} to ${finalScroll} while reporting`);
     ordinaryCase = await findCase(signed.moderator.context, target.id);
     assert.equal(ordinaryCase.reportCount, "1");
   });

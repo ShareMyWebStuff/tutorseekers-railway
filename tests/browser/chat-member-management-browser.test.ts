@@ -116,6 +116,7 @@ test("TS-CHAT-015A focused real-browser member management", { timeout: 300_000 }
   });
   await scenario("015E2 a filter submitted after detail 429 hides stale results and recovers with accurate mute terminology", async () => {
     const page = signed.owner.page; await open(page); let limitedAt = 0, injected = false;
+    await rows(page).first().waitFor();
     const listReads: { elapsedMs: number; status: string | null; search: string | null }[] = [];
     const target = (url: URL) => url.origin === f.web.origin && url.pathname === api;
     const detailTarget = (url: URL) => url.origin === f.web.origin && url.pathname.startsWith(api + "/") && url.pathname.endsWith("/actions");
@@ -149,7 +150,7 @@ test("TS-CHAT-015A focused real-browser member management", { timeout: 300_000 }
       await page.getByRole("alert").filter({ hasText: /rate limited/i }).waitFor(); await noFalseLoading(page);
       assert.equal(listReads.length, 0, "Changing filters must not bypass an active detail cooldown.");
       assert.equal(await (await recovered).finished(), null); await loaded(page);
-      assert.equal(listReads.length, 1); assert.equal(listReads[0].status, "banned"); assert.equal(listReads[0].search, "Page Member 03");
+      assert.equal(listReads.length, 1, JSON.stringify(listReads)); assert.equal(listReads[0].status, "banned"); assert.equal(listReads[0].search, "Page Member 03");
       assert(listReads[0].elapsedMs >= 2_000, `The filtered read preceded Retry-After: ${JSON.stringify(listReads)}`);
       assert.equal(await rows(page).count(), 1); await rows(page).getByText("Page Member 03", { exact: true }).waitFor();
       assert.equal(await rows(page).getByText("Banned", { exact: true }).count(), 1);
@@ -200,6 +201,7 @@ test("TS-CHAT-015A focused real-browser member management", { timeout: 300_000 }
     for (const [key, path] of [["admin", `/admin/chat-rooms/${f.room.id}`], ["owner", `/tutor/chat-rooms/${f.room.id}`], ["moderator", `/chat-rooms/${f.room.id}/chat`]] as const) {
       const page = signed[key].page; await page.bringToFront(); await page.goto(f.web.origin + path);
       const link = page.getByRole("link", { name: "Manage members", exact: true }); await link.waitFor(); await link.click(); await loaded(page);
+      await rows(page).first().waitFor();
       assert.equal(await rows(page).count(), 25);
       assert((await page.locator("body").textContent())?.includes("Membership capacity: 100"));
       assert.equal(await page.getByRole("button", { name: /^(Remove|Ban|Reinstate|Mute|Promote|Demote) / }).count(), 0);

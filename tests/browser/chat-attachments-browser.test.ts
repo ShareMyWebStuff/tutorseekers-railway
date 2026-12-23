@@ -283,9 +283,46 @@ test("private group files, drafts, keyboard, mobile preview, authorised download
   await preview.waitFor();
   await preview.press("Enter");
   await dialog.getByRole("img").waitFor();
-  const {id}= (await f.pool.query('SELECT "messageId" AS id FROM chat_room_attachment WHERE name=$1',["Shape.png"])).rows[0];
+  const {id,fileId}= (await f.pool.query('SELECT "messageId" AS id,id AS "fileId" FROM chat_room_attachment WHERE name=$1',["Shape.png"])).rows[0];
   await f.reportMessage(peer.page,roomId,id,"child_safeguarding");
   await dialog.waitFor({state:"hidden"});await preview.waitFor({state:"hidden"});
 
+  assert.equal(await store.size(fileId,"source",signal),image.length);
+  assert(await store.size(fileId,"download",signal));
+  const target=viewer.locator(`article[data-message-id="${id}"]`);
+  await target.getByText("A yellow rectangle",{exact:true}).waitFor();
+  assert(!((await target.innerText()).includes("Shape.png")));
+
+  // A live student loses just this room, including its remaining cards.
+  const membership=await f.moderationMember(roomId,"student");
+  await f.repository.changeMembership(f.members.admin.actor,{roomId,userId:f.members.student.userId,
+    expectedGeneration:membership.membershipGeneration,expectedVersion:membership.version,membershipStatus:"removed"});
+  await viewer.getByRole("heading",{name:"Room chat unavailable",exact:true}).waitFor();
+  assert.equal(await viewer.locator("article[data-message-id]").count(),0);
+  assert.equal(await article.count(),0);
+
+  // Inspect the same report, then change authority with evidence on screen.
+  const admin=await f.signInPersona("admin");
+  const {caseId}=(await f.pool.query('SELECT id AS "caseId" FROM chat_room_moderation_case WHERE "messageId"=$1',[id])).rows[0];
+  const path=`/admin/chat-rooms/reports/${caseId}`;
+  await f.navigate(admin.page,path);
+  await admin.page.getByRole("textbox",{name:"Inspection reason",exact:true}).fill("Fictional attachment review");
+  await admin.page.getByRole("button",{name:"Inspect reported message",exact:true}).click();
+  const panel=admin.page.getByRole("region",{name:"Protected message evidence",exact:true});
+  await panel.waitFor();
+  assert((await panel.innerText()).includes("A yellow rectangle"));
+  await f.pool.query(`UPDATE "user" SET role='student' WHERE id=$1`,[f.members.admin.userId]);
+  await panel.waitFor({state:"hidden"});
+  assert(!(await admin.page.locator("body").innerText()).includes("A yellow rectangle"));
+  await admin.page.getByRole("button",{name:"Sign Out",exact:true}).click();
+  await admin.page.getByRole("button",{name:"Sign Out",exact:true}).waitFor({state:"hidden"});
+  await f.authenticate(admin.page,"student");
+  await f.refreshModerationIdentity(admin.context);
+  await f.navigate(admin.page,path);
+  assert.equal(await panel.count(),0);
+  assert(!(await admin.page.content()).includes("A yellow rectangle"));
+  const inspections=await f.pool.query(`SELECT kind FROM chat_room_moderation_action
+    WHERE "caseId"=$1 AND kind IN ('evidence_inspected','reporter_details_accessed')`,[caseId]);
+  assert.deepEqual(inspections.rows,[{kind:"evidence_inspected"}]);
   t.diagnostic("Attachment browser security checks complete");
 });
