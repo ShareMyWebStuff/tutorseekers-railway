@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createRealtimeTicketHandler } from "../src/lib/realtime-ticket-handler.js";
 import { expectedSessionHeader, expectedUserHeader } from "../shared/realtime/ticket-format.js";
+import { sessionRetryAfterMs } from "../src/lib/realtime/retry.js";
 import { RealtimeClientError } from "../src/lib/realtime/errors.js";
 import { clientFixture, deferred, flushWork, randomTicket } from "./realtime-client-helpers.js";
 import type { RealtimeAuthentication } from "../src/lib/realtime/connection-controller.js";
@@ -201,4 +202,132 @@ test("repeated invalid socket authentication revalidates the session and never r
   assert.equal(new Set(fixture.requests.map((request) => request.ticket)).size, fixture.requests.length);
   assert(fixture.sockets.every((socket) => socket.authTicket === undefined));
   assert.equal(JSON.stringify(fixture.controller.getSnapshot()).includes("private exception"), false);
+});
+
+test("rate-limited post-ticket verification gates replacement tickets and repeats both checks", async t => {
+  let checks = 0;
+  const f = clientFixture(t, { revalidateSession: async (): Promise<RealtimeAuthentication> => ++checks === 1
+    ? { status: "error", retryAfterMs: 8000 }
+    : { status: "authenticated", userId: "member-a", sessionId: "session-a", expiresAt: f.clock.now()+3_600_000 } });
+  f.controller.start(); f.authenticate(); await flushWork();
+  f.controller.reconnect();
+  await f.clock.advance(7999);
+  assert.equal(f.requests.length, 1);
+  assert.equal(f.sockets.length, 0);
+  await f.clock.advance(1); await flushWork();
+  assert.equal(f.requests.length, 2);
+  assert.equal(checks, 3);
+  assert.equal(f.sockets.length, 1);
+});
+
+test("sign-out during session backoff retires the old navigation's connection attempt", async t => {
+  const f = clientFixture(t, { revalidateSession: async () => ({status:"error", retryAfterMs:8000}) });
+  f.controller.start(); f.authenticate(); await flushWork();
+  f.controller.suspendForSignOut();
+  await f.clock.advance(10000);
+  assert.equal(f.requests.length, 1);
+  assert.equal(f.sockets.length, 0);
+});
+
+for (const transition of ["account change", "sign-out", "expiry"] as const) {
+  test("room acknowledgement cannot cross " + transition, async t => {
+    const f = clientFixture(t);
+    const socket = await f.connect();
+    const request = { roomId: crypto.randomUUID(), subscriptionId: crypto.randomUUID() };
+    const held = deferred<typeof request & { ok: true }>();
+    let sent = 0;
+    Object.assign(socket, { subscribeRoom: () => { sent++; return held.promise; } });
+    assert(f.controller.subscribeRoom);
+    const response = f.controller.subscribeRoom(request);
+    assert.equal(sent, 1);
+    if (transition === "account change") f.authenticate({ userId: "member-b", sessionId: "session-b" });
+    else if (transition === "sign-out") f.controller.suspendForSignOut();
+    else await f.clock.advance(3_600_001);
+    held.resolve({ ok: true, ...request });
+    assert.equal(await response, null);
+    assert.equal(socket.connected, false);
+  });
+}
+
+test("an invalid socket streak cannot trigger immediate verification through a session cooldown", async t => {
+  let checks = 0;
+  const f = clientFixture(t, { revalidateSession: async (): Promise<RealtimeAuthentication> => {
+    checks++;
+    if (checks === 4) return { status: "error", retryAfterMs: 10_000 };
+    return { status: "authenticated", userId: "member-a", sessionId: "session-a", expiresAt: f.clock.now() + 60_000 };
+  } });
+  f.controller.start();
+  f.authenticate();
+  await flushWork();
+  for (let i = 0; i < 3; i++) {
+    f.sockets[i].fail({ data: { code: "AUTH_INVALID" } });
+    await flushWork();
+    if (i < 2) await f.clock.advance(f.controller.getSnapshot().nextRetryAt! - f.clock.now());
+  }
+  f.environment.emit("visible");
+  f.controller.reconnect();
+  await f.clock.advance(9999);
+  assert.equal(checks, 4);
+  assert.equal(f.requests.length, 3);
+  await f.clock.advance(1);
+  assert.equal(checks, 6);
+  assert.equal(f.requests.length, 4);
+});
+
+test("concurrent resume events join their own pending connection check and never another identity", async t => {
+  const one = deferred<RealtimeAuthentication>(), two = deferred<RealtimeAuthentication>();
+  const first = clientFixture(t, { revalidateSession: () => one.promise });
+  const second = clientFixture(t, { revalidateSession: () => two.promise });
+  const other = { userId: "member-b", sessionId: "session-b" };
+  first.controller.start(); first.authenticate();
+  second.controller.start(); second.authenticate(other);
+  await flushWork();
+  for (const f of [first, second]) {
+    f.environment.emit("visible");
+    f.environment.emit("online");
+    f.controller.reconnect();
+    assert.equal(f.revalidations.length, 1);
+  }
+  first.controller.suspendForSignOut();
+  assert(first.revalidations[0].aborted);
+  assert(!second.revalidations[0].aborted);
+  two.resolve({ status: "authenticated", ...other, expiresAt: second.clock.now() + 3_600_000 });
+  one.resolve({ status: "authenticated", userId: "member-a", sessionId: "session-a", expiresAt: first.clock.now() + 3_600_000 });
+  await flushWork();
+  assert.equal(first.sockets.length, 0);
+  assert.equal(second.sockets.length, 1);
+  assert.equal(first.clock.timerCount, 0);
+});
+
+for (const failure of ["network", "503", "timeout"] as const) {
+  test("post-ticket " + failure + " releases ownership and allows independent recovery", async t => {
+    let count = 0;
+    const f = clientFixture(t, { revalidateSession: async (): Promise<RealtimeAuthentication> => {
+      if (++count === 1) {
+        if (failure === "network") throw new TypeError("network");
+        if (failure === "timeout") return new Promise(() => {});
+        return { status: "error" };
+      }
+      return { status: "authenticated", userId: "member-a", sessionId: "session-a", expiresAt: f.clock.now() + 3_600_000 };
+    } });
+    f.controller.start(); f.authenticate();
+    await flushWork();
+    if (failure === "timeout") {
+      await f.clock.advance(5000);
+      assert(f.revalidations[0].aborted);
+    }
+    assert.equal(f.sockets.length, 0);
+    await f.clock.advance(f.controller.getSnapshot().nextRetryAt! - f.clock.now());
+    assert.equal(f.sockets.length, 1);
+    assert.equal(f.requests.length, 2);
+    f.controller.dispose();
+    assert.equal(f.clock.timerCount, 0);
+  });
+}
+
+test("session throttling recognises both server headers and respects the standard one first", () => {
+  const deadline = (headers: HeadersInit, status = 429) => sessionRetryAfterMs(new Response(null, { status, headers }));
+  assert.equal(deadline({"X-Retry-After": "10"}), 10000);
+  assert.equal(deadline({"Retry-After": "6", "X-Retry-After": "2"}), 6000);
+  assert.equal(deadline({"Retry-After":"10"},503),undefined);
 });

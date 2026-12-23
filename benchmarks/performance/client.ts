@@ -14,7 +14,7 @@ import { isMessageCreatedEvent, isConversationTypingChanged, isPresenceSnapshot,
 export type PerformanceOperation = "auth.http" | "auth.prepared" | "auth.session" | "page.messages" | "ticket" | "socket.connect" | "socket.reconnect" | "messages.send" | "messages.history" | "messages.list" | "messages.unread" | "messages.read" | "messages.delivery" | "messages.receipts" | "messages.sync" | "http.other";
 export type PerformanceObservation = Readonly<{ operation: PerformanceOperation; durationMs: number; status: number; outcome: "ok" | "rate_limited" | "unexpected" | "cancelled" }>;
 export class PerformanceClientError extends Error {
-  constructor(readonly status: number, readonly retryAfterMs = 0, readonly category: "http" | "validation" | "capacity" | "cancelled" = "http") { super(`Performance client ${category} failure (${status}).`); this.name = "PerformanceClientError"; }
+  constructor(readonly status: number, readonly retryAfterMs = 0, readonly category: "http" | "validation" | "capacity" | "cancelled" = "http", readonly timedOut = false) { super(`Performance client ${category} failure (${status}).`); this.name = "PerformanceClientError"; }
 }
 const object = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === "object" && !Array.isArray(value);
 const decimal = (value: unknown): value is string => typeof value === "string" && /^(0|[1-9][0-9]{0,18})$/.test(value) && BigInt(value) <= BigInt("9223372036854775807");
@@ -123,7 +123,7 @@ function buildClient(options: PerformanceClientOptions, session: Session) {
       observe(operation, began, status, "ok"); return { value, headers: response.headers, bytes };
     } catch (error) {
       const callerCancelled = lifetime.signal.aborted || options.signal?.aborted;
-      const failure = controller.signal.aborted && !callerCancelled ? new PerformanceClientError(0) : error instanceof PerformanceClientError ? error : new PerformanceClientError(0, 0, callerCancelled ? "cancelled" : "http");
+      const failure = controller.signal.aborted && !callerCancelled ? new PerformanceClientError(0, 0, "http", true) : error instanceof PerformanceClientError ? error : new PerformanceClientError(0, 0, callerCancelled ? "cancelled" : "http");
       if (failure.status === 429) counters.rateLimited++; else if (failure.category !== "cancelled") counters.unexpectedFailures++;
       observe(operation, began, status, failure.status === 429 ? "rate_limited" : failure.category === "cancelled" ? "cancelled" : "unexpected"); throw failure;
     } finally { clearTimeout(timer); requests.delete(controller); counters.activeRequests--; }
@@ -183,6 +183,10 @@ function buildClient(options: PerformanceClientOptions, session: Session) {
     userId: options.userId, authenticateHttp, authenticatePrepared, connect, disconnect,
     identity: () => session.sessionId ? { userId: options.userId, sessionId: session.sessionId } : null,
     requestJson: json,
+    roomSocket() {
+      if (!socket?.connected) throw new PerformanceClientError(0);
+      return socket;
+    },
     expectConversation(id: string) { if (!uuid(id) || !allowed.has(id) && allowed.size >= 10000) throw new Error("Expected conversation sample exceeds its bound."); allowed.add(id); },
     receiptEvents: (id: string) => receiptEvents.get(id) ?? 0,
     readPositionEvents: (id: string) => readPositionEvents.get(id) ?? 0,

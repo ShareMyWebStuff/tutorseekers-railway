@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { randomUUID } from "node:crypto";
+import type { Pool } from "pg";
+import { createRoomNotificationStore, roomLookupLimit } from "../realtime/src/notifications/room-store";
 import {canManagePlatformPins,canManageEvidencePin} from "../src/lib/chat-rooms/permissions";
 import {canManagePins} from "../src/lib/chat-rooms/pins";
 import { canApproveMembership, canArchiveRoom, canChangeMembership, canChangeRoomStatus, canCreatePlatformRoom, canCreateTutorRoom, canDiscoverRoom, canInviteMember,
@@ -24,6 +27,48 @@ function member(changes: Partial<ChatRoomMember> = {}): ChatRoomMember {
 function context(changes: Partial<RoomPolicyContext> = {}): RoomPolicyContext {
   return { actor: account(), room: room(), owner: account("tutor", "owner"), membership: member(), now, blockConflict: false, expectedGeneration: "0", ...changes };
 }
+test("one repeatable-read projection serves a full batch without relying on result order", async () => {
+  const roomId = randomUUID();
+  const viewers = Array.from({ length: roomLookupLimit }, (_, slot) => ({ userId: "viewer-" + slot, sessionId: randomUUID() }));
+  const statements: string[] = [];
+  let releases = 0;
+  const client = {
+    async query(sql: string) {
+      statements.push(sql);
+      if (sql.includes("WITH ORDINALITY")) {
+        return { rows: viewers.map(({ userId }, slot) => ({
+          slot, expires: String(Date.now()/1000 + 3600), now: String(Date.now()/1000),
+          room: room({ id: roomId }), actor: account("student", userId, { activeBan: slot === 4 }),
+          owner: account("tutor", "owner"), member: member({ roomId, identityId: userId }),
+          conflict: false, digest: "blocks-" + slot,
+        })).reverse() };
+      }
+      if (sql.includes("chat_room_posting_mute")) {
+        return { rows: viewers.map(({userId}, slot) => ({
+          identityId: userId, muted: slot === 3, expiresAt: null, serverNow: new Date().toISOString(),
+        })) };
+      }
+      if (sql.includes("chat_room_message")) {
+        return { rows: viewers.map((_, slot) => ({ slot, sequence: String(slot + 1), messageVisible: true })) };
+      }
+      return { rows: [] };
+    },
+    release() { releases++; },
+  };
+  const store = createRoomNotificationStore({ connect: async () => client } as unknown as Pick<Pool, "connect">);
+  const result = await store.lookupMany(roomId, viewers);
+  assert.equal(statements.length, 5);
+  assert.equal(statements[0], "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
+  assert.equal(statements.at(-1), "COMMIT");
+  assert.equal(releases, 1);
+  for (const [slot, grant] of result.entries()) {
+    if (slot === 4) { assert.equal(grant, null); continue; }
+    assert.equal(grant?.relatedUserIds[0], viewers[slot].userId);
+    assert.equal(grant?.canSend, slot !== 3);
+    assert.equal(grant?.visibleSequence, String(slot + 1));
+  }
+});
+
 const owner = () => context({ actor: account("tutor", "owner"), membership: member({ identityId: "owner" }) });
 const admin = () => context({ actor: account("admin", "admin", { ageCategory: null, messagingStatus: null, tutorVerificationStatus: null }), membership: null });
 const moderator = () => context({ membership: member({ membershipRole: "moderator" }) });

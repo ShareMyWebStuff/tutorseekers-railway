@@ -107,6 +107,8 @@ jobs:
         run: npm run perf:smoke -- --messages-per-second 1 --steady-seconds 5 --min-free-mb 512 --max-rss-mb 1024 --output ci-smoke
       - if: always()
         run: npm run perf:cleanup
+      - name: Group chat correctness across distributed and popular rooms
+        run: npm run chat:perf:qualification -- --level smoke --url http://127.0.0.1:3100 --realtime-url http://127.0.0.1:3101 --steady-seconds 10 --min-free-mb 512 --max-rss-mb 1024 --output ci-group
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

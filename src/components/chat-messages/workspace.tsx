@@ -1,6 +1,7 @@
 "use client";
 
 import { Component, useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode, type RefObject } from "react";
+import Link from "next/link";
 import { flushSync } from "react-dom";
 import { ArrowLeft, ArrowDown, RefreshCw, Send, Users, Search,X } from "lucide-react";
 import {Bookmark} from "lucide-react";
@@ -77,7 +78,17 @@ class UnreadDividerViewport extends Component<DividerViewportProps, object, Divi
 
 /** All protected metadata and bodies arrive through the client transport. The
  * server shell contains neither, so a confirmed loss removes every DOM copy. */
-export function RoomChatWorkspace({ roomId, shell, scope, query }: { roomId: string; shell: RoomChatShell; scope: string; query: DirectoryQuery }) {
+type RoomWorkspaceProps = { roomId: string; shell: RoomChatShell; scope: string; query: DirectoryQuery };
+export function RoomChatWorkspace(props: RoomWorkspaceProps) {
+  // A hidden Activity disconnects effects but preserves state. Retire the
+  // entire controller tree on hide so a history restore starts with no rows,
+  // draft or old subscription and must pass the ordinary admission checks.
+  const [visit, setVisit] = useState(0);
+  useLayoutEffect(() => () => setVisit(previous => previous + 1), []);
+  return <RoomVisit key={visit} {...props} />;
+}
+
+function RoomVisit({ roomId, shell, scope, query }: RoomWorkspaceProps) {
   const [edits]=useState(createEditProjection);
   const [controller] = useState(() => createRoomChatController({...shell, awaitSubscription:true}, createRoomChatTransport(roomId, shell.context,edits)));
   const [unreadController] = useState(() => createRoomUnreadController(createRoomUnreadTransport(roomId, shell.context)));
@@ -129,7 +140,11 @@ export function RoomChatWorkspace({ roomId, shell, scope, query }: { roomId: str
   const userId = session.data?.user.id, sessionId = session.data?.session.id;
   const pending = session.isPending, errorStatus = session.error?.status, failedSession = !!session.error;
   const returnParams = directoryQueryParams(query).toString();
+  // The fallback preserves ordinary document navigation in environments
+  // without the observer used by the Next link component.
   const backHref = `/chat-rooms${returnParams ? `?${returnParams}` : ""}`;
+  const backLabel = <><ArrowLeft className="size-4" aria-hidden="true" />Back to Chat Rooms</>;
+  const backClass = "mb-2 inline-flex min-h-9 items-center gap-2 rounded text-xs font-medium underline-offset-4 hover:underline";
   const firstParams = directoryQueryParams({ ...query, cursor: undefined }).toString();
   const departureHref = `/chat-rooms${firstParams ? `?${firstParams}` : ""}`;
 
@@ -281,8 +296,21 @@ export function RoomChatWorkspace({ roomId, shell, scope, query }: { roomId: str
     const work = verification.current;
     work.mounted = true;
     const unsubscribe = subscribeLocalAuthInvalidation(action => { if (action === "suspend") flushSync(deny); });
-    const hide = () => { suspended.current = true; verification.current.pending = false; invalidateVerification(); flushSync(()=>{setEditGeneration(edits.invalidate());conceal();}); };
-    const show = () => { if (suspended.current && document.visibilityState !== "hidden") void verifySession(); };
+    const hide = () => {
+      // A single departure can emit blur, pagehide, visibilitychange and
+      // freeze. Conceal synchronously once, but always retire a new check.
+      if (suspended.current && !work.pending && !work.abort) return;
+      suspended.current = true;
+      work.pending = false;
+      invalidateVerification();
+      flushSync(() => { setEditGeneration(edits.invalidate()); conceal(); });
+    };
+    const show = () => {
+      // Only equivalent foreground events of this visit can join. Explicit
+      // access invalidations and post-ticket checks always verify afresh.
+      if (work.pending || (work.abort && !work.abort.signal.aborted)) return;
+      if (suspended.current && document.visibilityState !== "hidden") void verifySession();
+    };
     const pageshow = (event: PageTransitionEvent) => { if (event.persisted) { hide(); show(); } };
     const visibility = () => { if (document.visibilityState === "hidden") hide(); else show(); };
     document.addEventListener("freeze",hide);document.addEventListener("resume",show);
@@ -529,7 +557,9 @@ export function RoomChatWorkspace({ roomId, shell, scope, query }: { roomId: str
       {room && <section className={`mx-auto flex h-[calc(100dvh-5.25rem)] min-h-0 max-w-7xl flex-col ${pinsEnabled&&pins.items.length?"gap-1.5":"gap-3"} px-3 py-3 sm:px-6 sm:py-5 lg:h-[calc(100dvh-7rem)]`} aria-label="Room chat workspace">
         <header className={`${pinsEnabled&&pins.items.length?"max-h-[16%]":room.repliesEnabled?"max-h-[30dvh]":"max-h-[38dvh]"} shrink-0 space-y-3 overflow-y-auto overscroll-contain rounded-2xl border border-border bg-card p-3 sm:p-5`}>
           <Button ref={searchTrigger} type="button" variant="outline" className="min-h-11" disabled={!searchReady} onClick={()=>{setPeopleOpen(false);searchController.open();}}><Search className="size-4" aria-hidden="true" />Search messages</Button>
-          <div className="flex min-w-0 flex-col items-start justify-between gap-3 sm:flex-row"><div className="min-w-0 flex-1"><a href={backHref} className="mb-2 inline-flex min-h-9 items-center gap-2 rounded text-xs font-medium underline-offset-4 hover:underline"><ArrowLeft className="size-4" aria-hidden="true" />Back to Chat Rooms</a><h1 className="break-words text-xl leading-tight font-semibold [overflow-wrap:anywhere] sm:text-2xl">{room.name}</h1><p className="mt-1 break-words text-xs text-muted-foreground [overflow-wrap:anywhere]">{[room.subject, room.educationLevel].filter(Boolean).join(" · ") || "Group discussion"}</p></div><Button type="button" variant="outline" className="min-h-11 shrink-0 self-start" disabled={state.sending || state.historyLoading} onClick={() => run("newer", controller.refresh)}><RefreshCw className="size-4" aria-hidden="true" /><span>Refresh messages</span></Button></div>
+          <div className="flex min-w-0 flex-col items-start justify-between gap-3 sm:flex-row"><div className="min-w-0 flex-1">{typeof IntersectionObserver === "function"
+            ? <Link prefetch={false} href={backHref} className={backClass}>{backLabel}</Link>
+            : <a href={backHref} className={backClass}>{backLabel}</a>}<h1 className="break-words text-xl leading-tight font-semibold [overflow-wrap:anywhere] sm:text-2xl">{room.name}</h1><p className="mt-1 break-words text-xs text-muted-foreground [overflow-wrap:anywhere]">{[room.subject, room.educationLevel].filter(Boolean).join(" · ") || "Group discussion"}</p></div><Button type="button" variant="outline" className="min-h-11 shrink-0 self-start" disabled={state.sending || state.historyLoading} onClick={() => run("newer", controller.refresh)}><RefreshCw className="size-4" aria-hidden="true" /><span>Refresh messages</span></Button></div>
           <div className="flex flex-wrap items-center justify-between gap-2"><p className="flex items-center gap-1.5 text-xs text-muted-foreground"><Users className="size-4" aria-hidden="true" />{room.activeMembers} of {room.maxMembers} members<span className="ml-2 rounded-full border px-2 py-0.5 capitalize">{room.status}</span></p><details className="group w-full rounded-lg border border-border bg-secondary/35 p-2.5"><summary className="min-h-7 cursor-pointer text-sm font-semibold focus-visible:outline-2 focus-visible:outline-offset-2">Room information</summary><div className="space-y-3 pt-3 text-sm leading-relaxed"><p className="break-words whitespace-pre-wrap [overflow-wrap:anywhere]">{room.description || "No description provided."}</p><dl className="grid gap-3 sm:grid-cols-2"><div><dt className="text-xs text-muted-foreground">Subject</dt><dd>{room.subject || "General discussion"}</dd></div><div><dt className="text-xs text-muted-foreground">Education level</dt><dd>{room.educationLevel || "All levels"}</dd></div><div><dt className="text-xs text-muted-foreground">Membership capacity</dt><dd>{room.activeMembers} of {room.maxMembers} members</dd></div><div><dt className="text-xs text-muted-foreground">Visibility</dt><dd className="capitalize">{room.visibility.replaceAll("_", " ")}</dd></div><div><dt className="text-xs text-muted-foreground">Posting permissions</dt><dd>{room.postingMode === "all_members" ? "All members" : room.postingMode === "owner_only" ? "Room owner only" : "Tutor and moderators"}</dd></div></dl><div><h2 className="font-semibold">Room rules</h2><p className="mt-1 break-words whitespace-pre-wrap [overflow-wrap:anywhere]">{room.rules || "No additional room rules have been provided."}</p></div><div className="flex flex-wrap gap-3">{room.canManage && <Button asChild variant="outline" className="min-h-11"><a href={`/tutor/chat-rooms/${room.id}`}>Manage room</a></Button>}{room.canLeave && shell.departure && <LeaveRoomButton roomId={roomId} roomName={room.name} token={shell.departure.leaveToken} moderator={shell.departure.moderator} requiresInvitation={room.visibility !== "public"} returnHref={departureHref} />}</div></div></details></div>
           {occupancyEligible && <RoomOnlineButton occupancy={occupancy} open={peopleOpen} onClick={() => changePeopleOpen(!peopleOpen)} trigger={peopleTrigger} />}
           {room.bookmarksEnabled&&<a href={savedMessagesHref} target="_blank" rel="noopener" data-room-pin-action

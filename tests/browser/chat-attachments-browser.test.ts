@@ -1,3 +1,4 @@
+import {qualifyBrowser} from "../../benchmarks/performance/group-browser";
 import { test, type TestContext } from "node:test";
 import { cleanupBrowserFixture, type BrowserCleanupStep } from "./browser-test-cleanup";
 import assert from "node:assert/strict";
@@ -39,7 +40,15 @@ test("private group files, drafts, keyboard, mobile preview, authorised download
   } });
   const parent=(await f.sendModerationMessage(roomId,"Explain this figure","student")).message.id;
   const author=await f.signInPersona("guardian"),peer=await f.signInPersona("student"),page=author.page;
-  await f.openChat(peer.page,roomId);await f.openChat(page,roomId);
+  const record=(name:string,value:number)=>t.diagnostic("group-perf "+name+"="+value.toFixed(2));
+  if(process.env.CHAT_GROUP_QUALIFICATION==="1"){
+    await qualifyBrowser(f,peer.page,record);
+    peer.page.on("requestfinished",request=>{
+      if(new URL(request.url()).pathname.endsWith("/thumb")&&request.timing().responseEnd>=0)
+        record("thumbnail",request.timing().responseEnd);
+    });
+  }else await f.openChat(peer.page,roomId);
+  await f.openChat(page,roomId);
   const composer=page.getByRole("textbox",{name:"Message",exact:true}),input=page.getByLabel("Choose attachments");
   const send=page.getByRole("button",{name:"Send message",exact:true});
   const text={name:"Practice.txt",mimeType:"text/plain",buffer:Buffer.from("Find the perimeter.")};
@@ -131,13 +140,17 @@ test("private group files, drafts, keyboard, mobile preview, authorised download
   assert(await page.getByRole("region",{name:"Reply preview"}).isVisible());
   await approve();await page.getByText("Ready",{exact:true}).waitFor();
   await page.getByRole("img",{name:"Selected image preview"}).waitFor();
+  const replyStarted=performance.now();
   await send.press("Enter");
   const preview=peer.page.getByRole("button",{name:"Preview Shape.png"});
   await preview.waitFor();
+  record("imageReceipt",performance.now()-replyStarted);
   await peer.page.setViewportSize({width:320,height:640});
+  const previewStarted=performance.now();
   await preview.press("Enter");
   const dialog=peer.page.getByRole("dialog",{name:"Shape.png"});
   await dialog.getByRole("img",{name:"A yellow rectangle"}).waitFor();
+  record("mobilePreview",performance.now()-previewStarted);
   assert(await dialog.evaluate(el=>el.scrollWidth<=el.clientWidth+1));
   await dialog.press("Escape");await dialog.waitFor({state:"hidden"});
   await page.bringToFront();
@@ -150,8 +163,10 @@ test("private group files, drafts, keyboard, mobile preview, authorised download
   assert.equal(await composer.inputValue(),"");await send.press("Enter");
   const article=peer.page.locator("article").filter({hasText:"Practice.txt"});
   await peer.page.bringToFront();
+  const downloadStarted=performance.now();
   const [download]=await Promise.all([peer.page.waitForEvent("download"),article.getByRole("button",{name:"Download"}).first().press("Enter")]);
   assert.deepEqual(await readFile(await download.path()),text.buffer);
+  record("download",performance.now()-downloadStarted);
 
   // R66: withdraw just one attached image with a mounted portal. No
   // successful HTTP read may race the immediate realtime concealment.

@@ -1,3 +1,4 @@
+import {qualifyFiles} from "../../benchmarks/performance/group-files";
 import {test} from "node:test";
 import assert from "node:assert/strict";
 import {execFile} from "node:child_process";
@@ -104,6 +105,7 @@ test("silent operational CLI checks isolated PostgreSQL, private buckets, scanne
   assert.equal((await files.status([id]))[0].status,"ready");
   await assert.rejects(files.resolve(id,false));
   await confirmText("Fictional lesson after service recovery");
+  if(process.env.CHAT_GROUP_QUALIFICATION==="1")await qualifyFiles(t,f,store,scanner,stalled);
 });
 
 test("CHAT-R69 independent CLI survives worker restart and real deletion, then recovers",async t=>{
@@ -156,7 +158,9 @@ test("CHAT-R69 independent CLI survives worker restart and real deletion, then r
     assert.equal(await store.size(id,"source",AbortSignal.timeout(5000)),1);
     // Advance only the deletion lease in this disposable fixture.
     await f.pool.query(`UPDATE chat_room_attachment SET due=now()-interval '10 minutes' WHERE id=$1 AND status='expired'`,[id]);
+    const cleanupStarted=performance.now();
     await runCleanup();
+    t.diagnostic("group-perf cleanupProcess="+(performance.now()-cleanupStarted).toFixed(2));
     assert.equal(await store.size(id,"source",AbortSignal.timeout(5000)),null);
     const cleaned=await status(1,off);
     assert.equal(cleaned.status,"unhealthy");

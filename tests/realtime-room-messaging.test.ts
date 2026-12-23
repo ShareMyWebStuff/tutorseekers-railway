@@ -15,17 +15,52 @@ const roomId = randomUUID(), otherRoom = randomUUID();
 const input = (room = roomId) => ({ roomId: room, subscriptionId: randomUUID() });
 const state = (overrides: Partial<RoomPermissionState> = {}): RoomPermissionState => ({ role: "tutor", fence: "1:1:1", sessionExpiresAt: Date.now() + 60_000, expiresAt: null, visibilityKey: "current-blocks", visibleSequence: "0", canSend: true, relatedUserIds: ["owner"], ...overrides });
 async function until(check: () => boolean, message = "Room work did not settle.") { const deadline = Date.now() + 2_000; while (!check()) { assert(Date.now() < deadline, message); await delay(5); } }
-function harness(t: TestContext, options: { lookup?: (roomId: string, userId: string, sessionId: string) => Promise<RoomPermissionState | null>; lease?: number } = {}) {
+function harness(t: TestContext, options: { lookupMany?: Parameters<typeof createRoomSubscriptionManager>[0]["lookupMany"]; lookup?: (roomId: string, userId: string, sessionId: string) => Promise<RoomPermissionState | null>; lease?: number } = {}) {
   let healthy = true;
   const states = new Map<string, RoomPermissionState | null>();
   const events: { socketId: string; name: string; payload: unknown }[] = [], joins: string[] = [], leaves: string[] = [];
-  const manager = createRoomSubscriptionManager({ lookup: options.lookup ?? (async (_room, userId) => states.get(userId) ?? null), isHealthy: () => healthy,
+  const manager = createRoomSubscriptionManager({ lookupMany: options.lookupMany, lookup: options.lookup ?? (async (_room, userId) => states.get(userId) ?? null), isHealthy: () => healthy,
     emit(socketId, name, payload) { events.push({ socketId, name, payload }); }, async join(socketId, room) { joins.push(`${socketId}:${room}`); }, async leave(socketId, room) { leaves.push(`${socketId}:${room}`); }, permissionLeaseMs: options.lease });
   t.after(() => manager.stop());
   const register = (socketId: string, userId = socketId, sessionId = userId) => { states.set(userId, state()); return manager.register({ socketId, userId, sessionId, role: "tutor", isCurrent: () => true }); };
   const subscribe = (socketId: string, value = input()) => new Promise<RoomSubscriptionAcknowledgement>(resolve => manager.subscribe(socketId, value, resolve));
   return { manager, states, events, joins, leaves, register, subscribe, healthy(value: boolean) { healthy = value; } };
 }
+
+test("ordinary batches stay bounded and a revoked session cannot publish a stale hint", async t => {
+  let release!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  const groups: string[][] = [];
+  const h = harness(t, { lookupMany: async (room, inputs) => {
+    assert.equal(room, roomId);
+    assert(inputs.length <= 16);
+    groups.push(inputs.map(i => i.userId));
+    await held;
+    return inputs.map(() => state({ visibleSequence: "1" }));
+  } });
+  for (let i=0;i<42;i++) {
+    const id = String(i);
+    h.register(id);
+    assert((await h.subscribe(id)).ok);
+    h.states.set(id, state({visibleSequence:"1"}));
+  }
+  h.events.length=0;
+  h.manager.changed(roomId);
+  await until(()=>groups.length>0);
+  const revoked=groups[0][0];
+  h.states.set(revoked,null);
+  h.manager.invalidateUser(revoked);
+  release();
+  await until(()=>h.manager.getDiagnostics().active===0 && h.manager.getDiagnostics().pending===0);
+  assert(groups.some(group=>group.length===16));
+  const hints=h.events.filter(e=>e.name==="chat:room:changed").map(e=>e.socketId);
+  assert(!hints.includes(revoked));
+  assert.equal(hints.length,41);
+  assert.equal(new Set(hints).size,41);
+  h.manager.stop();
+  assert.equal(h.manager.getDiagnostics().subscriptions,0);
+  assert.equal(h.manager.getDiagnostics().timerCount,0);
+});
 
 test("room contracts reject identity, role, channel, context, oversized, inherited and unknown fields", () => {
   const request = input(); assert(isRoomSubscriptionInput(request));

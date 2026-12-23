@@ -1,3 +1,4 @@
+import { sampleRoomStages } from "./group-timing";
 import assert from "node:assert/strict";
 import type { ChildProcess } from "node:child_process";
 import { createRequire } from "node:module";
@@ -98,7 +99,7 @@ export function runOwnedPerformanceChild() {
     connected: () => !!process.connected,
     send: (message, callback) => { process.send!(message, callback); },
     subscribe: (event, callback) => { process.on(event, callback); return () => { process.off(event, callback); }; },
-    stopSampler: () => { clearInterval(sampler); loop.disable(); },
+    stopSampler: () => { clearInterval(sampler); stages?.close(); loop.disable(); },
     exit: code => process.exit(code),
     shutdown: async () => {
       if (service) await service.close();
@@ -109,9 +110,17 @@ export function runOwnedPerformanceChild() {
       }
     },
   });
+  const stages = kind === "realtime" && process.env.PERF_ROOM_STAGES === "1" ? sampleRoomStages() : undefined;
   const sampler = setInterval(() => {
     const now = performance.now(), cpu = process.cpuUsage(), memory = process.memoryUsage();
-    lifecycle.sendSample({ type: "sample", kind, instance, pid: process.pid, at: Date.now(), cpuCorePercent: Math.max(0, (cpu.user + cpu.system - lastCpu.user - lastCpu.system) / (Math.max(1, now - lastTime) * 10)), rssBytes: memory.rss, heapUsedBytes: memory.heapUsed, eventLoopP95Ms: loop.count ? loop.percentile(95) / 1e6 : 0, eventLoopP99Ms: loop.count ? loop.percentile(99) / 1e6 : 0, ...(service ? { connections: service.io.engine.clientsCount } : {}) });
+    const room = service?.rooms.getDiagnostics();
+    const occupancy = service?.rooms.getOccupancyDiagnostics();
+    const typing = service?.rooms.getTypingDiagnostics();
+    lifecycle.sendSample({ stages: stages?.read(), externalBytes: memory.external, timers: process.getActiveResourcesInfo().filter(item => item === "Timeout").length,
+      listeners: process.eventNames().reduce((count, event) => count + process.listenerCount(event), 0),
+      poolWaiting: service?.getPoolDiagnostics()?.waiting, roomPending: room?.pending, roomQueries: room?.queries, roomActive: room?.active, roomSubscriptions: room?.subscriptions,
+      subscriptions: occupancy?.subscriptions, typingSources: typing?.sources, pending: typing && occupancy ? typing.pending + occupancy.pending : undefined,
+      type: "sample", kind, instance, pid: process.pid, at: Date.now(), cpuCorePercent: Math.max(0, (cpu.user + cpu.system - lastCpu.user - lastCpu.system) / (Math.max(1, now - lastTime) * 10)), rssBytes: memory.rss, heapUsedBytes: memory.heapUsed, eventLoopP95Ms: loop.count ? loop.percentile(95) / 1e6 : 0, eventLoopP99Ms: loop.count ? loop.percentile(99) / 1e6 : 0, ...(service ? { connections: service.io.engine.clientsCount } : {}) });
     lastTime = now; lastCpu = cpu; loop.reset();
   }, 1000); sampler.unref();
   try {

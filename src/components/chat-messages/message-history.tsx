@@ -19,7 +19,8 @@ function MessageBody({message}:{message:RoomChatMessage}){
   return <>{parts}{message.body.slice(offset)}</>;
 }
 export type ChatClock = Readonly<{ now: number; timeZone: string }> | null;
-const dayKey = (value: string | number, zone: string) => new Intl.DateTimeFormat("en-GB", { day: "2-digit", month: "2-digit", year: "numeric", timeZone: zone }).format(new Date(value));
+const dayFormatter = (zone: string) => new Intl.DateTimeFormat("en-GB", { day: "2-digit", month: "2-digit", year: "numeric", timeZone: zone });
+const dayKey = (value: string | number, zone: string) => dayFormatter(zone).format(new Date(value));
 const dayOrdinal = (value: string | number, zone: string) => {
   const parts = new Intl.DateTimeFormat("en-GB", { day: "numeric", month: "numeric", year: "numeric", timeZone: zone }).formatToParts(new Date(value));
   const part = (name: string) => Number(parts.find(value => value.type === name)?.value);
@@ -35,12 +36,17 @@ export function roomMessageDate(value: string, clock: ChatClock): string {
 
 export function RoomMessageHistory({ messages, clock, provisional = false,provisionalIds, firstUnreadId, actions,ownActions,viewOriginal,pinnedIds,savedIds,reactions,files }: { files?(message:RoomChatMessage):ReactNode; savedIds?:ReadonlySet<string>; reactions?(message:RoomChatMessage):ReactNode; pinnedIds?:ReadonlySet<string>; messages: readonly RoomChatMessage[]; clock: ChatClock; provisional?: boolean;provisionalIds?:ReadonlySet<string>; firstUnreadId?: string | null; actions?(message: RoomChatMessage): ReactNode;ownActions?(message:RoomChatMessage):ReactNode;viewOriginal?(id:string):void }) {
   const zone = clock?.timeZone ?? "UTC";
+  const full = new Intl.DateTimeFormat("en-GB", { day: "numeric", month: "long", year: "numeric", hour: "2-digit", minute: "2-digit", second: "2-digit", timeZone: zone, timeZoneName: "short" });
+  const short = new Intl.DateTimeFormat("en-GB", { hour: "2-digit", minute: "2-digit", hour12: false, timeZone: zone });
+  const day = dayFormatter(zone);
+  const days = messages.map(message => day.format(new Date(message.createdAt)));
   return <>{messages.map((message, index) => {
     const pending=provisional||provisionalIds?.has(message.id)===true;
     const initials = message.displayName.trim().split(/\s+/u).filter(Boolean).slice(0, 2).map(part => [...part][0]).join("").toLocaleUpperCase("en-GB") || "M";
-    const fullTime = new Intl.DateTimeFormat("en-GB", { day: "numeric", month: "long", year: "numeric", hour: "2-digit", minute: "2-digit", second: "2-digit", timeZone: zone, timeZoneName: "short" }).format(new Date(message.createdAt));
-    const shortTime = new Intl.DateTimeFormat("en-GB", { hour: "2-digit", minute: "2-digit", hour12: false, timeZone: zone }).format(new Date(message.createdAt));
-    const separator = index === 0 || dayKey(messages[index - 1].createdAt, zone) !== dayKey(message.createdAt, zone);
+    const date = new Date(message.createdAt);
+    const fullTime = full.format(date);
+    const shortTime = short.format(date);
+    const separator = index === 0 || days[index - 1] !== days[index];
     return <div key={message.id} className="min-w-0 space-y-3">
       {separator && !pending && <p className="my-4 text-center text-xs font-medium text-muted-foreground">{roomMessageDate(message.createdAt, clock)}</p>}
       {!pending && !message.removed && !message.isOwnMessage && message.id === firstUnreadId && <div role="separator" aria-label="New messages" data-unread-divider={message.id} className="my-3 flex items-center gap-3 text-xs font-semibold text-ink-navy"><span aria-hidden="true" className="h-px flex-1 bg-beacon-gold" /><span>New messages</span><span aria-hidden="true" className="h-px flex-1 bg-beacon-gold" /></div>}

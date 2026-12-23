@@ -13,8 +13,8 @@ async function sessionScope(userId: string, sessionId: string): Promise<string> 
   return btoa(String.fromCharCode(...new Uint8Array(digest))).replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "");
 }
 
-/** These pages use full server navigation rather than retained RSC
- * page data. Returning to a hidden/BFCache page rechecks all current authority.
+/** Opening an opaque chat shell may retain this directory in Next Activity.
+ * On history restoration fetch fresh server authority before exposing it.
  * This boundary shares existing auth signals and opens no connection or poll. */
 export function DirectorySessionBoundary({ scope, children }: { scope: string; children: ReactNode }) {
   const session = authClient.useSession();
@@ -55,7 +55,7 @@ export function DirectorySessionBoundary({ scope, children }: { scope: string; c
       }
     };
     const observedIdentity = userId && sessionId ? JSON.stringify([userId, sessionId]) : null;
-    if (documentScope !== scope || denied
+    if (needsFreshRequest.current || documentScope !== scope || denied
       || (validatedIdentity.current && observedIdentity && validatedIdentity.current !== observedIdentity)
       || (!pending && !failed && (!userId || !sessionId))) {
       reload();
@@ -113,6 +113,13 @@ export function DirectorySessionBoundary({ scope, children }: { scope: string; c
     window.addEventListener("focus", focus);
     document.addEventListener("visibilitychange", visibility);
     return () => {
+      // Layout effects disconnect when Activity hides the route. A retained
+      // directory contains server-projected membership and must not be reused.
+      if (validatedIdentity.current) {
+        needsFreshRequest.current = true;
+        actionsAllowed.current = false;
+        setState("cleared");
+      }
       unsubscribe();
       window.removeEventListener("pagehide", pagehide);
       window.removeEventListener("pageshow", pageshow);

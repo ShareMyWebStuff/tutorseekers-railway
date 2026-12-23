@@ -15,7 +15,7 @@ import { isRoomSubscriptionInput, type RoomSubscriptionInput, type RoomSubscript
 import { isRoomOccupancyVisibility, isRoomParticipantsInput, type RoomOccupancyVisibility, type RoomVisibilityAcknowledgement, type RoomParticipantsInput, type RoomParticipantsAcknowledgement } from "../../../shared/realtime/room-occupancy-events";
 import { isRoomTypingInput, type RoomTypingInput } from "../../../shared/realtime/room-typing-events";
 
-export type RealtimeAuthentication = { status: "loading" | "unauthenticated" | "error" } | ({ status: "authenticated" } & RealtimeSessionIdentity);
+export type RealtimeAuthentication = { status: "loading" | "unauthenticated" } | { status: "error"; retryAfterMs?: number } | ({ status: "authenticated" } & RealtimeSessionIdentity);
 export type RealtimeBrowserEvent = "online" | "offline" | "visible" | "pageshow" | "pagehide";
 export type RealtimeEnvironment = { isOnline(): boolean; subscribe(event: RealtimeBrowserEvent, callback: () => void): () => void };
 export type RealtimeTimer = number | ReturnType<typeof setTimeout>;
@@ -272,6 +272,12 @@ export function createRealtimeController<Events extends RealtimeEventMap<Events>
       publish("authentication-required", "AUTH_REQUIRED");
       return false;
     }
+    if (authentication.status === "error" && authentication.retryAfterMs !== undefined) {
+      // Honour session endpoint backpressure as well as ticket backpressure.
+      // A replacement ticket is useless until session verification can run.
+      needsRevalidation = true;
+      throw new RealtimeClientError("RATE_LIMITED", { retryAfterMs: authentication.retryAfterMs });
+    }
     if (!validIdentity(authentication)) throw new RealtimeClientError("AUTH_UNAVAILABLE");
     if (!identity || !sameIdentity(identity, authentication)) {
       setAuthentication(authentication);
@@ -297,8 +303,12 @@ export function createRealtimeController<Events extends RealtimeEventMap<Events>
       if (!applyRevalidation(authentication)) return;
       attempt = null;
       scheduleRetry("AUTH_REQUIRED");
-    } catch {
+    } catch (error) {
       if (!current(context)) return;
+      if (error instanceof RealtimeClientError && error.code === "RATE_LIMITED") {
+        failed(context, error.code, error.retryAfterMs);
+        return;
+      }
       attempt = null;
       authUnavailable = true;
       needsRevalidation = true;
@@ -312,7 +322,9 @@ export function createRealtimeController<Events extends RealtimeEventMap<Events>
     if (retryAfterMs !== null && identity) cooldown = { userId: identity.userId, sessionId: identity.sessionId, until: clock.now() + Math.max(0, retryAfterMs) };
     if (code === "FORBIDDEN") { blocked = true; nextRetryAt = null; publish("unavailable", code); return; }
     if (code === "AUTH_INVALID") invalidAttempts++;
-    if (code === "AUTH_REQUIRED" || code === "SESSION_REVOKED" || invalidAttempts >= 3) {
+    // A verification following three invalid sockets may itself be
+    // throttled. Never recursively re-enter it before the server deadline.
+    if (code === "AUTH_REQUIRED" || code === "SESSION_REVOKED" || (code === "AUTH_INVALID" && invalidAttempts >= 3)) {
       needsRevalidation = true;
       void refreshAuthentication();
       return;

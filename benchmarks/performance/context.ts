@@ -1,3 +1,4 @@
+import { validTiming, type Timing } from "./group-timing";
 import assert from "node:assert/strict";
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { createECDH, createHmac, randomBytes } from "node:crypto";
@@ -19,7 +20,8 @@ import type { PerformanceDatasetManifest, PerformanceProfile } from "./seed-mode
 import type { PerformanceConfig } from "./config.js";
 
 export type DatasetHandle = Readonly<{ owner: PerformanceOwnership; dataset: PerformanceDatasetManifest; password: string; secret: string; initialBuildId: string; seededAt: string }>;
-export type ProcessSample = Readonly<{ type: "sample"; kind: "web" | "realtime" | "controller"; instance: string; pid: number; at: number; cpuCorePercent: number; rssBytes: number; heapUsedBytes: number; eventLoopP95Ms: number; eventLoopP99Ms: number; connections?: number }>;
+export type ProcessSample = Readonly<{ type: "sample"; kind: "web" | "realtime" | "controller"; instance: string; pid: number; at: number; cpuCorePercent: number; rssBytes: number; heapUsedBytes: number; eventLoopP95Ms: number; eventLoopP99Ms: number; connections?: number;
+  poolWaiting?: number; stages?: Timing; externalBytes?: number; timers?: number; listeners?: number; roomPending?: number; roomQueries?: number; roomActive?: number; roomSubscriptions?: number; subscriptions?: number; typingSources?: number; pending?: number }>;
 export type OwnedPerformanceService = Readonly<{ origin: string; pid: number; kind: "web" | "realtime"; stop(): Promise<void>; crash(): Promise<void>; alive(): boolean }>;
 export const scopedPerformanceUrl = (connectionString: string, owner: PerformanceOwnership, name: string) => {
   assert.equal(owner.schema, runSchema(owner.runId));
@@ -46,7 +48,7 @@ async function datasetLease(connectionString: string, owner: PerformanceOwnershi
   catch (error) { released = true; try { await endOwnedClient(client).catch(() => undefined); } finally { client.off("error", onError); } throw error; }
   return { client, async release() { if (released) return; released = true; try { await endOwnedClient(client); } finally { client.off("error", onError); } } };
 }
-export async function createPerformanceDataset(profile: PerformanceProfile, seed: string, sampleUsers: number, signal?: AbortSignal): Promise<DatasetHandle> {
+export async function createPerformanceDataset(profile: PerformanceProfile, seed: string, sampleUsers: number, signal?: AbortSignal, ephemeral?: (runId: string) => void): Promise<DatasetHandle> {
   const connectionString = performanceDatabaseUrl(), owner = newOwnership();
   const admin = poolFor(scopedPerformanceUrl(connectionString, owner, "seed-admin"), 1), pool = poolFor(scopedPerformanceUrl(connectionString, owner, "seed"));
   const ownershipAbort = new AbortController(), ownedSignal = signal ? AbortSignal.any([signal, ownershipAbort.signal]) : ownershipAbort.signal;
@@ -56,6 +58,7 @@ export async function createPerformanceDataset(profile: PerformanceProfile, seed
     await ensurePerformanceDirectory(performanceRoot);
     // Save ownership before any schema DDL, including failed/aborted seeds.
     await writePrivateJson(outputPath(`datasets/${owner.runId}/owner.json`), owner);
+    ephemeral?.(owner.runId);
     console.log(JSON.stringify({ stage: "dataset-owned", datasetRunId: owner.runId, profile }));
     ownedSignal.throwIfAborted();
     await admin.query("CREATE EXTENSION IF NOT EXISTS postgis WITH SCHEMA public");
@@ -76,8 +79,10 @@ export async function createPerformanceDataset(profile: PerformanceProfile, seed
     const dataset = await seedPerformanceDataset(pool, { profile, seed, runId: owner.runId, sampleUsers, passwordHash: await hashPassword(password), signal: ownedSignal,
       onProgress: progress => console.log(JSON.stringify({ stage: "seed", profile, ...progress })) });
     const handle: DatasetHandle = { owner, dataset, password, secret, initialBuildId: (await readFile(resolve(".next/BUILD_ID"), "utf8")).trim(), seededAt: new Date().toISOString() };
-    await writePrivateJson(outputPath(`datasets/${owner.runId}/dataset.private.json`), handle);
-    await writeLatestPointer(owner.runId);
+    if (!ephemeral) {
+      await writePrivateJson(outputPath(`datasets/${owner.runId}/dataset.private.json`), handle);
+      await writeLatestPointer(owner.runId);
+    }
     return handle;
   } finally { await Promise.allSettled([pool.end(), admin.end()]); await lease.release(); }
 }
@@ -148,7 +153,7 @@ async function dockerMetadata(args: string[]): Promise<unknown> {
     try { done(JSON.parse(stdout.trim())); } catch { fail(new Error("Owned database resource telemetry unavailable.")); }
   }));
 }
-export function createPerformanceContext(config: PerformanceConfig, handle: DatasetHandle, options: Readonly<{ resourceLimits?: Partial<PerformanceResourceLimits> }> = {}) {
+export function createPerformanceContext(config: PerformanceConfig, handle: DatasetHandle, options: Readonly<{ groupChat?: boolean; resourceLimits?: Partial<PerformanceResourceLimits> }> = {}) {
   const connectionString = performanceDatabaseUrl(), prefix = "perf_" + handle.owner.runId.replaceAll("-", "") + "_";
   const pool = poolFor(scopedPerformanceUrl(connectionString, handle.owner, "controller"), 4);
   const limits: PerformanceResourceLimits = { childRssMb: config.maxRssMb, aggregateRssMb: config.maxRssMb, controllerRssMb: Math.min(512, config.maxRssMb), minFreeMb: config.minFreeMb, staleSampleMs: 10000, ...options.resourceLimits };
@@ -195,7 +200,7 @@ export function createPerformanceContext(config: PerformanceConfig, handle: Data
     const now = performance.now(), cpu = process.cpuUsage(), memory = process.memoryUsage();
     const live = records.filter(record => !record.exited), childRss = live.map(record => record.rssBytes);
     if (recordController) {
-      retain({ type: "sample", kind: "controller", instance: "controller", pid: process.pid, at: Date.now(), cpuCorePercent: Math.max(0, (cpu.user + cpu.system - controllerCpu.user - controllerCpu.system) / (Math.max(1, now - controllerAt) * 10)), rssBytes: memory.rss, heapUsedBytes: memory.heapUsed, eventLoopP95Ms: controllerLoop.count ? controllerLoop.percentile(95) / 1e6 : 0, eventLoopP99Ms: controllerLoop.count ? controllerLoop.percentile(99) / 1e6 : 0 });
+      retain({ type: "sample", kind: "controller", instance: "controller", pid: process.pid, at: Date.now(), cpuCorePercent: Math.max(0, (cpu.user + cpu.system - controllerCpu.user - controllerCpu.system) / (Math.max(1, now - controllerAt) * 10)), rssBytes: memory.rss, heapUsedBytes: memory.heapUsed, externalBytes: memory.external, eventLoopP95Ms: controllerLoop.count ? controllerLoop.percentile(95) / 1e6 : 0, eventLoopP99Ms: controllerLoop.count ? controllerLoop.percentile(99) / 1e6 : 0 });
       controllerCpu = cpu; controllerAt = now; controllerLoop.reset();
     }
     peakControllerRss = Math.max(peakControllerRss, memory.rss); peakAggregateRss = Math.max(peakAggregateRss, memory.rss + childRss.reduce((sum, value) => sum + value, 0));
@@ -222,6 +227,17 @@ export function createPerformanceContext(config: PerformanceConfig, handle: Data
     Object.assign(environment, { NODE_ENV: "production", DATABASE_URL: scopedPerformanceUrl(connectionString, handle.owner, kind === "web" ? "web" : "rt-" + index), BETTER_AUTH_URL: config.webOrigin, BETTER_AUTH_SECRET: handle.secret, GOOGLE_CLIENT_ID: "", GOOGLE_CLIENT_SECRET: "", NEXT_TELEMETRY_DISABLED: "1", PORT: String(port), REALTIME_PORT: String(port), REALTIME_ALLOWED_ORIGINS: config.webOrigin, REALTIME_DB_POOL_MAX: "5", REALTIME_LOG_LEVEL: "info", WEB_PUSH_ENABLED: kind === "web" ? "true" : "false", EMAIL_NOTIFICATIONS_ENABLED: kind === "web" ? "true" : "false", OPERATIONAL_METRICS_ENABLED: "true" });
     if (kind === "web") { const fixture = performanceNotificationFixture(handle.secret); environment.NEXT_PUBLIC_WEB_PUSH_VAPID_PUBLIC_KEY = fixture.signing.publicKey; environment.WEB_PUSH_SUBSCRIPTION_ENCRYPTION_KEY = fixture.encryptionKey; }
     else environment.REALTIME_LISTENER_DATABASE_URL = scopedPerformanceUrl(connectionString, handle.owner, "listener-" + index);
+    if (options.groupChat) Object.assign(environment, {
+      WEB_PUSH_ENABLED: "false", EMAIL_NOTIFICATIONS_ENABLED: "false", WEB_PUSH_DATABASE_URL: "",
+      PERF_ROOM_STAGES: "1", CHAT_ROOM_MODERATION_ENABLED: "true", CHAT_MESSAGE_REPLIES_ENABLED: "true",
+      CHAT_MESSAGE_MENTIONS_ENABLED: "true", CHAT_MESSAGE_REACTIONS_ENABLED: "true",
+      CHAT_MESSAGE_BOOKMARKS_ENABLED: "true", CHAT_ROOM_PINS_ENABLED: "true",
+      CHAT_MESSAGE_EDITING_ENABLED: "true", CHAT_MESSAGE_EDIT_WINDOW_MINUTES: "15",
+      CHAT_MESSAGE_EDIT_MAX_REVISIONS: "5", CHAT_MESSAGE_EDIT_LIMIT_PER_MINUTE: "20",
+      CHAT_SPAM_CONTROLS_ENABLED: "true", CHAT_SPAM_FINGERPRINT_KEY: randomBytes(32).toString("hex"),
+      CHAT_CONTENT_CONTROLS_ENABLED: "true", CHAT_CONTENT_CONTACT_POLICY: "students",
+      CHAT_ATTACHMENTS_ENABLED: "false", CHAT_ATTACHMENT_DELIVERY_ENABLED: "false",
+    });
     let child: ChildProcess;
     try { child = spawn(process.execPath, ["--import", "tsx", resolve("benchmarks/performance/service-child.ts"), kind, String(port), String(index)], { env: environment, cwd: resolve("."), windowsHide: true, shell: false, stdio: ["ignore", "pipe", "pipe", "ipc"] }); }
     catch { fixedInstances.delete(instance); stopForFailure("owned-child-spawn"); throw new Error("Owned performance service could not start."); }
@@ -253,7 +269,13 @@ export function createPerformanceContext(config: PerformanceConfig, handle: Data
       const value = message as ProcessSample;
       if (value.kind !== kind || value.instance !== instance || value.pid !== child.pid || ![value.at, value.cpuCorePercent, value.rssBytes, value.heapUsedBytes, value.eventLoopP95Ms, value.eventLoopP99Ms].every(number => Number.isFinite(number) && number >= 0)) return;
       record.lastSampleAt = performance.now(); record.rssBytes = value.rssBytes;
-      retain({ type: "sample", kind, instance, pid: value.pid, at: value.at, cpuCorePercent: value.cpuCorePercent, rssBytes: value.rssBytes, heapUsedBytes: value.heapUsedBytes, eventLoopP95Ms: value.eventLoopP95Ms, eventLoopP99Ms: value.eventLoopP99Ms, ...(Number.isSafeInteger(value.connections) && value.connections! >= 0 ? { connections: value.connections } : {}) });
+      const counters = ["externalBytes", "timers", "subscriptions", "typingSources", "pending", "listeners",
+        "poolWaiting", "roomPending", "roomQueries", "roomActive", "roomSubscriptions"] as const;
+      const extra: Partial<Record<typeof counters[number], number>> = {};
+      for (const key of counters) {
+        if (Number.isSafeInteger(value[key]) && value[key]! >= 0) extra[key] = value[key];
+      }
+      retain({ ...extra, ...(validTiming(value.stages) ? { stages:value.stages } : {}), type: "sample", kind, instance, pid: value.pid, at: value.at, cpuCorePercent: value.cpuCorePercent, rssBytes: value.rssBytes, heapUsedBytes: value.heapUsedBytes, eventLoopP95Ms: value.eventLoopP95Ms, eventLoopP99Ms: value.eventLoopP99Ms, ...(Number.isSafeInteger(value.connections) && value.connections! >= 0 ? { connections: value.connections } : {}) });
       watch(false);
     };
     child.on("message", onMessage);

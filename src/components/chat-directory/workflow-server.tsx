@@ -2,7 +2,8 @@ import "server-only";
 import { cache } from "react";
 import { headers } from "next/headers";
 import { redirect } from "next/navigation";
-import { getRoomInvitationService } from "@/lib/chat-rooms/invitation-service";
+import type { TrustedMessagingActor } from "@/lib/messaging/actor";
+import { getRoomInvitationService, roomInvitationServiceForActor } from "@/lib/chat-rooms/invitation-service";
 import { ChatRoomError } from "@/lib/chat-rooms/types";
 import { MessagingError } from "@/lib/messaging/types";
 import { ManagerWorkflowSections, workflowHref } from "./workflow-presentation";
@@ -11,9 +12,9 @@ import { directoryQueryFields, parseDirectorySearchParams } from "@/lib/chat-roo
 type ReturnToken = "chat-rooms" | "teaching-rooms" | "chat-administration";
 
 /** Request-local only: the domain independently rechecks each operation. */
-export const requireRoomWorkflow = cache(async (returnTo: ReturnToken = "chat-rooms") => {
+export const requireRoomWorkflow = cache(async (returnTo: ReturnToken = "chat-rooms", directoryActor?: TrustedMessagingActor) => {
   try {
-    const service = await getRoomInvitationService(await headers());
+    const service = directoryActor ? roomInvitationServiceForActor(directoryActor) : await getRoomInvitationService(await headers());
     const budget = await service.repository.rateLimit(service.actor, { action: "workflow-read" });
     if (!budget.allowed) throw new Error("Requests and invitations are temporarily unavailable. Please try again shortly.");
     return service;

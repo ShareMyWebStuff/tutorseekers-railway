@@ -1,6 +1,7 @@
 import { savedMessagesHref } from "../../../shared/chat-bookmarks";
 import { Bookmark } from "lucide-react";
 import { bookmarkSettings } from "@/lib/chat-rooms/bookmarks";
+import { randomUUID } from "node:crypto";
 import { Suspense } from "react";
 import { redirect } from "next/navigation";
 import { ChangedDirectoryResults, DirectoryHeading, DirectoryIneligible, DirectoryPage, DirectoryResults, DirectorySections, InvalidDirectoryQuery } from "@/components/chat-directory/presentation";
@@ -39,12 +40,12 @@ async function Directory({ searchParams }: { searchParams: SearchParams }) {
     // criteria. Other invalid or duplicate parameters still fail closed.
     try { query = parseDirectorySearchParams({ ...raw, cursor: undefined }); } catch { /* The safe section default remains. */ }
   }
-  const [optionsResult, pageResult] = access.eligible ? await Promise.all([
+  const [optionsResult, pageResult, workflow] = access.eligible ? await Promise.all([
     readDirectory(repository.getFilterOptions(actor, { tab: query.tab })),
     invalidQuery ? Promise.resolve(null) : readDirectory(repository.listRooms(actor, query)),
-  ]) : [null, null];
+    requireRoomWorkflow("chat-rooms", actor),
+  ]) : [null, null, null];
   const page = pageResult?.kind === "ready" ? pageResult.value : null;
-  const workflow = access.eligible ? await requireRoomWorkflow() : null;
   const [actionsResult, requestActionsResult, countResult] = await Promise.all([
     page ? readDirectory(membershipRepository.getRoomActions(actor, { roomIds: page.items.map(room => room.id) })) : Promise.resolve(null),
     page && workflow ? readRoomWorkflow(workflow.repository.getRoomRequestActions(workflow.actor, { roomIds: page.items.map(room => room.id) })) : Promise.resolve(null),
@@ -61,7 +62,9 @@ async function Directory({ searchParams }: { searchParams: SearchParams }) {
   // Suppress the whole stale page and its metadata suggestions rather than
   // leaking its previous DTOs or filtering a bounded page in JavaScript.
   const changed = !!page && page.items.some(room => !Object.hasOwn(actions, room.id) || !Object.hasOwn(requestActions, room.id));
-  return <DirectorySessionBoundary key={scope} scope={scope}><DirectoryPage>
+  // Only a newly executed server projection gets a fresh boundary. A
+  // history restore of an old Activity still encounters its cleared gate.
+  return <DirectorySessionBoundary key={randomUUID()} scope={scope}><DirectoryPage>
     <DirectoryHeading access={currentAccess} />
     {currentAccess.eligible&&bookmarkSettings()&&<a href={savedMessagesHref} className="inline-flex min-h-11 items-center gap-2 rounded-lg px-2 font-medium underline underline-offset-4">
       <Bookmark className="size-5" aria-hidden="true"/>Saved messages
