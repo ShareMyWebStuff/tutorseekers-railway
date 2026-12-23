@@ -1,3 +1,4 @@
+import { roomTiming } from "./room-timing.js";
 import { createRoomNotificationPublisher } from "./notifications/room-notifications";
 import { createRoomModerationPublisher } from "./notifications/room-moderation";
 import { createServer } from "node:http";
@@ -273,6 +274,7 @@ export function createRealtimeServer<Events extends EventContract<Events> = Serv
       const parsed = parseDatabaseRealtimeNotification(notification.channel, notification.payload);
       if (parsed.ok) {
         const event = parsed.event;
+        if (event.type === "chat.room.message_created") roomTiming("arrival");
         if(event.type==="chat.bookmarks.changed"){
           if(bookmarks)dispatcher.receive(notification.channel,notification.payload);
           return;
@@ -385,6 +387,7 @@ export function createRealtimeServer<Events extends EventContract<Events> = Serv
     push,
     email,
     observability,
+    getPoolDiagnostics: () => store.getPoolDiagnostics?.(),
     get isShuttingDown() { return shuttingDown; },
     listen(): Promise<void> {
       if (shuttingDown) return Promise.reject(new Error("Cannot start a shutting-down realtime server."));

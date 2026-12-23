@@ -1,7 +1,8 @@
+import { roomTiming, roomTick } from "../room-timing.js";
 import { setImmediate } from "node:timers/promises";
 import type { AccountRole, RoomChangedEvent, RoomSubscriptionAcknowledgement, RoomUnavailableEvent } from "../../../shared/realtime";
 import { isRoomSubscriptionInput, roomRealtimeTiming } from "../../../shared/realtime";
-import type { RoomPermissionState, RoomNotificationStore } from "../notifications/room-store";
+import { roomLookupLimit, type RoomPermissionState, type RoomNotificationStore } from "../notifications/room-store";
 import { ExpiryQueue } from "../auth/expiry-queue";
 import { createRoomOccupancyManager, type RoomOccupancyClock, type RoomOccupancyPayloads, type RoomOccupancySource, type RoomOccupancyStamp } from "./room-occupancy";
 import type { RoomOccupancyCandidate, RoomOccupancySnapshot } from "../notifications/room-store";
@@ -18,12 +19,13 @@ type DeferredCheck = { at: number; force: boolean };
 type View = { roomId: string; subscriptionId: string; revision: number; acknowledgements: Set<PendingAcknowledgement>; acknowledgementSequence: bigint; deferred?: DeferredCheck; state?: RoomPermissionState; postingRenewAt?: number; joined: boolean; unavailable: boolean; visible: boolean; noGrace: boolean; occupancy: RoomOccupancyStamp; typing: RoomTypingStamp };
 type Source = { identity: Identity; view?: View; tokens: number; tokenAt: number; visibilityTokens: number; visibilityTokenAt: number };
 type Entry = { view: View; revision: number; force: boolean; acknowledgementCeiling: bigint };
-type Work = { key: string; roomId: string; userId: string; sessionId: string; entries: Map<Source, Entry> };
+type Work = { queuedAt: number; key: string; roomId: string; userId: string; sessionId: string; entries: Map<Source, Entry> };
 type Payloads = { "chat:room:reactions-reset":RoomChangedEvent; "chat:room:reactions-changed":RoomChangedEvent; "chat:room:pins-changed":RoomChangedEvent; "chat:room:mentions-reset":RoomChangedEvent; "chat:room:changed": RoomChangedEvent; "chat:room:access-changed": RoomChangedEvent; "chat:room:unavailable": RoomUnavailableEvent; "chat:room-message-moderated": RoomMessageModerated } & RoomOccupancyPayloads & RoomTypingPayloads;
 
 /** Only active local views are indexed. One shared queue, indexed expiry heap
  * and timer serve every socket; no persistent-member fan-out or body lookup. */
 export function createRoomSubscriptionManager(options: {
+  lookupMany?: RoomNotificationStore["lookupMany"];
   lookup(roomId: string, userId: string, sessionId: string): Promise<RoomPermissionState | null>;
   emit<Event extends keyof Payloads>(socketId: string, event: Event, payload: Payloads[Event]): void;
   join(socketId: string, roomId: string): Promise<void>;
@@ -81,7 +83,7 @@ export function createRoomSubscriptionManager(options: {
   const emit = <Event extends keyof Payloads>(source: Source, view: View, event: Event, value: Payloads[Event]) => {
     if (!current(source, view)) return false;
     if ((event === "chat:room:changed" || event==="chat:room:mentions-reset") && (!options.isHealthy() || !view.state || view.state.sessionExpiresAt <= now() || view.state.expiresAt !== null && view.state.expiresAt <= now())) return false;
-    try { options.emit(source.identity.socketId, event, value); counts.outgoing++; return true; } catch { return false; /* HTTP remains authoritative. */ }
+    try { const start = roomTick(); options.emit(source.identity.socketId, event, value); if (event === "chat:room:changed") roomTiming("emit", start); counts.outgoing++; return true; } catch { return false; /* HTTP remains authoritative. */ }
   };
   const acknowledge = (callback: Acknowledge, response: RoomSubscriptionAcknowledgement) => { try { callback(response); } catch { /* Untrusted acknowledgement handlers cannot break the queue. */ } };
   const rejectAcknowledgements = (view: View, code: "NOT_AVAILABLE" | "UNAVAILABLE", requests: readonly PendingAcknowledgement[] = [...view.acknowledgements]) => {
@@ -184,7 +186,8 @@ export function createRoomSubscriptionManager(options: {
       if (current(source, view)) schedule(source, 1_000);
       return;
     }
-    if (!work) { work = { key, roomId: view!.roomId, userId: source.identity.userId, sessionId: source.identity.sessionId, entries: new Map() }; pending.set(key, work); }
+    if (work) roomTiming("coalesced");
+    if (!work) { work = { queuedAt: roomTick(), key, roomId: view!.roomId, userId: source.identity.userId, sessionId: source.identity.sessionId, entries: new Map() }; pending.set(key, work); }
     const previous = work.entries.get(source);
     if (previous && previous.view === view && previous.revision === view!.revision) {
       previous.force ||= force;
@@ -207,13 +210,14 @@ export function createRoomSubscriptionManager(options: {
     if (queued?.view === view && queued.revision === view.revision) { queued.force ||= entry.force; return; }
     enqueue(source, entry.force);
   }
-  async function execute(work: Work) {
+  async function execute(work: Work, read?: () => Promise<(RoomPermissionState | null)[]>, slot = 0) {
     const valid = () => [...work.entries].some(([source, entry]) => current(source, entry.view, entry.revision));
     if (!valid()) { for (const [source, entry] of work.entries) retryCurrent(source, entry); return; }
+    roomTiming("queue", work.queuedAt);
     const expectedAdmissionRevision = admissionRevision;
     const lookupStartedAt = now();
     let state: RoomPermissionState | null;
-    try { counts.queries++; state = await options.lookup(work.roomId, work.userId, work.sessionId); }
+    try { counts.queries++; state = read ? (await read())[slot] ?? null : await options.lookup(work.roomId, work.userId, work.sessionId); }
     catch {
       for (const [source, entry] of work.entries) if (current(source, entry.view, entry.revision)) { unavailable(source, entry.view, "temporary", entryAcknowledgements(entry)); schedule(source); }
       else retryCurrent(source, entry);
@@ -309,12 +313,35 @@ export function createRoomSubscriptionManager(options: {
       const next = firstUrgent && (urgentStarts < 3 || !firstOrdinary) ? firstUrgent : firstOrdinary;
       if (!next) return;
       urgentStarts = next === firstUrgent ? Math.min(3, urgentStarts + 1) : 0;
-      pending.delete(next[0]); running.add(next[0]); active++; counts.maximumActive = Math.max(counts.maximumActive, active);
+      const group = [next];
+      const lookupMany = options.lookupMany;
+      // Only share a transaction for ordinary queued work. Admission and
+      // deadline checks retain priority. Each key stays serial until delivery.
+      if (lookupMany && next === firstOrdinary) {
+        for (const item of pending) {
+          if (item[0] === next[0] || running.has(item[0]) || item[1].roomId !== next[1].roomId || urgent(item[1])) continue;
+          group.push(item);
+          if (group.length === roomLookupLimit) break;
+        }
+      }
+      for (const [key] of group) { pending.delete(key); running.add(key); }
+      active++; counts.maximumActive = Math.max(counts.maximumActive, active);
       // Reserve newly freed queue space for anchored due work before another
       // fixed-order message fan-out can claim it. The existing heap owns it.
       if (dueBudget > 0) dueBudget -= drainDue(dueBudget, true);
-      void execute(next[1]).catch(() => { for (const [source, entry] of next[1].entries) if (current(source, entry.view, entry.revision)) { unavailable(source, entry.view, "temporary", entryAcknowledgements(entry)); schedule(source); } else retryCurrent(source, entry); })
-        .finally(() => { running.delete(next[0]); active--; pump(); });
+      let batch: Promise<(RoomPermissionState | null)[]> | undefined;
+      const read = lookupMany && group.length > 1 ? () => batch ??= lookupMany(next[1].roomId,
+        group.map(([, { userId, sessionId }]) => ({ userId, sessionId }))) : undefined;
+      void Promise.all(group.map(([, work], slot) => execute(work, read, slot).catch(() => {
+        for (const [source, entry] of work.entries) {
+          if (current(source, entry.view, entry.revision)) {
+            unavailable(source, entry.view, "temporary", entryAcknowledgements(entry)); schedule(source);
+          } else retryCurrent(source, entry);
+        }
+      }))).finally(() => {
+        for (const [key] of group) running.delete(key);
+        active--; pump();
+      });
     }
   }
   const invalidate = (entries: Iterable<Source>, force: boolean, suspend: boolean) => {
@@ -402,7 +429,7 @@ export function createRoomSubscriptionManager(options: {
       if (source.tokens < 1) { counts.rejected++; reply({ ok: false, code: "RATE_LIMITED" }); return; } source.tokens--;
       const projection = occupancySource(source); reply(projection && occupancy ? occupancy.participants(projection, input) : { ok: false, code: "UNAVAILABLE" });
     },
-    changed(roomId: string) { invalidate(byRoom.get(roomId) ?? [], false, false); },
+    changed(roomId: string) { const start = roomTick(); invalidate(byRoom.get(roomId) ?? [], false, false); roomTiming("dispatch", start); },
     /** A content change never withdraws a valid occupancy/typing admission.
      * The batched store checked this exact session and original target gate. */
     moderated(target: RoomModerationTarget, delivery: RoomModerationDeliveryContext) {

@@ -1,3 +1,4 @@
+import { validTiming, type Timing } from "./group-timing";
 import assert from "node:assert/strict";
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { createECDH, createHmac, randomBytes } from "node:crypto";
@@ -20,7 +21,7 @@ import type { PerformanceConfig } from "./config.js";
 
 export type DatasetHandle = Readonly<{ owner: PerformanceOwnership; dataset: PerformanceDatasetManifest; password: string; secret: string; initialBuildId: string; seededAt: string }>;
 export type ProcessSample = Readonly<{ type: "sample"; kind: "web" | "realtime" | "controller"; instance: string; pid: number; at: number; cpuCorePercent: number; rssBytes: number; heapUsedBytes: number; eventLoopP95Ms: number; eventLoopP99Ms: number; connections?: number;
-  externalBytes?: number; timers?: number; listeners?: number; roomPending?: number; roomQueries?: number; roomActive?: number; roomSubscriptions?: number; subscriptions?: number; typingSources?: number; pending?: number }>;
+  poolWaiting?: number; stages?: Timing; externalBytes?: number; timers?: number; listeners?: number; roomPending?: number; roomQueries?: number; roomActive?: number; roomSubscriptions?: number; subscriptions?: number; typingSources?: number; pending?: number }>;
 export type OwnedPerformanceService = Readonly<{ origin: string; pid: number; kind: "web" | "realtime"; stop(): Promise<void>; crash(): Promise<void>; alive(): boolean }>;
 export const scopedPerformanceUrl = (connectionString: string, owner: PerformanceOwnership, name: string) => {
   assert.equal(owner.schema, runSchema(owner.runId));
@@ -228,7 +229,7 @@ export function createPerformanceContext(config: PerformanceConfig, handle: Data
     else environment.REALTIME_LISTENER_DATABASE_URL = scopedPerformanceUrl(connectionString, handle.owner, "listener-" + index);
     if (options.groupChat) Object.assign(environment, {
       WEB_PUSH_ENABLED: "false", EMAIL_NOTIFICATIONS_ENABLED: "false", WEB_PUSH_DATABASE_URL: "",
-      CHAT_ROOM_MODERATION_ENABLED: "true", CHAT_MESSAGE_REPLIES_ENABLED: "true",
+      PERF_ROOM_STAGES: "1", CHAT_ROOM_MODERATION_ENABLED: "true", CHAT_MESSAGE_REPLIES_ENABLED: "true",
       CHAT_MESSAGE_MENTIONS_ENABLED: "true", CHAT_MESSAGE_REACTIONS_ENABLED: "true",
       CHAT_MESSAGE_BOOKMARKS_ENABLED: "true", CHAT_ROOM_PINS_ENABLED: "true",
       CHAT_MESSAGE_EDITING_ENABLED: "true", CHAT_MESSAGE_EDIT_WINDOW_MINUTES: "15",
@@ -269,12 +270,12 @@ export function createPerformanceContext(config: PerformanceConfig, handle: Data
       if (value.kind !== kind || value.instance !== instance || value.pid !== child.pid || ![value.at, value.cpuCorePercent, value.rssBytes, value.heapUsedBytes, value.eventLoopP95Ms, value.eventLoopP99Ms].every(number => Number.isFinite(number) && number >= 0)) return;
       record.lastSampleAt = performance.now(); record.rssBytes = value.rssBytes;
       const counters = ["externalBytes", "timers", "subscriptions", "typingSources", "pending", "listeners",
-        "roomPending", "roomQueries", "roomActive", "roomSubscriptions"] as const;
+        "poolWaiting", "roomPending", "roomQueries", "roomActive", "roomSubscriptions"] as const;
       const extra: Partial<Record<typeof counters[number], number>> = {};
       for (const key of counters) {
         if (Number.isSafeInteger(value[key]) && value[key]! >= 0) extra[key] = value[key];
       }
-      retain({ ...extra, type: "sample", kind, instance, pid: value.pid, at: value.at, cpuCorePercent: value.cpuCorePercent, rssBytes: value.rssBytes, heapUsedBytes: value.heapUsedBytes, eventLoopP95Ms: value.eventLoopP95Ms, eventLoopP99Ms: value.eventLoopP99Ms, ...(Number.isSafeInteger(value.connections) && value.connections! >= 0 ? { connections: value.connections } : {}) });
+      retain({ ...extra, ...(validTiming(value.stages) ? { stages:value.stages } : {}), type: "sample", kind, instance, pid: value.pid, at: value.at, cpuCorePercent: value.cpuCorePercent, rssBytes: value.rssBytes, heapUsedBytes: value.heapUsedBytes, eventLoopP95Ms: value.eventLoopP95Ms, eventLoopP99Ms: value.eventLoopP99Ms, ...(Number.isSafeInteger(value.connections) && value.connections! >= 0 ? { connections: value.connections } : {}) });
       watch(false);
     };
     child.on("message", onMessage);

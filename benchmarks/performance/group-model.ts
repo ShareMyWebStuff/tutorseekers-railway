@@ -15,11 +15,65 @@ const levels = {
 } as const;
 export const groupSizes = { small: [100, 10, 1200], medium: [1000, 100, 25000], large: [10000, 500, 100000] } as const;
 
+export type RecipientPolicy = { mode: "sampled" | "extended" | "all"; size: number | null };
+export function witnesses<T>(
+  group: readonly T[],
+  sender: number,
+  policy: RecipientPolicy,
+  eligible: (item: T) => boolean,
+) {
+  const result: T[] = [];
+  for (let offset = 1; offset < group.length; offset++) {
+    const candidate = group[(sender + offset) % group.length];
+    if (eligible(candidate)) result.push(candidate);
+    if (policy.mode === "sampled" && result.length === policy.size) break;
+  }
+  // Space extended witnesses around the eligible ring. Adjacent submissions
+  // should not pile ten concurrent reads onto the same four-request client.
+  if (policy.mode === "extended" && policy.size && result.length > policy.size) {
+    const stride = result.length / policy.size;
+    return Array.from({ length: policy.size }, (_, i) => result[Math.floor((i + 0.5) * stride)]);
+  }
+  return result;
+}
+
+export function wakePending(pending: Iterable<{ hint?: number }>, now: number) {
+  for (const d of pending) d.hint ??= now;
+}
+
+type Message = { id: string; displayName: string; isOwnMessage: boolean; removed?: boolean };
+export function recipientMatch(items: readonly Message[], expected: Message) {
+  const matches = items.filter((m) => m.id === expected.id);
+  if (matches.length > 1) return "duplicate";
+  if (!matches.length) return "missing";
+  assert(
+    !matches[0].removed && !matches[0].isOwnMessage && matches[0].displayName === expected.displayName,
+    "Wrong message presentation",
+  );
+  return "confirmed";
+}
+
 export function groupConfig(args: string[]) {
   const i = args.indexOf("--level");
   const level = i < 0 ? "smoke" : args[i + 1];
   assert(Object.hasOwn(levels, level), "Unknown group level");
-  const rest = i < 0 ? args : [...args.slice(0, i), ...args.slice(i + 2)];
+  const rest = i < 0 ? [...args] : [...args.slice(0, i), ...args.slice(i + 2)];
+  const option = (key: string) => {
+    const index = rest.indexOf(key);
+    if (index < 0) return;
+    assert(index === rest.lastIndexOf(key) && rest[index + 1] && !rest[index + 1].startsWith("--"));
+    return rest.splice(index, 2)[1];
+  };
+  const mode = option("--recipient-mode") ?? "sampled";
+  assert(mode === "sampled" || mode === "extended" || mode === "all");
+  const sample = option("--recipient-sample-size");
+  assert(sample === undefined || (mode === "extended" && /^(?:[3-9]|10)$/.test(sample)));
+  if (mode !== "sampled") assert(["smoke", "baseline", "moderate", "growth"].includes(level));
+  if (mode === "all") assert(!rest.includes("--steady-seconds") && !rest.includes("--messages-per-second"));
+  const recipients: RecipientPolicy = {
+    mode,
+    size: mode === "sampled" ? 2 : mode === "extended" ? Number(sample ?? 10) : null,
+  };
   assert(rest.includes("--url") && rest.includes("--realtime-url"), "Supply both owned loopback endpoints");
   assert(
     !rest.some((key) =>
@@ -56,7 +110,7 @@ export function groupConfig(args: string[]) {
   );
   assert(config.messagesPerSecond * config.steadySeconds <= 5000);
   assert(config.maxInFlight >= 4 && config.maxInFlight <= 100);
-  return { ...config, level };
+  return { ...config, level, recipients };
 }
 
 export class GroupMetrics {
@@ -86,7 +140,9 @@ export class GroupMetrics {
     } catch (error) {
       const code =
         error instanceof PerformanceClientError
-          ? error.timedOut ? "timeout" : error.status || error.category
+          ? error.timedOut
+            ? "timeout"
+            : error.status || error.category
           : error instanceof Error && error.name === "TimeoutError"
             ? "timeout"
             : "assertion";
@@ -113,10 +169,10 @@ export class GroupMetrics {
   }
 }
 // Local objectives are reported independently of the CI correctness gate.
-export function groupObjectives(summary: ReturnType<GroupMetrics["snapshot"]>) {
+export function groupObjectives(summary: ReturnType<GroupMetrics["snapshot"]>, visibility = 1000) {
   const limits = {
     submission: 300,
-    visibility: 1000,
+    visibility,
     history: 500,
     older: 500,
     directory: 500,

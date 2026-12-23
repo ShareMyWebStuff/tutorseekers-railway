@@ -333,3 +333,225 @@ Local validation passed on Windows. Counts overlap where the full suite includes
 | `git diff --check` and staged check | PASS |
 
 Both Compose projects were removed. All group schema cleanup receipts report removal. Before disposal both local databases had zero matching test schemas and the container had zero remaining client backends. The dedicated PostGIS container and its volume were removed. No production services, mail, push delivery or external load targets were used. No migration was needed. GitHub job results belong to the current PR run.
+
+## 24. TS-CHAT-031A corrective qualification
+
+The earlier results above describe TS-CHAT-031. The comparisons below use the reviewed revision `ee18598e0ecbea4762cb556e2e7ee1b8c949a897` on the same Xeon W-2135 workstation, Windows, 12 logical processors, 63.7 GiB, Node 24.10 and local PostgreSQL 17.12/PostGIS with four CPUs, 3 GiB and 100 connections. All runs used a production web build, compiled realtime service, fictional sessions, isolated schemas and loopback endpoints. The 250-user fixture has 1,000 registered accounts, 25,000 historical messages, 2,754 memberships and 250 independent connected sessions. Only the connected cohort is in the delivery denominator. D splits the cohort across five rooms and P places it in one room.
+
+### CHAT-R72 investigation and correction
+
+The reviewed 250 P result was 1,070 ms p95, including a 963 ms p95 generic wake. A separate instrumented run on the original algorithm reproduced the backlog. This diagnostic run **failed qualification**. The generator missed one paired send/auxiliary slot, its peak sampled interval event-loop p99 reached 216.8 ms and the server rate-limited 11 pin writes and one submission. D confirmed 1,080 observations on 540 commits and P confirmed 1,076 on 538. P submission, wake, reconciliation, visibility and read p95 were 205, 1,360, 267, 1,521 and 258 ms. The P visibility p99 was 1,912 ms. This noisier run is for diagnosis only.
+
+The realtime process publishes numeric diagnostics only with a channel subscriber. Per-second samples capture arrival counts at the PostgreSQL handler, subscription dispatch, coalescing, queue age, checkout, SQL steps, transaction wall time and socket emission. The controller independently times HTTP submission, repository persistence controls, generic wake, exact reconciliation and read progress. No subtraction across process clocks. Database commit to notification arrival cannot be isolated from these counts. Query durations include driver and network costs. Stage percentiles do not add to end-to-end percentiles.
+
+| Original instrumented stage | D | P |
+| --- | ---: | ---: |
+| Mean enqueue to start, ms | 124.91 | 1280.60 |
+| Mean checkout, ms | 0.31 | 0.60 |
+| Mean read transaction excluding checkout, ms | 9.88 | 20.07 |
+| Mean metadata / posting / visibility SQL, ms | 3.50 / 1.85 / 1.95 | 5.73 / 4.20 / 3.98 |
+| Mean dispatch / socket emit, ms | 0.20 / 0.10 | 0.70 / 0.10 |
+| Sampled arrivals / completed transactions | 536 / 26,848 | 534 / 16,083 |
+| Approx. data queries per arrival | 150 | 90 |
+
+P coalesced 117,227 queued updates. Repeated session transactions dominated worker capacity even with substantial coalescing. Acquiring a connection took a small fraction of the queue delay. The correction keeps the five-connection pool, four workers, urgent priority and ordinary FIFO opportunities. Each ordinary worker can take up to 16 queued session keys in the same room. Each key stays serial. The three data statements and BEGIN/COMMIT now serve the batch under one repeatable-read snapshot. There is no permission cache. The input ordinal binds each session to its own account, room, owner, membership boundary, bilateral block digest, mute and visible sequence. Invalid rows keep null slots. Session and room deadlines are checked again before use. Existing admission, revision, health, membership and view fences still run per result. Urgent admission and invalidation work retains its own checks.
+
+### CHAT-R74 coverage and interpretation
+
+`sampled` keeps the original next two recipients, or one for a pair. `extended` rotates 3–10 witnesses, capped at the other eligible peers in the room. Both rotate from the sender. The two wider modes validate current session and room grants before traffic and require coverage of every enrolled peer. Unexpected denial fails this fully eligible fixture. `all` also checks each non-sender's policy for the exact committed ID, including blocks, moderation and historical visibility. It serialises two sends per room with at most eight concurrent reconciliation workers. The extended workload uses up to three per outstanding send alongside the existing global launch cap. No new sockets or rate-limit exemptions.
+
+A matching room/subscription wake can cover multiple pending operations. A wake never confirms a message. An authenticated response must contain exactly one matching ID in the correct room with the expected display name, non-own and available. The ledger checks the persisted sender identity, room, client and server IDs, uniqueness and page order by database sequence. Boundary reads and HTTP 429 retries share a four-attempt limit. An observation taking at least one second counts as delayed. The report separates missing wakes, missing confirmations, duplicate views, deadlines, skipped work, intentional rate limits and unexpected failures. A missing wake still triggers a recovery read and fails qualification. Histograms describe completed operations. Check validity and denominators before interpreting them. Every layout additionally checks offline recovery and read convergence, with a final idempotent submission control.
+
+| All participants | D exact / expected | P exact / expected | Distinct D / P | D / P delayed | D / P p95 ms including worker wait |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 10 | 10/10 | 18/18 | 10/10 | 0/0 | 173/246 |
+| 50 | 90/90 | 98/98 | 50/50 | 0/0 | 297/748 |
+| 100 | 190/190 | 198/198 | 100/100 | 0/37 | 348/1178 |
+| 250 | 490/490 | 498/498 | 250/250 | 13/385 | 873/3421 |
+
+All 1,592 expected checks passed on 48 committed messages. Zero missing or duplicate observations. These are complete checks for the connected, authorised cohort on those messages. They do not establish browser paint or sustained all-recipient throughput. The worker queue accounts for some of the latency in this separate correctness scenario.
+
+### Standard profile results
+
+Each layout ran half the standard steady window. Smoke ran for 30 seconds at 1/s, moderate 180 seconds at 4/s and each growth trial 180 seconds at 6/s. All offered sends were attempted. Columns are milliseconds at p95 unless indicated. The generic wake can be unrelated to the exact ID. Small smoke tails are descriptive only.
+
+| Run | Offered/committed | Seen/expected | Send | Wake | Reconcile | Visible | Visible p99 | Read | All 429 | Delayed |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| smoke D | 15/15 | 15/15 | 103 | 153 | 72 | 241 | 241 | 84 | 0 | 0 |
+| smoke P | 15/15 | 30/30 | 56 | 106 | 56 | 178 | 179 | 74 | 0 | 0 |
+| moderate D | 360/360 | 720/720 | 68 | 128 | 76 | 213 | 238 | 110 | 0 | 0 |
+| moderate P | 360/360 | 720/720 | 71 | 176 | 73 | 250 | 297 | 112 | 0 | 0 |
+| growth-01 D | 540/540 | 1080/1080 | 92 | 175 | 91 | 257 | 486 | 152 | 5 | 0 |
+| growth-01 P | 540/539 | 1078/1078 | 111 | 462 | 139 | 569 | 721 | 131 | 7 | 0 |
+| growth-02 D | 540/540 | 1080/1080 | 78 | 151 | 82 | 238 | 291 | 125 | 5 | 0 |
+| growth-02 P | 540/539 | 1078/1078 | 91 | 419 | 129 | 536 | 742 | 124 | 7 | 2 |
+| growth-03 D | 540/540 | 1080/1080 | 77 | 153 | 82 | 238 | 291 | 110 | 5 | 0 |
+| growth-03 P | 540/539 | 1078/1078 | 108 | 477 | 157 | 601 | 790 | 185 | 7 | 0 |
+
+Every standard run passed. Growth saw five D and six P pin limits plus one P send limit per trial. No unexpected failures, timeouts, skipped operations, missing confirmations, duplicate persistence, incorrect rooms or observed permission failures. The three trials confirmed 6,474/6,474 recipient observations. Two individual observations exceeded one second. All three p95s were below the target.
+
+| Metric | Reviewed | Revised median or single run | Range across growth | Change |
+| --- | ---: | ---: | ---: | ---: |
+| 100 D visibility p95 ms | 187 | 213 | single | +13.9% |
+| 100 P visibility p95 ms | 342 | 250 | single | −26.9% |
+| 250 D visibility p95 ms | 252 | 238 | 238–257 | −5.6% |
+| 250 P visibility p95 ms | 1070 | 569 | 536–601 | −46.8% |
+| 250 P visibility p99 ms | — | 742 | 721–790 | — |
+| 250 P submission p95 ms | 129 | 108 | 91–111 | −16.3% |
+| 250 P generic wake p95 ms | 963 | 462 | 419–477 | −52.0% |
+| 250 P reconciliation p95 ms | 164 | 139 | 129–157 | −15.2% |
+| 250 P read p95 ms | 122 | 131 | 124–185 | +7.4% |
+| 250 P mean checkout ms | 0.60 diagnostic | 2.01 | 1.94–2.18 | diagnostic only |
+| 250 web peak RSS MiB | ~423 | 531.5 | 445–534.4 | ~+25.7% |
+| 250 realtime peak RSS MiB | ~370 | 344.6 | 325.7–351.5 | ~−6.9% |
+
+### Cost and queues
+
+| P run | Arrivals | Session evaluations | Transactions | Data statements/arrival | Coalesced | Mean queue / checkout / transaction ms | Peak waiting / pending | Peak DB sessions |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 01 | 534 | 60293 | 3773 | 21.2 | 72996 | 281.15 / 2.01 / 80.06 | 3 / 250 | 18 |
+| 02 | 534 | 63828 | 3986 | 22.4 | 69470 | 263.33 / 2.18 / 74.97 | 2 / 250 | 18 |
+| 03 | 538 | 61121 | 3835 | 21.4 | 73308 | 280.78 / 1.94 / 79.43 | 2 / 250 | 18 |
+
+Interval alignment and background renewals make per-arrival data query counts approximate. For example run 02 sampled 3,989 metadata, 3,989 posting and 3,987 visibility statements plus transaction control. Mean SQL stages were 20.98, 16.43 and 15.33 ms. Mean dispatch and emission were 0.67 and 0.08 ms. Run 01 measured p95 89 ms on 12 separate contended repository commits. The bottleneck moved from per-session queueing toward larger SQL operations. Pool waits increased slightly, with 0 sampled waiting on the controller. At most four workers served 250 live subscriptions. The peak queue emptied after disconnect in every run. Keep measuring queue age and tail latency.
+
+| Growth | Web / realtime / controller peak RSS MiB | Peak CPU % of one core, same order | Peak PostgreSQL CPU % / MiB | Final web / realtime RSS MiB |
+| --- | --- | --- | --- | --- |
+| 01 | 534.4 / 344.6 / 440.5 | 84.1 / 138.3 / 362.4 | 132.4 / 489.1 | 508 / 343 |
+| 02 | 531.5 / 351.5 / 432.6 | 80.3 / 122.1 / 366.2 | 125.5 / 476.5 | 511 / 349 |
+| 03 | 445.0 / 325.7 / 380.1 | 84.1 / 122.1 / 360.4 | 127.9 / 489.7 | 323 / 324 |
+
+Peaks include startup and fixture generation. Web peak RSS exceeded the reviewed figure. The instrumented baseline already reached 530.5 MiB web and 382.1 MiB realtime. These results do not isolate a web memory increase caused by batching. Realtime CPU increased from 108.4% in the diagnostic run while completing more session evaluations. Whole-run maximum sampled realtime event-loop p99 rose from 88.1 to 144.8–172.9 ms. The controller reached 199.5–238 ms. These costs merit staging measurements even with the improvement in delivery.
+
+### Extended witness capacity
+
+At 250 users the ten-witness profile submits up to five times as many authoritative reads per message as standard sampling. Two full-rate attempts **failed** and are excluded from qualified totals.
+
+1. Consecutive witnesses overlapped the next senders. D confirmed 5,400/5,400. P attempted 536 of 540 offered sends and confirmed 4,655/4,780 on 478 commits. The client reported 199 capacity failures including 125 missed reads, one send was rate-limited and two work items were skipped. This is incomplete evidence. All 478 persisted IDs matched.
+2. The revised extended selector spaces recipients around the eligible ring and rotates with the sender. The four-request client cap stayed in force. At 6/s D confirmed 5,400/5,400 with 1,011 ms p95. P reached the 25-outstanding-work guard after 86 sends, with six skipped items and 860/860 confirmations. Visibility p95 reached 3,718 ms, submission 1,177 ms and reconciliation 1,008 ms. This is saturation under the larger workload, even without client-cap errors. Investigate HTTP reconciliation CPU, response sizes and database waiting before trying more throughput.
+
+A separately labelled 3/s run kept 250 users and 180 seconds. It confirmed 2,700/2,700 exact observations on 270 D messages and 2,700/2,700 on 270 P messages. All 250 peers were checked in each layout. D/P visibility p95 was 393/818 ms, p99 486/1,187 ms, with 0/58 delayed, no limits, skips or errors. Use it for ten-witness correctness. The comparable 6/s two-witness trials remain the latency gate.
+
+### Soak and resource recovery
+
+The 50-session, 900-second soak completed 900 commits and 1,800/1,800 exact confirmations. Successive D/P visibility p95 pairs were 204/191, 187/195, 190/192, 184/211 and 185/210 ms. Ten reconnect-and-recovery checks had p95 111 ms. Peak web/realtime RSS was 292.4/229.6 MiB, compared with 290.7/228.0 in phase five. Final RSS was 289/229, heap used 104/55 MiB. The last sample had no connections, subscriptions, active room workers or pending work. This suggests a plateau at 50. Longer tests at 250 remain necessary to bound sustained resource use there.
+
+### CHAT-R73 browser measurements
+
+Chromium 157 ran against the production web bundle. Desktop was 1440×1000 and mobile 390×844. Constrained uses the mobile viewport with CDP CPU throttling rate 2 and no network emulation. The same host ran the test driver. Before the foreground window, sign in, open the directory and seeded room, clear the unread boundary, explicitly activate Jump to latest and position the history region. A separate account persists one message every 2.5 seconds using the repository. This exercises realtime and reconciliation at 24 messages/minute, within existing multi-tab budgets. High-rate interactive rendering remains unqualified.
+
+The document clock starts just before driver submission. Socket change receipt is only a wake. Fetch interception and Resource Timing observe request and response end. A test-only React hook records the first commit callback containing the expected article. Controller processing is included between response and commit. MutationObserver detects that exact server ID. The harness verifies exactly one other-author row and the fictional body. Two consecutive animation frames require a foreground document and a centre hit inside the message. This is a viewport rendering opportunity. Chromium does not confirm physical paint. Driver wall duration, persistence, authentication and full-document navigation use separate monotonic intervals. Driver includes Playwright round trips and assertions. No comparisons subtract timestamps from different processes.
+
+A five-message pre-change pilot created 27,530 date formatters during live delivery. The history loop constructed full, short and day formatters repeatedly per row. It now reuses three formatters per render with the current time zone, computes day keys once and preserves row identity, markup, clock semantics and all action handlers. The pilot's response-to-DOM median was 82 ms. The new desktop median was 37 ms with a different initial window. Other components and repeated renders still construct formatters. There is no new content cache or change to authority, read pacing, focus or scroll code.
+
+| Journey | n | Min ms | Median | p95 | p99 | Max |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| desktop visible | 100 | 274 | 316 | 404 | 426 | 647 |
+| desktop switch | 30 | 840 | 961 | 3430 | — | 14846 |
+| desktop switchViewport | 30 | 862 | 981 | 3451 | — | 14866 |
+| desktop returnViewport | 30 | 581 | 686 | 968 | — | 3062 |
+| desktop older | 30 | 294 | 355 | 412 | — | 446 |
+| desktop resume | 6 | 754 | 778 | — | — | 845 |
+| mobile visible | 100 | 276 | 316 | 430 | 437 | 438 |
+| mobile switch | 30 | 817 | 920 | 1383 | — | 11740 |
+| mobile switchViewport | 30 | 841 | 938 | 1400 | — | 11759 |
+| mobile returnViewport | 30 | 543 | 669 | 770 | — | 1053 |
+| mobile older | 30 | 299 | 380 | 437 | — | 445 |
+| mobile resume | 6 | 769 | 791 | — | — | 797 |
+| constrained visible | 100 | 416 | 512 | 624 | 1515 | 1987 |
+
+The two original recipient observations were 1,432 and 1,258 ms including automation. Current visible p95s meet the one-second objective. Different timing boundaries and the original sample size preclude a reliable percentage comparison. Older page checks require the preceding ID, retaining the prior boundary exactly once. Earlier observations were 508 and 854 ms. Both revised older p95s met 750 ms. Resume uses an actual second tab and waits for content concealment, then history and live status on return.
+
+| Live stage, p95 ms (n) | Desktop | Mobile | Constrained |
+| --- | ---: | ---: | ---: |
+| persistence | 41.93 (100) | 56.43 (100) | 44.26 (100) |
+| hint | 101.5 (100) | 113 (100) | 106.2 (100) |
+| pacing | 102.6 (100) | 102.3 (100) | 105.8 (100) |
+| authoritative | 64 (100) | 73.1 (100) | 71.3 (100) |
+| responseToCommit | 51.6 (100) | 56.2 (100) | 144.3 (100) |
+| responseToDom | 54.4 (100) | 58.5 (100) | 149.3 (100) |
+| layout | 1.6 (100) | 1.8 (100) | 4.4 (100) |
+| frameInterval | 100.2 (100) | 108 (100) | 214.7 (100) |
+| driver | 626.73 (100) | 662.04 (100) | 1501.07 (100) |
+
+| Single observations, ms | Authentication | Directory | First row DOM | First room viewport | Send | Reply | Search | Historical result |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| desktop | 1358 | 484 | 995 | 1014 | 330 | 319 | 146 | 140 |
+| mobile | 1430 | 447 | 1677 | 1700 | 336 | 344 | 160 | 176 |
+| constrained | 1527 | 600 | 1730 | 1763 | — | — | — | — |
+
+Initial observations were previously 1,107 and 1,124 ms. The mobile and constrained initial viewport checks exceeded 1,500 ms. There is no reliable cold-start p95. Search opens the oldest seeded result. The attachment thumbnail and image preview checks run separately under attachment assurance.
+
+**Missed objective.** Warm switching uses full document navigation in an authenticated session. The timer includes load, the expected message and connected status. The viewport column additionally requires an on-screen message. Original switch samples were 758 and 1,109 ms. No improvement is established on this path. Desktop/mobile document response duration p95 was 80/64 ms, followed by 3,377/1,339 ms p95 through readiness. Maxima above 11 seconds are included. The dominant interval covers hydration, protected data fetches, realtime admission and driver waits. Profile these individually with a browser trace before changing navigation or request ownership. Repeated return to the original room was faster. Do not infer warm-switch performance from live delivery.
+
+Live desktop/mobile/constrained windows had 374/377/400 chat fetches, 192/236/793 long tasks totalling 13.8/16.7/99.7 s, zero 429s and zero failures, timeouts or duplicates in the completed runs. Navigation samples every five cycles showed 2,132 DOM elements at each equivalent checkpoint. Sampled heap varied between 43–150 MiB desktop and 60–267 MiB mobile and decreased between some cycles. No forced GC, so long-term retention remains unverified. Each normal profile registered 61 server subscriptions for 61 room documents, one live at the end and zero after teardown. The constrained run registered one.
+
+Earlier attempts are excluded from the completed cohorts. Small pilots exposed a fully loaded history and restoration of the first unread position. In the first full desktop attempt 75 incoming messages were confirmed, then the historical reader correctly held its 200-message window. Observation 76 timed out. The next completed all 100 live checks (442 ms p95) but fast document reloads reached the 30/min ticket budget and one connected-status wait timed out. Navigation now offers 12 two-room cycles per minute outside measured actions. A constrained start failed before traffic when Socket.IO subscribed during its initial polling transport. Server diagnostics recorded the subscription. The harness now checks server admissions across both transports. The earlier successful desktop and mobile counts were independently checked in their server shutdown logs.
+
+### Reproduction and provenance
+
+Follow the disposable database, private credentials and external integration exclusions at the start of this document. Use fresh, free loopback ports. The browser fixture also needs `CHAT_TEST_DATABASE_URL` for the separate disposable chat test database and a local Chromium executable in `CHAT_TUTOR_BROWSER_EXECUTABLE`. The browser web and realtime hostnames must differ for cookie isolation. Use the same web and realtime URLs before the build and at runtime. The group generator connects directly to loopback. Stop on failed runs and inspect the private report before increasing load.
+
+```powershell
+$env:CHAT_LIVE_BROWSER_WEB_URL = 'http://127.0.0.1:64532'
+$env:CHAT_TUTOR_BROWSER_WEB_URL = $env:CHAT_LIVE_BROWSER_WEB_URL
+$env:CHAT_LIVE_BROWSER_REALTIME_URL = 'http://localhost:64533'
+$env:NEXT_PUBLIC_REALTIME_URL = $env:CHAT_LIVE_BROWSER_REALTIME_URL
+$ports = @('--url','http://127.0.0.1:64532','--realtime-url','http://127.0.0.1:64533')
+$growth = @('--high-load','--max-users','250')
+$run = 'qualification/031a-' + [guid]::NewGuid().ToString('N')
+npm run build
+npm run realtime:build
+npm run chat:perf:qualification -- --level smoke @ports --output "$run-smoke"
+npm run chat:perf:qualification -- --level moderate @ports --output "$run-moderate"
+foreach ($i in 1..3) {
+  npm run chat:perf:qualification -- --level growth @growth @ports --output "$run-growth-$i"
+  if ($LASTEXITCODE) { throw 'Review growth report' }
+}
+foreach ($level in 'smoke','baseline','moderate') {
+  npm run chat:perf:qualification -- --level $level @ports --recipient-mode all --output "$run-all-$level"
+  if ($LASTEXITCODE) { throw 'Review correctness report' }
+}
+npm run chat:perf:qualification -- --level growth @growth @ports --recipient-mode all --output "$run-all-250"
+npm run chat:perf:qualification -- --level growth @growth @ports --recipient-mode extended --recipient-sample-size 10 --messages-per-second 3 --output "$run-extended"
+npm run chat:perf:qualification -- --level soak @ports --output "$run-soak"
+$env:CHAT_PERF_PILOT = '0'
+foreach ($profile in 'desktop','mobile','constrained') {
+  $env:CHAT_PERF_VIEWPORT = $profile
+  npm run chat:perf:browser
+  if ($LASTEXITCODE) { throw 'Review browser report' }
+}
+```
+
+Omitting `--messages-per-second 3` from the extended command reproduces the 6/s stress condition. Use a fresh output and expect possible saturation. Browser reports use unique timestamped paths under `dist/performance/qualification`. Keep raw logs private. Run `npm run chat:test:assurance` separately because it rebuilds the application.
+
+All local measurements used the reviewed Git HEAD plus working tree changes. Runtime manifests include source and Git state, so changes to tests, counters and the harness change the hash. No claim of a clean build from the later commit. The original instrumented build was `WIo4pzpSwCNhqokIS0XSG`. The revised Next build was `KFmmH-S3WMr2b9sYTNUHx`. Remaining changes after the last measurement were tests and documentation.
+
+| Measurement | Combined runtime/source SHA-256 |
+| --- | --- |
+| Instrumented baseline | `7551448e86d149d889f8541d4ff170f761d1b5cae941b8f76d008a32bfcb274a` |
+| Smoke, all 10 | `30d0def79112514245a1e91068c7b834401d14cfe143cfcb81d2963ebac9dfed` |
+| Moderate, three growth, all 50–250, initial extended | `f30fa9e5dadd9a8d049f08765697bf0d08b150b561d64bde6143a6d05cf84439` |
+| Spaced extended and soak | `66a668a5464dd7ae8355aa2c726fad16abbff5d989aa1f96507e510e0ef0f061` |
+| Desktop and mobile | `863d018ead32cd9b2d376a15f95bdf5911b2193077232a9394ff6d9f917c0e36` |
+| Constrained with server admission counter | `bef9ff8d2bbf53afebc2d556e6048082d8e7ee25c6b67449533d54b37deeb184` |
+
+### Validation and capacity recommendation
+
+The eleven successful qualification runs verified 16,751/16,751 observations on 5,475 committed messages, with no confirmed loss or duplicate persistence. Excludes diagnostics, failed attempts, browser samples and setup controls. All reported owned-schema removal and runtime verification. The dedicated PostGIS container and volume were removed after checking both databases for remaining test schemas and clients. The separate assurance Compose project was also removed.
+
+| Local check | Result |
+| --- | --- |
+| `npm run lint`, `chat:typecheck`, `realtime:typecheck`, `realtime:client:typecheck`, `messaging:typecheck`, `deploy:typecheck`, `perf:typecheck` | Passed using npm scripts |
+| `npm run perf:test` | 163 passed |
+| `npm test` | 3,603 passed, none skipped. Two additional test-only checks were subsequently included in the focused 78-test pass for permission projection and history rendering |
+| `npm run build`, `npm run realtime:build` | Passed, also rebuilt under assurance |
+| `node --import tsx --test --test-concurrency=1 tests/integration/realtime-room-*.test.ts` | 33 passed, including mixed sessions and both block directions |
+| `npm run chat:test:safeguarding` and `npm run chat:test:safeguarding-alerts` | One each passed |
+| `npm run chat:test:live` and `npm run chat:test:replies:browser` | 12 and 25 passed, including draft recovery, protected quotes, access changes and keyboard focus |
+| `npm run chat:test:assurance` | 4 assurance, 4 storage, 2 monitoring, 1 browser passed. Five thumbnail samples ranged 63–80 ms, mobile preview 172 ms once. The separate single automation-inclusive recipient observation after older history was 1,381 ms |
+| `git diff --check` | Passed |
+
+**CHAT-R72 RESOLVED** for the comparable local profile. **CHAT-R73 PARTIALLY RESOLVED** due to warm switching, limited cold-start samples and unproven long-term browser retention. **CHAT-R74 RESOLVED** for configurable correctness coverage, with ten-recipient 6/s throughput resource limited. CI is a separate gate.
+
+The highest repeatably qualified local load is 250 connected sessions at 6/s with standard witnesses. For Railway, retain the existing single realtime instance and five-connection pool. Start staging at 50 then 100 and gate 250 on same-region database latency, session churn, real browser reconciliation fan-out and stable heap over longer soaks. Trial at least two vCPUs with 1 GiB each for web and realtime and retain the four-CPU/3 GiB database test envelope as a starting estimate. Budget for peaks above 530 MiB web plus native memory, database maintenance and separate attachment workers. Track queue age, connection waits and CPU before resizing. Keep production rollout and 500+ users on hold. Neither local sampling nor a successful CI run demonstrates that 250 active browsers can each fetch every change at 6/s.

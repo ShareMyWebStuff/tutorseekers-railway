@@ -249,3 +249,23 @@ test("browser-zone calendar labels handle midnight and DST rather than subtracti
   assert.match(html, /&lt;script&gt;plain&lt;\/script&gt;/); assert(!html.includes("<script>"));
   assert.match(html, /data-own="true"/); assert.match(html, /data-own="false"/); assert.match(html, /UTC/);
 });
+
+test("a day of messages shares formatters while retaining distinct accessible timestamps", () => {
+  const original = Intl.DateTimeFormat;
+  let calls = 0;
+  Intl.DateTimeFormat = new Proxy(original, {
+    construct(target, args) { calls++; return Reflect.construct(target, args); },
+  });
+  try {
+    const messages = Array.from({ length: 50 }, (_, i) => ({
+      ...message(i + 1), createdAt: new Date(Date.UTC(2026, 11, 17, 10, i)).toISOString(),
+    }));
+    const html = renderToStaticMarkup(createElement(RoomMessageHistory, { messages, clock: null }));
+    assert(calls < 10, "Date formatter construction must stay independent of rows within a day");
+    assert.equal(html.match(/<time /g)?.length, messages.length);
+    assert.match(html, /aria-label="[^"]*10:49:00/);
+    assert.match(html, />10:00 UTC<|>10:00<!-- --> UTC</);
+  } finally {
+    Intl.DateTimeFormat = original;
+  }
+});

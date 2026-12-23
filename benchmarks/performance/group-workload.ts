@@ -12,6 +12,8 @@ import { createOwnedBetterAuthPreparer, createPerformanceClient, PerformanceClie
 import type { PerformanceContext } from "./context";
 import { mapConcurrent } from "./runner";
 import { assertGroupPage, groupObjectives, GroupMetrics, throughput, verifyGroupOrder } from "./group-model";
+import { createRoomNotificationStore, roomLookupLimit } from "../../realtime/src/notifications/room-store";
+import { recipientMatch, wakePending, witnesses, type RecipientPolicy } from "./group-model";
 import type { GroupActor } from "./group-seed";
 
 type Delivery = { start: number; hint?: number; unread?: number; notification?: number };
@@ -48,7 +50,7 @@ function peer(ctx: PerformanceContext, actor: GroupActor) {
         wrong++;
         return;
       }
-      for (const d of pending.values()) d.hint ??= performance.now();
+      wakePending(pending.values(), performance.now());
     });
     socket.on("chat:unread-changed", () => {
       for (const d of pending.values()) d.unread ??= performance.now();
@@ -213,6 +215,7 @@ export async function exercise(
   buckets: number,
   mode: "popular" | "distributed",
   seconds: number,
+  policy: RecipientPolicy,
 ) {
   const { config, signal, pool } = ctx;
   const groups = Array.from({ length: mode === "popular" ? 1 : buckets }, (_, i) =>
@@ -231,8 +234,37 @@ export async function exercise(
   });
   const count = () => peers.filter((p) => p.client.diagnostics().connected).length;
   assert.equal(count(), config.users);
+  const all = policy.mode === "all";
+  const authority = createRoomNotificationStore(pool);
+  const eligible = new Set<Peer>();
+  async function verifyGrants(group: Peer[], messageId?: string) {
+    for (let j = 0; j < group.length; j += roomLookupLimit) {
+      signal.throwIfAborted();
+      const chunk = group.slice(j, j + roomLookupLimit);
+      const grants = await authority.lookupMany(
+        chunk[0].room(),
+        chunk.map((p) => ({ userId: p.actor.userId, sessionId: p.client.identity()!.sessionId })),
+        messageId,
+      );
+      grants.forEach((grant, k) => {
+        assert(grant && (!messageId || grant.messageVisible), "Unexpected denial in fully eligible fixture");
+        eligible.add(chunk[k]);
+      });
+    }
+  }
+  // Stable, fully enrolled fixture. Never shrink the expected cohort to
+  // hide an unexpected authorisation failure.
+  if (policy.mode !== "sampled") for (const group of groups) await verifyGrants(group);
+  const checked = new Set<Peer>();
+  const messages: { expected: number; confirmed: number }[] = [];
+  let attempted = 0,
+    accepted = 0,
+    delayed = 0,
+    duplicateViews = 0,
+    reconciliations = 0;
+  const offered = all ? groups.length * 2 : seconds * config.messagesPerSecond;
   const baseline = peers.map((p) => p.counters());
-  const ledger = new Map<string, { room: string; id?: string; start: number; ack?: number }>();
+  const ledger = new Map<string, { sender: string; room: string; id?: string; start: number; ack?: number }>();
   const metrics = new GroupMetrics(),
     early = new GroupMetrics(),
     late = new GroupMetrics();
@@ -262,16 +294,40 @@ export async function exercise(
     while (!d.hint && performance.now() < limit) await pause(10, undefined, { signal });
     if (d.hint) metrics.record("roomHint", d.hint - d.start);
     else missing++;
-    const { result } = await metrics.measure("reconcile", () =>
-      p.request<{ result: { page: RoomMessagePage } }>("messages/reconcile", { ids: [] }),
-    );
-    const at = performance.now();
-    capture(p.room(), result.page);
-    const found = result.page.items.filter((m) => m.id === message.id);
-    if (found.length !== 1 || found[0].isOwnMessage) {
-      errors++;
-      return;
+    const deadline = d.start + 12000;
+    let page: RoomMessagePage | undefined;
+    for (let attempt = 0; attempt < 4; attempt++) {
+      const before: string | null | undefined = page?.olderCursor;
+      try {
+        page = before
+          ? await metrics.measure("boundary", () => p.history(before))
+          : (
+              await metrics.measure("reconcile", () =>
+                p.request<{ result: { page: RoomMessagePage } }>("messages/reconcile", { ids: [] }),
+              )
+            ).result.page;
+        reconciliations++;
+      } catch (error) {
+        if (
+          !(error instanceof PerformanceClientError) ||
+          error.status !== 429 ||
+          attempt === 3 ||
+          performance.now() + error.retryAfterMs >= deadline
+        )
+          throw error;
+        await pause(error.retryAfterMs, undefined, { signal });
+        continue;
+      }
+      const outcome = recipientMatch(page.items, message);
+      if (outcome === "duplicate") duplicateViews++;
+      capture(p.room(), page);
+      if (outcome === "confirmed") break;
+      if (!page.olderCursor || attempt === 3 || performance.now() >= deadline) throw Error("Expected message missing");
     }
+    const at = performance.now();
+    if (at > deadline) metrics.timeouts++;
+    if (at - d.start >= 1000) delayed++;
+    checked.add(p);
     reconciled++;
     metrics.record("visibility", at - d.start);
     (d.start < start + seconds * 500 ? early : late).record("visibility", at - d.start);
@@ -288,10 +344,10 @@ export async function exercise(
       key = randomUUID(),
       body = "Lesson " + id + " " + key;
     active.add(sender);
-    const viewers = [group[(index + 1) % group.length]];
-    if (group.length > 2) viewers.push(group[(index + 2) % group.length]);
+    const viewers = witnesses(group, index, policy, (p) => policy.mode === "sampled" || eligible.has(p));
+    assert(viewers.length);
     const mention =
-      n % 13 === 7
+      !all && n % 13 === 7
         ? await metrics.measure("suggest", () =>
             sender.request<{ items: { reference: string }[] }>("mentions/suggestions", {
               query: "Synthetic",
@@ -301,8 +357,13 @@ export async function exercise(
         : undefined;
     const reference = mention?.items[0]?.reference;
     const began = performance.now();
-    const entry: { room: string; start: number; id?: string; ack?: number } = { room: id, start: began };
+    const entry: { room: string; start: number; id?: string; ack?: number; sender: string } = {
+      room: id,
+      start: began,
+      sender: sender.actor.identityId,
+    };
     ledger.set(key, entry);
+    attempted++;
     const expectedPeers = viewers.map((p) => {
       const d: Delivery = { start: began };
       p.pending.set(key, d);
@@ -317,7 +378,11 @@ export async function exercise(
       (began < start + seconds * 500 ? early : late).record("submission", entry.ack - began);
       metrics.record("submission", entry.ack - began);
       latest[i] = message.id;
+      accepted++;
       expected += viewers.length;
+      const observation = { expected: viewers.length, confirmed: 0 };
+      messages.push(observation);
+      if (all) await verifyGrants(viewers, message.id);
       // Room hints contain no message ID. Correlate by checking the exact
       // server-assigned ID in the authoritative response on each witness.
       for (const { p, d } of expectedPeers) {
@@ -326,8 +391,17 @@ export async function exercise(
         p.earlyNotifications.delete(message.id);
         p.pending.set(message.id, d);
       }
-      const tasks = expectedPeers.map(({ p, d }) => observe(p, d, message.id, message));
-      if (n % 10 === 3 && message.editToken)
+      const tasks = [
+        mapConcurrent(expectedPeers, all ? Math.min(config.maxInFlight, 8) : 3, async ({ p, d }) => {
+          try {
+            await observe(p, d, message.id, message);
+            observation.confirmed++;
+          } catch (error) {
+            if (!(error instanceof PerformanceClientError)) errors++;
+          }
+        }),
+      ];
+      if (!all && n % 10 === 3 && message.editToken)
         tasks.push(
           metrics.measure("edit", async () => {
             await sender.request("messages/" + message.id + "/edit", {
@@ -412,7 +486,19 @@ export async function exercise(
   };
   let reason = "";
   try {
-    for (let n = 0; n < seconds * config.messagesPerSecond; n++) {
+    for (let n = 0; n < offered; n++) {
+      if (all) {
+        signal.throwIfAborted();
+        await sample();
+        if (reason) break;
+        try {
+          await submit(n);
+        } catch {
+          errors++;
+          break;
+        }
+        continue;
+      }
       signal.throwIfAborted();
       if (reason) break;
       const due = start + n * period;
@@ -435,15 +521,15 @@ export async function exercise(
       await pause(Math.max(0, due + period * 0.4 - performance.now()), undefined, { signal });
       launch(() => auxiliary(n));
     }
-    if (!reason) await pause(Math.max(0, end - performance.now()), undefined, { signal });
+    if (!reason && !all) await pause(Math.max(0, end - performance.now()), undefined, { signal });
   } finally {
     await Promise.allSettled(running);
   }
   const finish = performance.now(),
-    steadyMs = reason ? finish - start : seconds * 1000;
+    steadyMs = reason || all ? finish - start : seconds * 1000;
   const commits = (
-    await pool.query<{ id: string; room: string; key: string }>(
-      `SELECT id,"roomId" AS room,"clientMessageId" AS key
+    await pool.query<{ id: string; room: string; key: string; sender: string }>(
+      `SELECT id,"senderIdentityId" AS sender,"roomId" AS room,"clientMessageId" AS key
     FROM chat_room_message WHERE "clientMessageId"=ANY($1::uuid[])`,
       [[...ledger.keys()]],
     )
@@ -452,7 +538,7 @@ export async function exercise(
   for (const row of commits) {
     const entry = ledger.get(row.key);
     if (confirmed.has(row.key)) duplicates++;
-    if (!entry || entry.room !== row.room || entry.id !== row.id) errors++;
+    if (!entry || entry.sender !== row.sender || entry.room !== row.room || entry.id !== row.id) errors++;
     confirmed.add(row.key);
   }
   let lost = 0,
@@ -460,7 +546,7 @@ export async function exercise(
   for (const [key, e] of ledger)
     if (e.id) {
       if (!confirmed.has(key)) lost++;
-      else if (e.ack! <= end) within++;
+      else if (all || e.ack! <= end) within++;
     }
   for (const [id, windows] of pages) {
     const positions = await pool.query<{ id: string; seq: number }>(
@@ -494,11 +580,37 @@ export async function exercise(
     db.every((sample) => sample.connected === peers.length) &&
     metrics.failed === 0 &&
     metrics.timeouts === 0 &&
+    attempted === offered &&
+    (policy.mode === "sampled" || checked.size === peers.length) &&
+    (!all || accepted === offered) &&
+    !duplicateViews &&
     reconciled === expected &&
     connected === peers.length;
   const result = {
     mode,
-    objectives: groupObjectives(summary),
+    coverage: {
+      ...policy,
+      offered,
+      attempted,
+      accepted,
+      rejected: attempted - accepted,
+      committed: commits.length,
+      expected,
+      confirmed: reconciled,
+      missing: expected - reconciled,
+      missingHints: missing,
+      delayed,
+      duplicateViews,
+      reconciliations,
+      distinct: checked.size,
+      limits: metrics.rejected,
+      timeouts: metrics.timeouts,
+      unexpected: errors + metrics.failed,
+      ...(all ? { messages } : {}),
+    },
+    objectives: all
+      ? []
+      : groupObjectives(summary, peers.length === 100 || (peers.length === 250 && mode === "distributed") ? 500 : 1000),
     navigation: navigation.snapshot(),
     startAt,
     warmupMs: start - warm,

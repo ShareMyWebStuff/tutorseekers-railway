@@ -23,6 +23,24 @@ test("room typing bulk authority applies current canonical posting, independent 
     const own = await chatActorFor(member), state = await privacy.getV4(own); await privacy.updateV4(own, { ...settings, version: state.version });
   };
 
+  await t.test("bounded room projection keeps each session, membership and block decision at its input ordinal", async () => {
+    const second = { userId: student.userId, sessionId: randomUUID() };
+    await f.pool.query(`INSERT INTO session (id,"expiresAt",token,"updatedAt","userId")
+      VALUES ($1,clock_timestamp()+interval '1 hour',$2,clock_timestamp(),$3)`, [second.sessionId,randomUUID(),second.userId]);
+    const batch = [student, {...student, sessionId:guardian.sessionId}, guardian, admin, second, owner];
+    const read = async () => (await store.lookupMany(room.id,batch)).map(s=>s?.relatedUserIds[0]??null);
+    await assert.rejects(store.lookupMany(room.id,Array(17).fill(student)));
+    assert.deepEqual(await read(),[student.userId,null,guardian.userId,null,student.userId,owner.userId]);
+    await f.pool.query('UPDATE session SET "expiresAt"=clock_timestamp() WHERE id=$1',[second.sessionId]);
+    assert.deepEqual(await read(),[student.userId,null,guardian.userId,null,null,owner.userId]);
+    for (const pair of [[student.identityId,owner.identityId],[owner.identityId,student.identityId]]) {
+      await f.pool.query('INSERT INTO user_block ("blockerIdentityId","blockedIdentityId") VALUES ($1,$2)',pair);
+      assert.deepEqual(await read(),[null,null,guardian.userId,null,null,owner.userId]);
+      await f.pool.query('DELETE FROM user_block WHERE "blockerIdentityId"=$1 AND "blockedIdentityId"=$2',pair);
+    }
+    await f.pool.query('DELETE FROM session WHERE id=$1',[second.sessionId]);
+  });
+
   await t.test("session projection preserves ownership, current membership and both directions of an owner block", async () => {
     const current = () => store.lookup(room.id, student.userId, student.sessionId);
     assert.deepEqual((await current())?.relatedUserIds, [student.userId, owner.userId]);

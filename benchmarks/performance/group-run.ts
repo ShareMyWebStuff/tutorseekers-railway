@@ -31,10 +31,11 @@ async function run() {
   const report: Record<string, unknown> = {
     started: new Date(began).toISOString(),
     level: options.level,
+    recipients: options.recipients,
     users: options.users,
     rampSeconds: options.rampSeconds,
-    seconds: options.steadySeconds,
-    offered: options.messagesPerSecond,
+    seconds: options.recipients.mode === "all" ? null : options.steadySeconds,
+    offered: options.recipients.mode === "all" ? null : options.messagesPerSecond,
     node: process.version,
     platform: platform() + " " + release(),
     cpu: cpus()[0]?.model,
@@ -112,6 +113,7 @@ async function run() {
         buckets,
         mode,
         Math.floor(length * (index + 1)) - Math.floor(length * index),
+        options.recipients,
       );
       phases.push(result);
       if (!result.valid) {
