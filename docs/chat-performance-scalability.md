@@ -555,3 +555,184 @@ The eleven successful qualification runs verified 16,751/16,751 observations on 
 **CHAT-R72 RESOLVED** for the comparable local profile. **CHAT-R73 PARTIALLY RESOLVED** due to warm switching, limited cold-start samples and unproven long-term browser retention. **CHAT-R74 RESOLVED** for configurable correctness coverage, with ten-recipient 6/s throughput resource limited. CI is a separate gate.
 
 The highest repeatably qualified local load is 250 connected sessions at 6/s with standard witnesses. For Railway, retain the existing single realtime instance and five-connection pool. Start staging at 50 then 100 and gate 250 on same-region database latency, session churn, real browser reconciliation fan-out and stable heap over longer soaks. Trial at least two vCPUs with 1 GiB each for web and realtime and retain the four-CPU/3 GiB database test envelope as a starting estimate. Budget for peaks above 530 MiB web plus native memory, database maintenance and separate attachment workers. Track queue age, connection waits and CPU before resizing. Keep production rollout and 500+ users on hold. Neither local sampling nor a successful CI run demonstrates that 250 active browsers can each fetch every change at 6/s.
+
+## TS-CHAT-031B — Room Navigation and Browser Readiness
+
+### CHAT-R73 investigation
+
+The reviewed source was `214dfbc5018bf163c21e1d1ed520e708d3cced58`. The original `switch` timer starts in Node before `f.openChat`. It includes bringing the tab forward, a full document load, the fixture's authenticated navigation check (30 ms polling and bounded session-429 recovery), history, connected status and a parallel expected-article wait. `switchViewport` then hit-tests the centre of **any** history article. It can overstate time to readable content and cannot prove the intended row was on screen. The original directory anchors also loaded a full document. A hard reload discards the provider and requires fresh session, ticket, uncached post-ticket session verification, transport and subscription work. The independent HTTP path can finish much earlier.
+
+Instrumented pre-change diagnostic runs used five live sends and 30 direct switch/return pairs per profile. Typical stage rows use the middle trace by driver duration, alongside the original cohort median. The following times are cumulative milliseconds in Chromium, except the original driver column. No account IDs, credentials, message bodies or full network captures are published.
+
+| Direct switch | Document end | Init script | Session headers | Ticket headers | History end | Target commit | Target viewport | Socket | Room ACK | Connected UI | Original driver |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Desktop typical | 67 | 422 | 475 | 517 | 639 | 651 | 667 | 590 | 666 | 812 | 893 |
+| Mobile typical | 68 | 466 | 532 | 586 | 662 | 676 | 698 | 615 | 687 | 844 | 853 |
+| Desktop slowest | 63 | 439 | 499 | 560 | 665 | 676 | 690 | 11813 | 11863 | 12011 | 12287 |
+| Mobile slowest | 65 | 459 | 514 | 563 | 631 | 644 | 657 | 12723 | 12771 | 12922 | 13338 |
+
+Desktop initial session verification succeeded. The follow-up session GET returned HTTP 429 at about 591, 1179, 2873 and 5288 ms. Mobile recorded the same sequence at 572, 1353, 2947 and 5843 ms. The old retry loop obtained five successful tickets before the socket connected. Better Auth uses the database limiter, with a default 100 requests and a ten-second quiet interval from the last accepted request. Rapid reloads and focus changes can exhaust it even within the separate ticket budget. In both traces about 94% of time to connected UI elapsed between the first ticket headers and socket establishment. The observed delay preceded subscription processing. It was reproducible independently of Playwright's status wait. This explains the reproduced tail and is consistent with 031A's 11–15 second delays. Individual historical requests cannot be reconstructed from 031A aggregates.
+
+### Application and ownership
+
+- Directory card and detail **Open chat** links now use the installed Next.js router with prefetch off. The route carries a shell with no protected message history. The existing authenticated provider may be connected or still connecting. The room still needs a current HTTP projection and separately authorised subscription. The implementation adds no navigation control, protected cache, polling or migration. Existing rate limits apply.
+- **Back to Chat Rooms** still obtains a new server projection. The directory contains protected server-rendered membership information. A hidden Next Activity retires directory authority and forces a fresh request on restoration. Hiding a chat resets the visit tree and its controller, draft and subscription. This preserves the existing policy for leaving the page. Drafts survive in-place recovery under the existing rules.
+- Post-ticket session throttling now honours Retry-After or X-Retry-After through the existing bounded identity-specific cooldown. The session must pass again before a replacement ticket and after issuance. This limits wasted work but cannot cut a mandatory ten-second wait to one second. The 30-pair desktop diagnostic after the change had one 429, two tickets, viewport at 682 ms, connected UI at 10,942 ms and the original driver at 11,238 ms.
+- No server realtime, admission, membership, moderation, attachment, read-boundary or eligibility policy changed. Existing generation, identity and socket ownership checks reject delayed callbacks. Occupancy remains tied to the current subscription. A successful HTTP read alone never produces a connected status.
+
+### Measurement contract
+
+The existing driver timers and load generator are retained. New observations are from an init script in disposable Chromium only. `performance.timeOrigin + performance.now()` correlates browser documents. Direct timings begin just before commanding navigation. Actual user timings begin in capture phase on the visible link's activation. The directory leg and the entire two-action journey are measured separately in Node. Browser and driver percentiles are computed independently, without subtracting clocks across processes.
+
+- Record document and route response, script availability, first React root commit, session and ticket requests, unread and reconciliation calls, commit containing the expected message, DOM observation and first hit test. The route must match the exact room and the article must match its fictional message ID. Viewport requires foreground, nonzero size, centre-height hit testing and stable top across two animation frames. This approximates scroll settling and a paint opportunity. It cannot prove physical display or rule out later movement. The cold unread window may intentionally show an earlier message.
+- Composer readiness observes the enabled writable textarea. Transport and Socket.IO connection, outgoing room request, matching subscription ID and successful ACK are separate. Polling and WebSocket listeners can observe adjacent callbacks in different order. A reused socket can predate the measured click. Complete readiness is the latest of target viewport, composer, ACK and connected UI. Long tasks, root commits, heap, DOM and service counters are diagnostic samples. First commit approximates hydration or transition. Admission, metadata and history share an authorised response. Controller publication is bounded by response and commit where observable. No internal production marks are installed.
+- Resource timing, fetch and Playwright response observations overlap. Response listeners survive document reloads. Counts are scoped to the observed windows, so a request can start in the directory and complete after the click. Two unread or reconcile requests can serve initial authority and subsequent subscription convergence. Report subscription retries and document retries separately. No successful slow operation is trimmed. A failed navigation preserves its trace and stops the run. Safety exercises and pilots are separate from the steady cohorts.
+
+### Production Chromium results
+
+Chromium 157.0.8103.79, desktop 1440 × 1000 and mobile 390 × 844. C1 applies CDP 2× CPU throttling to mobile. Each D/M run includes one cold open, 100 live messages, 50 direct B and 50 direct A returns with older history, 50 directory B and 50 directory A returns. C1 has 30 of each navigation and history case. Twelve pairs per minute and 24 live sends per minute preserve 031A's offered pace. All five runs completed. The last two travel columns include **Back to Chat Rooms**, waiting for the target link, clicking it and waiting for browser readiness. They exclude human decision time.
+
+| Run, p95 ms | Direct B original | Direct A original | Open B viewport | Open B complete | Open A viewport | Open A complete | Travel B | Travel A | Live | Older |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| D1 | 1531 | 819 | 315 | 434 | 524 | 681 | 1196 | 1312 | 430 | 483 |
+| D2 | 1177 | 701 | 417 | 547 | 490 | 629 | 1478 | 1292 | 383 | 375 |
+| M1 | 1536 | 832 | 428 | 561 | 520 | 650 | 1288 | 1284 | 443 | 528 |
+| M2 | 1301 | 932 | 429 | 533 | 573 | 765 | 1320 | 1495 | 544 | 714 |
+| C1 | 2375 | 1281 | 484 | 1361 | 570 | 960 | 2330 | 1517 | 568 | 935 |
+| Desktop pooled | 1504 | 798 | 320 | 518 | 510 | 653 | 1399 | 1295 | 425 | 426 |
+| Mobile pooled | 1411 | 926 | 428 | 535 | 560 | 728 | 1301 | 1354 | 503 | 613 |
+
+Pooled values use raw observations and nearest rank. Below, values are **minimum / median / p95 / p99 / maximum** in ms. Omit p99 below 100 observations. Pooled desktop and mobile each have 100 samples per row, 200 for live. Constrained has 30 and 100 respectively.
+
+| Operation | Desktop | Mobile | Constrained |
+| --- | --- | --- | --- |
+| Direct switch | 794 / 931 / 1504 / 11285 / 11342 | 795 / 948 / 1411 / 7565 / 11353 | 1740 / 1844 / 2375 / – / 12181 |
+| Direct return | 515 / 626 / 798 / 941 / 1350 | 522 / 679 / 926 / 10831 / 10899 | 1150 / 1199 / 1281 / – / 1308 |
+| Open viewport | 148 / 218 / 320 / 454 / 673 | 162 / 194 / 428 / 456 / 613 | 266 / 297 / 484 / – / 1235 |
+| Open complete | 256 / 316 / 518 / 10264 / 10284 | 239 / 295 / 535 / 694 / 10249 | 380 / 410 / 1361 / – / 10275 |
+| Return viewport | 199 / 260 / 510 / 530 / 546 | 227 / 480 / 560 / 601 / 605 | 444 / 527 / 570 / – / 578 |
+| Return complete | 347 / 404 / 653 / 695 / 701 | 341 / 608 / 728 / 781 / 10197 | 825 / 871 / 960 / – / 1428 |
+| Both actions to B | 631 / 717 / 1399 / 10637 / 10650 | 635 / 712 / 1301 / 7544 / 10636 | 1268 / 1337 / 2330 / – / 11116 |
+| Both actions to A | 602 / 811 / 1295 / 1357 / 1378 | 585 / 1250 / 1354 / 10641 / 10904 | 1359 / 1407 / 1517 / – / 1996 |
+| Live recipient | 271 / 316 / 425 / 593 / 1037 | 274 / 319 / 503 / 791 / 1008 | 402 / 489 / 568 / 1544 / 1990 |
+| Older history | 277 / 355 / 426 / 631 / 652 | 316 / 386 / 613 / 803 / 956 | 713 / 774 / 935 / – / 957 |
+
+#### Comparison with the reviewed qualification
+
+The historical switch included live readiness. The exact-row and directory columns are new measures. No percentage improvement is inferred between different operations.
+
+| Metric in ms, p95 unless stated | Desktop 031A | Desktop 031B | Mobile 031A | Mobile 031B |
+| --- | --- | --- | --- | --- |
+| Warm direct switch, original | 3430 | 1504 | 1383 | 1411 |
+| Direct viewport after connected wait, original | 3451 | 1523 | 1400 | 1433 |
+| Previous room, original | 968 | 798 | 770 | 926 |
+| Live visibility | 404 | 425 | 430 | 503 |
+| Older history | 412 | 426 | 437 | 613 |
+| Maximum original switch | 14846 | 11342 | 11740 | 11353 |
+| Initial authorised content, direct | — | 959 | — | 1114 |
+| Connected status, direct | — | 1252 | — | 1269 |
+| Subscription ACK, direct | — | 1102 | — | 1044 |
+| Actual Open chat, exact row | — | 320 | — | 428 |
+
+031A constrained live p95 was 624 ms with no comparable navigation cohort. Five cold starts cannot establish a reliable cold p95.
+
+| Browser stage p95 ms | Desktop direct | Desktop Open | Mobile direct | Mobile Open | C1 direct | C1 Open |
+| --- | --- | --- | --- | --- | --- | --- |
+| Unread headers | 878 | 244 | 986 | 364 | 1612 | 387 |
+| First reconciliation end | 938 | 289 | 1082 | 406 | 1672 | 427 |
+| Target commit | 952 | 303 | 1105 | 416 | 1809 | 451 |
+| First authorised row hit | 959 | 313 | 1114 | 426 | 1833 | 469 |
+| Stable viewport | 966 | 320 | 1123 | 428 | 1872 | 484 |
+| Composer | 956 | 310 | 1110 | 420 | 1824 | 463 |
+| Subscription ACK | 1102 | 370 | 1044 | 384 | 1938 | 1090 |
+| Connected UI | 1252 | 518 | 1269 | 535 | 2266 | 1361 |
+| Node through assertions | 1531 | 899 | 1446 | 943 | 2417 | 1514 |
+
+Document end p95 was 86/104/80 ms and route headers 69/40/25 ms (desktop/mobile/C1). Direct socket establishment p95 was 1049/985/1850 ms. An Open chat measurement often overlaps a directory connection already in progress. Summing percentiles would double count parallel work.
+
+#### Tails, resources and correctness
+
+All 925 timed opens across the five final runs completed. Each had one room subscription and one socket at inspection. Each directory click issued one route fetch. The server received one subscription per opening. The 500 live observations saw no duplicate expected rows or unconfirmed delivery. Timed opens recorded zero timeouts, failed operations, subscription retries, 503s, failed fetches or aborts in the observed windows. These counts exclude deliberate fault injection. The five cold driver samples were 1470, 1031, 1056, 988 and 1698 ms in D1/D2/M1/M2/C1 order.
+
+All 14 openings over five seconds are accounted for below. Numbers are driver through assertions / target viewport / ACK in ms. Every affected connection eventually showed connected UI. No ticket endpoint rejection, sustained socket timeout or unrelated room wait was needed to explain them.
+
+| Run | Direct, post-ticket 429 with 10 s cooldown | Direct, initial session 429 and bounded fixture reload | Open chat, directory session cooldown |
+| --- | --- | --- | --- |
+| D1 | 11371 / 749 / 10760 | 7504 / 7035 / 6950 | 10323 / 221 / 10120 |
+| D2 | 11312 / 715 / 10738 | 7106 / 6812 / 6811 | 10316 / 217 / 10101 |
+| M1 | 11380 / 771 / 10788 | 7614 / 6879 / 6865 | 10287 / 190 / 10105 |
+| M2 | — | returns 10890 / 10658 / 10505 and 10938 / 10709 / 10538 | return 10264 / 251 / 9994 |
+| C1 | 12227 / 1521 / 11638 | — | 10349 / 484 / 10098 |
+
+Thirteen opening windows saw a session 429. The M2 return inherited the ten-second wait from a 429 received 266 ms into the preceding directory visit. Four additional directory legs exceeded five seconds. D1/D2/M1 took 6666/6704/6645 ms after a six-second Retry-After, M2 took 10472 ms after ten seconds. All four recovered via **Check access again**. The first three direct reloads above had six-second deadlines, M2's two had ten seconds. In the slowest C1 case the document ended at 53 ms, ticket headers arrived at 1347 ms, socket at 11595 ms and live status at 11798 ms. The original driver took 12181 ms. Long waits remain possible even though normal user clicks are faster.
+
+| HTTP calls started in the final document during B opens | Session | Ticket | Unread | Reconcile | Route | Already connected at activation |
+| --- | --- | --- | --- | --- | --- | --- |
+| Desktop direct / Open | 204 / 4 | 102 / 2 | 202 / 202 | 200 / 200 | 0 / 100 | 0 / 19 |
+| Mobile direct / Open | 202 / 2 | 101 / 1 | 201 / 201 | 200 / 200 | 0 / 100 | 0 / 94 |
+| C1 direct / Open | 62 / 2 | 31 / 1 | 61 / 61 | 60 / 60 | 0 / 30 | 0 / 29 |
+
+The desktop/mobile/C1 directory legs themselves saw 291/287/60 session responses and 199/198/60 ticket responses before the link was ready. A new document on that leg remains costly. No claim of zero tickets for the entire trip. Peak sampled JS heap across room trace endpoints was 382/476/468 MiB. User return DOM peaks were 850/850/853 elements. These are snapshot values across navigations with Chromium GC. Retained size was not measured. Direct B long task counts were 0/1/2, Open B 0/0/3. Larger A returns generated more work. No accumulating service subscriptions were observed. The measurements do not establish long-term listener or controller retention.
+
+Each run separately exercised browser history and empty draft on re-entry, leaving B during a held reconciliation before opening C, an injected 503 ticket failure with independently authorised HTTP content (389–675 ms) and subsequent live recovery (1738–2083 ms from start), removal on back and a suspended room. A mutation observer checked for transient visible restoration of the removed member's target. The controlled controller tests retire previous visits during success, 429, 503 and network failures and reject old ACKs after sign-out, expiry or account change. These tests run with existing test discovery. The full browser timing profiles remain local.
+
+Development attempts are separate. Two desktop diagnostics (one before and one after the routing change) timed out at the exact-row check on return despite connected status. A row at 904–997 px was not hit-testable. Setup now waits for an actionable unread control when unread status is present before marking read. No scroll override was added to the timed open. The precise layout race was not established. A constrained pilot failed on a missing test-transpiler helper in the removal observer and passed after fixing its injection. These failures are outside the five full passes.
+
+### Reproduction
+
+Use the isolated environment and `$ports` and `$growth` definitions in the 031A reproduction above, with disposable PostGIS, synthetic identities and integrations disabled. Retain separate private output paths. Browser results are timestamped under `dist/performance/qualification/031b-<profile>-*/browser.json`. The raw sample arrays, per-navigation response statuses, counts, stage traces, failures and timeouts accompany the summary. The local production build ID was `0tCvAgwPiNreZyEMOdQqP`. Runtime digest `4b10453cdfb7ae6ed1a1c3937c014d02f5b3cdca0d63381b571b763d9c9f7c9b` identifies the measured workspace for the five full browser runs and group profiles. Final review restored the document-relative Request, Response and AfterResponse fields after the original viewport timer, scoped selectors to the message history and visible room composer, and made the recorded one-socket check an assertion. All three pilots passed again with those checks (digest `70c2b3be664532b26d846fdde3e934458dc26c8310a926c35b3aa1d23092aeac` before the final unit-test type guard). The full cohorts used the same application build, with the earlier probe and the room as the sole writable composer. No full cohorts were rerun for the test-only changes.
+
+```powershell
+$run = 'qualification/031b-' + [guid]::NewGuid().ToString('N')
+npm run build
+npm run realtime:build
+$env:CHAT_PERF_PILOT = '1'
+$env:CHAT_PERF_VIEWPORT = 'desktop'
+npm run chat:perf:browser
+# Optional 30-pair diagnostic with five live observations
+$env:CHAT_PERF_TRACE = '1'
+npm run chat:perf:browser
+$env:CHAT_PERF_TRACE = '0'
+$env:CHAT_PERF_PILOT = '0'
+foreach ($profile in 'desktop','mobile','constrained','desktop','mobile') {
+    $env:CHAT_PERF_VIEWPORT = $profile
+    npm run chat:perf:browser
+    if ($LASTEXITCODE) { throw "Review browser qualification failure" }
+}
+npm run chat:perf:qualification -- --level smoke @ports --output "$run-smoke"
+npm run chat:perf:qualification -- --level moderate @ports --output "$run-moderate"
+npm run chat:perf:qualification -- --level growth @growth @ports --output "$run-growth"
+npm run chat:perf:qualification -- --level growth @growth @ports --recipient-mode all --output "$run-all"
+npm run chat:perf:qualification -- --level soak @ports --output "$run-soak"
+```
+
+### Realtime regression checks
+
+The same local production build and isolated PostGIS fixture ran the existing group harness. D/P means distributed/popular. The 250-user all-recipient correctness run sends at its own deliberately bounded rate. It does not measure throughput at six messages per second.
+
+| Scenario | D/P visibility p95 ms | D/P visibility p99 ms | Confirmed / expected | Harness outcome |
+| --- | --- | --- | --- | --- |
+| Smoke | 342 / 209 | small sample | 45 / 45 | PASS |
+| 100 at 4/s | 206 / 251 | 229 / 314 | 1440 / 1440 | PARTIAL |
+| 100 at 4/s repeat | 183 / 257 | 189 / 339 | 1440 / 1440 | PASS |
+| 250 at 6/s | 216 / 519 | 244 / 616 | 2158 / 2158 | PASS |
+| 250 all recipients | 611 / 2515 | 689 / 2590 | 988 / 988 | PASS for correctness |
+| 50 for 900 s | 173–196 / 184–234 | — | 1800 / 1800 | PASS |
+
+The first 100-user run missed the separate popular read objective, 216 ms p95 on 33 observations versus 200 ms. Its median was 81 ms with no sampled database lock waits. The repeat produced 145 ms p95. The reason for that variation is unproven. At 250 the limiter rejected 11 pin updates and one submit, leaving 1079 commits. The all-recipient popular phase confirmed 249 peers on each of two sends, with 346 late observations. Correctness held, but full fan-out is expensive. No missing or duplicate views were reported. The sampled, extended and all modes and server algorithms are unchanged. Extended throughput was not requalified. All six runs verified runtime identity and cleanup. Both disposable databases had zero remaining test resources at teardown and the owned container was removed.
+
+### Local validation and decision
+
+| Command or check | Result |
+| --- | --- |
+| `npm run lint`, `chat:typecheck`, `realtime:typecheck`, `realtime:client:typecheck`, `messaging:typecheck`, `deploy:typecheck` and `perf:typecheck` | Passed. The client check required an explicit assertion for an optional test method |
+| `npm test` and `npm run perf:test` | 3616 and 165 passed, zero skips |
+| `npm run build` and `npm run realtime:build` | Passed, also rebuilt in assurance |
+| `node --import tsx --test --test-concurrency=1 tests/integration/realtime-room-*.test.ts` | 33 passed |
+| `npm run chat:test:live` and `npm run chat:test:replies:browser` | 12 and 25 passed |
+| `npm run chat:test:safeguarding` and `npm run chat:test:safeguarding-alerts` | One each passed |
+| `npm run chat:test:directory` | 23 passed after setting the required `CHAT_DIRECTORY_BROWSER_WEB_URL` to the loopback web URL. First attempt stopped at fixture setup |
+| `npm run chat:test:assurance` | 4 assurance, 4 storage, 2 monitoring and 1 browser passed. Compose services removed |
+| `git diff --check` | Passed |
+
+**CHAT-R73 PARTIALLY RESOLVED.** Both ordinary Open chat and prior-room return pass the desktop and mobile p95 targets. Direct complete readiness, both actions together and constrained history still miss their respective objectives. No unexplained five-second tail remains in the completed cohorts. Immediate reappearance, duplicate subscriptions and wrong-room results were not observed in the tested scenarios. Longer retention profiling and broader device testing remain open. **CHAT-R72 RESOLVED** for standard sampled load and **CHAT-R74 RESOLVED** for configurable verification. Keep release approval separate from CI and retain the previous staging limits.

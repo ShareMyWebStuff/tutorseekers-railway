@@ -6,7 +6,8 @@ import { join } from "node:path";
 import { replyEnvironment } from "../../tests/chat-reply-test-helpers";
 import { moderationBrowserFixture } from "../../tests/browser/chat-moderation-browser-fixture";
 import { outputPath, writePrivateJson } from "./safety";
-import { browserProbe, deliveryStages, quantiles } from "./group-probe";
+import { journeys, navigationSummary, navigationSafety } from "./group-navigation";
+import { navigationProbe, browserProbe, deliveryStages, quantiles } from "./group-probe";
 import { capturePerformanceRuntime } from "./runtime-manifest";
 
 const profile = process.env.CHAT_PERF_VIEWPORT ?? "desktop";
@@ -14,7 +15,9 @@ const pilot = process.env.CHAT_PERF_PILOT === "1";
 const mobile = profile !== "desktop";
 const rate = profile === "constrained" ? 2 : 1;
 const samples = pilot ? 5 : 100;
-const nav = pilot ? 1 : rate === 1 ? 30 : 0;
+const diagnostic = pilot && process.env.CHAT_PERF_TRACE === "1";
+const nav = pilot ? (diagnostic ? 30 : 1) : rate === 1 ? 50 : 30;
+const userCount = diagnostic ? 2 : nav;
 
 test("production foreground room delivery and navigation", { timeout: 1200000 }, async (t) => {
   assert(["mobile", "desktop", "constrained"].includes(profile));
@@ -39,7 +42,9 @@ test("production foreground room delivery and navigation", { timeout: 1200000 },
   const subscriptions = () => f.service().rooms.getDiagnostics().received;
   const session = await context.newCDPSession(page);
   await session.send("Emulation.setCPUThrottlingRate", { rate });
-  await page.addInitScript({ content: "(()=>{const __name=x=>x;(" + browserProbe.toString() + ")()})()" });
+  await page.addInitScript({
+    content: "(()=>{const __name=x=>x;(" + browserProbe.toString() + ")();(" + navigationProbe.toString() + ")()})()",
+  });
   const history = page.getByRole("region", { name: "Room message history", exact: true });
   const article = (key: string) => history.locator('article[data-message-id="' + key + '"]');
   const report = () => page.evaluate(() => Reflect.get(window, "roomProbe").report());
@@ -59,31 +64,7 @@ test("production foreground room delivery and navigation", { timeout: 1200000 },
     timeouts = 0,
     duplicates = 0;
   const usage: unknown[] = [];
-  const open = async (room: string, key: string, label: string) => {
-    const start = performance.now();
-    await Promise.all([
-      f.openChat(page, room),
-      article(key)
-        .waitFor()
-        .then(() => record(label + "Dom", performance.now() - start)),
-    ]);
-    record(label, performance.now() - start);
-    await page.waitForFunction(() => {
-      const history = document.querySelector('[aria-label="Room message history"]');
-      return !!history && [...history.querySelectorAll("article[data-message-id]")].some(el => {
-        const box = el.getBoundingClientRect();
-        return box.height > 0 && el.contains(document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2));
-      });
-    });
-    record(label + "Viewport", performance.now() - start);
-    const timing = await page.evaluate(() => {
-      const nav = performance.getEntriesByType("navigation")[0] as PerformanceNavigationTiming;
-      return [nav.requestStart, nav.responseEnd - nav.requestStart, performance.now() - nav.responseEnd];
-    });
-    record(label + "Request", timing[0]);
-    record(label + "Response", timing[1]);
-    record(label + "AfterResponse", timing[2]);
-  };
+  const { open, users, traces, directories } = journeys(f, page, record);
   let startCounters, finishCounters;
   try {
     await measure("directory", async () => {
@@ -101,7 +82,9 @@ test("production foreground room delivery and navigation", { timeout: 1200000 },
     await markRead();
     // Opening an unread room pins its historical window even after marking
     // it read. Explicitly enter the live window before producing traffic.
-    await history.evaluate((el) => { el.scrollTop = 0; });
+    await history.evaluate((el) => {
+      el.scrollTop = 0;
+    });
     await measure("latest", async () => {
       await page.getByRole("button", { name: "Jump to latest", exact: true }).click();
       await article(peers[0]).waitFor({ state: "detached" });
@@ -151,7 +134,15 @@ test("production foreground room delivery and navigation", { timeout: 1200000 },
     phase = "navigate";
     // Establish the latest window for repeated older-page checks. Otherwise
     // navigation intentionally restores the first unread message instead.
-    if (nav) await markRead();
+    if (nav) {
+      await page.waitForFunction(
+        () =>
+          !document.querySelector('[aria-label="Room unread messages"] span') ||
+          !document.querySelector<HTMLButtonElement>('[aria-label="Room unread messages"] button:last-of-type')
+            ?.disabled,
+      );
+      await markRead();
+    }
     // Two document connections per cycle plus foreground recovery. Offer
     // twelve cycles per minute within the 30-ticket session budget.
     let nextCycle = performance.now();
@@ -196,6 +187,8 @@ test("production foreground room delivery and navigation", { timeout: 1200000 },
         }
       }
     }
+    phase = "user";
+    await users(id, peers.at(-1)!, other, control, userCount);
     phase = "interaction";
     if (nav) {
       const editor = page.getByRole("textbox", { name: "Message", exact: true });
@@ -226,8 +219,10 @@ test("production foreground room delivery and navigation", { timeout: 1200000 },
         await page.getByRole("button", { name: "Return to latest messages", exact: true }).waitFor();
       });
     }
-    assert.equal(subscriptions(), 1 + 2 * nav);
+    assert.equal(subscriptions(), 1 + 2 * (nav + userCount));
     assert.equal(f.service().rooms.getDiagnostics().subscriptions, 1);
+    phase = "safety";
+    await navigationSafety(f, page, record);
     phase = "complete";
   } catch (error) {
     failures++;
@@ -235,7 +230,7 @@ test("production foreground room delivery and navigation", { timeout: 1200000 },
     throw error;
   } finally {
     const summary = Object.fromEntries(Object.entries(rows).map(([key, values]) => [key, quantiles(values)]));
-    await writePrivateJson(join(outputPath("qualification/031a-" + profile + "-" + Date.now()), "browser.json"), {
+    await writePrivateJson(join(outputPath("qualification/031b-" + profile + "-" + Date.now()), "browser.json"), {
       digest: manifest.sha256,
       commit: manifest.git.commit,
       build: manifest.buildId,
@@ -252,6 +247,10 @@ test("production foreground room delivery and navigation", { timeout: 1200000 },
       authMs,
       planned: samples,
       navigation: nav,
+      rows,
+      directories,
+      traces,
+      accounting: navigationSummary(traces),
       summary,
       usage,
       startCounters,

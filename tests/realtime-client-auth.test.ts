@@ -202,3 +202,48 @@ test("repeated invalid socket authentication revalidates the session and never r
   assert(fixture.sockets.every((socket) => socket.authTicket === undefined));
   assert.equal(JSON.stringify(fixture.controller.getSnapshot()).includes("private exception"), false);
 });
+
+test("rate-limited post-ticket verification gates replacement tickets and repeats both checks", async t => {
+  let checks = 0;
+  const f = clientFixture(t, { revalidateSession: async (): Promise<RealtimeAuthentication> => ++checks === 1
+    ? { status: "error", retryAfterMs: 8000 }
+    : { status: "authenticated", userId: "member-a", sessionId: "session-a", expiresAt: f.clock.now()+3_600_000 } });
+  f.controller.start(); f.authenticate(); await flushWork();
+  f.controller.reconnect();
+  await f.clock.advance(7999);
+  assert.equal(f.requests.length, 1);
+  assert.equal(f.sockets.length, 0);
+  await f.clock.advance(1); await flushWork();
+  assert.equal(f.requests.length, 2);
+  assert.equal(checks, 3);
+  assert.equal(f.sockets.length, 1);
+});
+
+test("sign-out during session backoff retires the old navigation's connection attempt", async t => {
+  const f = clientFixture(t, { revalidateSession: async () => ({status:"error", retryAfterMs:8000}) });
+  f.controller.start(); f.authenticate(); await flushWork();
+  f.controller.suspendForSignOut();
+  await f.clock.advance(10000);
+  assert.equal(f.requests.length, 1);
+  assert.equal(f.sockets.length, 0);
+});
+
+for (const transition of ["account change", "sign-out", "expiry"] as const) {
+  test("room acknowledgement cannot cross " + transition, async t => {
+    const f = clientFixture(t);
+    const socket = await f.connect();
+    const request = { roomId: crypto.randomUUID(), subscriptionId: crypto.randomUUID() };
+    const held = deferred<typeof request & { ok: true }>();
+    let sent = 0;
+    Object.assign(socket, { subscribeRoom: () => { sent++; return held.promise; } });
+    assert(f.controller.subscribeRoom);
+    const response = f.controller.subscribeRoom(request);
+    assert.equal(sent, 1);
+    if (transition === "account change") f.authenticate({ userId: "member-b", sessionId: "session-b" });
+    else if (transition === "sign-out") f.controller.suspendForSignOut();
+    else await f.clock.advance(3_600_001);
+    held.resolve({ ok: true, ...request });
+    assert.equal(await response, null);
+    assert.equal(socket.connected, false);
+  });
+}

@@ -1,3 +1,282 @@
+// Installed before application code in a disposable fictional browser context.
+// IDs stay inside the page. Only bounded numeric/enum diagnostics are exported.
+export function navigationProbe() {
+  type Target = { room: string; key: string; epoch: number; document: number };
+  const field = "ts-navigation-target";
+  let target: Target | undefined;
+  let times: Record<string, number> = {},
+    counts: Record<string, number> = {},
+    calls: { kind: string; start: number; end: number; status: number; retry: number }[] = [];
+  let ack = "",
+    sid = "",
+    live = false,
+    frame = 0,
+    previousTop: number | undefined;
+  const elapsed = () => performance.timeOrigin + performance.now() - (target?.epoch ?? 0);
+  const tick = (key: string) => {
+    if (target) times[key] ??= elapsed();
+  };
+  const count = (key: string) => {
+    if (target) counts[key] = (counts[key] ?? 0) + 1;
+  };
+  const match = () => target && location.pathname === "/chat-rooms/" + target.room + "/chat";
+  function start(value: Target) {
+    times = {};
+    counts = {};
+    calls = [];
+    ack = "";
+    sid = "";
+    previousTop = undefined;
+    target = value;
+    if (live) times.reused = 0;
+  }
+  const raw = sessionStorage.getItem(field);
+  if (raw) {
+    start(JSON.parse(raw));
+    tick("script");
+  }
+  const arm = (room: string, key: string, click: boolean) => {
+    const begin = () => {
+      start({ room, key, epoch: performance.timeOrigin + performance.now(), document: performance.timeOrigin });
+      sessionStorage.setItem(field, JSON.stringify(target));
+    };
+    if (click) document.addEventListener("click", begin, { once: true, capture: true });
+    else begin();
+  };
+  function packet(value: unknown, out: boolean) {
+    if (typeof value !== "string") return;
+    for (const item of value.split("\x1e")) {
+      if (!out && item.startsWith("40{")) {
+        live = true;
+        tick("socket");
+      }
+      if (!target || !item.startsWith(out ? "42" : "43")) continue;
+      const first = item.indexOf("[");
+      if (first < 0) continue;
+      const id = item.slice(2, first);
+      try {
+        const parts = JSON.parse(item.slice(first));
+        if (out && parts[0] === "chat:room:subscribe" && parts[1]?.roomId === target.room) {
+          tick("subscribe");
+          count("subscribe");
+          ack = id;
+          sid = parts[1].subscriptionId;
+        }
+        if (
+          !out &&
+          ack &&
+          id === ack &&
+          parts[0]?.ok === true &&
+          parts[0].roomId === target.room &&
+          parts[0].subscriptionId === sid
+        )
+          tick("ack");
+      } catch {
+        /* Ignore other transport packets. */
+      }
+    }
+  }
+  const wsSend = WebSocket.prototype.send;
+  WebSocket.prototype.send = function (value) {
+    packet(value, true);
+    return wsSend.call(this, value);
+  };
+  window.WebSocket = new Proxy(WebSocket, {
+    construct(base, args) {
+      const socket = Reflect.construct(base, args) as WebSocket;
+      tick("transport");
+      socket.addEventListener("message", (e) => packet(e.data, false));
+      socket.addEventListener("close", () => {
+        live = false;
+        count("disconnect");
+      });
+      return socket;
+    },
+  });
+  const xhr = XMLHttpRequest.prototype.send;
+  XMLHttpRequest.prototype.send = function (body) {
+    packet(body, true);
+    this.addEventListener(
+      "load",
+      () => {
+        if (this.responseURL.includes("/socket.io/") && (!this.responseType || this.responseType === "text"))
+          packet(this.responseText, false);
+      },
+      { once: true },
+    );
+    return xhr.call(this, body);
+  };
+  const fetch = window.fetch;
+  window.fetch = async (...args) => {
+    const input = args[0];
+    const u = new URL(input instanceof Request ? input.url : String(input), location.href);
+    const path = u.pathname;
+    const own = target && path.startsWith("/api/chat-rooms/" + target.room + "/");
+    const kind =
+      path === "/api/auth/get-session"
+        ? "session"
+        : path === "/api/realtime/ticket"
+          ? "ticket"
+          : own && path.endsWith("/messages")
+            ? "history"
+            : own && path.endsWith("/messages/reconcile")
+              ? "reconcile"
+              : own && path.endsWith("/unread")
+                ? "unread"
+                : target && path === "/chat-rooms/" + target.room + "/chat"
+                  ? "route"
+                  : path.startsWith("/api/chat-rooms/")
+                    ? "other"
+                    : "";
+    if (!kind || !target) return fetch(...args);
+    const owner = target;
+    const row = { kind, start: elapsed(), end: 0, status: 0, retry: 0 };
+    if (calls.length < 96) calls.push(row);
+    tick(kind + "Start");
+    count(kind);
+    try {
+      const result = await fetch(...args);
+      if (owner === target) {
+        row.status = result.status;
+        row.end = elapsed();
+        if (result.status === 429) {
+          count("limited");
+          row.retry = Number(result.headers.get("retry-after") ?? result.headers.get("x-retry-after")) || 0;
+        } else if (result.status === 503) count("unavailable");
+        else if (!result.ok) count("failed");
+        if (result.ok) tick(kind + "Headers");
+      }
+      return result;
+    } catch (error) {
+      if (owner === target) {
+        count(error instanceof Error && error.name === "AbortError" ? "cancelled" : "failed");
+        row.end = elapsed();
+      }
+      throw error;
+    }
+  };
+  new PerformanceObserver((list) => {
+    if (!target) return;
+    for (const item of list.getEntries()) {
+      const offset = performance.timeOrigin - target.epoch;
+      if (offset + item.startTime < 0) continue;
+      if (item.entryType === "longtask") {
+        count("longTasks");
+        counts.busyMs = (counts.busyMs ?? 0) + item.duration;
+        continue;
+      }
+      const url = new URL(item.name, location.href);
+      const path = url.pathname,
+        end = offset + (item as PerformanceResourceTiming).responseEnd;
+      if (path.includes("/socket.io/"))
+        times.transport = Math.min(times.transport ?? Infinity, offset + item.startTime);
+      if (path.endsWith(".js") && times.content === undefined) times.js = Math.max(times.js ?? 0, end);
+      if (path.endsWith("/" + target.room + "/messages")) times.historyEnd ??= end;
+      if (path.endsWith("/" + target.room + "/messages/reconcile")) times.reconcileEnd ??= end;
+      if (path.endsWith("/" + target.room + "/unread")) times.unreadEnd ??= end;
+      if (path.endsWith("/get-session")) times.sessionEnd ??= end;
+      if (path.endsWith("/realtime/ticket")) times.ticketEnd ??= end;
+    }
+  }).observe({ entryTypes: ["resource", "longtask"] });
+  const article = () =>
+    match()
+      ? document.querySelector<HTMLElement>('[aria-label="Room message history"] article[data-message-id="' + target!.key + '"]')
+      : null;
+  const commit = () => {
+    if (!target) return;
+    count("commits");
+    tick("firstCommit");
+    if (article()) tick("commit");
+  };
+  const inspect = () => {
+    if (!match()) return;
+    const found = article();
+    if (found && times.dom === undefined) {
+      tick("dom");
+      const owner = target;
+      const check = () => {
+        if (target !== owner || !match()) return;
+        const el = article();
+        if (!el) {
+          previousTop = undefined;
+          frame = requestAnimationFrame(check);
+          return;
+        }
+        const b = el.getBoundingClientRect();
+        const visible =
+          !document.hidden &&
+          b.width > 0 &&
+          b.height > 0 &&
+          [0.5, 0.25, 0.75].some((f) => el.contains(document.elementFromPoint(b.x + b.width * f, b.y + b.height / 2)));
+        if (!visible) {
+          counts.offscreenTop = Math.round(b.top);
+          counts.offscreenBottom = Math.round(b.bottom);
+          const h = el.closest('[aria-label="Room message history"]');
+          if (h) {
+            counts.gap = Math.round(h.scrollHeight - h.scrollTop - h.clientHeight);
+            counts.historyBottom = Math.round(h.getBoundingClientRect().bottom);
+            counts.divider = Number(!!h.querySelector("[data-unread-divider]"));
+          }
+        }
+        if (visible) {
+          tick("content");
+          if (previousTop === b.top) {
+            tick("viewport");
+            return;
+          }
+        }
+        previousTop = visible ? b.top : undefined;
+        frame = requestAnimationFrame(check);
+      };
+      frame = requestAnimationFrame(check);
+    }
+    if (found && document.querySelector("textarea#room-message:enabled:not([readonly])")?.getClientRects().length)
+      tick("composer");
+    if (
+      times.ready === undefined &&
+      found &&
+      [...document.querySelectorAll("p[role=status]")].some(
+        (el) => el.textContent === "Live updates connected" && el.getClientRects().length > 0,
+      )
+    )
+      tick("ready");
+  };
+  new MutationObserver(inspect).observe(document, {
+    characterData: true,
+    childList: true,
+    subtree: true,
+    attributes: true,
+    attributeFilter: ["disabled", "readonly"],
+  });
+  function snapshot() {
+    const nav = performance.getEntriesByType("navigation")[0] as PerformanceNavigationTiming;
+    if (target && nav && target.document !== performance.timeOrigin) {
+      const offset = performance.timeOrigin - target.epoch;
+      times.documentRequest = offset + nav.requestStart;
+      times.documentEnd = offset + nav.responseEnd;
+      times.domInteractive = offset + nav.domInteractive;
+    }
+    return {
+      times,
+      counts,
+      calls,
+      matched: !!article(),
+      dom: document.getElementsByTagName("*").length,
+      heap: Reflect.get(performance, "memory")?.usedJSHeapSize,
+    };
+  }
+  Reflect.set(window, "navigationProbe", {
+    arm,
+    commit,
+    snapshot,
+    stop() {
+      target = undefined;
+      cancelAnimationFrame(frame);
+      sessionStorage.removeItem(field);
+    },
+  });
+}
+
 // Installed by Playwright before page scripts. Keep monotonic times in this
 // document only. No message text, headers or URLs leave the observer.
 export function browserProbe() {
@@ -59,7 +338,12 @@ export function browserProbe() {
       inject: () => ++renderer,
       onCommitFiberUnmount() {},
       onCommitFiberRoot() {
-        if (target && events.commit === undefined && document.querySelector('article[data-message-id="' + target + '"]'))
+        Reflect.get(window, "navigationProbe")?.commit();
+        if (
+          target &&
+          events.commit === undefined &&
+          document.querySelector('article[data-message-id="' + target + '"]')
+        )
           record("commit");
       },
     });
@@ -143,7 +427,12 @@ export function deliveryStages(events: Record<string, number>) {
     const elapsed = events[b] - events[a];
     if (Number.isFinite(elapsed) && elapsed >= 0) stages[key] = elapsed;
   }
-  if (!(events.dom >= events.start) || stages.visible === undefined || stages.frameInterval === undefined || stages.layout === undefined)
+  if (
+    !(events.dom >= events.start) ||
+    stages.visible === undefined ||
+    stages.frameInterval === undefined ||
+    stages.layout === undefined
+  )
     throw Error("Unconfirmed viewport");
   return stages;
 }

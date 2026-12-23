@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { parseRetryAfterMs } from "../../lib/realtime/retry";
 import { authClient } from "../../lib/auth-client";
 import { createRealtimeController, type RealtimeAuthentication } from "../../lib/realtime/connection-controller";
 import { getRealtimeClientConfig } from "../../lib/realtime/config";
@@ -46,8 +47,20 @@ export function RealtimeProvider({ children }: { children: ReactNode }) {
   }, [authentication, session.refetch]);
 
   const revalidateSession = useCallback(async (signal: AbortSignal): Promise<RealtimeAuthentication> => {
-    const response = await authClient.getSession({ query: { disableCookieCache: true }, fetchOptions: { signal } });
+    let retryAfterMs: number | undefined;
+    const response = await authClient.getSession({
+      query: { disableCookieCache: true },
+      fetchOptions: {
+        signal,
+        onResponse({ response }) {
+          if (response.status !== 429) return;
+          const headers = response.headers;
+          retryAfterMs = parseRetryAfterMs(headers.get("retry-after") ?? headers.get("x-retry-after"), Date.now(), 1000);
+        },
+      },
+    });
     if (signal.aborted) return { status: "loading" };
+    if (retryAfterMs !== undefined) return { status: "error", retryAfterMs };
     if (response.error) return { status: response.error.status === 401 ? "unauthenticated" : "error" };
     const current = authenticatedSession(response.data);
     if (identityKey(current) !== confirmedIdentity.current) {

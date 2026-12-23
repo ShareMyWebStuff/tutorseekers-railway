@@ -269,3 +269,34 @@ test("a day of messages shares formatters while retaining distinct accessible ti
     Intl.DateTimeFormat = original;
   }
 });
+
+for (const result of ["success", 429, 503, "offline"] as const) {
+  test("A to B to C retires delayed history and reconciliation on " + result, async () => {
+    const a = fixture(), b = fixture(page(10, 15)), c = fixture(page(40, 45));
+    const pending = [];
+    const held = deferred<RoomMessagePage>();
+    for (const visit of [a, b]) {
+      await visit.controller.verify();
+      visit.controller.setDraft("Visit only");
+      let signal: AbortSignal | undefined;
+      visit.read((_query, owner) => { signal = owner; return held.promise; });
+      pending.push(visit === a ? visit.controller.older() : visit.controller.reconcileLive());
+      await Promise.resolve();
+      assert(signal);
+      visit.controller.stop();
+      assert(signal.aborted);
+      assert.equal(visit.controller.getSnapshot().draft, "");
+    }
+    await c.controller.verify();
+    const final = c.controller.getSnapshot();
+    const previous = [a, b].map(v => v.controller.getSnapshot());
+    if (result === "success") held.resolve(page(1, 9, "older"));
+    else held.reject(result === "offline" ? new TypeError("offline") : new RoomChatRequestError(result));
+    await Promise.all(pending);
+    for (const [index, visit] of [a, b].entries()) assert.equal(visit.controller.getSnapshot(), previous[index]);
+    assert.equal(c.controller.getSnapshot(), final);
+    assert.deepEqual(final.messages.map(m => m.id), page(40, 45).items.map(m => m.id));
+    assert.equal(final.draft, "");
+    c.controller.stop();
+  });
+}

@@ -77,7 +77,17 @@ class UnreadDividerViewport extends Component<DividerViewportProps, object, Divi
 
 /** All protected metadata and bodies arrive through the client transport. The
  * server shell contains neither, so a confirmed loss removes every DOM copy. */
-export function RoomChatWorkspace({ roomId, shell, scope, query }: { roomId: string; shell: RoomChatShell; scope: string; query: DirectoryQuery }) {
+type RoomWorkspaceProps = { roomId: string; shell: RoomChatShell; scope: string; query: DirectoryQuery };
+export function RoomChatWorkspace(props: RoomWorkspaceProps) {
+  // A hidden Activity disconnects effects but preserves state. Retire the
+  // entire controller tree on hide so a history restore starts with no rows,
+  // draft or old subscription and must pass the ordinary admission checks.
+  const [visit, setVisit] = useState(0);
+  useLayoutEffect(() => () => setVisit(previous => previous + 1), []);
+  return <RoomVisit key={visit} {...props} />;
+}
+
+function RoomVisit({ roomId, shell, scope, query }: RoomWorkspaceProps) {
   const [edits]=useState(createEditProjection);
   const [controller] = useState(() => createRoomChatController({...shell, awaitSubscription:true}, createRoomChatTransport(roomId, shell.context,edits)));
   const [unreadController] = useState(() => createRoomUnreadController(createRoomUnreadTransport(roomId, shell.context)));
