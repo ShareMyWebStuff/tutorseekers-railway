@@ -5,7 +5,7 @@ import type { Logger } from "./logger";
 // Fixed aggregate fields only. Diagnostic objects can contain richer internal
 // state; neither their arbitrary keys nor strings become operational labels.
 const fields = {
-  network: ["sockets", "transports", "tcpConnections"],
+  network: ["sockets", "transports", "tcpConnections", "roomSubscriptions", "joinedRoomSubscriptions"],
   delivery: ["slowConsumers", "unavailableBuffers"],
   pool: ["total", "idle", "waiting", "max"],
   sessions: ["socketCount", "sessionCount", "expiryCount", "validationTimerActive", "expiryTimerActive"],

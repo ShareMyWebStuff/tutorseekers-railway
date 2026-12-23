@@ -33,7 +33,7 @@ test("runtime observation is inert until started and keeps one cancellable repor
 test("only fixed finite aggregate fields enter logs, excluding identity, SQL, payloads and secrets", () => {
   const privateCanary = "private@example.test / body / session-token / SQL-values";
   const view = fixture({
-    network: () => ({ sockets: 4, transports: 5, tcpConnections: 6, userId: privateCanary }),
+    network: () => ({ sockets: 4, transports: 5, tcpConnections: 6, roomSubscriptions: 3, joinedRoomSubscriptions: 2, roomId: privateCanary, userId: privateCanary }),
     pool: () => ({ total: 2, idle: 1, waiting: 0, max: 5, connectionString: privateCanary, query: privateCanary }),
     sessions: () => ({ socketCount: 4, sessionCount: 2, validationTimerActive: true, sessionIds: [privateCanary] }),
     listener: () => ({ state: "listening", connectionCount: 1, payload: privateCanary }),
@@ -45,6 +45,8 @@ test("only fixed finite aggregate fields enter logs, excluding identity, SQL, pa
   view.observer.start(); view.observer.stop();
   assert.equal(view.records[0].event, "realtime_runtime_snapshot");
   const fields = view.records[0].fields!;
+  assert.equal(fields.network_roomSubscriptions, 3);
+  assert.equal(fields.network_joinedRoomSubscriptions, 2);
   assert.equal(fields.network_sockets, 4); assert.equal(fields.pool_waiting, 0); assert.equal(fields.presence_subscriptions, 10);
   assert.equal(fields.listener_state, "listening"); assert.equal(fields.email_ready, false); assert.equal(fields.push_accepted, 8);
   assert.equal(fields.cpuPercent, 25); assert.equal(fields.eventLoopP99Ms, 3); assert.equal(fields.rssBytes, 100);

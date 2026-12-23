@@ -20,6 +20,7 @@ export type RealtimeConfig = Readonly<{
   listenerRetryMaxMs: number;
   eventConcurrency: number;
   eventQueueMax: number;
+  roomMetricsEnabled?: boolean;
   push?: PushProcessorConfig;
   email?: EmailProcessorConfig;
 }>;
@@ -125,6 +126,7 @@ export function loadRealtimeConfig(environment: Readonly<Record<string, string |
     listenerRetryMaxMs: integerSetting(environment, "REALTIME_LISTENER_RETRY_MAX_MS", 30_000, 1_000, 60_000),
     eventConcurrency: integerSetting(environment, "REALTIME_EVENT_CONCURRENCY", 4, 1, 8),
     eventQueueMax: integerSetting(environment, "REALTIME_EVENT_QUEUE_MAX", 1_000, 1, 10_000),
+    ...(environment.OPERATIONAL_METRICS_ENABLED === "true" ? { roomMetricsEnabled: true } : {}),
     ...(environment.WEB_PUSH_ENABLED === undefined ? {} : { push: loadPushProcessorConfig(environment) }),
     ...(environment.EMAIL_NOTIFICATIONS_ENABLED === undefined ? {} : { email: loadEmailProcessorConfig(environment) }),
   });

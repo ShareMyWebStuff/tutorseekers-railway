@@ -314,7 +314,10 @@ export function createRealtimeServer<Events extends EventContract<Events> = Serv
     onUnavailable: () => { typing.invalidateAll(); presence.invalidateAll(); rooms.unavailable(); groupUnread.recover(); groupNotifications.recover(); moderation.recover(false); },
   });
   const observability = createRealtimeObservability(logger, {
-    network: () => ({ sockets: io.sockets.sockets.size, transports: io.engine.clientsCount, tcpConnections: connections.size }),
+    network: () => ({
+      sockets: io.sockets.sockets.size, transports: io.engine.clientsCount, tcpConnections: connections.size,
+      ...(config.roomMetricsEnabled ? rooms.getRoomCounts() : {}),
+    }),
     delivery: connectionManager.getDeliveryDiagnostics,
     pool: () => store.getPoolDiagnostics?.(),
     sessions: monitor.getDiagnostics,

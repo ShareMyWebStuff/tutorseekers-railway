@@ -141,6 +141,8 @@ Eligible tutors open **Dashboard → My Teaching Rooms → Create room**, enter 
 
 ## Deploy on Railway
 
+For group chat, start with [release readiness](docs/chat-release-readiness.md), follow the [Railway staging procedure](docs/chat-railway-staging.md) and record [manual acceptance](docs/chat-user-acceptance-testing.md).
+
 1. Add a PostgreSQL service that includes PostGIS. For a new database you can use the same `postgis/postgis:17-3.7` image as local development. Attach a Railway volume at `/var/lib/postgresql/data`. For a raw image, set `POSTGRES_DB`, `POSTGRES_USER` and a strong, unique `POSTGRES_PASSWORD` on the database service before first boot.
 2. Connect the web service to this repository's `main` branch, using the repository root. Generate its public HTTPS domain or attach your custom domain.
 3. Set the following variables on the **web service**.

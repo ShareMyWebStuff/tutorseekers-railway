@@ -535,6 +535,17 @@ export function createRoomSubscriptionManager(options: {
     },
     async reconcile() { roomTyping.invalidateAll(); occupancy?.invalidateAll(); let index = 0; for (const source of sources.values()) { invalidate([source], true, true); if (++index % 100 === 0) await setImmediate(); } },
     unavailable() { roomTyping.invalidateAll(); occupancy?.invalidateAll(); for (const source of sources.values()) if (source.view && current(source)) { source.view.noGrace = true; source.view.revision++; unavailable(source, source.view, "temporary"); schedule(source); } },
+    // Snapshot only. Count the bounded source map without copying it or
+    // keeping a second membership index. A join alone cannot prove access.
+    getRoomCounts() {
+      let roomSubscriptions = 0, joinedRoomSubscriptions = 0;
+      for (const { view } of sources.values()) {
+        if (!view) continue;
+        roomSubscriptions++;
+        if (view.joined) joinedRoomSubscriptions++;
+      }
+      return { roomSubscriptions, joinedRoomSubscriptions };
+    },
     getTypingDiagnostics: roomTyping.getDiagnostics,
     getVisibilityDiagnostics: () => Object.freeze({ ...visibilityCounts }),
     getDiagnostics: () => Object.freeze({ ...counts, sources: sources.size, subscriptions: [...sources.values()].filter(source => source.view).length, pending: pending.size, pendingSources: [...pending.values()].reduce((count, work) => count + work.entries.size, 0), pendingAcknowledgements: [...sources.values()].reduce((count, source) => count + (source.view?.acknowledgements.size ?? 0), 0), active, timerCount: Number(!!timer) + Number(!!coalesce), expiryEntries: expiries.size }),

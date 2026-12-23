@@ -17,7 +17,9 @@ Start with the [architecture](architecture.md), [deployment/readiness guide](pro
 | `*_processing_cycle`, `*_queue_snapshot` | Determine claims, acceptances/captures, retries, cancellation, deferral, finite failure and pending-age progress |
 | `slow_consumer_disconnected` | Only the affected connection exceeded packet/byte admission or had an unsupported SDK buffer shape; inspect the aggregate category and reconnect trend |
 
-Configured Railway deployment checks do not continuously monitor an already active service. Maintain independent ongoing probes with an owner and escalation route. [Railway healthchecks](https://docs.railway.com/deployments/healthchecks)
+[Group chat staging](../chat-release-readiness.md#chat-r73f--p2--pending-staging) can enable `OPERATIONAL_METRICS_ENABLED=true` separately on realtime. Existing snapshots then include `network_roomSubscriptions` (all current views including pending) and `network_joinedRoomSubscriptions` (joined subset). Compare with `network_transports` and `network_sockets` in an isolated cohort. `presence_subscriptions` counts a different feature. Missing fields mean unavailable, never zero. No counter proves access or captures every transient handover.
+
+Configured Railway checks continue after activation unless Serverless is enabled. Review effective restarts. Maintain independent ongoing probes with an owner and escalation route. [Railway healthchecks](https://docs.railway.com/deployments/healthchecks)
 
 Inspect only aggregate categories, counts, durations, categorical response status and bounded terminal metadata. Never attach raw request bodies, cookies, tickets, SQL parameters, addresses, message text, push credentials, provider errors or webhook payloads to an incident. Use fixed route/operation categories rather than individual resource identifiers as metric labels.
 

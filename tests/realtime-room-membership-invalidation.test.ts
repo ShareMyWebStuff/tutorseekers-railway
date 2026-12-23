@@ -36,7 +36,10 @@ test("an unchanged active viewer retains room admission and read evidence while 
   t.after(() => manager.stop());
   for (const userId of ["affected", "unchanged"]) manager.register({ userId, socketId: userId, sessionId: userId, role: "parent_guardian", isCurrent: () => true });
   const subscribe = (socketId: string) => new Promise<RoomSubscriptionAcknowledgement>(resolve => manager.subscribe(socketId, { roomId, subscriptionId: randomUUID() }, resolve));
-  assert.equal((await subscribe("affected")).ok, true); assert.equal((await subscribe("unchanged")).ok, true);
+  const first = subscribe("affected");
+  assert.deepEqual(manager.getRoomCounts(), { roomSubscriptions: 1, joinedRoomSubscriptions: 0 });
+  assert.equal((await first).ok, true); assert.equal((await subscribe("unchanged")).ok, true);
+  assert.deepEqual(manager.getRoomCounts(), { roomSubscriptions: 2, joinedRoomSubscriptions: 2 });
   events.length = 0; lookups.length = 0; affectedAllowed = false;
   manager.invalidateMembership(roomId, "affected");
   assert.deepEqual(events, [{ socketId: "affected", name: "chat:room:access-changed" }]);
@@ -44,6 +47,9 @@ test("an unchanged active viewer retains room admission and read evidence while 
   assert(events.some(event => event.socketId === "affected" && event.name === "chat:room:unavailable"));
   assert(!events.some(event => event.socketId === "unchanged"));
   assert.deepEqual(lookups, ["affected"]); assert.equal(manager.getDiagnostics().subscriptions, 1);
+  assert.deepEqual(manager.getRoomCounts(), { roomSubscriptions: 1, joinedRoomSubscriptions: 1 });
+  await manager.stop();
+  assert.deepEqual(manager.getRoomCounts(), { roomSubscriptions: 0, joinedRoomSubscriptions: 0 });
 });
 
 test("other-member churn cannot retire a safe initial admission already being calculated", async t => {
