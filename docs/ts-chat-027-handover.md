@@ -293,8 +293,8 @@ docker compose --env-file .env.attachments.test -p chat-files-test -f compose.at
 ## Railway and Cloudflare rollout
 
 1. Start with a staging project. Back up PostgreSQL and rehearse restore.
-   Run the database preflight. Apply 046 once followed by 047 and the
-   [column grants and deployment checks](chat-production-deployment.md#group-file-release-ts-chat-027).
+   Run the database preflight. Follow the [046 through 048 deployment sequence](chat-production-deployment.md#group-file-release-ts-chat-027),
+   including the worker drain and [monitor grants](chat-attachment-operations.md#private-configuration).
    Keep realtime off both tables. Verify web cannot set approvals and the
    worker cannot read user, case or message content.
 2. In the Cloudflare account open R2, provision two new private buckets

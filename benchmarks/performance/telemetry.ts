@@ -10,7 +10,7 @@ const operations = ["sync", "draft-access", "recipients", "conversations", "crea
 const statuses = ["2xx", "3xx", "4xx", "5xx", "other"];
 const sqlKinds = ["select", "insert", "update", "delete", "begin", "commit", "rollback", "set", "other"];
 const realtimeGroups = {
-  network: ["sockets", "transports", "tcpConnections"],
+  network: ["sockets", "transports", "tcpConnections", "roomSubscriptions", "joinedRoomSubscriptions"],
   delivery: ["slowConsumers", "unavailableBuffers"],
   pool: ["total", "idle", "waiting", "max"],
   sessions: ["socketCount", "sessionCount", "expiryCount", "validationTimerActive", "expiryTimerActive"],

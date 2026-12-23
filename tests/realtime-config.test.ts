@@ -24,6 +24,13 @@ test("realtime development configuration has safe defaults without Better Auth s
   assert.equal(config.eventQueueMax, 1_000);
 });
 
+test("group subscription metrics require explicit opt-in on realtime", () => {
+  for (const value of [undefined, "false", "TRUE", "1"]) {
+    assert(!loadRealtimeConfig({ OPERATIONAL_METRICS_ENABLED: value }).roomMetricsEnabled);
+  }
+  assert.equal(loadRealtimeConfig({ OPERATIONAL_METRICS_ENABLED: "true" }).roomMetricsEnabled, true);
+});
+
 test("realtime accepts an explicit development port and log level", () => {
   const config = loadRealtimeConfig({ NODE_ENV: "development", REALTIME_PORT: "3011", REALTIME_LOG_LEVEL: "debug" });
   assert.equal(config.port, 3011);

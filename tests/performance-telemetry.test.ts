@@ -35,6 +35,7 @@ test("actual web and realtime emitters produce all four supported aggregate sche
     observer.registerPool(() => ({ total: 3, idle: 2, waiting: 1 }), () => undefined); observer.flush();
   } finally { observer.stop(); }
   const rt = createRealtimeObservability({ info: (event, fields) => write(realtime, { ...fields, event, timestamp: canary, service: canary, level: canary }), debug() {}, warn() {}, error() {} }, {
+    network: () => ({ roomSubscriptions: 3, joinedRoomSubscriptions: 2, roomId: canary }),
     pool: () => ({ total: 4, idle: 3, waiting: 1, max: 5 }), listener: () => ({ state: "listening", connectionCount: 1 }),
   }, {
     schedule: () => () => undefined,
@@ -47,7 +48,10 @@ test("actual web and realtime emitters produce all four supported aggregate sche
   const database = result.records.find(record => record.event === "web_database_metrics")!.metrics;
   assert.deepEqual(database.pools, [{ name: "authentication", total: 3, idle: 2, waiting: 1 }]);
   assert.equal((database.acquire as { count: number }).count, 1);
-  assert.equal(result.records.find(record => record.event === "realtime_runtime_snapshot")!.metrics.pool_waiting, 1);
+  const metrics = result.records.find(record => record.event === "realtime_runtime_snapshot")!.metrics;
+  assert.equal(metrics.pool_waiting, 1);
+  assert.equal(metrics.network_roomSubscriptions, 3);
+  assert.equal(metrics.network_joinedRoomSubscriptions, 2);
   assert.equal(result.activeStreams, 0); privateFree(result);
 });
 
