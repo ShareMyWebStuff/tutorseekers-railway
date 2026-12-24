@@ -8,7 +8,7 @@ import { trustedEmailBaseUrl } from "./email-config";
 import { deploymentCatalog, type Catalog } from "./deployment-catalog";
 import { readAuthEnvironment } from "./web-auth-config";
 import { migrationChronology, type MigrationRecord } from "./deployment-migrations";
-import { missingPrivileges, realtimeLeaks, webReadColumns, webWrites, type RequiredPrivilege } from "./deployment-permissions";
+import { missingPrivileges, realtimeLeaks, webChatRequirements, webWrites } from "./deployment-permissions";
 
 export type Status = "PASS" | "FAIL" | "WARNING" | "NOT APPLICABLE" | "UNVERIFIED" | "MANUAL CHECK";
 export type Check = { id: string; status: Status; description: string; mandatory: boolean };
@@ -142,16 +142,7 @@ export async function runPreflight(options: Options, env: Environment = process.
         const mutations = await client.query(`SELECT NOT EXISTS(SELECT 1 FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=$1 AND c.relkind IN ('r','p') AND c.relname LIKE 'chat_%' AND c.relname<>'chat_fixture_owner' AND (has_any_column_privilege(current_user,c.oid,'INSERT') OR has_any_column_privilege(current_user,c.oid,'UPDATE') OR has_table_privilege(current_user,c.oid,'DELETE') OR has_table_privilege(current_user,c.oid,'TRUNCATE'))) AS restricted`, [options.schema]);
         add("permissions.realtime-writes", mutations.rows[0]?.restricted ? "PASS" : env.NODE_ENV === "production" ? "FAIL" : "WARNING", "Realtime must not have direct chat membership/message/moderation write privileges.");
       } else if (options.service === "web") {
-        const reads: RequiredPrivilege[] = Object.keys(manifest.catalog).filter(key => key.startsWith("table:")).flatMap(key => {
-          const table = key.slice(6), columns = webReadColumns[table] ?? Object.keys(manifest.catalog).filter(key => key.startsWith("column:" + table + ".")).map(key => key.slice(table.length + 8));
-          return columns.map(column => ({ table, column, operation: "SELECT" as const }));
-        });
-        const writes: RequiredPrivilege[] = Object.entries(webWrites).flatMap(([table, grants]) => [
-          ...grants.insert.map(column => ({ table, column, operation: "INSERT" as const })),
-          ...(grants.update ?? []).map(column => ({ table, column, operation: "UPDATE" as const })),
-          ...(grants.delete ? [{ table, column: null, operation: "DELETE" as const }] : []),
-        ]);
-        const missing = await missingPrivileges(client, options.schema, [...reads, ...writes]);
+        const missing = await missingPrivileges(client, options.schema, webChatRequirements(manifest.catalog));
         const readMissing = missing.filter(row => row.operation === "SELECT");
         add("permissions.web-read", readMissing.length ? "FAIL" : "PASS", readMissing.length ? "Missing effective SELECT: " + readMissing.map(row => row.table + "." + row.column).join(", ") : "Current chat query projections are readable with table-level or column-level grants.");
         for (const table of Object.keys(webWrites)) {

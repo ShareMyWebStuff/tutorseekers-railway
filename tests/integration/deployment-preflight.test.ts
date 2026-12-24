@@ -8,6 +8,7 @@ import { tmpdir } from "node:os";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { Pool } from "pg";
+import { realtimeFoundation } from "../../shared/server/deployment-role-permissions";
 import { readinessQuery } from "../../realtime/src/database";
 import { chatActorFor, chatFixture, seedChatMember } from "../chat-test-helpers";
 import { createChatRoomAdminRepository } from "../../src/lib/chat-rooms/admin-repository";
@@ -105,17 +106,7 @@ test("deployment preflight qualifies isolated catalog, roles, read-only executio
       // foundation column matrix and canonical chat-readiness decision columns.
       await f.pool.query(`DROP OWNED BY "${role}"; GRANT USAGE ON SCHEMA "${f.schema}" TO "${role}"; GRANT SELECT ON app_migration TO "${role}"`);
       const reads: Record<string, Set<string>> = {};
-      const foundation: Record<string, string[]> = {
-        user: ["id", "role", "banned", "banExpires"], session: ["id", "userId", "expiresAt"],
-        realtime_auth_ticket: ["ticketHash", "sessionId", "expiresAt"], realtime_ticket_rate_limit: ["sessionId", "windowExpiresAt"],
-        message: ["id", "conversationId", "senderIdentityId", "sequence"], conversation: ["id", "status", "conversationType", "createdByIdentityId", "receiptPolicyGeneration"],
-        conversation_participant: ["conversationId", "identityId", "participantType", "status", "leftAt", "lastReadSequence"],
-        messaging_identity: ["id", "userId"], messaging_profile: ["userId", "ageCategory", "tutorVerificationStatus", "messagingStatus"],
-        guardian_student: ["guardianIdentityId", "studentIdentityId", "status", "verifiedAt", "revokedAt"], user_block: ["blockerIdentityId", "blockedIdentityId"],
-        messaging_sync_state: ["userId", "version", "retainedThrough"], messaging_sync_change: ["userId", "version", "kind", "conversationId", "createdAt"],
-        account_presence_preference: ["userId", "shareOnlinePresence", "sendReadReceipts", "version"], conversation_receipt: ["conversationId", "identityId", "policyGeneration", "deliveredRanges"],
-      };
-      for (const [table, columns] of Object.entries(foundation)) reads[table] = new Set(columns);
+      for (const [table, columns] of Object.entries(realtimeFoundation)) reads[table] = new Set(columns);
       const columns = (await f.pool.query("SELECT table_name,column_name FROM information_schema.columns WHERE table_schema=$1", [f.schema])).rows;
       for (const pair of readinessQuery.matchAll(/\('([^']+)','([^']+)'\)/g)) {
         const table = pair[1].replaceAll('"', ''), column = pair[2];

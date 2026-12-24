@@ -7,6 +7,8 @@ migration, grant, flag or Railway configuration is changed by this ticket.
 
 ## Preflight
 
+For the core web and realtime services, use the [role provisioning runbook](database-role-provisioning.md) after the database after-migration check and before the runtime checks. It consolidates the incremental permissions described below through migration 048. The utility never creates roles or removes rights. Keep optional processors and monitors separate.
+
 Run from a trusted operator checkout after normal `npm ci` (including the existing
 `tsx` developer tooling), using each service's **actual** connection and
 environment, not the migration owner's credentials in place of a runtime role:
@@ -58,9 +60,7 @@ private-column and chat-write denials, including column-only excess grants.
 Production superuser/BYPASSRLS, role/database creation or replication connections
 fail runtime checks; development owners produce WARNING and are not least-privilege
 qualification. `--service=database` scopes automated results to schema/history;
-runtime permissions on other connections remain explicitly UNVERIFIED. Non-chat
-business/auth grants and complete arbitrary-role least-privilege proof remain
-operator responsibilities, not inferred from this targeted matrix.
+runtime permissions on other connections remain explicitly UNVERIFIED. The separate `db:roles:verify` command covers the reviewed authentication, account and private messaging permissions. Confirm actual service operations with restricted logins.
 
 The typed inventory in `shared/server/deployment-permissions.ts` checks effective
 table/column privileges, including inheritance, PUBLIC and ownership. Required

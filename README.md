@@ -1,5 +1,7 @@
 # TutorSeekers
 
+After migrating through 048, follow [PostgreSQL runtime role provisioning](docs/database-role-provisioning.md) on the migration service. Use `npm run db:roles:plan`, review any missing or excessive access, then run `npm run db:roles:apply -- --confirm` and `npm run db:roles:verify`. Keep the owner URL separate from both runtime logins and run the service preflights.
+
 Optional group-message spam and content controls default disabled. Apply migration
 034 and 035 before enabling spam enforcement consistently across all web instances. See
 the [TS-CHAT-019 operational handover](docs/ts-chat-019-handover.md) for settings,

@@ -88,6 +88,19 @@ export const realtimeProtected: readonly Protection[] = [
 export type RequiredPrivilege = Readonly<{ table: string; column: string | null; operation: "SELECT" | "INSERT" | "UPDATE" | "DELETE" }>;
 /** PostgreSQL effective privilege inspection includes table, column, inherited,
  * PUBLIC and owner privileges. One bounded query for the entire requirement set. */
+export function webChatRequirements(catalog: Record<string, unknown>): RequiredPrivilege[] {
+  const reads: RequiredPrivilege[] = Object.keys(catalog).filter(key => key.startsWith("table:")).flatMap(key => {
+    const table = key.slice(6), columns = webReadColumns[table] ?? Object.keys(catalog).filter(key => key.startsWith("column:" + table + ".")).map(key => key.slice(table.length + 8));
+    return columns.map(column => ({ table, column, operation: "SELECT" as const }));
+  });
+  const writes: RequiredPrivilege[] = Object.entries(webWrites).flatMap(([table, grants]) => [
+    ...grants.insert.map(column => ({ table, column, operation: "INSERT" as const })),
+    ...(grants.update ?? []).map(column => ({ table, column, operation: "UPDATE" as const })),
+    ...(grants.delete ? [{ table, column: null, operation: "DELETE" as const }] : []),
+  ]);
+  return [...reads, ...writes];
+}
+
 export async function missingPrivileges(client: Pick<Client, "query">, schema: string, requirements: readonly RequiredPrivilege[]) {
   const result = await client.query<RequiredPrivilege>(`SELECT r.* FROM jsonb_to_recordset($2::jsonb) AS r("table" text,"column" text,operation text)
     WHERE NOT CASE WHEN r."column" IS NULL THEN pg_catalog.has_table_privilege(current_user,format('%I.%I',$1::text,r."table"),r.operation)

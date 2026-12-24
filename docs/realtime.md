@@ -572,7 +572,7 @@ Live navbar totals and conversation state use minimal invalidations and authoriz
 
 ## Database permissions
 
-Use the existing web/database migration principal for web authentication and ticket issuance. Realtime does not run migrations and can use a separate login restricted to the following grants, adjusted for your database/schema and an existing `realtime_service` role. Provision its password privately, outside this repository.
+Use [runtime role provisioning](database-role-provisioning.md) for separate web and realtime logins. Keep migration credentials on the migration service. The following reference shows realtime dependencies. The utility uses individual column grants even for complete projections, so avoid layering these historical examples over its plan.
 
 ```sql
 GRANT CONNECT ON DATABASE tutorseekers TO realtime_service;
