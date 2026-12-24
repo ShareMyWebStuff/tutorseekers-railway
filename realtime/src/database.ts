@@ -10,6 +10,26 @@ import { cleanupExpiredTickets } from "./auth/ticket-cleanup";
 import { createMessagingNotificationStore } from "./notifications/messaging-store";
 import { createRoomNotificationStore } from "./notifications/room-store";
 
+// Static identifiers shared by readiness and deployment. No runtime input.
+export const roomReadColumns = {
+  chat_room: ["id", "ownershipType", "ownerIdentityId", "createdByIdentityId", "visibility", "audience", "status", "postingMode", "maxMembers", "nextMessageSequence", "version", "expiresAt", "name"],
+  chat_room_member: ["roomId", "identityId", "membershipRole", "membershipStatus", "leftAt", "joinedAt", "membershipGeneration", "restrictionRevision", "historyStartSequence"],
+  chat_room_posting_mute: ["roomId", "identityId", "expiresAt", "revokedAt"],
+  chat_room_message: ["createdAt", "mentionRecipients", "id", "roomId", "senderIdentityId", "messageSequence"],
+  account_group_notification_preference: ["userId", "enabled", "sound", "content", "revision", "updatedAt"],
+  chat_room_notification_preference: ["roomId", "identityId", "admissionAt", "mode", "muteUntil", "revision", "updatedAt"],
+  chat_room_message_reaction: ["roomId", "messageId", "routeId", "reactorIdentityId"],
+  chat_room_message_moderation: ["messageId", "roomId", "removed", "revision", "changeSequence"],
+  chat_room_moderation_case: ["id", "roomId", "messageId", "protected", "authorAuthority"],
+  chat_room_message_report: ["caseId", "reporterIdentityId"],
+  chat_room_moderation_action: ["caseId", "actorIdentityId", "kind"],
+  account_presence_preference: ["shareRoomPresence", "shareRoomTyping"],
+  user: ["name"],
+} as const;
+
+const roomReadValues = Object.entries(roomReadColumns).flatMap(([table, columns]) =>
+  columns.map(column => `('${table === "user" ? '"user"' : table}','${column}')`)).join(",\n          ");
+
 // The probe checks actual query access and delete privileges without modifying
 // data. Column grants suffice; credentials need no user/account write access.
 export const readinessQuery = `
@@ -36,30 +56,7 @@ export const readinessQuery = `
         WHERE NOT EXISTS (SELECT 1 FROM pg_catalog.pg_trigger WHERE tgrelid=to_regclass(required.relation) AND tgname=required.trigger_name AND tgenabled IN ('O','A'))
       ) AND NOT EXISTS (
         SELECT 1 FROM (VALUES
-          ('chat_room','id'),('chat_room','ownershipType'),('chat_room','ownerIdentityId'),('chat_room','createdByIdentityId'),
-          ('chat_room','visibility'),('chat_room','audience'),('chat_room','status'),('chat_room','postingMode'),
-          ('chat_room','maxMembers'),('chat_room','nextMessageSequence'),('chat_room','version'),('chat_room','expiresAt'),
-          ('chat_room_member','roomId'),('chat_room_member','identityId'),('chat_room_member','membershipRole'),
-          ('chat_room_member','membershipStatus'),('chat_room_member','leftAt'),('chat_room_member','joinedAt'),('chat_room_member','membershipGeneration'),
-          ('chat_room_member','restrictionRevision'),('chat_room_member','historyStartSequence'),
-          ('chat_room_posting_mute','roomId'),('chat_room_posting_mute','identityId'),
-          ('chat_room_posting_mute','expiresAt'),('chat_room_posting_mute','revokedAt'),
-          ('chat_room','name'),('chat_room_message','createdAt'),('chat_room_message','mentionRecipients'),
-          ('account_group_notification_preference','userId'),('account_group_notification_preference','enabled'),
-          ('account_group_notification_preference','sound'),('account_group_notification_preference','content'),
-          ('account_group_notification_preference','revision'),('account_group_notification_preference','updatedAt'),
-          ('chat_room_notification_preference','roomId'),('chat_room_notification_preference','identityId'),
-          ('chat_room_notification_preference','admissionAt'),('chat_room_notification_preference','mode'),('chat_room_notification_preference','muteUntil'),
-          ('chat_room_notification_preference','revision'),('chat_room_notification_preference','updatedAt'),
-          ('chat_room_message_reaction','roomId'),('chat_room_message_reaction','messageId'),
-          ('chat_room_message_reaction','routeId'),('chat_room_message_reaction','reactorIdentityId'),
-          ('chat_room_message_moderation','messageId'),('chat_room_message_moderation','roomId'),('chat_room_message_moderation','removed'),
-          ('chat_room_message_moderation','revision'),('chat_room_message_moderation','changeSequence'),
-          ('chat_room_moderation_case','id'),('chat_room_moderation_case','roomId'),('chat_room_moderation_case','messageId'),('chat_room_moderation_case','protected'),('chat_room_moderation_case','authorAuthority'),
-          ('chat_room_message_report','caseId'),('chat_room_message_report','reporterIdentityId'),
-          ('chat_room_moderation_action','caseId'),('chat_room_moderation_action','actorIdentityId'),('chat_room_moderation_action','kind'),
-          ('chat_room_message','id'),('chat_room_message','roomId'),('chat_room_message','senderIdentityId'),('chat_room_message','messageSequence'),
-          ('account_presence_preference','shareRoomPresence'),('account_presence_preference','shareRoomTyping'),('"user"','name')
+          ${roomReadValues}
         ) required(relation,column_name)
         WHERE NOT has_column_privilege(current_user,required.relation,required.column_name,'SELECT')
       )

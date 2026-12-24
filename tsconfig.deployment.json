@@ -1,6 +1,6 @@
 {
   "extends": "./tsconfig.json",
   "compilerOptions": { "noEmit": true, "incremental": false },
-  "include": ["shared/server/deployment-*.ts", "scripts/deploy-preflight.ts", "scripts/generate-deployment-manifest.ts", "tests/deployment-preflight.test.ts", "tests/integration/deployment-preflight.test.ts"],
+  "include": ["shared/server/deployment-*.ts", "scripts/database-roles.ts", "tests/deployment-roles.test.ts", "tests/integration/deployment-roles.test.ts", "scripts/deploy-preflight.ts", "scripts/generate-deployment-manifest.ts", "tests/deployment-preflight.test.ts", "tests/integration/deployment-preflight.test.ts"],
   "exclude": ["node_modules", "dist"]
 }

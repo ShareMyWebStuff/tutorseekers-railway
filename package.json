@@ -3,6 +3,10 @@
   "version": "0.1.0",
   "private": true,
   "scripts": {
+    "db:roles:plan": "node --env-file-if-exists=.env --import tsx scripts/database-roles.ts plan",
+    "db:roles:apply": "node --env-file-if-exists=.env --import tsx scripts/database-roles.ts apply",
+    "db:roles:verify": "node --env-file-if-exists=.env --import tsx scripts/database-roles.ts verify",
+    "db:roles:test": "node --import tsx --test --test-concurrency=1 tests/integration/deployment-roles.test.ts",
     "deploy:preflight": "node --env-file-if-exists=.env --import tsx scripts/deploy-preflight.ts",
     "deploy:manifest": "node --import tsx scripts/generate-deployment-manifest.ts",
     "deploy:typecheck": "tsc -p tsconfig.deployment.json",
